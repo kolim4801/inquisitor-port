@@ -1,0 +1,13 @@
+build/
+build-*/
+dist/
+Testing/
+notes-private/
+CHECKLIST.md
+*.o
+*.a
+*.so
+.v2c/
+.video_agent/
+.codex/
+.aws/
