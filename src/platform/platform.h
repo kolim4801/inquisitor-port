@@ -45,4 +45,7 @@ void inq_window_destroy(struct inq_window *win);
 /** Pump OS/SDL events and report quit requests. */
 bool inq_window_pump_events(struct inq_window *win, bool *quit_requested);
 
+/** Read current RSS (VmRSS) and peak RSS (VmHWM) in bytes from /proc/self/status. */
+bool inq_platform_rss_bytes(uint64_t *out_current_bytes, uint64_t *out_peak_bytes);
+
 #endif /* INQ_PLATFORM_H */

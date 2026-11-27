@@ -394,3 +394,55 @@ bool inq_settings_load_file(const char *path, struct inq_settings *out,
     free(buf);
     return ok;
 }
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    if (va < vb) return -1;
+    if (va > vb) return 1;
+    return 0;
+}
+
+static size_t pct_index(size_t count, uint32_t pct)
+{
+    size_t q = (count / 100u) * (size_t)pct;
+    size_t r = ((count % 100u) * (size_t)pct + 99u) / 100u;
+    size_t rank = q + r;
+    if (rank == 0u) return 0u;
+    return (rank <= count) ? (rank - 1u) : (count - 1u);
+}
+
+bool inq_frame_stats_compute(const uint64_t *samples_ns, size_t count,
+                             struct inq_frame_stats *out)
+{
+    if (!samples_ns || count == 0u || !out) return false;
+    size_t bytes = 0u;
+    if (!inq_mul_size(count, sizeof(uint64_t), &bytes)) return false;
+    uint64_t *sorted = malloc(bytes);
+    if (!sorted) return false;
+    memcpy(sorted, samples_ns, bytes);
+    qsort(sorted, count, sizeof sorted[0], cmp_u64);
+
+    uint64_t q = 0u, rem = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        uint64_t v = sorted[i];
+        q += v / (uint64_t)count;
+        rem += v % (uint64_t)count;
+        if (rem >= (uint64_t)count) {
+            q += rem / (uint64_t)count;
+            rem %= (uint64_t)count;
+        }
+    }
+
+    struct inq_frame_stats res;
+    res.p50_ns = sorted[pct_index(count, 50u)];
+    res.p95_ns = sorted[pct_index(count, 95u)];
+    res.p99_ns = sorted[pct_index(count, 99u)];
+    res.max_ns = sorted[count - 1u];
+    res.mean_ns = q;
+    res.count = count;
+    free(sorted);
+    *out = res;
+    return true;
+}

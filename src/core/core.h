@@ -121,4 +121,18 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
 bool inq_settings_load_file(const char *path, struct inq_settings *out,
                             char *err_buf, size_t err_cap);
 
+/** Nearest-rank nanosecond frame-time summary percentiles. */
+struct inq_frame_stats {
+    uint64_t p50_ns;
+    uint64_t p95_ns;
+    uint64_t p99_ns;
+    uint64_t max_ns;
+    uint64_t mean_ns;
+    size_t count;
+};
+
+/** Compute sorted p50/p95/p99/max/mean from samples_ns[0..count-1]. */
+bool inq_frame_stats_compute(const uint64_t *samples_ns, size_t count,
+                             struct inq_frame_stats *out);
+
 #endif /* INQ_CORE_H */

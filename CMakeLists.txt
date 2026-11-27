@@ -69,6 +69,7 @@ foreach(comp IN LISTS INQ_COMPONENTS)
     target_include_directories(inq_${comp} PUBLIC src)
 endforeach()
 
+target_sources(inq_core PRIVATE src/core/lru.c)
 target_link_libraries(inq_platform PUBLIC inq_sdl2 inq_core)
 target_link_libraries(inq_input PUBLIC inq_core m PRIVATE inq_sdl2)
 target_link_libraries(inq_vfs PUBLIC inq_core)

@@ -229,3 +229,59 @@ bool inq_window_pump_events(struct inq_window *win, bool *quit_requested)
         *quit_requested = g_app_quit || (win && win->close_requested);
     return true;
 }
+
+static bool parse_proc_kb_line(const char *line, const char *prefix, uint64_t *out_bytes)
+{
+    size_t plen = strlen(prefix);
+    if (strncmp(line, prefix, plen) != 0) return false;
+    const char *p = line + plen;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    uint64_t kib = 0u;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (kib > (UINT64_MAX / 1024u - d) / 10u) return false;
+        kib = kib * 10u + d;
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '\0' && *p != '\n' && *p != 'k' && *p != 'K')
+        return false;
+    *out_bytes = kib * UINT64_C(1024);
+    return true;
+}
+
+bool inq_platform_rss_bytes(uint64_t *out_current_bytes, uint64_t *out_peak_bytes)
+{
+    if (out_current_bytes) *out_current_bytes = 0u;
+    if (out_peak_bytes) *out_peak_bytes = 0u;
+    if (!out_current_bytes && !out_peak_bytes) return false;
+
+    FILE *fp = fopen("/proc/self/status", "rb");
+    if (!fp) return false;
+
+    bool have_cur = false, have_peak = false;
+    uint64_t cur = 0u, peak = 0u;
+    char line[256];
+    while (fgets(line, sizeof line, fp)) {
+        if (!strchr(line, '\n')) {
+            int ch;
+            while ((ch = fgetc(fp)) != '\n' && ch != EOF) {}
+        }
+        uint64_t v = 0u;
+        if (parse_proc_kb_line(line, "VmRSS:", &v)) {
+            cur = v;
+            have_cur = true;
+        } else if (parse_proc_kb_line(line, "VmHWM:", &v)) {
+            peak = v;
+            have_peak = true;
+        }
+    }
+    fclose(fp);
+
+    if ((out_current_bytes && !have_cur) || (out_peak_bytes && !have_peak))
+        return false;
+    if (out_current_bytes) *out_current_bytes = cur;
+    if (out_peak_bytes) *out_peak_bytes = peak;
+    return true;
+}
