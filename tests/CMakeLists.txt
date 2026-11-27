@@ -2,8 +2,21 @@ add_executable(test_components test_components.c)
 target_include_directories(test_components PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_components PRIVATE inq_ui inq_endgame inq_sim inq_ai inq_audio inq_video inq_platform inq_render inq_text inq_fmt inq_vfs inq_input inq_core m)
 
+add_executable(test_core test_core.c)
+target_include_directories(test_core PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_core PRIVATE inq_platform inq_core)
+
+add_executable(test_sim test_sim.c)
+target_include_directories(test_sim PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_sim PRIVATE inq_sim inq_core m)
+if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(test_sim PRIVATE -static)
+endif()
+
 if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME components COMMAND test_components)
+    add_test(NAME core COMMAND test_core)
+    add_test(NAME sim COMMAND test_sim)
     set(_inq_emu "")
     if(CMAKE_CROSSCOMPILING)
         set(_inq_emu "${CMAKE_CROSSCOMPILING_EMULATOR}")
@@ -20,8 +33,26 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         "-DEXPECT_REGEX=unknown argument"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --bogus)
+    add_test(NAME cli_ticks_smoke COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=0
+        -DSTREAM=STDOUT
+        "-DEXPECT_REGEX=^RESULT mode=ticks ticks=16 seed=0x000000000000002a digest=0x37c44f5c6959c6d6 res=800x600 lang=cz$"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 16 --seed 42 --settings ${CMAKE_SOURCE_DIR}/tests/fixtures/settings.ini)
+    add_test(NAME cli_replay_smoke COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=0
+        -DSTREAM=STDOUT
+        "-DEXPECT_REGEX=^RESULT mode=replay ticks=16 seed=0x000000000000002a digest=0x37c44f5c6959c6d6 res=800x600 lang=en$"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --replay 16 --seed 42)
+    add_test(NAME cli_conflict_error COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=mutually exclusive"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --replay 4)
     if(CMAKE_CROSSCOMPILING)
-        set_tests_properties(cli_version cli_usage_error PROPERTIES CROSSCOMPILING_EMULATOR "")
+        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error PROPERTIES CROSSCOMPILING_EMULATOR "")
     endif()
 else()
     message(STATUS "Cross-compiling without CMAKE_CROSSCOMPILING_EMULATOR: skipping target-binary tests")

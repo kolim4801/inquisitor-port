@@ -2,7 +2,123 @@
 #ifndef INQ_CORE_H
 #define INQ_CORE_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/** Return the core name. */
 const char *inq_core_name(void);
+
+/** Return the core API version. */
 unsigned int inq_core_api_version(void);
 
-#endif
+/** Checked arithmetic. Return true and write the result if representable. */
+bool inq_add_i64(int64_t a, int64_t b, int64_t *out);
+bool inq_sub_i64(int64_t a, int64_t b, int64_t *out);
+bool inq_mul_i64(int64_t a, int64_t b, int64_t *out);
+bool inq_add_u64(uint64_t a, uint64_t b, uint64_t *out);
+bool inq_mul_size(size_t a, size_t b, size_t *out);
+
+/** Stderr log levels, ordered from highest severity to most verbose. */
+enum inq_log_level {
+    INQ_LOG_ERROR = 0,
+    INQ_LOG_WARN,
+    INQ_LOG_INFO,
+    INQ_LOG_DEBUG
+};
+
+/** Set or read the most verbose level emitted. */
+void inq_log_set_level(enum inq_log_level level);
+enum inq_log_level inq_log_get_level(void);
+
+/** Write a tagged, printf-style message to stderr if its level is enabled. */
+void inq_logf(enum inq_log_level level, const char *tag, const char *fmt, ...);
+
+/** Identifiers for deterministic SplitMix64 streams. */
+enum inq_rng_stream {
+    INQ_RNG_WORLD,
+    INQ_RNG_COMBAT,
+    INQ_RNG_AI,
+    INQ_RNG_LOOT,
+    INQ_RNG_SPAWN,
+    INQ_RNG_UI,
+    INQ_RNG_STREAM_COUNT
+};
+
+struct inq_rng {
+    uint64_t state;
+};
+
+/** Initialize a stream from the master seed and stream identifier. */
+void inq_rng_seed_stream(struct inq_rng *rng, uint64_t master_seed,
+                         enum inq_rng_stream stream);
+
+/** Advance the stream and return its next 64-bit value. */
+uint64_t inq_rng_next_u64(struct inq_rng *rng);
+
+/** Draw a value in [0, bound) for a positive bound. */
+uint32_t inq_rng_range_u32(struct inq_rng *rng, uint32_t bound);
+
+/** Incremental FNV-1a/64 hash state. */
+struct inq_hash64 {
+    uint64_t state;
+};
+
+/** Initialize the hash to the FNV-1a/64 offset basis. */
+void inq_hash64_init(struct inq_hash64 *h);
+
+/** Hash len bytes in input order. */
+void inq_hash64_bytes(struct inq_hash64 *h, const void *data, size_t len);
+
+/** Hash fixed-width integers in canonical little-endian byte order. */
+void inq_hash64_u32_le(struct inq_hash64 *h, uint32_t v);
+void inq_hash64_u64_le(struct inq_hash64 *h, uint64_t v);
+void inq_hash64_i64_le(struct inq_hash64 *h, int64_t v);
+
+/** Return the current digest without modifying the hash state. */
+uint64_t inq_hash64_finish(const struct inq_hash64 *h);
+
+/** Maximum settings input size in bytes. */
+#define INQ_SETTINGS_MAX_BYTES 262144u
+
+enum inq_lang {
+    INQ_LANG_EN = 0,
+    INQ_LANG_CZ,
+    INQ_LANG_FR,
+    INQ_LANG_ES
+};
+
+/** Return the settings code for a language. */
+const char *inq_lang_code(enum inq_lang lang);
+
+enum inq_renderer_backend {
+    INQ_RENDER_AUTO = 0,
+    INQ_RENDER_GLES2,
+    INQ_RENDER_SOFTWARE
+};
+
+/** Display, language, and audio settings. */
+struct inq_settings {
+    uint32_t width;
+    uint32_t height;
+    bool fullscreen;
+    enum inq_lang lang;
+    enum inq_renderer_backend renderer;
+    uint32_t master_volume;
+    uint32_t music_volume;
+    uint32_t sfx_volume;
+};
+
+/** Fill out with the default settings. */
+void inq_settings_defaults(struct inq_settings *out);
+
+/** Parse a bounded buffer, returning success and reporting errors in err_buf. */
+bool inq_settings_parse_buf(const char *buf, size_t len,
+                            struct inq_settings *out, char *err_buf,
+                            size_t err_cap);
+
+/** Load bounded settings from a file, reporting errors in err_buf. */
+bool inq_settings_load_file(const char *path, struct inq_settings *out,
+                            char *err_buf, size_t err_cap);
+
+#endif /* INQ_CORE_H */
