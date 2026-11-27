@@ -1,0 +1,44 @@
+add_executable(test_components test_components.c)
+target_include_directories(test_components PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_components PRIVATE inq_ui inq_endgame inq_sim inq_ai inq_audio inq_video inq_platform inq_render inq_text inq_fmt inq_vfs inq_input inq_core m)
+
+if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    add_test(NAME components COMMAND test_components)
+    set(_inq_emu "")
+    if(CMAKE_CROSSCOMPILING)
+        set(_inq_emu "${CMAKE_CROSSCOMPILING_EMULATOR}")
+    endif()
+    add_test(NAME cli_version COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=0
+        -DSTREAM=STDOUT
+        "-DEXPECT_REGEX=^inquisitorport 0\\.1\\.0$"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --version)
+    add_test(NAME cli_usage_error COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=unknown argument"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --bogus)
+    if(CMAKE_CROSSCOMPILING)
+        set_tests_properties(cli_version cli_usage_error PROPERTIES CROSSCOMPILING_EMULATOR "")
+    endif()
+else()
+    message(STATUS "Cross-compiling without CMAKE_CROSSCOMPILING_EMULATOR: skipping target-binary tests")
+endif()
+
+add_test(NAME no_cxx COMMAND ${CMAKE_COMMAND} -DINQ_ROOT=${CMAKE_SOURCE_DIR} -P ${CMAKE_SOURCE_DIR}/cmake/no_cxx.cmake)
+if(CMAKE_CROSSCOMPILING)
+    add_test(NAME check_clean COMMAND /bin/sh ${CMAKE_SOURCE_DIR}/tools/check-clean.sh --allow-self-check ${CMAKE_SOURCE_DIR})
+else()
+    add_test(NAME check_clean COMMAND $<TARGET_FILE:check_clean_tool> ${CMAKE_SOURCE_DIR})
+endif()
+set_tests_properties(check_clean PROPERTIES LABELS "clean")
+
+add_test(NAME perf_budgets_documented COMMAND ${CMAKE_COMMAND} -DINQ_ROOT=${CMAKE_SOURCE_DIR} -P ${CMAKE_SOURCE_DIR}/cmake/perf_budgets.cmake)
+# Runtime perf budget tests arrive in L0-06.
+set_tests_properties(perf_budgets_documented PROPERTIES LABELS "doc")
+
+if(CMAKE_CROSSCOMPILING)
+    set_tests_properties(no_cxx check_clean perf_budgets_documented PROPERTIES CROSSCOMPILING_EMULATOR "")
+endif()

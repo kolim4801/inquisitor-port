@@ -1,0 +1,47 @@
+set(_cmd_n 0)
+set(_after_separator FALSE)
+math(EXPR _last "${CMAKE_ARGC} - 1")
+foreach(_i RANGE 0 ${_last})
+    if(_after_separator)
+        set(ENV{INQ_CLI_ARG_${_cmd_n}} "x${CMAKE_ARGV${_i}}")
+        math(EXPR _cmd_n "${_cmd_n} + 1")
+    elseif("${CMAKE_ARGV${_i}}" STREQUAL "--")
+        set(_after_separator TRUE)
+    endif()
+endforeach()
+
+if(_cmd_n EQUAL 0)
+    message(FATAL_ERROR "check_cli.cmake: missing command after '--'")
+endif()
+if(NOT DEFINED EXPECTED_RC OR NOT EXPECTED_RC MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "check_cli.cmake: EXPECTED_RC must be a nonnegative integer")
+endif()
+if(NOT DEFINED STREAM OR STREAM STREQUAL "")
+    set(STREAM "STDOUT")
+endif()
+if(NOT STREAM STREQUAL "STDOUT" AND NOT STREAM STREQUAL "STDERR")
+    message(FATAL_ERROR "check_cli.cmake: STREAM must be STDOUT or STDERR")
+endif()
+
+set(ENV{INQ_CLI_ARGC} "${_cmd_n}")
+execute_process(
+    COMMAND /bin/sh -c "set --; i=0; n=\$INQ_CLI_ARGC; unset INQ_CLI_ARGC; while [ \"\$i\" -lt \"\$n\" ]; do eval \"val=\\\$INQ_CLI_ARG_\$i; unset INQ_CLI_ARG_\$i\"; set -- \"\$@\" \"\${val#x}\"; i=\$((i + 1)); done; exec \"\$@\""
+    RESULT_VARIABLE _rc
+    OUTPUT_VARIABLE _out
+    ERROR_VARIABLE _err
+)
+if(NOT _rc MATCHES "^[0-9]+$" OR NOT _rc EQUAL EXPECTED_RC)
+    message(FATAL_ERROR "check_cli.cmake: expected exit code ${EXPECTED_RC}, got ${_rc}\n${_out}${_err}")
+endif()
+
+if(STREAM STREQUAL "STDOUT")
+    set(_text "${_out}")
+else()
+    set(_text "${_err}")
+endif()
+if(DEFINED EXPECT_REGEX AND NOT EXPECT_REGEX STREQUAL "")
+    string(REGEX REPLACE "\r?\n$" "" _text_clean "${_text}")
+    if(NOT _text_clean MATCHES "${EXPECT_REGEX}")
+        message(FATAL_ERROR "check_cli.cmake: ${STREAM} did not match '${EXPECT_REGEX}'\n${_text}")
+    endif()
+endif()

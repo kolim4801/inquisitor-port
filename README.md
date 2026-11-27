@@ -21,31 +21,31 @@ The build, test, and clean-gate commands (`CMakeLists.txt` and `tools/check-clea
 
 ```sh
 export TMPDIR=/srv/storage/tmp
-cmake -S . -B build -G Ninja
-cmake --build build
-ctest --test-dir build --output-on-failure
+cmake -S . -B /srv/storage/tmp/inquisitor-build -G Ninja
+cmake --build /srv/storage/tmp/inquisitor-build
+ctest --test-dir /srv/storage/tmp/inquisitor-build --output-on-failure
 ```
 
 Configure a separate build for ASan and UBSan.
 
 ```sh
-cmake -S . -B build/sanitize -G Ninja -DINQ_SANITIZE=ON
-cmake --build build/sanitize
-ctest --test-dir build/sanitize --output-on-failure
+cmake -S . -B /srv/storage/tmp/inquisitor-build-san -G Ninja -DINQ_SANITIZE=ON
+cmake --build /srv/storage/tmp/inquisitor-build-san
+ctest --test-dir /srv/storage/tmp/inquisitor-build-san --output-on-failure
 ```
 
 Cross-build for the Khadas VIM1S with the AArch64 musl toolchain once it is available.
 
 ```sh
-cmake -S . -B build/aarch64-musl -G Ninja \
+cmake -S . -B /srv/storage/tmp/inquisitor-build-arm64-musl -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64-musl.cmake
-cmake --build build/aarch64-musl
+cmake --build /srv/storage/tmp/inquisitor-build-arm64-musl
 ```
 
-Run the repository clean gate (available once `L0-01` supplies `tools/check-clean.sh`).
+Run the repository clean gate (`--allow-self-check` is only for a trusted local checkout; to scan an untrusted checkout, run an externally built `check_clean_tool` binary or an external trusted copy of `check-clean.sh` directly, never any script inside the untrusted checkout).
 
 ```sh
-sh tools/check-clean.sh .
+sh tools/check-clean.sh --allow-self-check .
 ```
 
 ## Repository layout
