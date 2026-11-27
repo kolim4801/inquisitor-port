@@ -2,7 +2,115 @@
 #ifndef INQ_RENDER_H
 #define INQ_RENDER_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "core/core.h"
+
+/** Return the render module name. */
 const char *inq_render_name(void);
+
+/** Return the render API version. */
 unsigned int inq_render_api_version(void);
 
-#endif
+#define INQ_RENDER_DEFAULT_W 800u
+#define INQ_RENDER_DEFAULT_H 600u
+#define INQ_RENDER_MAX_DIM 4096u
+#define INQ_SCENE_MAX_CMDS 1024u
+
+struct inq_rect_i32 {
+    int32_t x;
+    int32_t y;
+    uint32_t w;
+    uint32_t h;
+};
+
+struct inq_rgba8 {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+};
+
+struct inq_surface_view {
+    const uint8_t *rgba;
+    uint32_t w;
+    uint32_t h;
+    uint32_t stride_bytes;
+};
+
+enum inq_draw_kind {
+    INQ_DRAW_RECT = 0,
+    INQ_DRAW_SPRITE = 1
+};
+
+struct inq_draw_cmd {
+    enum inq_draw_kind kind;
+    uint8_t layer;
+    bool flip_x;
+    int32_t y_sort_key;
+    uint32_t submit_order;
+    struct inq_rect_i32 dst;
+    struct inq_rect_i32 src;
+    struct inq_rgba8 color;
+    struct inq_surface_view sprite;
+};
+
+struct inq_scene {
+    struct inq_rgba8 clear_color;
+    struct inq_draw_cmd cmds[INQ_SCENE_MAX_CMDS];
+    uint32_t count;
+    uint32_t overflow_count;
+};
+
+struct inq_sw_fb {
+    uint32_t w;
+    uint32_t h;
+    uint8_t *rgba;
+    size_t size_bytes;
+};
+
+struct inq_renderer;
+
+/** Compute centered aspect-fit rectangle for logical_w x logical_h in display_w x display_h. */
+bool inq_render_calc_aspect_fit(uint32_t logical_w, uint32_t logical_h,
+                                uint32_t display_w, uint32_t display_h,
+                                struct inq_rect_i32 *out);
+
+/** Initialize or reset a scene command list with clear_color. */
+void inq_scene_init(struct inq_scene *s, struct inq_rgba8 clear_color);
+void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color);
+
+/** Push a filled/alpha-blended rectangle command into the scene. */
+bool inq_scene_push_rect(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,
+                         struct inq_rect_i32 dst, struct inq_rgba8 color);
+
+/** Push an RGBA8888 sprite command (src w/h == 0 uses full surface). */
+bool inq_scene_push_sprite(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,
+                           struct inq_surface_view sprite, struct inq_rect_i32 src,
+                           struct inq_rect_i32 dst, struct inq_rgba8 tint, bool flip_x);
+
+/** Deterministically stable-sort commands in place by (layer, y_sort_key, submit_order). */
+void inq_scene_sort(struct inq_scene *s);
+
+/** Allocate and zero-clear a bounded RGBA8888 software framebuffer. */
+bool inq_sw_fb_create(struct inq_sw_fb *fb, uint32_t w, uint32_t h);
+void inq_sw_fb_destroy(struct inq_sw_fb *fb);
+
+/** Render scene into fb without mutating scene, using bit-exact C11 integer blending. */
+bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene);
+
+/** Compute canonical little-endian FNV-1a/64 digest of fb dimensions and pixels. */
+uint64_t inq_sw_fb_digest(const struct inq_sw_fb *fb);
+
+/** Create GLES2 or software renderer with D-014 800x600 defaults and AUTO fallback. */
+struct inq_renderer *inq_renderer_create(void *native_sdl_window,
+                                         enum inq_renderer_backend requested,
+                                         uint32_t logical_w, uint32_t logical_h);
+void inq_renderer_destroy(struct inq_renderer *ren);
+enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer *ren);
+bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene);
+uint64_t inq_renderer_last_digest(const struct inq_renderer *ren);
+
+#endif /* INQ_RENDER_H */
