@@ -30,7 +30,7 @@ Baseline 2026-11-26
 | `L1-01a` | — | **DONE 2026-11-26** — OWN-1 EN GOG v1.10.18 `(16215)` verified and manifested (`manifests/gog-1.10.18-en-*.sha256`). |
 | `L1-01b` | `L1-01a` | Download, verify, and manifest OWN-3 CZ/FR/ES GOG v1.10.18 installers and bonus PDFs (`OPEN-002`). |
 | `L1-02` | `L1-01a` | Clean-room C11 dumper `tools/drpkdump.c` and `docs/formats/drpk.md` covering `FMT-1` header, index, compression, `02_patch.dat` overlay, and malformed-input checks. |
-| `L1-03` | `L1-01a` | Wine black-box reference rig on `aio-rs` (`OWN-2`). Verify lowest HUD-safe resolution (`800x600` vs lower, `OPEN-015`) and tick rate (`OPEN-011`). Capture baseline saves. |
+| `L1-03` | `L1-01a` | Wine black-box reference rig on `aio-rs` (`OWN-2`). Verify lowest HUD-safe resolution (`800x600` vs lower, `OPEN-015`) and tick rate (`OPEN-011`). Capture baseline saves and establish the `D-016` reference rig. |
 | `L1-04[*]` | `L1-02/03` | `FMT-2` (`01_anims.dat`, `01_frames*.dat`) sprite, anchor, and layer prose spec with bounds fixture. |
 | `L1-05[*]` | `L1-02` | `FMT-3` (`01_img_*.dat`) image, UI, palette, and font prose spec with bounds fixture. |
 | `L1-06[*]` | `L1-02` | `FMT-4` audio container, codec, and cue census for seven `01_audio_*.dat` archives (`OPEN-006`/`D-009`). |
@@ -49,8 +49,8 @@ Baseline 2026-11-26
 | `L2-02` | `L1-05[*]`, `L0-06`, `L2-01` | `FMT-3` image/UI decoder with `<= 64 MiB` LRU cache. |
 | `L2-03` | `L1-04[*]`, `L2-01` | `FMT-2` character/paperdoll sprite decoder and `gfx.ini` tree sway. |
 | `L2-04` | `L1-07[*]`, `L2-01` | `FMT-5` Act I Hillbrandt map with collision, roof cutaways, and lightmaps. |
-| `L2-05` | `L0-03`, `L1-03`, `L2-02/03/04` | Render the lowest HUD-safe scene confirmed in `L1-03` / `OPEN-015` (provisional `800x600` baseline, `D-014`) on GLES2 and software backends. |
-| `L2-06` | `L0-04`, `L2-05` | Title, New Game, and HUD with keyboard/mouse, controller, and touch input. |
+| `L2-05` | `L0-03`, `L1-03`, `L2-02/03/04` | Render the lowest HUD-safe scene confirmed in `L1-03` / `OPEN-015` (provisional `800x600` baseline, `D-014`) on GLES2 and software backends with `D-015` adaptive pacing. Start `D-016` comparison rounds. |
+| `L2-06` | `L0-04`, `L2-05` | Title, New Game, and HUD with keyboard/mouse, controller, and touch input. Use the `D-015` event-wait loop on static menus. |
 | `L2-07` | `L0-05`, `L2-06` | Basic movement, combat, stamina, and enemy probe in Hillbrandt. |
 | `L2-08` | `L0-07`, `L2-07` | ARM64 cgroup proxy budget check (`<= 512 MiB`). |
 
@@ -80,10 +80,10 @@ Baseline 2026-11-26
 | --- | --- | --- |
 | `L4-01[*]` | `L1-06`, `D-009` | Audio playback and cue mapping across all 7 `01_audio_*.dat` containers. |
 | `L4-02` | `L1-09`, `D-009` | Clean-room WMV/ASF cutscene streaming from `01_video.dat` with timing, skip, and pause. |
-| `L4-03[*]` | `L2-05`, `L3-07` | Visual, cutaway, tree-sway, lighting, and VFX parity between GLES2 and the bit-exact C11 software fallback. |
+| `L4-03[*]` | `L2-05`, `L3-07` | Visual, cutaway, tree-sway, lighting, and VFX parity between GLES2 and the bit-exact C11 software fallback. Continue `D-016` comparisons against the original. |
 | `L4-04[*]` | `L1-01b`, `L1-05`, `L1-08`, `L3-09` | All 4 GOG languages (`EN`, `CZ`, `FR`, `ES`), Win-1250/1252 to UTF-8 conversion, fonts, and full UI layout fit (`D-003c`, `OPEN-017`). |
 | `L4-05` | `L0-08`, `L1-03`, `L4-01..04` | Real Khadas VIM1S `OWN-4` bring-up at the confirmed lowest HUD-safe default (`L1-03` / `OPEN-015`; provisional `800x600` baseline, `D-014`) and `1024x768`, with 5-run cold launch and load benchmarks. |
-| `L4-06` | `L4-05` | 10-minute busy combat/town thermal soak on real VIM1S with both GLES2 and software backends, passing all §6 budgets. |
+| `L4-06` | `L4-05` | 10-minute busy combat/town thermal soak on real VIM1S with both GLES2 and software backends, passing all §6 budgets. Verify the `D-015` adaptive event-wait loop and static-menu idle CPU `<= 1%` of one core. |
 
 **Gate** — All media, 4 GOG locales, visual parity, and real VIM1S `OWN-4` budgets pass.
 
@@ -91,7 +91,7 @@ Baseline 2026-11-26
 
 | Slice | Prerequisites | Output & Verification Gate |
 | --- | --- | --- |
-| `L5-01` | `L3-11`, `L4-06` | Close the `F-001`..`F-040` census with every row `parity-verified`. |
+| `L5-01` | `L3-11`, `L4-06` | Close the `F-001`..`F-040` census with every row `parity-verified`. Close `D-016` once visual, behavioral, and median timing parity pass the `MASTER-PLAN.md` `D-016` bounds. |
 | `L5-02` | `L5-01`, `L4-06` | Full-campaign replay digests and Classic save round-trip matrix across `x86_64`, `qemu-aarch64`, and the `OWN-4` VIM1S board (feeds `L5-04` / `OWN-5`). |
 | `L5-03` | `L5-02` | Clean-room and release packaging audit: run `tools/check-clean.sh` on the repo plus a dedicated `dist/` release-artifact scan verifying zero game data, zero optional codecs, zero static LGPL linkage, GPL/CC notices, GPL-3.0 corresponding-source delivery, and stripped binary `<= 8 MiB`. |
 | `L5-04` | `L5-03`, `L4-06` | Verify the final Classic 1:1 release candidate on Linux `x86_64` and real VIM1S with five cold runs and a 10-minute busy combat/town thermal soak on both GLES2 and software backends under `MASTER-PLAN.md` §6 budgets; fulfills the `OWN-5` Classic sign-off. |

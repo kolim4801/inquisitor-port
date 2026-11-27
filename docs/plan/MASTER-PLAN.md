@@ -2,7 +2,7 @@
 
 ## 0. Scope & Evidence Rules
 
-Build a clean-room, pure C11 and SDL2 port for Linux `x86_64` and `aarch64`, with the Khadas VIM1S as the minimum hardware target. Preserve strict 1:1 Classic Mode parity with the owner's GOG v1.10.18 copy. Owner-approved additions are limited to `D-003a..d` and `D-014`. Default to the lowest HUD-safe original supported resolution confirmed in OWN-2 (`OPEN-015`; provisional planning baseline `800x600` under `D-014`) so figures render at their largest relative to the viewport. Single-player only. Zero C++, Python, or networking.
+Build a clean-room, pure C11 and SDL2 port for Linux `x86_64` and `aarch64`, with the Khadas VIM1S as the minimum hardware target. Preserve strict 1:1 Classic Mode parity with the owner's GOG v1.10.18 copy. Owner-approved decisions are `D-003a..d`, `D-014`, `D-015` (event-driven, dirty-tracked engine pacing), and `D-016` (1:1 original VM/Wine visual and behavioral comparison rounds). Default to the lowest HUD-safe original supported resolution confirmed in OWN-2 (`OPEN-015`; provisional planning baseline `800x600` under `D-014`) so figures render at their largest relative to the viewport. Single-player only. Zero C++, Python, or networking.
 
 | Tag | Evidence |
 | --- | --- |
@@ -70,6 +70,8 @@ Build a clean-room, pure C11 and SDL2 port for Linux `x86_64` and `aarch64`, wit
 
 Use the owner's GOG v1.10.18 installation under Wine on `aio-rs` as a black-box reference rig. Record edition, language, settings, initial state, inputs, and observable results so probes can be repeated. Reverse engineering may inform only prose format notes in `docs/formats/*.md`. Describe layouts, encodings, bounds, observed behavior, and unresolved fields in original wording. Keep original code, disassembly, decompiler output, pseudocode, dialogue, script text, and game assets out of implementation materials and commits.
 
+**`D-016` — 1:1 VM/Wine Visual & Behavioral Differential Parity Loop.** Across `L2`–`L5`, run systematic rounds of side-by-side screenshot diffs and behavior/timing probes against GOG v1.10.18 `Inquisitor.exe` under Wine+Xvfb (`L1-03` / `OWN-2`, with a Windows VM fallback if needed). Capture aligned checkpoints (identical static menu states, save-load anchors, or synchronized scripted input ticks) as unscaled `WxH` viewport frames without window-manager chrome, saved as PNGs normalized to matching RGB888 bit depth before diffing layout geometry, glyphs, colors, and alpha (exact `0` channel delta on the software backend and `<= 1` LSB per channel for GLES2 rounding). Measure timing parity by logical animation step counts, cooldown ticks, and event-to-effect intervals across `N >= 5` repeated runs, requiring exact deterministic logical-tick parity in our port and `abs(port_median_ms - ref_median_ms) <= max(1 sim tick, 5% of ref_median_ms)` against the Wine/VM reference so host scheduling jitter never flakes the gate. Repeat rounds until visuals, behavior, and timing satisfy these bounds. Keep all reference captures strictly outside the repository under `/srv/storage/tmp/inq-ref-captures/` for clean-room isolation.
+
 | Threat | Control |
 | --- | --- |
 | Source contamination | Implement from prose notes and observable behavior. Review changes for copied material. |
@@ -80,6 +82,12 @@ Use the owner's GOG v1.10.18 installation under Wine on `aio-rs` as a black-box 
 ## 3. Engine Architecture & Format Workstreams (`FMT-0`..`FMT-8`)
 
 Use SDL2 for platform services and input. Run simulation at a fixed tick with seeded SplitMix64 and canonical FNV-1a/64 state digests. Compare replay digests across `x86_64`, `qemu-aarch64`, and VIM1S. Feed GLES2 and the bit-exact C11 software rasterizer from the same scene state. Keep format readers separate from simulation and presentation.
+
+**`D-015` — Event-Driven, Dirty-Tracked Adaptive Engine Loop.** All three modes preserve exact fixed-tick SplitMix64 simulation determinism, use zero busy spin, and meet the VIM1S thermal and idle budgets in §6, including static-menu idle CPU `<= 1%` of one core. Wait timeout precedence is strictly ordered: (1) if the frame is dirty, do not sleep (`0 ms`, render immediately before waiting); (2) on a clean frame with no armed deadline, block indefinitely (`-1`, `SDL_WaitEvent`); (3) on a clean frame with `deadline_ns <= now_ns`, poll non-blocking (`0 ms`); (4) on a clean frame with `deadline_ns > now_ns`, wait via `SDL_WaitEventTimeout` for `ceil((deadline_ns - now_ns) / 1e6)` clamped to `[1, INT32_MAX]` ms so sub-millisecond remainders never truncate to `0 ms` busy-spin. When an armed deadline is overdue (`deadline_ns <= now_ns`), clamp elapsed frame delta to `INQ_SIM_MAX_FRAME_NS` (`250 ms`), discard excess stall backlog beyond `250 ms`, step at most `INQ_SIM_MAX_STEPS_PER_FRAME` (`8`) fixed ticks chronologically while flushing due input timers at or before each tick, and advance any remaining armed deadlines strictly past `now_ns` (or disarm completed one-shot timers) before re-entering the wait. All modes wake immediately on SDL input/window events and mark dirty on state changes or window damage (`EXPOSED`, `RESIZED`, `SIZE_CHANGED`, `RESTORED`, `SHOWN`).
+
+- `INQ_PACE_EVENT_ONLY` arms only active input-timer deadlines on static screens, menus, and dialogs, blocking indefinitely when idle and redrawing only on state changes or window damage.
+- `INQ_PACE_ADAPTIVE` sets `deadline_ns = min(next_sim_tick_ns, next_timer_ns)` and skips rendering and presentation on clean frames.
+- `INQ_PACE_ACTIVE` sets `deadline_ns = min(next_sim_tick_ns, next_timer_ns)` at fixed-tick cadence for active combat, movement, and cutscenes, redrawing on state changes, active ticks, or window damage.
 
 | ID | Inputs | Workstream |
 | --- | --- | --- |
