@@ -4,8 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include "core/core.h"
+#include "fmt/fmt_img.h"
 #include "render/render.h"
+#include "vfs/vfs.h"
 
 #define CHECK(cond)                                             \
     do {                                                        \
@@ -15,6 +20,201 @@
             return 1;                                           \
         }                                                       \
     } while (0)
+
+static void put_u16_le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v)
+{
+    put_u16_le(p, (uint16_t)v);
+    put_u16_le(p + 2u, (uint16_t)(v >> 16));
+}
+
+static bool write_synth_drpk(const char *path)
+{
+    uint8_t tga[18u + 4u * 4u * 2u] = { 0 };
+    tga[2] = 2u;
+    put_u16_le(tga + 12u, 4u);
+    put_u16_le(tga + 14u, 4u);
+    tga[16] = 16u;
+    tga[17] = 0x20u;
+    for (size_t i = 0; i < 16u; ++i) {
+        put_u16_le(tga + 18u + i * 2u, i == 0u ? 0x7C1Fu : 0xFC00u);
+    }
+
+    /* The first stored BMP row is the bottom row, and the last is the top. */
+    uint8_t bmp[54u + 4u * 12u] = { 'B', 'M' };
+    put_u32_le(bmp + 2u, sizeof bmp);
+    put_u32_le(bmp + 10u, 54u);
+    put_u32_le(bmp + 14u, 40u);
+    put_u32_le(bmp + 18u, 4u);
+    put_u32_le(bmp + 22u, 4u);
+    put_u16_le(bmp + 26u, 1u);
+    put_u16_le(bmp + 28u, 24u);
+    put_u32_le(bmp + 34u, sizeof bmp - 54u);
+    memset(bmp + 54u + 3u * 12u, 128, 12u);
+
+    static const char dirs[] = "tex";
+    static const char names[] = "hero.tga\0mask.bmp";
+    const struct {
+        const uint8_t *raw;
+        uint32_t len;
+        uint32_t name_off;
+    } files[] = {
+        { tga, sizeof tga, 0u },
+        { bmp, sizeof bmp, sizeof "hero.tga" },
+    };
+    enum { file_count = sizeof files / sizeof files[0] };
+    uint8_t archive[6u + sizeof tga + sizeof bmp + file_count * (5u + 24u)
+                    + sizeof dirs + sizeof names + 16u] = { 'D', 'R', 'P', 'K' };
+    uint32_t offset = 6u;
+    uint32_t records = offset + sizeof tga + sizeof bmp + file_count * 5u;
+    uint32_t max_raw = 0u;
+    for (size_t i = 0; i < file_count; ++i) {
+        uint32_t len = files[i].len;
+        uint8_t *record = archive + records + i * 24u;
+        put_u16_le(archive + offset, (uint16_t)(len + 1u));
+        archive[offset + 2u] = INQ_DRPK_CHUNK_RAW;
+        memcpy(archive + offset + 3u, files[i].raw, len);
+        put_u32_le(record + 4u, files[i].name_off);
+        put_u32_le(record + 8u, len);
+        put_u32_le(record + 12u, len + 5u);
+        put_u32_le(record + 16u, offset);
+        put_u16_le(record + 20u, (uint16_t)(len + 1u));
+        put_u16_le(record + 22u, 0xBEEFu);
+        offset += len + 5u;
+        if (len > max_raw) max_raw = len;
+    }
+    uint8_t *tables = archive + records + file_count * 24u;
+    memcpy(tables, dirs, sizeof dirs);
+    memcpy(tables + sizeof dirs, names, sizeof names);
+    uint8_t *footer = tables + sizeof dirs + sizeof names;
+    put_u32_le(footer, file_count);
+    put_u32_le(footer + 4u, sizeof dirs);
+    put_u32_le(footer + 8u, sizeof names);
+    put_u32_le(footer + 12u, max_raw);
+    for (size_t i = 6u; i < sizeof archive; ++i) archive[i] ^= INQ_DRPK_XOR_KEY;
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = fwrite(archive, 1u, sizeof archive, fp) == sizeof archive;
+    return fclose(fp) == 0 && ok;
+}
+
+static bool is_disallowed_tmp(const char *p)
+{
+    return !p || !*p || strcmp(p, "/tmp") == 0 || strncmp(p, "/tmp/", 5u) == 0;
+}
+
+static bool is_writable_dir(const char *p)
+{
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISDIR(st.st_mode) && access(p, W_OK | X_OK) == 0;
+}
+
+#define CHECK_PIPELINE(cond)                                    \
+    do {                                                        \
+        if (!(cond)) {                                          \
+            fprintf(stderr, "%s:%d: check failed: %s\n",        \
+                    __FILE__, __LINE__, #cond);                 \
+            goto cleanup;                                       \
+        }                                                       \
+    } while (0)
+
+static int test_vfs_image_pipeline(void)
+{
+    int result = 1;
+    struct inq_vfs *vfs = NULL;
+    struct inq_img_cache *cache = NULL;
+    struct inq_scene *scene = NULL;
+    struct inq_sw_fb fb = { 0 };
+    char dir[4096];
+    char archive[sizeof dir + sizeof "/01_data.dat"];
+    bool dir_created = false;
+    bool archive_attempted = false;
+
+    const char *root = getenv("TMPDIR");
+    if (is_disallowed_tmp(root)) {
+        root = is_writable_dir("/srv/storage/tmp") ? "/srv/storage/tmp" : ".";
+    }
+    int len = snprintf(dir, sizeof dir, "%s/inq_render_test_%ld", root, (long)getpid());
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof dir);
+    CHECK_PIPELINE(mkdir(dir, 0700) == 0);
+    dir_created = true;
+    len = snprintf(archive, sizeof archive, "%s/01_data.dat", dir);
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof archive);
+    archive_attempted = true;
+    CHECK_PIPELINE(write_synth_drpk(archive));
+
+    vfs = inq_vfs_create();
+    CHECK_PIPELINE(vfs != NULL);
+    CHECK_PIPELINE(inq_vfs_mount_gamedata(vfs, dir, NULL) == 0);
+    cache = inq_img_cache_create(65536u, 8u);
+    CHECK_PIPELINE(cache != NULL);
+
+    struct inq_surface_view hero, mask;
+    struct inq_lru_stats before, after;
+    CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "TEX\\hero.tga", false, &hero)
+                   == INQ_FMT_OK);
+    CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "tex/mask.bmp", true, &mask)
+                   == INQ_FMT_OK);
+    inq_img_cache_stats(cache, &before);
+    CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "tex/hero.tga", false, &hero)
+                   == INQ_FMT_OK);
+    inq_img_cache_stats(cache, &after);
+    CHECK_PIPELINE(after.hits > before.hits);
+
+    struct inq_surface_view missing = { .w = 77u, .h = 88u, .stride_bytes = 308u };
+    CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "tex/missing.tga", false, &missing)
+                   == INQ_FMT_ERR_BAD_DATA);
+    CHECK_PIPELINE(missing.rgba == NULL && missing.w == 0u &&
+                   missing.h == 0u && missing.stride_bytes == 0u);
+
+    scene = calloc(1u, sizeof *scene);
+    CHECK_PIPELINE(scene != NULL);
+    inq_scene_init(scene, (struct inq_rgba8){ 0u, 255u, 128u, 255u });
+    const struct inq_rect_i32 full = { 0, 0, 0u, 0u };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    CHECK_PIPELINE(inq_scene_push_sprite(scene, 0u, 0, hero, full,
+                                         (struct inq_rect_i32){ 2, 2, 4u, 4u }, white, false));
+    CHECK_PIPELINE(inq_scene_push_sprite(scene, 0u, 0, mask, full,
+                                         (struct inq_rect_i32){ 8, 2, 4u, 4u }, white, false));
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 32u, 32u));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t digest = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(digest != 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(inq_sw_fb_digest(&fb) == digest);
+
+    const uint8_t bg[] = { 0u, 255u, 128u, 255u };
+    const uint8_t red[] = { 255u, 0u, 0u, 255u };
+    const uint8_t gray_blend[] = { 64u, 191u, 128u, 255u };
+    CHECK_PIPELINE(memcmp(fb.rgba + (2u * fb.w + 2u) * 4u, bg, sizeof bg) == 0);
+    CHECK_PIPELINE(memcmp(fb.rgba + (2u * fb.w + 3u) * 4u, red, sizeof red) == 0);
+    CHECK_PIPELINE(memcmp(fb.rgba + (2u * fb.w + 8u) * 4u, gray_blend, sizeof gray_blend) == 0);
+    CHECK_PIPELINE(memcmp(fb.rgba + (5u * fb.w + 8u) * 4u, bg, sizeof bg) == 0);
+    result = 0;
+
+cleanup:
+    if (fb.rgba) inq_sw_fb_destroy(&fb);
+    free(scene);
+    if (cache) inq_img_cache_destroy(cache);
+    if (vfs) inq_vfs_destroy(vfs);
+    if (archive_attempted && unlink(archive) != 0 && result == 0) {
+        perror("unlink synthetic render archive");
+        result = 1;
+    }
+    if (dir_created && rmdir(dir) != 0) {
+        perror("rmdir synthetic render directory");
+        result = 1;
+    }
+    return result;
+}
+
+#undef CHECK_PIPELINE
 
 int main(void)
 {
@@ -127,6 +327,7 @@ int main(void)
     inq_renderer_destroy(ren);
     free(s1);
     free(s2);
+    CHECK(test_vfs_image_pipeline() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

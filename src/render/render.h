@@ -7,6 +7,9 @@
 #include <stdint.h>
 
 #include "core/core.h"
+#include "fmt/fmt_img.h"
+
+struct inq_vfs;
 
 /** Return the render module name. */
 const char *inq_render_name(void);
@@ -112,5 +115,12 @@ void inq_renderer_destroy(struct inq_renderer *ren);
 enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer *ren);
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene);
 uint64_t inq_renderer_last_digest(const struct inq_renderer *ren);
+
+/** Load and decode a VFS TGA/BMP sprite into cache, populating a borrowed surface view. */
+enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
+                                           struct inq_vfs *vfs,
+                                           const char *vfs_path,
+                                           bool luma_alpha,
+                                           struct inq_surface_view *out_view);
 
 #endif /* INQ_RENDER_H */

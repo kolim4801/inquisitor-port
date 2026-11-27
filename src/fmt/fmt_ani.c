@@ -1,0 +1,265 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "fmt/fmt_img_internal.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+bool inq_fmt_norm_path(const char *src, size_t src_len, char *dst, size_t dst_cap)
+{
+    if (!src || !dst || !src_len || !dst_cap ||
+        src_len >= INQ_FMT_PATH_MAX || src_len >= dst_cap ||
+        memchr(src, '\0', src_len))
+        return false;
+    for (size_t i = 0; i < src_len; ++i) {
+        char c = src[i];
+        if (c == '\\')
+            c = '/';
+        else if (c >= 'A' && c <= 'Z')
+            c = (char)(c + ('a' - 'A'));
+        dst[i] = c;
+    }
+    dst[src_len] = '\0';
+    return true;
+}
+
+void inq_ani_free(struct inq_ani *ani)
+{
+    if (ani) {
+        free(ani->frames);
+        *ani = (struct inq_ani){0};
+    }
+}
+
+static enum inq_fmt_err parse_pdc(const uint8_t *buf, size_t len, size_t *pos,
+                                   bool embedded, bool has_more_siblings,
+                                   struct inq_ani *out)
+{
+    size_t p = *pos;
+    if (len - p < 24)
+        return INQ_FMT_ERR_TRUNCATED;
+    uint32_t cnt = inq_u32le(buf + p + 20);
+    if (cnt > INQ_FMT_ANI_MAX_FRAMES)
+        return INQ_FMT_ERR_OVERFLOW;
+    out->pdc_count = cnt;
+    p += 24;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        if (len - p < 17)
+            return INQ_FMT_ERR_TRUNCATED;
+        uint32_t slen = inq_u32le(buf + p + 13);
+        if (slen > len - p - 17)
+            return INQ_FMT_ERR_TRUNCATED;
+        if (!slen || slen >= INQ_FMT_PATH_MAX || memchr(buf + p + 17, '\0', slen))
+            return INQ_FMT_ERR_BAD_DATA;
+        p += 17 + slen;
+    }
+    size_t suffix = embedded ? (has_more_siblings ? 5u : 9u) : 0u;
+    if (len - p < 6u + suffix)
+        return INQ_FMT_ERR_TRUNCATED;
+    for (size_t tail = 6; tail <= 14; tail += 8) {
+        if (tail > len - p)
+            break;
+        size_t end = p + tail;
+        if ((!embedded && end == len) ||
+            (embedded && len - end >= suffix &&
+             (has_more_siblings ? buf[end] <= 1 && !memcmp(buf + end + 1, "ANIM", 4)
+                                : buf[end] == 0))) {
+            *pos = end;
+            return INQ_FMT_OK;
+        }
+    }
+    return INQ_FMT_ERR_BAD_DATA;
+}
+
+static enum inq_fmt_err alloc_frames(struct inq_ani *out, uint32_t cnt)
+{
+    if (cnt > INQ_FMT_ANI_MAX_FRAMES)
+        return INQ_FMT_ERR_OVERFLOW;
+    if (cnt) {
+        out->frames = calloc(cnt, sizeof *out->frames);
+        if (!out->frames)
+            return INQ_FMT_ERR_OOM;
+    }
+    out->frame_count = cnt;
+    return INQ_FMT_OK;
+}
+
+static enum inq_fmt_err parse_frame(const uint8_t *buf, size_t len, size_t *pos,
+                                     uint32_t ver, struct inq_ani_frame *frame)
+{
+    size_t p = *pos;
+    if (ver) {
+        if (len - p < 5)
+            return INQ_FMT_ERR_TRUNCATED;
+        if (buf[p] > 1)
+            return INQ_FMT_ERR_BAD_DATA;
+        frame->has_quad = buf[p];
+        frame->delay_ms = inq_u32le(buf + p + 1);
+        p += 5;
+        size_t coords = frame->has_quad ? 32u : 8u;
+        if (len - p < coords)
+            return INQ_FMT_ERR_TRUNCATED;
+        frame->dx = inq_i32le(buf + p);
+        frame->dy = inq_i32le(buf + p + 4);
+        p += coords;
+    }
+    size_t trailing = ver ? 8u : 36u;
+    if (len - p < 4 + trailing)
+        return INQ_FMT_ERR_TRUNCATED;
+    uint32_t slen = inq_u32le(buf + p);
+    p += 4;
+    if (slen > len - p - trailing)
+        return INQ_FMT_ERR_TRUNCATED;
+    if (slen == 0) {
+        frame->path[0] = '\0';
+    } else if (!inq_fmt_norm_path((const char *)buf + p, slen, frame->path, sizeof frame->path)) {
+        return INQ_FMT_ERR_BAD_DATA;
+    }
+    p += slen;
+    if (!ver) {
+        frame->dx = inq_i32le(buf + p);
+        frame->dy = inq_i32le(buf + p + 4);
+        frame->delay_ms = inq_u32le(buf + p + 32);
+    }
+    *pos = p + trailing;
+    return INQ_FMT_OK;
+}
+
+static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
+                                    bool embedded, bool has_more_siblings,
+                                    struct inq_ani *out)
+{
+    size_t p = *pos;
+    if (len - p < 42)
+        return INQ_FMT_ERR_TRUNCATED;
+    out->version = inq_u32le(buf + p + 4);
+    if (out->version > 1)
+        return INQ_FMT_ERR_UNSUPPORTED;
+    enum inq_fmt_err status = alloc_frames(out, inq_u32le(buf + p + 38));
+    if (status != INQ_FMT_OK)
+        return status;
+    for (size_t i = 0; i < 4; ++i)
+        out->box[i] = inq_i32le(buf + p + 8u + i * 4u);
+    p += 42;
+    for (size_t i = 0; i < out->frame_count; ++i) {
+        status = parse_frame(buf, len, &p, out->version, &out->frames[i]);
+        if (status != INQ_FMT_OK)
+            return status;
+    }
+    if (len - p < 6u)
+        return INQ_FMT_ERR_TRUNCATED;
+    p += 5u;
+    if (buf[p] > 1)
+        return INQ_FMT_ERR_BAD_DATA;
+    out->has_fx = buf[p++];
+    if (out->has_fx) {
+        if (len - p < 8)
+            return INQ_FMT_ERR_TRUNCATED;
+        uint32_t kind = inq_u32le(buf + p + 4);
+        if (kind != 1 && kind != 2)
+            return INQ_FMT_ERR_UNSUPPORTED;
+        size_t fx_size = kind == 1 ? 45u : 23u;
+        if (len - p < fx_size)
+            return INQ_FMT_ERR_TRUNCATED;
+        p += fx_size;
+    }
+    if (p == len)
+        return INQ_FMT_ERR_TRUNCATED;
+    if (buf[p] > 1)
+        return INQ_FMT_ERR_BAD_DATA;
+    out->has_pdc = buf[p++];
+    if (out->has_pdc) {
+        status = parse_pdc(buf, len, &p, embedded, has_more_siblings, out);
+        if (status != INQ_FMT_OK)
+            return status;
+    }
+    *pos = p;
+    return INQ_FMT_OK;
+}
+
+static enum inq_fmt_err parse_ax(const uint8_t *buf, size_t len, size_t *pos,
+                                  struct inq_ani *out)
+{
+    const uint8_t *base = buf + *pos;
+    size_t size = len - *pos;
+    if (memcmp(base, "A00", 3) || base[3] < '2' || base[3] > '6')
+        return INQ_FMT_ERR_BAD_MAGIC;
+    if (size < 8)
+        return INQ_FMT_ERR_TRUNCATED;
+    out->kind = (enum inq_ani_kind)(INQ_ANI_KIND_A002 + base[3] - '2');
+    out->version = inq_u32le(base + 4);
+    size_t count_at;
+    switch (out->kind) {
+    case INQ_ANI_KIND_A002: count_at = 57; break;
+    case INQ_ANI_KIND_A004: count_at = out->version == 0 ? 45u : 65u; break;
+    case INQ_ANI_KIND_A006: count_at = 40; break;
+    default: count_at = 45; break;
+    }
+    size_t offs = count_at + 4;
+    if (size < offs)
+        return INQ_FMT_ERR_TRUNCATED;
+    uint32_t cnt = inq_u32le(base + count_at);
+    if (cnt > INQ_FMT_ANI_MAX_FRAMES)
+        return INQ_FMT_ERR_OVERFLOW;
+    if (cnt > (size - offs) / 4)
+        return INQ_FMT_ERR_TRUNCATED;
+    if (!cnt)
+        return INQ_FMT_ERR_BAD_DATA;
+    enum inq_fmt_err status = alloc_frames(out, cnt);
+    if (status != INQ_FMT_OK)
+        return status;
+    size_t table_end = offs + (size_t)cnt * 4;
+    for (size_t i = 0; i < cnt; ++i) {
+        size_t off = inq_u32le(base + offs + i * 4);
+        size_t next = i + 1 < cnt ? inq_u32le(base + offs + (i + 1) * 4) : size;
+        if (off < table_end || next > size || off > next)
+            return INQ_FMT_ERR_BAD_DATA;
+        if (off > size - 6u || next - off < 7u)
+            return INQ_FMT_ERR_TRUNCATED;
+        if (off > UINT32_MAX - 6u)
+            return INQ_FMT_ERR_OVERFLOW;
+        if (inq_u32le(base + off + 2) != off + 6u)
+            return INQ_FMT_ERR_BAD_DATA;
+        struct inq_ani_frame *frame = &out->frames[i];
+        frame->color_key = inq_u16le(base + off);
+        const char *path = (const char *)base + off + 6;
+        const char *end = memchr(path, '\0', next - off - 6);
+        if (!end || !inq_fmt_norm_path(path, (size_t)(end - path),
+                                      frame->path, sizeof frame->path))
+            return INQ_FMT_ERR_BAD_DATA;
+    }
+    *pos = len;
+    return INQ_FMT_OK;
+}
+
+enum inq_fmt_err inq_ani_parse_cursor(const uint8_t *buf, size_t len, size_t *pos,
+                                     bool embedded, bool has_more_siblings,
+                                     struct inq_ani *out)
+{
+    if (!out)
+        return INQ_FMT_ERR_INVALID_ARG;
+    *out = (struct inq_ani){0};
+    if (!buf || !pos || *pos > len)
+        return INQ_FMT_ERR_INVALID_ARG;
+    if (len - *pos < 4)
+        return INQ_FMT_ERR_TRUNCATED;
+    enum inq_fmt_err status = INQ_FMT_ERR_BAD_MAGIC;
+    if (!memcmp(buf + *pos, "ANIM", 4))
+        status = parse_anim(buf, len, pos, embedded, has_more_siblings, out);
+    else if (!embedded)
+        status = parse_ax(buf, len, pos, out);
+    if (status != INQ_FMT_OK)
+        inq_ani_free(out);
+    return status;
+}
+
+enum inq_fmt_err inq_ani_parse(const uint8_t *buf, size_t len, struct inq_ani *out)
+{
+    size_t pos = 0;
+    enum inq_fmt_err status = inq_ani_parse_cursor(buf, len, &pos, false, false, out);
+    if (status != INQ_FMT_OK)
+        return status;
+    if (pos == len)
+        return INQ_FMT_OK;
+    inq_ani_free(out);
+    return INQ_FMT_ERR_BAD_DATA;
+}

@@ -73,6 +73,14 @@ target_sources(inq_core PRIVATE src/core/lru.c)
 target_link_libraries(inq_platform PUBLIC inq_sdl2 inq_core)
 target_link_libraries(inq_input PUBLIC inq_core m PRIVATE inq_sdl2)
 target_link_libraries(inq_vfs PUBLIC inq_core)
+target_sources(inq_fmt PRIVATE
+    src/fmt/fmt_tga.c
+    src/fmt/fmt_bmp_cache.c
+    src/fmt/fmt_bfi.c
+    src/fmt/fmt_fpf.c
+    src/fmt/fmt_ani.c
+    src/fmt/fmt_lgfx.c
+)
 target_link_libraries(inq_fmt PUBLIC inq_core)
 target_link_libraries(inq_text PUBLIC inq_vfs inq_fmt inq_core)
 target_link_libraries(inq_ai PUBLIC inq_fmt inq_core m)
@@ -94,6 +102,13 @@ target_include_directories(drpkdump PRIVATE src)
 target_link_libraries(drpkdump PRIVATE inq_vfs inq_core)
 if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(drpkdump PRIVATE -static)
+endif()
+
+add_executable(fmt3dump tools/fmt3dump.c)
+target_include_directories(fmt3dump PRIVATE src)
+target_link_libraries(fmt3dump PRIVATE inq_fmt inq_vfs inq_core)
+if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(fmt3dump PRIVATE -static)
 endif()
 
 if(NOT CMAKE_CROSSCOMPILING)

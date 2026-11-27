@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "render.h"
+#include "vfs/vfs.h"
 
 #include <SDL.h>
 #include <stdlib.h>
@@ -466,4 +467,65 @@ bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scen
 uint64_t inq_renderer_last_digest(const struct inq_renderer *ren)
 {
     return ren ? ren->last_digest : 0u;
+}
+
+enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
+                                           struct inq_vfs *vfs,
+                                           const char *vfs_path,
+                                           bool luma_alpha,
+                                           struct inq_surface_view *out_view)
+{
+    if (!cache || !vfs || !vfs_path || !out_view)
+        return INQ_FMT_ERR_INVALID_ARG;
+    *out_view = (struct inq_surface_view){0};
+
+    char norm[INQ_FMT_PATH_MAX];
+    size_t len = 0;
+    for (; vfs_path[len] != '\0'; ++len) {
+        if (len == sizeof norm - 1u)
+            return INQ_FMT_ERR_INVALID_ARG;
+        char ch = vfs_path[len];
+        if (ch >= 'A' && ch <= 'Z')
+            ch = (char)(ch + ('a' - 'A'));
+        norm[len] = ch == '\\' ? '/' : ch;
+    }
+    if (len == 0)
+        return INQ_FMT_ERR_INVALID_ARG;
+    norm[len] = '\0';
+
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    inq_hash64_bytes(&hash, norm, len);
+    inq_hash64_u32_le(&hash, luma_alpha ? 1u : 0u);
+    uint64_t key = inq_hash64_finish(&hash);
+
+    struct inq_img_info info;
+    const uint8_t *px = inq_img_cache_get(cache, key, &info);
+    if (!px) {
+        uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        if (inq_vfs_read_alloc(vfs, norm, &raw, &raw_len) != INQ_VFS_OK) {
+            free(raw);
+            return INQ_FMT_ERR_BAD_DATA;
+        }
+
+        bool bmp = (raw_len >= 2u && raw[0] == 'B' && raw[1] == 'M') ||
+                   (len >= 4u && strcmp(norm + len - 4u, ".bmp") == 0);
+        enum inq_fmt_err err = bmp
+            ? inq_img_cache_put_bmp(cache, key, raw, raw_len, luma_alpha)
+            : inq_img_cache_put_tga(cache, key, raw, raw_len);
+        free(raw);
+        if (err != INQ_FMT_OK)
+            return err;
+
+        px = inq_img_cache_get(cache, key, &info);
+        if (!px)
+            return INQ_FMT_ERR_OOM;
+    }
+
+    out_view->rgba = px;
+    out_view->w = info.w;
+    out_view->h = info.h;
+    out_view->stride_bytes = info.w * 4u;
+    return INQ_FMT_OK;
 }
