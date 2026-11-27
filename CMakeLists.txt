@@ -89,6 +89,13 @@ target_link_libraries(inquisitorport PRIVATE
     inq_ai inq_render inq_ui inq_audio inq_video inq_endgame m
 )
 
+add_executable(drpkdump tools/drpkdump.c)
+target_include_directories(drpkdump PRIVATE src)
+target_link_libraries(drpkdump PRIVATE inq_vfs inq_core)
+if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(drpkdump PRIVATE -static)
+endif()
+
 if(NOT CMAKE_CROSSCOMPILING)
     add_executable(check_clean_tool tools/check_clean.c)
     set_target_properties(check_clean_tool PROPERTIES
