@@ -135,4 +135,30 @@ struct inq_frame_stats {
 bool inq_frame_stats_compute(const uint64_t *samples_ns, size_t count,
                              struct inq_frame_stats *out);
 
+enum inq_pace_mode {
+    INQ_PACE_EVENT_ONLY = 0,
+    INQ_PACE_ADAPTIVE,
+    INQ_PACE_ACTIVE
+};
+
+struct inq_pacer {
+    enum inq_pace_mode mode;
+    uint64_t tick_ns;
+    uint64_t next_tick_ns;
+    bool have_tick;
+    bool dirty;
+};
+
+void inq_pacer_init(struct inq_pacer *p, enum inq_pace_mode mode,
+                    uint64_t tick_ns);
+void inq_pacer_set_mode(struct inq_pacer *p, enum inq_pace_mode mode);
+void inq_pacer_mark_dirty(struct inq_pacer *p);
+void inq_pacer_note_rendered(struct inq_pacer *p);
+/** Advance next_tick_ns by whole tick_ns intervals until strictly past now_ns (clamped to UINT64_MAX). */
+void inq_pacer_step_tick(struct inq_pacer *p, uint64_t now_ns);
+bool inq_pacer_should_render(const struct inq_pacer *p);
+/** Return a wait in milliseconds, with -1 for an indefinite wait. */
+int32_t inq_pacer_next_timeout_ms(struct inq_pacer *p, uint64_t now_ns,
+                                  uint64_t next_timer_ns);
+
 #endif /* INQ_CORE_H */

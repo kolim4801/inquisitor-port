@@ -102,12 +102,18 @@ static bool g_plat_init = false;
 static bool g_sdl_init = false;
 static bool g_app_quit = false;
 static struct inq_window *g_win_head = NULL;
+static uint64_t g_sdl_anchor_ns = 0u;
+static uint64_t g_sdl_anchor_ms = 0u;
+static uint64_t g_sdl_epoch = 0u;
 
 struct inq_window {
     SDL_Window *sdl_win;
     Uint32 sdl_id;
     bool close_requested;
+    bool damaged;
+    bool destroy_pending;
     bool linked;
+    uint32_t busy;
     struct inq_window *prev;
     struct inq_window *next;
 };
@@ -123,22 +129,46 @@ static void unlink_window(struct inq_window *win)
     win->linked = false;
 }
 
+static void free_event_payload(SDL_Event *ev)
+{
+    if (!ev) return;
+    if ((ev->type == SDL_DROPFILE || ev->type == SDL_DROPTEXT) && ev->drop.file) {
+        SDL_free(ev->drop.file);
+        ev->drop.file = NULL;
+    }
+#if SDL_VERSION_ATLEAST(2, 0, 22)
+    if (ev->type == SDL_TEXTEDITING_EXT && ev->editExt.text) {
+        SDL_free(ev->editExt.text);
+        ev->editExt.text = NULL;
+    }
+#endif
+}
+
+static bool init_sdl_once(void)
+{
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0)
+        return false;
+    uint64_t ns0 = inq_monotonic_ns();
+    uint64_t ms0 = (uint64_t)SDL_GetTicks();
+    uint64_t ns1 = inq_monotonic_ns();
+    g_sdl_anchor_ns = (ns1 >= ns0) ? (ns0 + (ns1 - ns0) / 2u) : ns0;
+    g_sdl_anchor_ms = ms0;
+    g_sdl_init = true;
+    g_app_quit = false;
+    g_sdl_epoch++;
+    return true;
+}
+
 bool inq_platform_init(bool headless)
 {
     if (g_plat_init) {
-        if (!headless && !g_sdl_init) {
-            if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0)
-                return false;
-            g_sdl_init = true;
-            g_app_quit = false;
-        }
+        if (!headless && !g_sdl_init)
+            return init_sdl_once();
         return true;
     }
     if (!headless) {
-        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0)
+        if (!init_sdl_once())
             return false;
-        g_sdl_init = true;
-        g_app_quit = false;
     }
     g_plat_init = true;
     return true;
@@ -157,14 +187,18 @@ void inq_platform_shutdown(void)
         w->prev = NULL;
         w->next = NULL;
         w->linked = false;
+        /* Do not free(w) here (even if w->busy > 0u); callers own struct inq_window until inq_window_destroy(). */
         w = next;
     }
     g_win_head = NULL;
     g_app_quit = false;
+    g_sdl_anchor_ns = 0u;
+    g_sdl_anchor_ms = 0u;
     if (g_sdl_init) {
         SDL_Quit();
         g_sdl_init = false;
     }
+    g_sdl_epoch++;
     g_plat_init = false;
 }
 
@@ -179,14 +213,13 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
                                       SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                       (int)width, (int)height, flags);
     if (!sw) return NULL;
-    struct inq_window *win = malloc(sizeof *win);
+    struct inq_window *win = calloc(1u, sizeof *win);
     if (!win) {
         SDL_DestroyWindow(sw);
         return NULL;
     }
     win->sdl_win = sw;
     win->sdl_id = SDL_GetWindowID(sw);
-    win->close_requested = false;
     win->prev = NULL;
     win->next = g_win_head;
     win->linked = true;
@@ -203,30 +236,178 @@ void inq_window_destroy(struct inq_window *win)
         SDL_DestroyWindow(win->sdl_win);
         win->sdl_win = NULL;
     }
+    win->sdl_id = 0u;
+    if (win->busy > 0u) {
+        win->destroy_pending = true;
+        return;
+    }
     free(win);
+}
+
+uint32_t inq_window_id(const struct inq_window *win)
+{
+    return (win && !win->destroy_pending && win->sdl_win) ? (uint32_t)win->sdl_id : 0u;
+}
+
+void *inq_window_native_handle(struct inq_window *win)
+{
+    return (win && !win->destroy_pending) ? win->sdl_win : NULL;
+}
+
+static void handle_sdl_event(const SDL_Event *ev, bool *any_damaged)
+{
+    if (ev->type == SDL_QUIT) {
+        g_app_quit = true;
+    }
+    if (ev->type != SDL_WINDOWEVENT) return;
+
+    switch (ev->window.event) {
+    case SDL_WINDOWEVENT_CLOSE:
+        for (struct inq_window *w = g_win_head; w; w = w->next) {
+            if (w->sdl_win && w->sdl_id != 0u && w->sdl_id == ev->window.windowID) {
+                w->close_requested = true;
+                break;
+            }
+        }
+        break;
+    case SDL_WINDOWEVENT_EXPOSED:
+    case SDL_WINDOWEVENT_RESIZED:
+    case SDL_WINDOWEVENT_SIZE_CHANGED:
+    case SDL_WINDOWEVENT_RESTORED:
+    case SDL_WINDOWEVENT_SHOWN:
+        for (struct inq_window *w = g_win_head; w; w = w->next) {
+            if (w->sdl_win && w->sdl_id != 0u && w->sdl_id == ev->window.windowID) {
+                w->damaged = true;
+                *any_damaged = true;
+                break;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+uint64_t inq_platform_event_time_ns(const void *sdl_event_ptr, uint64_t fallback_now_ns)
+{
+    if (!sdl_event_ptr || !g_sdl_init) return fallback_now_ns;
+    const SDL_Event *ev = (const SDL_Event *)sdl_event_ptr;
+    Uint32 ev_ts = ev->common.timestamp;
+    uint64_t ref_ms = g_sdl_anchor_ms;
+    if (fallback_now_ns >= g_sdl_anchor_ns) {
+        uint64_t elapsed_ms = (fallback_now_ns - g_sdl_anchor_ns) / UINT64_C(1000000);
+        ref_ms = (elapsed_ms <= UINT64_MAX - g_sdl_anchor_ms)
+            ? (g_sdl_anchor_ms + elapsed_ms) : UINT64_MAX;
+    }
+    int32_t delta32 = (int32_t)(ev_ts - (Uint32)ref_ms);
+    uint64_t ev_ms;
+    if (delta32 >= 0) {
+        ev_ms = (ref_ms <= UINT64_MAX - (uint64_t)delta32)
+            ? (ref_ms + (uint64_t)delta32) : UINT64_MAX;
+    } else {
+        uint64_t back = (uint64_t)(-(int64_t)delta32);
+        ev_ms = (ref_ms >= back) ? (ref_ms - back) : 0u;
+    }
+    uint64_t mapped_ns;
+    if (ev_ms >= g_sdl_anchor_ms) {
+        uint64_t diff_ms = ev_ms - g_sdl_anchor_ms;
+        mapped_ns = (diff_ms > (UINT64_MAX - g_sdl_anchor_ns) / UINT64_C(1000000))
+            ? UINT64_MAX : (g_sdl_anchor_ns + diff_ms * UINT64_C(1000000));
+    } else {
+        uint64_t diff_ms = g_sdl_anchor_ms - ev_ms;
+        uint64_t diff_ns = (diff_ms <= g_sdl_anchor_ns / UINT64_C(1000000))
+            ? (diff_ms * UINT64_C(1000000)) : g_sdl_anchor_ns;
+        mapped_ns = g_sdl_anchor_ns - diff_ns;
+    }
+    return (mapped_ns <= fallback_now_ns) ? mapped_ns : fallback_now_ns;
+}
+
+static bool window_wait_events_impl(struct inq_window *win, int32_t timeout_ms,
+                                    inq_platform_event_fn on_event, void *event_ctx,
+                                    struct inq_event_wait_result *out,
+                                    bool consume_damage)
+{
+    struct inq_event_wait_result result = {0};
+    if (!g_plat_init || (win && (!win->sdl_win || win->destroy_pending))) return false;
+    if (win) win->busy++;
+    bool ok = true;
+    bool any_damaged = false;
+    if (g_sdl_init) {
+        uint64_t start_epoch = g_sdl_epoch;
+        SDL_Event ev;
+        int received = 0;
+        bool nonblocking = (timeout_ms == 0) || g_app_quit ||
+                           (win && (win->close_requested || win->damaged));
+        if (nonblocking) {
+            received = SDL_PollEvent(&ev);
+        } else if (timeout_ms < 0) {
+            received = SDL_WaitEvent(&ev);
+            if (!received) ok = false;
+        } else {
+#if INT_MAX < INT32_MAX
+            if (timeout_ms > INT_MAX) timeout_ms = INT_MAX;
+#endif
+            SDL_ClearError();
+            received = SDL_WaitEventTimeout(&ev, (int)timeout_ms);
+            if (!received && SDL_GetError()[0] != '\0') ok = false;
+        }
+        if (ok && received) {
+            do {
+                handle_sdl_event(&ev, &any_damaged);
+                result.received_event = true;
+                if (on_event) on_event(&ev, event_ctx);
+                free_event_payload(&ev);
+                if (!g_plat_init || !g_sdl_init || g_sdl_epoch != start_epoch ||
+                    (win && (!win->sdl_win || win->destroy_pending))) {
+                    if (g_sdl_init && g_sdl_epoch == start_epoch) {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+                        /* Early break leaves SDL's poll sentinel ahead of events pushed during callback teardown. */
+                        SDL_FlushEvent(SDL_POLLSENTINEL);
+#endif
+                    }
+                    break;
+                }
+            } while (SDL_PollEvent(&ev));
+        }
+        if (ok) {
+            bool session_ended = !g_plat_init || !g_sdl_init || g_sdl_epoch != start_epoch;
+            result.quit_requested = g_app_quit || session_ended ||
+                (win && (win->close_requested || win->destroy_pending || !win->sdl_win));
+            if (win && !session_ended && consume_damage && win->sdl_win && !win->destroy_pending) {
+                result.window_damaged = win->damaged;
+                win->damaged = false;
+            } else if (!win && !session_ended) {
+                result.window_damaged = any_damaged;
+            }
+        }
+    } else if (timeout_ms < 0) {
+        ok = false;
+    } else if (timeout_ms > 0) {
+        inq_sleep_ms((uint32_t)timeout_ms);
+    }
+    if (win) {
+        win->busy--;
+        if (win->busy == 0u && win->destroy_pending) {
+            free(win);
+        }
+    }
+    if (ok && out) *out = result;
+    return ok;
+}
+
+bool inq_window_wait_events(struct inq_window *win, int32_t timeout_ms,
+                            inq_platform_event_fn on_event, void *event_ctx,
+                            struct inq_event_wait_result *out)
+{
+    return window_wait_events_impl(win, timeout_ms, on_event, event_ctx, out, true);
 }
 
 bool inq_window_pump_events(struct inq_window *win, bool *quit_requested)
 {
     if (quit_requested) *quit_requested = false;
-    if (!g_plat_init) return false;
-    if (win && !win->sdl_win) return false;
-    if (!g_sdl_init) return true;
-    SDL_Event ev;
-    while (SDL_PollEvent(&ev)) {
-        if (ev.type == SDL_QUIT) {
-            g_app_quit = true;
-        } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE) {
-            for (struct inq_window *w = g_win_head; w; w = w->next) {
-                if (w->sdl_win && w->sdl_id != 0u && w->sdl_id == ev.window.windowID) {
-                    w->close_requested = true;
-                    break;
-                }
-            }
-        }
-    }
-    if (quit_requested)
-        *quit_requested = g_app_quit || (win && win->close_requested);
+    struct inq_event_wait_result res = {0};
+    if (!window_wait_events_impl(win, 0, NULL, NULL, &res, false)) return false;
+    if (quit_requested) *quit_requested = res.quit_requested;
     return true;
 }
 

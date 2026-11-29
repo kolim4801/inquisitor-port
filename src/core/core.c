@@ -446,3 +446,81 @@ bool inq_frame_stats_compute(const uint64_t *samples_ns, size_t count,
     *out = res;
     return true;
 }
+
+void inq_pacer_init(struct inq_pacer *p, enum inq_pace_mode mode,
+                    uint64_t tick_ns)
+{
+    if (!p) return;
+    *p = (struct inq_pacer){
+        .mode = mode,
+        .tick_ns = tick_ns == 0u ? 16666667u : tick_ns,
+        .dirty = true
+    };
+}
+
+void inq_pacer_set_mode(struct inq_pacer *p, enum inq_pace_mode mode)
+{
+    if (!p || p->mode == mode) return;
+    bool reset_tick = (p->mode == INQ_PACE_EVENT_ONLY || mode == INQ_PACE_EVENT_ONLY);
+    p->mode = mode;
+    p->dirty = true;
+    if (reset_tick) p->have_tick = false;
+}
+
+void inq_pacer_mark_dirty(struct inq_pacer *p)
+{
+    if (!p) return;
+    p->dirty = true;
+}
+
+void inq_pacer_note_rendered(struct inq_pacer *p)
+{
+    if (!p) return;
+    p->dirty = false;
+}
+
+void inq_pacer_step_tick(struct inq_pacer *p, uint64_t now_ns)
+{
+    if (!p) return;
+    uint64_t step = (p->tick_ns == 0u) ? UINT64_C(16666667) : p->tick_ns;
+    p->tick_ns = step;
+    uint64_t base = p->have_tick ? p->next_tick_ns : now_ns;
+    uint64_t next = (base <= UINT64_MAX - step) ? (base + step) : UINT64_MAX;
+    if (next <= now_ns) {
+        uint64_t behind = now_ns - next;
+        uint64_t q = behind / step;
+        if (q == UINT64_MAX) {
+            next = UINT64_MAX;
+        } else {
+            uint64_t extra = q + 1u;
+            next = (extra > (UINT64_MAX - next) / step)
+                ? UINT64_MAX : (next + extra * step);
+        }
+    }
+    p->have_tick = true;
+    p->next_tick_ns = next;
+}
+
+bool inq_pacer_should_render(const struct inq_pacer *p)
+{
+    return p && p->dirty;
+}
+
+int32_t inq_pacer_next_timeout_ms(struct inq_pacer *p, uint64_t now_ns,
+                                  uint64_t next_timer_ns)
+{
+    if (!p || p->dirty) return 0;
+
+    uint64_t deadline = next_timer_ns;
+    if (p->mode == INQ_PACE_EVENT_ONLY) {
+        if (deadline == UINT64_MAX) return -1;
+    } else {
+        if (!p->have_tick) inq_pacer_step_tick(p, now_ns);
+        if (p->next_tick_ns < deadline) deadline = p->next_tick_ns;
+    }
+
+    if (deadline <= now_ns) return 0;
+    uint64_t delta_ns = deadline - now_ns;
+    uint64_t ms = delta_ns / 1000000u + (delta_ns % 1000000u != 0u);
+    return ms > INT32_MAX ? INT32_MAX : (int32_t)ms;
+}
