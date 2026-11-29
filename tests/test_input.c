@@ -69,7 +69,7 @@ int main(void)
     SDL_Event ev;
 
     CHECK(strcmp(inq_input_name(), "input") == 0);
-    CHECK(inq_input_api_version() == 1u);
+    CHECK(inq_input_api_version() == 2u);
 
     inq_input_init(&r, 800u, 600u);
     inq_input_set_viewport(&r, 800u, 600u, 1920u, 1080u, 240, 0, 1440u, 1080u);
@@ -650,6 +650,126 @@ int main(void)
     raw.x = 550; raw.y = 300; raw.tick = 2201u;
     CHECK(inq_input_push_raw(&r, &raw));
     CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE && c.dx == 150);
+
+    inq_input_init(&r, 800u, 600u);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(1000000000)) == UINT64_MAX);
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_FINGERDOWN; ev.tfinger.fingerId = 99;
+    ev.tfinger.x = 0.5f; ev.tfinger.y = 0.5f;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 2300u, 1000u));
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(1000000000)) ==
+          (UINT64_C(1000) + INQ_TOUCH_LONG_PRESS_MS) * UINT64_C(1000000));
+    inq_input_init(&r, 800u, 600u);
+    r.has_active_pad = true;
+    r.active_source = INQ_INPUT_CONTROLLER;
+    r.pad_rx = 16000;
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(2000000000)) == UINT64_C(2000000000));
+    inq_input_update(&r, 2301u, 2000u);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(2010000000)) == UINT64_C(2033000000));
+    while (inq_input_pop(&r, &c)) {}
+    /* Direct higher-frequency caller still receives per-update displacement; timer reschedules +33ms. */
+    inq_input_update(&r, 2302u, 2010u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(2020000000)) == UINT64_C(2043000000));
+    inq_input_update(&r, 2303u, 2043u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(2050000000)) == UINT64_C(2076000000));
+
+    inq_input_init(&r, 800u, 600u);
+    memset(&raw, 0, sizeof raw);
+    raw.kind = INQ_RAW_PAD_AXIS; raw.pad_id = 1; raw.code = INQ_PAD_AXIS_RX;
+    raw.axis_val = 20000; raw.tick = 2400u; raw.now_ms = 2000u;
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(2015000000)) == UINT64_C(2000000000));
+
+    /* Due-only updates must fire an earlier touch long-press without advancing pad cursor repeat. */
+    inq_input_init(&r, 800u, 600u);
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_FINGERDOWN; ev.tfinger.fingerId = 100;
+    ev.tfinger.x = 0.25f; ev.tfinger.y = 0.25f;
+    uint64_t down_ms = 4010u - INQ_TOUCH_LONG_PRESS_MS;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 2400u, down_ms));
+    r.has_active_pad = true;
+    r.active_source = INQ_INPUT_CONTROLLER;
+    r.pad_rx = 16000;
+    inq_input_update_due(&r, 2401u, 4000u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4000000000)) == UINT64_C(4010000000));
+    int32_t cx_before = r.cursor_x;
+    inq_input_update_due(&r, 2402u, 4010u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SECONDARY_ACTION && c.source == INQ_INPUT_TOUCH);
+    CHECK(inq_input_queue_len(&r) == 0u && r.cursor_x == cx_before);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4010000000)) == UINT64_C(4033000000));
+    inq_input_update_due(&r, 2403u, 4033u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE);
+
+    /* Overdue delay (33..249 ms past deadline) advances strictly past now_ms so repeated due calls never burst. */
+    inq_input_update_due(&r, 2404u, 4166u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE);
+    CHECK(inq_input_queue_len(&r) == 0u);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4166000000)) == UINT64_C(4198000000));
+    inq_input_update_due(&r, 2405u, 4166u);
+    CHECK(inq_input_queue_len(&r) == 0u);
+
+    r.cursor_x = 795; r.cursor_y = 300; r.pad_rx = 16000; r.pad_ry = 0;
+    inq_input_update(&r, 2406u, 4200u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE && r.cursor_x == 799);
+    CHECK(!r.pad_repeat_armed);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4200000000)) == UINT64_MAX);
+    r.cursor_x = 799; r.pad_rx = 16000; r.pad_ry = 0;
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4200000000)) == UINT64_MAX);
+    r.cursor_x = 0; r.pad_rx = -16000; r.pad_ry = 0;
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4200000000)) == UINT64_MAX);
+    inq_input_set_ui_mode(&r, true);
+    r.pad_rx = 2000; r.pad_ry = 0;
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4200000000)) == UINT64_MAX);
+    r.pad_rx = 8192; r.pad_ry = 0;
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4200000000)) != UINT64_MAX);
+
+    inq_input_set_ui_mode(&r, false);
+    r.viewport.logical_w = (uint32_t)INT32_MAX + 1u;
+    r.viewport.logical_h = UINT32_MAX;
+    r.cursor_x = 0; r.cursor_y = 0;
+    r.pad_rx = 16000; r.pad_ry = 0;
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(4200000000)) != UINT64_MAX);
+    inq_input_update_due(&r, 2407u, 4200u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE && r.cursor_x > 0);
+
+    /* Full-queue pad repeat must stay immediately due after draining (gameplay and UI). */
+    inq_input_init(&r, 800u, 600u);
+    memset(&raw, 0, sizeof raw);
+    raw.kind = INQ_RAW_PAD_AXIS; raw.pad_id = 1; raw.code = INQ_PAD_AXIS_RX;
+    raw.axis_val = 16000; raw.tick = 2500u; raw.now_ms = 5000u;
+    CHECK(inq_input_push_raw(&r, &raw));
+    struct inq_raw_event fill_btn;
+    memset(&fill_btn, 0, sizeof fill_btn);
+    fill_btn.kind = INQ_RAW_PAD_BUTTON_DOWN;
+    fill_btn.pad_id = 1;
+    fill_btn.code = INQ_PAD_BTN_START;
+    fill_btn.tick = 2501u;
+    fill_btn.now_ms = 5000u;
+    for (size_t i = 0u; i < INQ_INPUT_QUEUE_CAP; ++i)
+        CHECK(inq_input_push_raw(&r, &fill_btn));
+    CHECK(inq_input_queue_len(&r) == INQ_INPUT_QUEUE_CAP);
+    int32_t full_cx = r.cursor_x;
+    inq_input_update_due(&r, 2502u, 5000u);
+    CHECK(r.cursor_x == full_cx);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(5000000000)) == UINT64_C(5000000000));
+    while (inq_input_pop(&r, &c)) {}
+    inq_input_update_due(&r, 2503u, 5000u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_CURSOR_MOVE && r.cursor_x > full_cx);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(5000000000)) == UINT64_C(5033000000));
+
+    inq_input_set_ui_mode(&r, true);
+    for (size_t i = 0u; i < INQ_INPUT_QUEUE_CAP; ++i)
+        CHECK(inq_input_push_raw(&r, &fill_btn));
+    CHECK(inq_input_queue_len(&r) == INQ_INPUT_QUEUE_CAP);
+    inq_input_update_due(&r, 2504u, 5033u);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(5033000000)) == UINT64_C(5033000000));
+    while (inq_input_pop(&r, &c)) {}
+    inq_input_update_due(&r, 2505u, 5033u);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCROLL);
+    CHECK(inq_input_next_timer_ns(&r, UINT64_C(5033000000)) == UINT64_C(5066000000));
 
     uint64_t d1 = run_deterministic_script();
     uint64_t d2 = run_deterministic_script();

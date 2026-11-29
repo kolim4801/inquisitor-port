@@ -11,7 +11,7 @@ const char *inq_input_name(void)
 
 unsigned int inq_input_api_version(void)
 {
-    return 1u;
+    return 2u;
 }
 
 static bool handle_touch_event(struct inq_input_router *r,
@@ -404,6 +404,8 @@ static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_ev
         r->pad_ly = 0;
         r->pad_rx = 0;
         r->pad_ry = 0;
+        r->pad_repeat_armed = false;
+        r->next_pad_update_ms = 0u;
         r->pad_ui_nav_x = 0;
         r->pad_ui_nav_y = 0;
         r->lt_down = false;
@@ -509,8 +511,20 @@ static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_ev
                 return true;
             }
             return sync_pad_move_dir(r, ev->tick);
-        case INQ_PAD_AXIS_RX: r->pad_rx = fv; return true;
-        case INQ_PAD_AXIS_RY: r->pad_ry = fv; return true;
+        case INQ_PAD_AXIS_RX:
+        case INQ_PAD_AXIS_RY: {
+            bool was_active = (r->pad_rx != 0 || r->pad_ry != 0);
+            if (ev->code == INQ_PAD_AXIS_RX) r->pad_rx = fv; else r->pad_ry = fv;
+            bool now_active = (r->pad_rx != 0 || r->pad_ry != 0);
+            if (!was_active && now_active) {
+                r->pad_repeat_armed = true;
+                r->next_pad_update_ms = ev->now_ms;
+            } else if (!now_active) {
+                r->pad_repeat_armed = false;
+                r->next_pad_update_ms = 0u;
+            }
+            return true;
+        }
         case INQ_PAD_AXIS_LT:
             if (!r->lt_down && ev->axis_val >= INQ_PAD_TRIGGER_PRESS) {
                 r->lt_down = true;
@@ -582,6 +596,8 @@ bool inq_input_push_raw(struct inq_input_router *r, const struct inq_raw_event *
         r->pad_ly = 0;
         r->pad_rx = 0;
         r->pad_ry = 0;
+        r->pad_repeat_armed = false;
+        r->next_pad_update_ms = 0u;
         r->pad_ui_nav_x = 0;
         r->pad_ui_nav_y = 0;
         r->lt_down = false;
@@ -896,7 +912,33 @@ static bool handle_touch_event(struct inq_input_router *r, const struct inq_raw_
     return true;
 }
 
-void inq_input_update(struct inq_input_router *r, uint64_t tick, uint64_t now_ms)
+static int32_t viewport_cursor_max(uint32_t dim)
+{
+    if (dim == 0u) return 0;
+    uint32_t last = dim - 1u;
+    return (last > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)last;
+}
+
+static bool pad_repeat_would_emit(const struct inq_input_router *r)
+{
+    if (!r || !r->has_active_pad || r->active_source != INQ_INPUT_CONTROLLER)
+        return false;
+    if (r->pad_rx == 0 && r->pad_ry == 0)
+        return false;
+    if (r->ui_mode) {
+        return ((int32_t)r->pad_rx / 4096) != 0 || ((int32_t)r->pad_ry / 4096) != 0;
+    }
+    int32_t sx = (int32_t)r->pad_rx / 2048;
+    int32_t sy = (int32_t)r->pad_ry / 2048;
+    int32_t max_x = viewport_cursor_max(r->viewport.logical_w);
+    int32_t max_y = viewport_cursor_max(r->viewport.logical_h);
+    int32_t nx = clamp_i32((int64_t)r->cursor_x + sx, 0, max_x);
+    int32_t ny = clamp_i32((int64_t)r->cursor_y + sy, 0, max_y);
+    return nx != r->cursor_x || ny != r->cursor_y;
+}
+
+static void input_update_impl(struct inq_input_router *r, uint64_t tick, uint64_t now_ms,
+                              bool pad_due_only)
 {
     if (!r) return;
     r->last_tick = tick;
@@ -929,30 +971,101 @@ void inq_input_update(struct inq_input_router *r, uint64_t tick, uint64_t now_ms
             break;
         }
     }
-    if (r->has_active_pad && r->active_source == INQ_INPUT_CONTROLLER &&
-        (r->pad_rx != 0 || r->pad_ry != 0)) {
-        if (r->ui_mode) {
-            int32_t sdx = (int32_t)r->pad_rx / 4096;
-            int32_t sdy = (int32_t)r->pad_ry / 4096;
-            if (sdx != 0 || sdy != 0)
-                (void)emit_cmd(r, tick, INQ_INPUT_CONTROLLER, INQ_CMD_SCROLL,
-                               r->cursor_x, r->cursor_y, sdx, sdy, 0u);
-        } else {
-            int32_t sx = (int32_t)r->pad_rx / 2048;
-            int32_t sy = (int32_t)r->pad_ry / 2048;
-            int32_t nx = clamp_i32((int64_t)r->cursor_x + sx, 0, (int32_t)r->viewport.logical_w - 1);
-            int32_t ny = clamp_i32((int64_t)r->cursor_y + sy, 0, (int32_t)r->viewport.logical_h - 1);
-            int32_t dx = nx - r->cursor_x;
-            int32_t dy = ny - r->cursor_y;
-            if (dx != 0 || dy != 0) {
-                if (emit_cmd(r, tick, INQ_INPUT_CONTROLLER, INQ_CMD_CURSOR_MOVE,
-                             nx, ny, dx, dy, 0u)) {
-                    r->cursor_x = nx;
-                    r->cursor_y = ny;
+    if (pad_repeat_would_emit(r)) {
+        if (!pad_due_only || !r->pad_repeat_armed || now_ms >= r->next_pad_update_ms) {
+            bool emitted = false;
+            if (r->ui_mode) {
+                int32_t sdx = (int32_t)r->pad_rx / 4096;
+                int32_t sdy = (int32_t)r->pad_ry / 4096;
+                if (sdx != 0 || sdy != 0)
+                    emitted = emit_cmd(r, tick, INQ_INPUT_CONTROLLER, INQ_CMD_SCROLL,
+                                       r->cursor_x, r->cursor_y, sdx, sdy, 0u);
+            } else {
+                int32_t sx = (int32_t)r->pad_rx / 2048;
+                int32_t sy = (int32_t)r->pad_ry / 2048;
+                int32_t max_x = viewport_cursor_max(r->viewport.logical_w);
+                int32_t max_y = viewport_cursor_max(r->viewport.logical_h);
+                int32_t nx = clamp_i32((int64_t)r->cursor_x + sx, 0, max_x);
+                int32_t ny = clamp_i32((int64_t)r->cursor_y + sy, 0, max_y);
+                int32_t dx = nx - r->cursor_x;
+                int32_t dy = ny - r->cursor_y;
+                if (dx != 0 || dy != 0) {
+                    if (emit_cmd(r, tick, INQ_INPUT_CONTROLLER, INQ_CMD_CURSOR_MOVE,
+                                 nx, ny, dx, dy, 0u)) {
+                        r->cursor_x = nx;
+                        r->cursor_y = ny;
+                        emitted = true;
+                    }
                 }
             }
+            if (!emitted) {
+                r->next_pad_update_ms = now_ms;
+                r->pad_repeat_armed = true;
+            } else if (pad_repeat_would_emit(r)) {
+                uint64_t next_ms = UINT64_MAX;
+                if (r->pad_repeat_armed && now_ms >= r->next_pad_update_ms &&
+                    (now_ms - r->next_pad_update_ms) < 250u) {
+                    uint64_t delta = now_ms - r->next_pad_update_ms;
+                    uint64_t steps = (delta / INQ_INPUT_PAD_REPEAT_MS) + 1u;
+                    uint64_t adv = steps * INQ_INPUT_PAD_REPEAT_MS;
+                    if (!inq_add_u64(r->next_pad_update_ms, adv, &next_ms))
+                        next_ms = UINT64_MAX;
+                } else {
+                    if (!inq_add_u64(now_ms, INQ_INPUT_PAD_REPEAT_MS, &next_ms))
+                        next_ms = UINT64_MAX;
+                }
+                r->next_pad_update_ms = next_ms;
+                r->pad_repeat_armed = true;
+            } else {
+                r->pad_repeat_armed = false;
+                r->next_pad_update_ms = 0u;
+            }
+        }
+    } else {
+        r->pad_repeat_armed = false;
+        r->next_pad_update_ms = 0u;
+    }
+}
+
+void inq_input_update(struct inq_input_router *r, uint64_t tick, uint64_t now_ms)
+{
+    input_update_impl(r, tick, now_ms, false);
+}
+
+void inq_input_update_due(struct inq_input_router *r, uint64_t tick, uint64_t now_ms)
+{
+    input_update_impl(r, tick, now_ms, true);
+}
+
+uint64_t inq_input_next_timer_ns(const struct inq_input_router *r, uint64_t now_ns)
+{
+    if (!r) return UINT64_MAX;
+    uint64_t best = UINT64_MAX;
+    if (count_active_touches(r) == 1u) {
+        for (size_t i = 0u; i < INQ_MAX_TOUCH_FINGERS; ++i) {
+            const struct inq_touch_slot *s = &r->fingers[i];
+            if (!s->active) continue;
+            if (!s->multi_touch_gesture && !s->dragging &&
+                !s->drag_suppressed && !s->long_press_fired) {
+                uint64_t fire_ms = 0u;
+                if (inq_add_u64(s->down_ms, INQ_TOUCH_LONG_PRESS_MS, &fire_ms) &&
+                    fire_ms <= UINT64_MAX / UINT64_C(1000000)) {
+                    uint64_t fire_ns = fire_ms * UINT64_C(1000000);
+                    if (fire_ns < best) best = fire_ns;
+                }
+            }
+            break;
         }
     }
+    if (pad_repeat_would_emit(r)) {
+        uint64_t pad_ns = now_ns;
+        if (r->pad_repeat_armed) {
+            pad_ns = (r->next_pad_update_ms <= UINT64_MAX / UINT64_C(1000000))
+                     ? (r->next_pad_update_ms * UINT64_C(1000000)) : UINT64_MAX;
+        }
+        if (pad_ns < best) best = pad_ns;
+    }
+    return best;
 }
 
 static enum inq_key_code map_sdl_key(SDL_Keycode sym)

@@ -26,22 +26,24 @@
         }                                               \
     } while (0)
 
-#define CHECK_COMPONENT(component)                                      \
+#define CHECK_COMPONENT_VER(component, ver)                             \
     do {                                                                \
         const char *name = inq_##component##_name();                     \
         CHECK(name != NULL && strcmp(name, #component) == 0);           \
-        CHECK(inq_##component##_api_version() == 1u);                    \
+        CHECK(inq_##component##_api_version() == (ver));                 \
     } while (0)
+
+#define CHECK_COMPONENT(component) CHECK_COMPONENT_VER(component, 1u)
 
 int main(void)
 {
     CHECK_COMPONENT(core);
     CHECK_COMPONENT(platform);
-    CHECK_COMPONENT(input);
+    CHECK_COMPONENT_VER(input, 2u);
     CHECK_COMPONENT(vfs);
     CHECK_COMPONENT(fmt);
     CHECK_COMPONENT(text);
-    CHECK_COMPONENT(sim);
+    CHECK_COMPONENT_VER(sim, 2u);
     CHECK_COMPONENT(ai);
     CHECK_COMPONENT(render);
     CHECK_COMPONENT(ui);

@@ -22,6 +22,7 @@ unsigned int inq_input_api_version(void);
 #define INQ_PAD_DEADZONE_DEFAULT 8000
 #define INQ_PAD_TRIGGER_PRESS 16000
 #define INQ_PAD_TRIGGER_RELEASE 10000
+#define INQ_INPUT_PAD_REPEAT_MS 33u
 
 enum inq_input_source {
     INQ_INPUT_KBM = 0,
@@ -210,6 +211,8 @@ struct inq_input_router {
     int32_t two_finger_mid_y;
     uint64_t dedup_dropped_count;
     uint64_t dropped_cmd_count;
+    bool pad_repeat_armed;
+    uint64_t next_pad_update_ms;
 };
 
 /** Initialize router state for logical_w x logical_h (defaults 800x600 if 0). */
@@ -233,6 +236,12 @@ bool inq_input_push_raw(struct inq_input_router *r, const struct inq_raw_event *
 
 /** Advance time-dependent touch (long-press) and analog stick cursor/scroll state. */
 void inq_input_update(struct inq_input_router *r, uint64_t tick, uint64_t now_ms);
+
+/** Advance only time-based input timers whose deadlines are due at or before now_ms. */
+void inq_input_update_due(struct inq_input_router *r, uint64_t tick, uint64_t now_ms);
+
+/** Return next monotonic ns deadline for active time-based input (long-press/analog), or UINT64_MAX if none. */
+uint64_t inq_input_next_timer_ns(const struct inq_input_router *r, uint64_t now_ns);
 
 /** Translate an SDL_Event* (passed opaquely as const void*) with SDL_TOUCH_MOUSEID dedup. */
 bool inq_input_feed_sdl_event(struct inq_input_router *r, const void *sdl_event_ptr,
