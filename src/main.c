@@ -8,7 +8,9 @@
 #include <string.h>
 
 #include "core/core.h"
+#include "input/input.h"
 #include "platform/platform.h"
+#include "render/render.h"
 #include "sim/sim.h"
 
 static bool parse_tick_count(const char *s, uint64_t *out)
@@ -22,6 +24,15 @@ static bool parse_tick_count(const char *s, uint64_t *out)
     }
     *out = v;
     return true;
+}
+
+static bool parse_pace_mode(const char *s, enum inq_pace_mode *out)
+{
+    if (!s || !out) return false;
+    if (strcmp(s, "event") == 0) { *out = INQ_PACE_EVENT_ONLY; return true; }
+    if (strcmp(s, "adaptive") == 0) { *out = INQ_PACE_ADAPTIVE; return true; }
+    if (strcmp(s, "active") == 0) { *out = INQ_PACE_ACTIVE; return true; }
+    return false;
 }
 
 static bool parse_seed_u64(const char *s, uint64_t *out)
@@ -48,6 +59,1058 @@ static bool parse_seed_u64(const char *s, uint64_t *out)
     return true;
 }
 
+struct visual_snapshot {
+    int32_t ax[INQ_SIM_ACTOR_COUNT];
+    int32_t ay[INQ_SIM_ACTOR_COUNT];
+    int32_t hp[INQ_SIM_ACTOR_COUNT];
+    uint32_t flags[INQ_SIM_ACTOR_COUNT];
+    int32_t cursor_x;
+    int32_t cursor_y;
+    int32_t ui_menu_index;
+    int32_t ui_screen;
+    int32_t scroll_offset;
+    int32_t drag_x;
+    int32_t drag_y;
+    uint32_t hotbar_slot;
+    uint32_t party_stance;
+    uint32_t ui_confirm_count;
+    uint32_t quicksave_flash;
+    bool static_menu_mode;
+    bool paused;
+    bool drag_active;
+};
+
+struct interactive_ctx {
+    const struct inq_settings *cfg;
+    struct inq_input_router *router;
+    struct inq_sim_state sim;
+    struct inq_pacer pacer;
+    struct inq_tick_clock clock;
+    enum inq_pace_mode active_mode;
+    uint64_t last_event_ns;
+    uint64_t last_clock_ns;
+    bool has_tick_limit;
+    uint64_t tick_limit;
+    uint64_t ticks_executed;
+    bool stop_on_resume;
+    bool reconcile_pad_on_resume;
+    bool has_resume_move;
+    struct inq_input_cmd resume_move;
+    bool static_menu_mode;
+    bool manual_paused;
+    bool quit_requested;
+    int32_t ui_menu_index;
+    int32_t ui_screen;
+    int32_t scroll_offset;
+    bool drag_active;
+    int32_t drag_x;
+    int32_t drag_y;
+    uint32_t ui_confirm_count;
+    uint32_t quicksave_flash;
+    bool has_quicksave;
+    struct inq_sim_state quicksave_sim;
+    int32_t quicksave_scroll;
+    int32_t quicksave_menu_index;
+    bool have_rendered;
+    struct visual_snapshot last_visual;
+};
+
+static int32_t clamp_i32_local(int32_t v, int32_t lo, int32_t hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static bool is_ui_cmd(enum inq_cmd_kind kind)
+{
+    switch (kind) {
+    case INQ_CMD_MENU_CONFIRM:
+    case INQ_CMD_MENU_CANCEL:
+    case INQ_CMD_MENU_NAV:
+    case INQ_CMD_SCREEN_INVENTORY:
+    case INQ_CMD_SCREEN_JOURNAL:
+    case INQ_CMD_SCREEN_MAP:
+    case INQ_CMD_SCREEN_CHARACTER:
+    case INQ_CMD_SCREEN_SPELLS:
+    case INQ_CMD_SCREEN_NEXT_TAB:
+    case INQ_CMD_SCREEN_PREV_TAB:
+    case INQ_CMD_QUICKSAVE:
+    case INQ_CMD_QUICKLOAD:
+    case INQ_CMD_CURSOR_MOVE:
+    case INQ_CMD_SCROLL:
+    case INQ_CMD_DRAG_BEGIN:
+    case INQ_CMD_DRAG_MOVE:
+    case INQ_CMD_DRAG_END:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct menu_layout {
+    int32_t px;
+    int32_t py;
+    int32_t pw;
+    int32_t ph;
+    int32_t tab_x;
+    int32_t tab_y;
+    int32_t tab_step;
+    int32_t tab_w;
+    int32_t tab_h;
+    int32_t row_x;
+    int32_t row_w;
+    int32_t row_top;
+    int32_t row_step;
+    int32_t row_h;
+};
+
+/* Caller (run_interactive) guarantees 640 <= vw <= 7680 and 480 <= vh <= 4320. */
+static void compute_menu_layout(int32_t vw, int32_t vh, struct menu_layout *out)
+{
+    out->px = vw / 4;
+    out->py = vh / 5;
+    out->pw = vw / 2;
+    out->ph = (vh * 3) / 5;
+    out->tab_x = out->px + 12;
+    out->tab_y = out->py + 12;
+    out->tab_step = (out->pw - 24) / 5;
+    out->tab_w = out->tab_step - 2;
+    out->tab_h = 16;
+    out->row_x = out->px + 16;
+    out->row_w = out->pw - 32;
+    out->row_top = out->py + 44;
+    out->row_step = (out->ph - 72) / 4;
+    out->row_h = out->row_step - 6;
+}
+
+static void compute_actor_box(const struct inq_sim_actor *actor,
+                              uint32_t size_px,
+                              uint32_t vw, uint32_t vh,
+                              int32_t *out_bx, int32_t *out_by)
+{
+    int32_t cx = 0, cy = 0;
+    inq_sim_world_to_viewport(actor->pos_x, actor->pos_y, vw, vh, &cx, &cy);
+    int32_t half = (int32_t)(size_px / 2u);
+    int32_t max_x = (vw > size_px) ? (int32_t)(vw - size_px) : 0;
+    int32_t max_y = (vh > size_px) ? (int32_t)(vh - size_px) : 0;
+    *out_bx = clamp_i32_local(cx - half, 0, max_x);
+    *out_by = clamp_i32_local(cy - half, 0, max_y);
+}
+
+static struct visual_snapshot compute_visual_snapshot(const struct interactive_ctx *ctx)
+{
+    struct visual_snapshot v;
+    memset(&v, 0, sizeof v);
+    for (uint32_t i = 0u; i < INQ_SIM_ACTOR_COUNT; ++i) {
+        uint32_t sz = (i == 0u) ? 48u : 32u;
+        compute_actor_box(&ctx->sim.actors[i], sz,
+                          ctx->cfg->width, ctx->cfg->height, &v.ax[i], &v.ay[i]);
+        v.hp[i] = ctx->sim.actors[i].hp;
+        v.flags[i] = ctx->sim.actors[i].flags;
+    }
+    v.cursor_x = ctx->router->cursor_x;
+    v.cursor_y = ctx->router->cursor_y;
+    v.ui_menu_index = ctx->ui_menu_index;
+    v.ui_screen = ctx->ui_screen;
+    v.scroll_offset = ctx->scroll_offset;
+    v.drag_x = ctx->drag_x;
+    v.drag_y = ctx->drag_y;
+    v.hotbar_slot = ctx->sim.hotbar_slot;
+    v.party_stance = ctx->sim.party_stance;
+    v.ui_confirm_count = ctx->ui_confirm_count;
+    v.quicksave_flash = ctx->quicksave_flash;
+    v.static_menu_mode = ctx->static_menu_mode;
+    v.paused = ctx->static_menu_mode || ctx->manual_paused;
+    v.drag_active = ctx->drag_active;
+    return v;
+}
+
+static bool visual_equal(const struct visual_snapshot *a, const struct visual_snapshot *b)
+{
+    for (uint32_t i = 0u; i < INQ_SIM_ACTOR_COUNT; ++i) {
+        if (a->ax[i] != b->ax[i] || a->ay[i] != b->ay[i] ||
+            a->hp[i] != b->hp[i] || a->flags[i] != b->flags[i]) {
+            return false;
+        }
+    }
+    return a->cursor_x == b->cursor_x && a->cursor_y == b->cursor_y &&
+           a->ui_menu_index == b->ui_menu_index && a->ui_screen == b->ui_screen &&
+           a->scroll_offset == b->scroll_offset && a->drag_x == b->drag_x &&
+           a->drag_y == b->drag_y && a->hotbar_slot == b->hotbar_slot &&
+           a->party_stance == b->party_stance &&
+           a->ui_confirm_count == b->ui_confirm_count &&
+           a->quicksave_flash == b->quicksave_flash &&
+           a->static_menu_mode == b->static_menu_mode &&
+           a->paused == b->paused && a->drag_active == b->drag_active;
+}
+
+static void mark_dirty_if_visual_changed(struct interactive_ctx *ctx)
+{
+    struct visual_snapshot cur = compute_visual_snapshot(ctx);
+    if (!ctx->have_rendered || !visual_equal(&cur, &ctx->last_visual))
+        inq_pacer_mark_dirty(&ctx->pacer);
+}
+
+static void sync_pacer_next_tick(struct interactive_ctx *ctx, uint64_t now_ns)
+{
+    if (ctx->pacer.mode == INQ_PACE_EVENT_ONLY) return;
+    uint64_t rem_sub = (ctx->clock.accum_sub_ns < INQ_SIM_SUBNS_PER_STEP)
+        ? (INQ_SIM_SUBNS_PER_STEP - ctx->clock.accum_sub_ns) : 1u;
+    uint64_t rem_ns = (rem_sub + (uint64_t)INQ_SIM_HZ - 1u) / (uint64_t)INQ_SIM_HZ;
+    if (rem_ns == 0u) rem_ns = 1u;
+    ctx->pacer.have_tick = true;
+    ctx->pacer.next_tick_ns = (now_ns <= UINT64_MAX - rem_ns) ? (now_ns + rem_ns) : UINT64_MAX;
+}
+
+static bool is_ui_overlay_open(const struct interactive_ctx *ctx)
+{
+    return ctx->static_menu_mode || ctx->manual_paused || (ctx->ui_screen != 0);
+}
+
+static bool tick_limit_reached(const struct interactive_ctx *ctx)
+{
+    return ctx->has_tick_limit && ctx->ticks_executed >= ctx->tick_limit;
+}
+
+static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
+{
+    bool want_overlay = is_ui_overlay_open(ctx);
+    bool was_overlay = ctx->router->ui_mode;
+    enum inq_pace_mode target_mode = want_overlay ? INQ_PACE_EVENT_ONLY : ctx->active_mode;
+    if (target_mode == INQ_PACE_EVENT_ONLY && ctx->pacer.mode != INQ_PACE_EVENT_ONLY) {
+        if (at_time_ns > ctx->last_clock_ns) {
+            uint64_t elapsed = at_time_ns - ctx->last_clock_ns;
+            uint64_t rem_sub = (ctx->clock.accum_sub_ns < INQ_SIM_SUBNS_PER_STEP)
+                ? (INQ_SIM_SUBNS_PER_STEP - ctx->clock.accum_sub_ns) : 1u;
+            uint64_t rem_ns = (rem_sub + (uint64_t)INQ_SIM_HZ - 1u) / (uint64_t)INQ_SIM_HZ;
+            uint64_t cap = (rem_ns > 0u) ? (rem_ns - 1u) : 0u;
+            uint64_t frac = (elapsed > cap) ? cap : elapsed;
+            if (frac > 0u) {
+                (void)inq_tick_clock_advance(&ctx->clock, frac);
+                ctx->last_clock_ns += frac;
+            }
+        }
+        inq_pacer_set_mode(&ctx->pacer, INQ_PACE_EVENT_ONLY);
+    } else if (target_mode != INQ_PACE_EVENT_ONLY && ctx->pacer.mode == INQ_PACE_EVENT_ONLY) {
+        inq_pacer_set_mode(&ctx->pacer, target_mode);
+        if (at_time_ns > ctx->last_clock_ns)
+            ctx->last_clock_ns = at_time_ns;
+        sync_pacer_next_tick(ctx, ctx->last_clock_ns);
+    }
+    if (!want_overlay && was_overlay) {
+        if (!tick_limit_reached(ctx)) {
+            if (ctx->has_resume_move) {
+                ctx->resume_move.tick = ctx->sim.tick;
+                (void)inq_sim_apply_cmd(&ctx->sim, &ctx->resume_move,
+                                        ctx->cfg->width, ctx->cfg->height);
+            } else if (ctx->stop_on_resume || ctx->reconcile_pad_on_resume) {
+                bool pad_active_held = (ctx->router->active_source == INQ_INPUT_CONTROLLER) &&
+                                       ctx->router->has_active_pad &&
+                                       (ctx->router->pad_lx != 0 || ctx->router->pad_ly != 0);
+                if (pad_active_held) {
+                    struct inq_input_cmd live_move = {
+                        .tick = ctx->sim.tick,
+                        .kind = INQ_CMD_MOVE_DIR,
+                        .dx = ctx->router->pad_lx,
+                        .dy = ctx->router->pad_ly
+                    };
+                    (void)inq_sim_apply_cmd(&ctx->sim, &live_move,
+                                            ctx->cfg->width, ctx->cfg->height);
+                } else if (ctx->stop_on_resume) {
+                    struct inq_input_cmd stop_cmd = {
+                        .tick = ctx->sim.tick,
+                        .kind = INQ_CMD_STOP_HOLD
+                    };
+                    (void)inq_sim_apply_cmd(&ctx->sim, &stop_cmd,
+                                            ctx->cfg->width, ctx->cfg->height);
+                }
+            }
+        }
+        ctx->has_resume_move = false;
+        ctx->stop_on_resume = false;
+        ctx->reconcile_pad_on_resume = false;
+    }
+    ctx->router->last_tick = ctx->sim.tick;
+    inq_input_set_ui_mode(ctx->router, want_overlay);
+}
+
+static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
+{
+    ctx->ui_screen = (ctx->ui_screen == screen_id) ? 0 : screen_id;
+}
+
+static void perform_quicksave(struct interactive_ctx *ctx)
+{
+    if (!tick_limit_reached(ctx)) {
+        ctx->quicksave_sim = ctx->sim;
+        ctx->quicksave_scroll = ctx->scroll_offset;
+        ctx->quicksave_menu_index = ctx->ui_menu_index;
+        ctx->has_quicksave = true;
+        ctx->quicksave_flash++;
+    }
+}
+
+static int32_t menu_scroll_row(int32_t scroll_offset)
+{
+    int32_t row = ((scroll_offset + 120) * 4) / 240;
+    return clamp_i32_local(row, 0, 4);
+}
+
+static void activate_menu_row(struct interactive_ctx *ctx, int32_t row)
+{
+    ctx->ui_confirm_count++;
+    if (ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
+        int32_t idx = menu_scroll_row(ctx->scroll_offset) + clamp_i32_local(row, 0, 3);
+        bool can_sim = !tick_limit_reached(ctx) && !ctx->static_menu_mode;
+        if (ctx->ui_screen == 1 || ctx->ui_screen == 5) {
+            if (can_sim) {
+                struct inq_input_cmd hb = {
+                    .tick = ctx->sim.tick,
+                    .kind = INQ_CMD_HOTBAR_SLOT,
+                    .param = (uint32_t)(((ctx->ui_screen == 1) ? idx : (idx + 2)) % 10)
+                };
+                (void)inq_sim_apply_cmd(&ctx->sim, &hb, ctx->cfg->width, ctx->cfg->height);
+            } else {
+                ctx->scroll_offset = (ctx->scroll_offset >= 120)
+                    ? -120 : clamp_i32_local(ctx->scroll_offset + 60, -120, 120);
+            }
+        } else if (ctx->ui_screen == 2) {
+            ctx->scroll_offset = (ctx->scroll_offset >= 120)
+                ? -120 : clamp_i32_local(ctx->scroll_offset + 60, -120, 120);
+        } else if (ctx->ui_screen == 3) {
+            ctx->ui_screen = 0;
+        } else if (ctx->ui_screen == 4) {
+            static const enum inq_cmd_kind stance_cmds[4] = {
+                INQ_CMD_PARTY_ATTACK, INQ_CMD_PARTY_FOLLOW,
+                INQ_CMD_PARTY_GUARD, INQ_CMD_PARTY_HOLD
+            };
+            if (idx >= 0 && idx < 4) {
+                if (can_sim) {
+                    struct inq_input_cmd sc = { .tick = ctx->sim.tick, .kind = stance_cmds[idx] };
+                    (void)inq_sim_apply_cmd(&ctx->sim, &sc, ctx->cfg->width, ctx->cfg->height);
+                } else {
+                    ctx->ui_screen = idx + 1;
+                }
+            } else if (idx == 4) {
+                ctx->ui_screen = 1;
+            } else if (idx == 5) {
+                ctx->ui_screen = 5;
+            } else if (idx == 6) {
+                ctx->ui_screen = 2;
+            } else {
+                ctx->ui_screen = 0;
+            }
+        }
+        return;
+    }
+    switch (row) {
+    case 0:
+        if (!ctx->static_menu_mode) {
+            ctx->ui_screen = 0;
+            ctx->manual_paused = false;
+        } else {
+            ctx->ui_screen = 1;
+        }
+        break;
+    case 1:
+        ctx->ui_screen = 1;
+        break;
+    case 2:
+        perform_quicksave(ctx);
+        break;
+    case 3:
+        ctx->quit_requested = true;
+        break;
+    default:
+        break;
+    }
+}
+
+static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
+{
+    bool sim_locked = tick_limit_reached(ctx);
+    switch (cmd->kind) {
+    case INQ_CMD_MENU_NAV: {
+        int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
+        if (step != 0) {
+            int32_t next = ((ctx->ui_menu_index + step) % 4 + 4) % 4;
+            ctx->ui_menu_index = next;
+        }
+        break;
+    }
+    case INQ_CMD_MENU_CONFIRM:
+        activate_menu_row(ctx, ctx->ui_menu_index);
+        break;
+    case INQ_CMD_MENU_CANCEL:
+        if (ctx->ui_screen != 0) {
+            ctx->ui_screen = 0;
+        } else if (ctx->static_menu_mode) {
+            ctx->quit_requested = true;
+        } else {
+            ctx->manual_paused = false;
+        }
+        break;
+    case INQ_CMD_SCREEN_INVENTORY: toggle_screen(ctx, 1); break;
+    case INQ_CMD_SCREEN_JOURNAL: toggle_screen(ctx, 2); break;
+    case INQ_CMD_SCREEN_MAP: toggle_screen(ctx, 3); break;
+    case INQ_CMD_SCREEN_CHARACTER: toggle_screen(ctx, 4); break;
+    case INQ_CMD_SCREEN_SPELLS: toggle_screen(ctx, 5); break;
+    case INQ_CMD_SCREEN_NEXT_TAB:
+        ctx->ui_screen = (ctx->ui_screen >= 1 && ctx->ui_screen < 5) ? (ctx->ui_screen + 1) : 1;
+        break;
+    case INQ_CMD_SCREEN_PREV_TAB:
+        ctx->ui_screen = (ctx->ui_screen > 1 && ctx->ui_screen <= 5) ? (ctx->ui_screen - 1) : 5;
+        break;
+    case INQ_CMD_SCROLL: {
+        int64_t d = (cmd->dy != 0) ? (int64_t)cmd->dy : (int64_t)cmd->dx;
+        int64_t next = (int64_t)ctx->scroll_offset + d * INT64_C(8);
+        if (next < -120) next = -120;
+        else if (next > 120) next = 120;
+        ctx->scroll_offset = (int32_t)next;
+        break;
+    }
+    case INQ_CMD_DRAG_BEGIN:
+    case INQ_CMD_DRAG_MOVE:
+        ctx->drag_active = true;
+        ctx->drag_x = cmd->x;
+        ctx->drag_y = cmd->y;
+        break;
+    case INQ_CMD_DRAG_END:
+        ctx->drag_active = false;
+        ctx->drag_x = cmd->x;
+        ctx->drag_y = cmd->y;
+        break;
+    case INQ_CMD_QUICKSAVE:
+        perform_quicksave(ctx);
+        break;
+    case INQ_CMD_QUICKLOAD:
+        if (!sim_locked && ctx->has_quicksave) {
+            ctx->sim = ctx->quicksave_sim;
+            ctx->scroll_offset = ctx->quicksave_scroll;
+            ctx->ui_menu_index = ctx->quicksave_menu_index;
+            ctx->stop_on_resume = false;
+            ctx->reconcile_pad_on_resume = false;
+            ctx->has_resume_move = false;
+            ctx->router->last_tick = ctx->sim.tick;
+            if (!ctx->static_menu_mode) {
+                bool pad_active_held = (ctx->router->active_source == INQ_INPUT_CONTROLLER) &&
+                                       ctx->router->has_active_pad &&
+                                       (ctx->router->pad_lx != 0 || ctx->router->pad_ly != 0);
+                if (pad_active_held) {
+                    if (is_ui_overlay_open(ctx)) {
+                        if (!ctx->sim.actors[0].has_target && ctx->sim.actors[0].manual_control) {
+                            ctx->stop_on_resume = true;
+                        } else {
+                            ctx->reconcile_pad_on_resume = true;
+                        }
+                    } else {
+                        struct inq_input_cmd live_move = {
+                            .tick = ctx->sim.tick,
+                            .kind = INQ_CMD_MOVE_DIR,
+                            .dx = ctx->router->pad_lx,
+                            .dy = ctx->router->pad_ly
+                        };
+                        (void)inq_sim_apply_cmd(&ctx->sim, &live_move,
+                                                ctx->cfg->width, ctx->cfg->height);
+                    }
+                } else if (!ctx->sim.actors[0].has_target && ctx->sim.actors[0].manual_control) {
+                    if (is_ui_overlay_open(ctx)) {
+                        ctx->stop_on_resume = true;
+                    } else {
+                        struct inq_input_cmd stop_cmd = {
+                            .tick = ctx->sim.tick,
+                            .kind = INQ_CMD_STOP_HOLD
+                        };
+                        (void)inq_sim_apply_cmd(&ctx->sim, &stop_cmd,
+                                                ctx->cfg->width, ctx->cfg->height);
+                    }
+                }
+            }
+            ctx->quicksave_flash++;
+        }
+        break;
+    case INQ_CMD_PRIMARY_ACTION:
+        if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+            struct menu_layout ml;
+            compute_menu_layout((int32_t)ctx->cfg->width, (int32_t)ctx->cfg->height, &ml);
+            bool hit = false;
+            if (cmd->y >= ml.tab_y && cmd->y < ml.tab_y + ml.tab_h) {
+                for (int32_t t = 0; t < 5; ++t) {
+                    int32_t tx = ml.tab_x + t * ml.tab_step;
+                    if (cmd->x >= tx && cmd->x < tx + ml.tab_w) {
+                        ctx->ui_screen = t + 1;
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit && cmd->x >= ml.row_x && cmd->x < ml.row_x + ml.row_w) {
+                for (int32_t r = 0; r < 4; ++r) {
+                    int32_t ry = ml.row_top + r * ml.row_step;
+                    if (cmd->y >= ry && cmd->y < ry + ml.row_h) {
+                        ctx->ui_menu_index = r;
+                        activate_menu_row(ctx, r);
+                        break;
+                    }
+                }
+            }
+        }
+        break;
+    case INQ_CMD_SECONDARY_ACTION:
+        if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+            struct menu_layout ml;
+            compute_menu_layout((int32_t)ctx->cfg->width, (int32_t)ctx->cfg->height, &ml);
+            if (cmd->x >= ml.px && cmd->x < ml.px + ml.pw &&
+                cmd->y >= ml.py && cmd->y < ml.py + ml.ph) {
+                ctx->ui_screen = 0;
+                ctx->ui_confirm_count++;
+            }
+        }
+        break;
+    case INQ_CMD_CURSOR_MOVE:
+    default:
+        break;
+    }
+}
+
+static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
+{
+    if (tick_limit_reached(ctx) || ctx->quit_requested) return;
+    struct inq_input_cmd cmd;
+    while (!tick_limit_reached(ctx) && !ctx->quit_requested &&
+           inq_input_pop(ctx->router, &cmd)) {
+        if (ctx->static_menu_mode) {
+            /* D-015 --pace event: static menu/UI session (0 sim ticks); Esc/Space exits root menu. */
+            if (cmd.kind == INQ_CMD_PAUSE_TOGGLE) {
+                if (ctx->ui_screen != 0) ctx->ui_screen = 0;
+                else ctx->quit_requested = true;
+            } else if (is_ui_cmd(cmd.kind) ||
+                       ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
+                         cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
+                        cmd.param != 0u)) {
+                apply_ui_view_cmd(ctx, &cmd);
+            }
+            sync_overlay_state(ctx, at_time_ns);
+        } else if (cmd.kind == INQ_CMD_PAUSE_TOGGLE) {
+            if (ctx->manual_paused) {
+                ctx->manual_paused = false;
+                ctx->ui_screen = 0;
+            } else if (ctx->ui_screen != 0) {
+                ctx->ui_screen = 0;
+            } else {
+                ctx->manual_paused = true;
+            }
+            sync_overlay_state(ctx, at_time_ns);
+        } else if (is_ui_overlay_open(ctx)) {
+            if (cmd.kind == INQ_CMD_STOP_HOLD) {
+                ctx->stop_on_resume = true;
+                ctx->reconcile_pad_on_resume = false;
+                ctx->has_resume_move = false;
+            } else if (cmd.kind == INQ_CMD_MOVE_DIR && cmd.dx == 0 && cmd.dy == 0) {
+                if (!ctx->sim.actors[0].has_target)
+                    ctx->stop_on_resume = true;
+                ctx->reconcile_pad_on_resume = false;
+                ctx->has_resume_move = false;
+            } else if (cmd.kind == INQ_CMD_MOVE_DIR) {
+                ctx->resume_move = cmd;
+                ctx->has_resume_move = true;
+                ctx->stop_on_resume = false;
+                ctx->reconcile_pad_on_resume = false;
+            } else if (is_ui_cmd(cmd.kind) ||
+                       ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
+                         cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
+                        cmd.param != 0u)) {
+                apply_ui_view_cmd(ctx, &cmd);
+                sync_overlay_state(ctx, at_time_ns);
+            }
+        } else {
+            ctx->stop_on_resume = false;
+            ctx->reconcile_pad_on_resume = false;
+            ctx->has_resume_move = false;
+            if (!inq_sim_apply_cmd(&ctx->sim, &cmd, ctx->cfg->width, ctx->cfg->height) &&
+                cmd.kind != INQ_CMD_NONE) {
+                apply_ui_view_cmd(ctx, &cmd);
+                sync_overlay_state(ctx, at_time_ns);
+            }
+        }
+    }
+    mark_dirty_if_visual_changed(ctx);
+}
+
+static void flush_due_input_timers(struct interactive_ctx *ctx, uint64_t up_to_ns)
+{
+    if (tick_limit_reached(ctx) || ctx->quit_requested) return;
+    for (size_t i = 0u; i < INQ_INPUT_QUEUE_CAP; ++i) {
+        if (tick_limit_reached(ctx) || ctx->quit_requested) break;
+        uint64_t t_ns = inq_input_next_timer_ns(ctx->router, up_to_ns);
+        if (t_ns == UINT64_MAX || t_ns > up_to_ns) break;
+        uint64_t fire_ns = (up_to_ns - t_ns >= INQ_SIM_MAX_FRAME_NS) ? up_to_ns : t_ns;
+        if (ctx->last_event_ns < fire_ns) ctx->last_event_ns = fire_ns;
+        inq_input_update_due(ctx->router, ctx->sim.tick, fire_ns / UINT64_C(1000000));
+        drain_input_cmds(ctx, fire_ns);
+        if (tick_limit_reached(ctx)) break;
+        uint64_t next_t = inq_input_next_timer_ns(ctx->router, up_to_ns);
+        if (next_t <= t_ns) break;
+    }
+}
+
+static void advance_clock_to(struct interactive_ctx *ctx, uint64_t target_ns)
+{
+    if (ctx->pacer.mode == INQ_PACE_EVENT_ONLY || tick_limit_reached(ctx)) return;
+    if (target_ns <= ctx->last_clock_ns) return;
+    uint64_t delta_ns = target_ns - ctx->last_clock_ns;
+    bool stalled = (delta_ns > INQ_SIM_MAX_FRAME_NS);
+    uint64_t step_limit_ns = stalled
+        ? (ctx->last_clock_ns + INQ_SIM_MAX_FRAME_NS) : target_ns;
+    uint32_t steps_done = 0u;
+    while (ctx->pacer.mode != INQ_PACE_EVENT_ONLY &&
+           !tick_limit_reached(ctx) &&
+           steps_done < INQ_SIM_MAX_STEPS_PER_FRAME) {
+        uint64_t rem_sub = (ctx->clock.accum_sub_ns < INQ_SIM_SUBNS_PER_STEP)
+            ? (INQ_SIM_SUBNS_PER_STEP - ctx->clock.accum_sub_ns) : 1u;
+        uint64_t rem_ns = (rem_sub + (uint64_t)INQ_SIM_HZ - 1u) / (uint64_t)INQ_SIM_HZ;
+        if (rem_ns == 0u) rem_ns = 1u;
+        if (ctx->last_clock_ns > UINT64_MAX - rem_ns) break;
+        uint64_t tick_time_ns = ctx->last_clock_ns + rem_ns;
+        if (tick_time_ns > step_limit_ns) break;
+        flush_due_input_timers(ctx, tick_time_ns);
+        if (ctx->pacer.mode == INQ_PACE_EVENT_ONLY || tick_limit_reached(ctx)) break;
+        uint32_t stepped = inq_tick_clock_advance(&ctx->clock, rem_ns);
+        ctx->last_clock_ns = tick_time_ns;
+        if (ctx->last_event_ns < tick_time_ns) ctx->last_event_ns = tick_time_ns;
+        if (stepped > 0u) {
+            inq_sim_step(&ctx->sim);
+            ctx->ticks_executed++;
+            steps_done++;
+        }
+    }
+    if (stalled && ctx->pacer.mode != INQ_PACE_EVENT_ONLY && !tick_limit_reached(ctx)) {
+        ctx->last_clock_ns = target_ns;
+        ctx->clock.accum_sub_ns = 0u;
+    }
+    if (ctx->last_event_ns < ctx->last_clock_ns) {
+        ctx->last_event_ns = ctx->last_clock_ns;
+    }
+    if (ctx->pacer.mode != INQ_PACE_EVENT_ONLY) {
+        sync_pacer_next_tick(ctx, ctx->last_clock_ns);
+    }
+    mark_dirty_if_visual_changed(ctx);
+}
+
+static void on_interactive_event(const void *ev_ptr, void *opaque)
+{
+    struct interactive_ctx *ctx = (struct interactive_ctx *)opaque;
+    if (!ctx || !ev_ptr || tick_limit_reached(ctx) || ctx->quit_requested) return;
+    uint64_t now_ns = inq_monotonic_ns();
+    uint64_t ev_ns = inq_platform_event_time_ns(ev_ptr, now_ns);
+    if (ev_ns < ctx->last_clock_ns) ev_ns = ctx->last_clock_ns;
+    if (ev_ns < ctx->last_event_ns) ev_ns = ctx->last_event_ns;
+    ctx->last_event_ns = ev_ns;
+    uint64_t pre_ev_ns = (ev_ns > 0u) ? (ev_ns - 1u) : 0u;
+    advance_clock_to(ctx, pre_ev_ns);
+    if (tick_limit_reached(ctx)) return;
+    flush_due_input_timers(ctx, pre_ev_ns);
+    if (tick_limit_reached(ctx)) return;
+    (void)inq_input_feed_sdl_event(ctx->router, ev_ptr, ctx->sim.tick,
+                                   ev_ns / UINT64_C(1000000));
+    drain_input_cmds(ctx, ev_ns);
+}
+
+#define INQ_G3X5(r0, r1, r2, r3, r4) \
+    ((uint16_t)(((r0) << 12) | ((r1) << 9) | ((r2) << 6) | ((r3) << 3) | (r4)))
+
+static void draw_ui_label(struct inq_scene *scene, uint8_t layer, int32_t y_sort_key,
+                          int32_t x, int32_t y, uint32_t scale,
+                          const char *text, struct inq_rgba8 color)
+{
+    static const uint16_t glyphs[26] = {
+        INQ_G3X5(2, 5, 7, 5, 5), /* A */
+        INQ_G3X5(6, 5, 6, 5, 6), /* B */
+        INQ_G3X5(3, 4, 4, 4, 3), /* C */
+        INQ_G3X5(6, 5, 5, 5, 6), /* D */
+        INQ_G3X5(7, 4, 6, 4, 7), /* E */
+        INQ_G3X5(7, 4, 6, 4, 4), /* F */
+        INQ_G3X5(3, 4, 5, 5, 3), /* G */
+        INQ_G3X5(5, 5, 7, 5, 5), /* H */
+        INQ_G3X5(7, 2, 2, 2, 7), /* I */
+        INQ_G3X5(3, 1, 1, 5, 2), /* J */
+        INQ_G3X5(5, 5, 6, 5, 5), /* K */
+        INQ_G3X5(4, 4, 4, 4, 7), /* L */
+        INQ_G3X5(5, 7, 7, 5, 5), /* M */
+        INQ_G3X5(7, 5, 5, 5, 5), /* N */
+        INQ_G3X5(2, 5, 5, 5, 2), /* O */
+        INQ_G3X5(6, 5, 6, 4, 4), /* P */
+        INQ_G3X5(2, 5, 5, 7, 1), /* Q */
+        INQ_G3X5(6, 5, 6, 5, 5), /* R */
+        INQ_G3X5(3, 4, 2, 1, 6), /* S */
+        INQ_G3X5(7, 2, 2, 2, 2), /* T */
+        INQ_G3X5(5, 5, 5, 5, 7), /* U */
+        INQ_G3X5(5, 5, 5, 5, 2), /* V */
+        INQ_G3X5(5, 5, 7, 7, 5), /* W */
+        INQ_G3X5(5, 5, 2, 5, 5), /* X */
+        INQ_G3X5(5, 5, 2, 2, 2), /* Y */
+        INQ_G3X5(7, 1, 2, 4, 7)  /* Z */
+    };
+    static bool atlas_ready = false;
+    static uint8_t atlas_rgba[78u * 5u * 4u];
+    if (!atlas_ready) {
+        memset(atlas_rgba, 0, sizeof atlas_rgba);
+        for (uint32_t g = 0u; g < 26u; ++g) {
+            uint16_t bits = glyphs[g];
+            for (uint32_t row = 0u; row < 5u; ++row) {
+                uint32_t rbits = (uint32_t)((bits >> ((4u - row) * 3u)) & 7u);
+                for (uint32_t col = 0u; col < 3u; ++col) {
+                    if (((rbits >> (2u - col)) & 1u) != 0u) {
+                        size_t off = ((size_t)row * 78u + (size_t)(g * 3u + col)) * 4u;
+                        atlas_rgba[off + 0u] = 255u;
+                        atlas_rgba[off + 1u] = 255u;
+                        atlas_rgba[off + 2u] = 255u;
+                        atlas_rgba[off + 3u] = 255u;
+                    }
+                }
+            }
+        }
+        atlas_ready = true;
+    }
+    if (!scene || !text || scale == 0u) return;
+    struct inq_surface_view atlas = { atlas_rgba, 78u, 5u, 78u * 4u };
+    int32_t cx = x;
+    for (size_t i = 0u; text[i] != '\0'; ++i) {
+        char ch = text[i];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        if (ch >= 'A' && ch <= 'Z') {
+            int32_t gi = (int32_t)(ch - 'A');
+            struct inq_rect_i32 src = { gi * 3, 0, 3u, 5u };
+            struct inq_rect_i32 dst = { cx, y, 3u * scale, 5u * scale };
+            (void)inq_scene_push_sprite(scene, layer, y_sort_key, atlas, src, dst, color, false);
+        }
+        cx += (int32_t)(4u * scale);
+    }
+}
+
+static void render_interactive_scene(struct inq_scene *scene, const struct inq_settings *cfg,
+                                     const struct interactive_ctx *ctx,
+                                     const struct visual_snapshot *vis)
+{
+    int32_t vw = (int32_t)cfg->width;
+    int32_t vh = (int32_t)cfg->height;
+    inq_scene_init(scene, (struct inq_rgba8){ 16u, 14u, 20u, 255u });
+
+    for (uint32_t i = 0u; i < INQ_SIM_ACTOR_COUNT; ++i) {
+        uint32_t sz = (i == 0u) ? 48u : 32u;
+        struct inq_rgba8 col = (i == 0u)
+            ? (struct inq_rgba8){ (ctx->sim.actors[0].flags & 4u) ? 220u : 180u, 60u, 40u, 255u }
+            : (i <= 3u ? (struct inq_rgba8){ 60u, 130u, 200u, 255u }
+                       : (struct inq_rgba8){ 175u, (ctx->sim.actors[i].flags & 8u) ? 80u : 130u, 55u, 255u });
+        (void)inq_scene_push_rect(scene, 0u, vis->ay[i],
+                                  (struct inq_rect_i32){ vis->ax[i], vis->ay[i], sz, sz }, col);
+        int32_t hp_y = (vis->ay[i] >= 5) ? (vis->ay[i] - 5) : 0;
+        if (vis->hp[i] > 0) {
+            int64_t scaled = ((int64_t)vis->hp[i] * (int64_t)sz) / 200;
+            uint32_t hp_w = (scaled < 4) ? 4u
+                          : ((scaled > (int64_t)sz) ? sz : (uint32_t)scaled);
+            (void)inq_scene_push_rect(scene, 0u, vis->ay[i] + 1,
+                                      (struct inq_rect_i32){ vis->ax[i], hp_y, hp_w, 3u },
+                                      (struct inq_rgba8){ 70u, 210u, 90u, 255u });
+        } else {
+            (void)inq_scene_push_rect(scene, 0u, vis->ay[i] + 1,
+                                      (struct inq_rect_i32){ vis->ax[i], hp_y, sz, 3u },
+                                      (struct inq_rgba8){ 110u, 35u, 35u, 255u });
+        }
+    }
+
+    int32_t bar_y = (vh > 40) ? (vh - 40) : 0;
+    (void)inq_scene_push_rect(scene, 1u, 0,
+                              (struct inq_rect_i32){ 0, bar_y, (uint32_t)vw, 40u },
+                              (struct inq_rgba8){ 26u, 22u, 30u, 220u });
+    for (uint32_t s = 0u; s < 10u; ++s) {
+        int32_t sx = 12 + (int32_t)(s * 24u);
+        if (sx + 20 > vw - 18) break;
+        struct inq_rgba8 scol = (s == vis->hotbar_slot)
+            ? (struct inq_rgba8){ 230u, 180u, 50u, 255u }
+            : (struct inq_rgba8){ 70u, 65u, 80u, 255u };
+        (void)inq_scene_push_rect(scene, 1u, 1,
+                                  (struct inq_rect_i32){ sx, bar_y + 9, 20u, 22u }, scol);
+    }
+    if (vw >= 340) {
+        struct inq_rgba8 stance_cols[5] = {
+            { 90u, 90u, 100u, 255u },
+            { 200u, 60u, 60u, 255u },
+            { 70u, 160u, 220u, 255u },
+            { 80u, 180u, 90u, 255u },
+            { 200u, 170u, 60u, 255u }
+        };
+        uint32_t si = (vis->party_stance <= 4u) ? vis->party_stance : 0u;
+        (void)inq_scene_push_rect(scene, 1u, 1,
+                                  (struct inq_rect_i32){ 260, bar_y + 9, 44u, 22u },
+                                  stance_cols[si]);
+        if (vis->ui_screen > 0 && vw >= 420) {
+            (void)inq_scene_push_rect(scene, 1u, 1,
+                                      (struct inq_rect_i32){ 314, bar_y + 9, 64u, 22u },
+                                      (struct inq_rgba8){ 110u, (uint8_t)(80u + vis->ui_screen * 25), 190u, 255u });
+        }
+        (void)inq_scene_push_rect(scene, 1u, 1,
+                                  (struct inq_rect_i32){ vw - 36, bar_y + 12, 16u, 16u },
+                                  (vis->quicksave_flash & 1u)
+                                      ? (struct inq_rgba8){ 100u, 220u, 140u, 255u }
+                                      : (struct inq_rgba8){ 55u, 52u, 62u, 255u });
+    }
+
+    int32_t track_y = (vh > 16) ? 8 : 0;
+    int32_t track_h = (vh > 64) ? (vh - 64) : ((vh > track_y) ? (vh - track_y) : 1);
+    int32_t track_x = (vw > 12) ? (vw - 12) : 0;
+    uint32_t track_w = (vw >= 8) ? 8u : ((vw > 0) ? (uint32_t)vw : 1u);
+    (void)inq_scene_push_rect(scene, 1u, 1,
+                              (struct inq_rect_i32){ track_x, track_y, track_w, (uint32_t)track_h },
+                              (struct inq_rgba8){ 36u, 33u, 44u, 220u });
+    int32_t thumb_h = (track_h >= 20) ? 20 : track_h;
+    int32_t thumb_span = (track_h > thumb_h) ? (track_h - thumb_h) : 0;
+    int32_t thumb_y = track_y + (thumb_span * (vis->scroll_offset + 120)) / 240;
+    (void)inq_scene_push_rect(scene, 1u, 2,
+                              (struct inq_rect_i32){ track_x, thumb_y, track_w, (uint32_t)thumb_h },
+                              (struct inq_rgba8){ 180u, 160u, 110u, 255u });
+
+    if (vis->paused || vis->ui_screen != 0) {
+        struct menu_layout ml;
+        compute_menu_layout(vw, vh, &ml);
+        (void)inq_scene_push_rect(scene, 2u, 0,
+                                  (struct inq_rect_i32){ ml.px, ml.py, (uint32_t)ml.pw, (uint32_t)ml.ph },
+                                  (struct inq_rgba8){ 22u, 20u, 30u, 230u });
+        static const char *const tab_labels[5] = { "INV", "JRN", "MAP", "CHR", "SPL" };
+        static const char *const screen_titles[6] = {
+            "PAUSED", "INVENTORY", "JOURNAL", "MAP", "CHARACTER", "SPELLS"
+        };
+        for (int32_t t = 0; t < 5; ++t) {
+            bool active_tab = ((t + 1) == vis->ui_screen);
+            struct inq_rgba8 tc = active_tab
+                ? (struct inq_rgba8){ 210u, 170u, 65u, 255u }
+                : (struct inq_rgba8){ 55u, 52u, 68u, 255u };
+            int32_t tx = ml.tab_x + t * ml.tab_step;
+            (void)inq_scene_push_rect(scene, 2u, 1,
+                                      (struct inq_rect_i32){ tx, ml.tab_y, (uint32_t)ml.tab_w, (uint32_t)ml.tab_h }, tc);
+            struct inq_rgba8 lcol = active_tab
+                ? (struct inq_rgba8){ 20u, 18u, 24u, 255u }
+                : (struct inq_rgba8){ 225u, 222u, 232u, 255u };
+            draw_ui_label(scene, 2u, 2, tx + (ml.tab_w - 22) / 2, ml.tab_y + 3, 2u,
+                          tab_labels[t], lcol);
+        }
+        const char *hdr = (vis->ui_screen >= 1 && vis->ui_screen <= 5)
+            ? screen_titles[vis->ui_screen]
+            : (vis->static_menu_mode ? "MENU" : screen_titles[0]);
+        draw_ui_label(scene, 2u, 2, ml.row_x, ml.tab_y + ml.tab_h + 3, 2u,
+                      hdr, (struct inq_rgba8){ 235u, 220u, 175u, 255u });
+        static const char *const screen_entries[5][8] = {
+            { "IRON SWORD", "OAK SHIELD", "CHAIN HAUBERK", "HEAL POTION",
+              "MANA VIAL", "WAX TORCH", "CRYPT KEY", "HOLY RELIC" },
+            { "HILLBRANDT", "HERESY TRIAL", "WITNESS NOTE", "ABBEY CRYPT",
+              "WATCH REPORT", "SEALED WRIT", "BLOOD OMEN", "INQUISITION" },
+            { "TOWN SQUARE", "CATHEDRAL", "TAVERN", "SOUTH GATE",
+              "GRAVEYARD", "CASTLE KEEP", "MILL ROAD", "DARK WOODS" },
+            { "PARTY ATTACK", "PARTY FOLLOW", "PARTY GUARD", "PARTY HOLD",
+              "PALADIN", "PRIEST", "THIEF", "BACK TO MENU" },
+            { "SMITE", "MEND WOUND", "SANCTUARY", "PURIFY",
+              "BLESSING", "LIGHTNING", "HOLY FIRE", "BANISH" }
+        };
+        const char *row_labels[4] = {
+            !vis->static_menu_mode ? "RESUME" : "INVENTORY",
+            "NEXT TAB",
+            "QUICKSAVE",
+            "QUIT"
+        };
+        if (vis->ui_screen >= 1 && vis->ui_screen <= 5) {
+            int32_t base = menu_scroll_row(vis->scroll_offset);
+            for (int32_t r = 0; r < 4; ++r) {
+                row_labels[r] = screen_entries[vis->ui_screen - 1][base + r];
+            }
+        }
+        for (int32_t r = 0; r < 4; ++r) {
+            bool selected = (r == vis->ui_menu_index);
+            struct inq_rgba8 rc = selected
+                ? ((vis->ui_confirm_count & 1u)
+                       ? (struct inq_rgba8){ 230u, 190u, 70u, 255u }
+                       : (struct inq_rgba8){ 185u, 130u, 50u, 255u })
+                : (struct inq_rgba8){ 52u, 48u, 64u, 255u };
+            int32_t ry = ml.row_top + r * ml.row_step;
+            (void)inq_scene_push_rect(scene, 2u, 2,
+                                      (struct inq_rect_i32){ ml.row_x, ry, (uint32_t)ml.row_w, (uint32_t)ml.row_h }, rc);
+            struct inq_rgba8 tcol = selected
+                ? (struct inq_rgba8){ 20u, 18u, 24u, 255u }
+                : (struct inq_rgba8){ 225u, 222u, 232u, 255u };
+            draw_ui_label(scene, 2u, 3, ml.row_x + 12, ry + (ml.row_h - 10) / 2, 2u,
+                          row_labels[r], tcol);
+        }
+        int32_t panel_bottom = ml.py + ml.ph;
+        int32_t mbar_top = (ml.row_top < panel_bottom) ? ml.row_top : ml.py;
+        int32_t mbar_avail = panel_bottom - mbar_top;
+        int32_t mbar_h = (mbar_avail >= 16) ? 16 : ((mbar_avail > 0) ? mbar_avail : 1);
+        int32_t mbar_span = (mbar_avail > mbar_h) ? (mbar_avail - mbar_h) : 0;
+        int32_t mbar_y = mbar_top + (mbar_span * (vis->scroll_offset + 120)) / 240;
+        int32_t mbar_w = (ml.pw >= 10) ? 6 : ((ml.pw > 0) ? ml.pw : 1);
+        int32_t mbar_x = (ml.pw >= 10) ? (ml.px + ml.pw - 10) : ml.px;
+        (void)inq_scene_push_rect(scene, 2u, 3,
+                                  (struct inq_rect_i32){ mbar_x, mbar_y, (uint32_t)mbar_w, (uint32_t)mbar_h },
+                                  (struct inq_rgba8){ 160u, 190u, 220u, 255u });
+    }
+
+    if (vis->drag_active) {
+        int32_t dx = clamp_i32_local(vis->drag_x - 8, 0, vw > 16 ? vw - 16 : 0);
+        int32_t dy = clamp_i32_local(vis->drag_y - 8, 0, vh > 16 ? vh - 16 : 0);
+        (void)inq_scene_push_rect(scene, 3u, 0,
+                                  (struct inq_rect_i32){ dx, dy, 16u, 16u },
+                                  (struct inq_rgba8){ 230u, 200u, 60u, 180u });
+    }
+    int32_t cx = clamp_i32_local(vis->cursor_x - 5, 0, vw > 10 ? vw - 10 : 0);
+    int32_t cy = clamp_i32_local(vis->cursor_y - 5, 0, vh > 10 ? vh - 10 : 0);
+    (void)inq_scene_push_rect(scene, 3u, 1,
+                              (struct inq_rect_i32){ cx, cy, 10u, 10u },
+                              (struct inq_rgba8){ 240u, 240u, 250u, 255u });
+}
+
+static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
+                           enum inq_pace_mode pace_mode,
+                           bool has_max_ticks, uint64_t max_ticks)
+{
+    if (!cfg || cfg->width < 640u || cfg->height < 480u ||
+        cfg->width > 7680u || cfg->height > 4320u) {
+        fputs("inquisitorport: viewport must be between 640x480 and 7680x4320\n", stderr);
+        return 2;
+    }
+    if (pace_mode == INQ_PACE_EVENT_ONLY && has_max_ticks && max_ticks > 0u) {
+        fputs("inquisitorport: --pace event supports at most --max-ticks 0\n", stderr);
+        return 2;
+    }
+    struct inq_window *win = NULL;
+    struct inq_renderer *ren = NULL;
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct interactive_ctx *ctx = calloc(1u, sizeof *ctx);
+    if (!scene || !ctx || !(ctx->router = calloc(1u, sizeof *ctx->router))) {
+        fputs("inquisitorport: out of memory\n", stderr);
+        free(ctx ? ctx->router : NULL);
+        free(ctx);
+        free(scene);
+        return 1;
+    }
+    if (!inq_platform_init(false)) {
+        fputs("inquisitorport: platform init failed\n", stderr);
+        free(ctx->router);
+        free(ctx);
+        free(scene);
+        return 1;
+    }
+
+    int rc = 1;
+    uint64_t frames = 0u;
+    win = inq_window_create("Inquisitor", cfg->width, cfg->height, cfg->fullscreen);
+    if (!win) {
+        fputs("inquisitorport: window creation failed\n", stderr);
+        goto cleanup;
+    }
+    ren = inq_renderer_create(inq_window_native_handle(win), cfg->renderer,
+                              cfg->width, cfg->height);
+    if (!ren) {
+        fputs("inquisitorport: renderer creation failed\n", stderr);
+        goto cleanup;
+    }
+
+    ctx->cfg = cfg;
+    ctx->has_tick_limit = has_max_ticks;
+    ctx->tick_limit = max_ticks;
+    inq_sim_init(&ctx->sim, seed);
+    inq_input_init(ctx->router, cfg->width, cfg->height);
+    ctx->static_menu_mode = (pace_mode == INQ_PACE_EVENT_ONLY);
+    ctx->manual_paused = false;
+    ctx->active_mode = pace_mode;
+    inq_pacer_init(&ctx->pacer, pace_mode, UINT64_C(1000000000) / INQ_SIM_HZ);
+    inq_tick_clock_init(&ctx->clock);
+    ctx->last_clock_ns = inq_monotonic_ns();
+    ctx->last_event_ns = ctx->last_clock_ns;
+    sync_overlay_state(ctx, ctx->last_clock_ns);
+    sync_pacer_next_tick(ctx, ctx->last_clock_ns);
+
+    for (;;) {
+        if (inq_pacer_should_render(&ctx->pacer)) {
+            struct visual_snapshot vis = compute_visual_snapshot(ctx);
+            render_interactive_scene(scene, cfg, ctx, &vis);
+            if (!inq_renderer_present(ren, scene)) {
+                fputs("inquisitorport: renderer present failed\n", stderr);
+                goto cleanup;
+            }
+            ctx->last_visual = vis;
+            ctx->have_rendered = true;
+            inq_pacer_note_rendered(&ctx->pacer);
+            frames++;
+            if (tick_limit_reached(ctx)) break;
+        }
+
+        uint64_t now_ns = inq_monotonic_ns();
+        uint64_t input_timer_ns = inq_input_next_timer_ns(ctx->router, now_ns);
+        int32_t timeout_ms = inq_pacer_next_timeout_ms(&ctx->pacer, now_ns, input_timer_ns);
+        struct inq_event_wait_result wait_res = {0};
+        if (!inq_window_wait_events(win, timeout_ms, on_interactive_event, ctx, &wait_res)) {
+            fputs("inquisitorport: event wait failed\n", stderr);
+            goto cleanup;
+        }
+        if (wait_res.quit_requested || ctx->quit_requested) break;
+        if (wait_res.window_damaged) inq_pacer_mark_dirty(&ctx->pacer);
+
+        uint64_t step_now = inq_monotonic_ns();
+        if (step_now < ctx->last_event_ns) step_now = ctx->last_event_ns;
+        bool tick_due = (ctx->pacer.mode != INQ_PACE_EVENT_ONLY) &&
+                        ctx->pacer.have_tick && (step_now >= ctx->pacer.next_tick_ns);
+        uint64_t due_input_ns = inq_input_next_timer_ns(ctx->router, step_now);
+        bool timer_due = (due_input_ns != UINT64_MAX && due_input_ns <= step_now);
+        if ((tick_due || timer_due) && !tick_limit_reached(ctx) && !ctx->quit_requested) {
+            /* Causal barrier: drain any OS events queued at or before step_now before advancing ticks/timers. */
+            struct inq_event_wait_result poll_res = {0};
+            if (!inq_window_wait_events(win, 0, on_interactive_event, ctx, &poll_res)) {
+                fputs("inquisitorport: event poll failed\n", stderr);
+                goto cleanup;
+            }
+            if (poll_res.quit_requested || ctx->quit_requested) break;
+            if (poll_res.window_damaged) inq_pacer_mark_dirty(&ctx->pacer);
+            if (step_now < ctx->last_event_ns) step_now = ctx->last_event_ns;
+            advance_clock_to(ctx, step_now);
+            if (!tick_limit_reached(ctx) && !ctx->quit_requested) {
+                flush_due_input_timers(ctx, step_now);
+            }
+            if (ctx->quit_requested) break;
+        }
+        mark_dirty_if_visual_changed(ctx);
+        if (!inq_pacer_should_render(&ctx->pacer) && tick_limit_reached(ctx)) {
+            break;
+        }
+    }
+    rc = 0;
+
+cleanup:
+    if (ren) {
+        uint64_t rdigest = inq_renderer_last_digest(ren);
+        uint64_t sdigest = inq_sim_digest(&ctx->sim);
+        uint64_t sticks = ctx->ticks_executed;
+        inq_renderer_destroy(ren);
+        inq_window_destroy(win);
+        inq_platform_shutdown();
+        free(ctx->router);
+        free(ctx);
+        free(scene);
+        if (rc == 0) {
+            printf("RESULT mode=interactive ticks=%" PRIu64 " frames=%" PRIu64
+                   " seed=0x%016" PRIx64 " digest=0x%016" PRIx64
+                   " render_digest=0x%016" PRIx64 " res=%ux%u lang=%s\n",
+                   sticks, frames, seed, sdigest, rdigest,
+                   cfg->width, cfg->height, inq_lang_code(cfg->lang));
+        }
+        return rc;
+    }
+    inq_window_destroy(win);
+    inq_platform_shutdown();
+    free(ctx->router);
+    free(ctx);
+    free(scene);
+    return rc;
+}
+
 int main(int argc, char *argv[])
 {
     if (argc == 1) {
@@ -67,13 +1130,17 @@ int main(int argc, char *argv[])
         }
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
             puts("Usage: inquisitorport [--version|--help] "
-                 "[--ticks <N>|--replay <N>] [--seed <u64>] [--settings <path>]");
+                 "[--ticks <N>|--replay <N>|--interactive] [--seed <u64>] "
+                 "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>]\n"
+                 "  --pace event: static menu/UI session (0 sim ticks; Esc/Space exits root menu)");
             return 0;
         }
     }
 
-    bool have_ticks = false, have_replay = false;
-    uint64_t ticks = 0u, seed = 1u;
+    bool have_ticks = false, have_replay = false, interactive = false;
+    bool have_pace = false, have_max_ticks = false;
+    uint64_t ticks = 0u, max_ticks = 0u, seed = 1u;
+    enum inq_pace_mode pace_mode = INQ_PACE_ADAPTIVE;
     const char *settings_path = NULL;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -89,6 +1156,20 @@ int main(int argc, char *argv[])
                 return 2;
             }
             have_replay = true;
+        } else if (strcmp(arg, "--interactive") == 0) {
+            interactive = true;
+        } else if (strcmp(arg, "--max-ticks") == 0) {
+            if (i + 1 >= argc || !parse_tick_count(argv[++i], &max_ticks)) {
+                fputs("inquisitorport: invalid --max-ticks value\n", stderr);
+                return 2;
+            }
+            have_max_ticks = true;
+        } else if (strcmp(arg, "--pace") == 0) {
+            if (i + 1 >= argc || !parse_pace_mode(argv[++i], &pace_mode)) {
+                fputs("inquisitorport: invalid --pace value\n", stderr);
+                return 2;
+            }
+            have_pace = true;
         } else if (strcmp(arg, "--seed") == 0) {
             if (i + 1 >= argc || !parse_seed_u64(argv[++i], &seed)) {
                 fputs("inquisitorport: invalid --seed value\n", stderr);
@@ -106,12 +1187,21 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (have_ticks && have_replay) {
-        fputs("inquisitorport: --ticks and --replay are mutually exclusive\n", stderr);
+    if ((have_ticks ? 1 : 0) + (have_replay ? 1 : 0) + (interactive ? 1 : 0) > 1) {
+        fputs("inquisitorport: --ticks, --replay, and --interactive are mutually exclusive\n", stderr);
         return 2;
     }
-    if (!have_ticks && !have_replay) {
-        fputs("inquisitorport: expected --ticks or --replay\n", stderr);
+    if (!have_ticks && !have_replay && !interactive) {
+        fputs("inquisitorport: expected --ticks, --replay, or --interactive\n", stderr);
+        return 2;
+    }
+    if (!interactive && (have_pace || have_max_ticks)) {
+        fputs("inquisitorport: --pace and --max-ticks require --interactive\n", stderr);
+        return 2;
+    }
+    if (interactive && pace_mode == INQ_PACE_EVENT_ONLY &&
+        have_max_ticks && max_ticks > 0u) {
+        fputs("inquisitorport: --pace event supports at most --max-ticks 0\n", stderr);
         return 2;
     }
 
@@ -124,6 +1214,10 @@ int main(int argc, char *argv[])
         }
     } else {
         inq_settings_defaults(&cfg);
+    }
+
+    if (interactive) {
+        return run_interactive(&cfg, seed, pace_mode, have_max_ticks, max_ticks);
     }
 
     if (!inq_platform_init(true)) {

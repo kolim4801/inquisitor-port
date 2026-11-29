@@ -88,8 +88,34 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         "-DEXPECT_REGEX=mutually exclusive"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --replay 4)
+    add_test(NAME cli_interactive_smoke COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=0
+        -DSTREAM=STDOUT
+        "-DEXPECT_REGEX=^RESULT mode=interactive ticks=1 frames=[1-9][0-9]* seed=0x000000000000002a digest=0x71c8577f5c8eb346 "
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --pace adaptive --max-ticks 1 --seed 42)
+    set_tests_properties(cli_interactive_smoke PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
+    add_test(NAME cli_pace_event_smoke COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=0
+        -DSTREAM=STDOUT
+        "-DEXPECT_REGEX=^RESULT mode=interactive ticks=0 frames=1 "
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --pace event --max-ticks 0 --seed 42)
+    set_tests_properties(cli_pace_event_smoke PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
+    add_test(NAME cli_pace_event_maxticks_error COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=at most --max-ticks 0"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --pace event --max-ticks 1)
+    add_test(NAME cli_pace_ticks_error COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=require --interactive"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --pace adaptive)
     if(CMAKE_CROSSCOMPILING)
-        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error PROPERTIES CROSSCOMPILING_EMULATOR "")
+        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error PROPERTIES CROSSCOMPILING_EMULATOR "")
     endif()
 else()
     message(STATUS "Cross-compiling without CMAKE_CROSSCOMPILING_EMULATOR: skipping target-binary tests")
