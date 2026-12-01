@@ -53,7 +53,9 @@ All 12 sampled `.dat` files start with ASCII `DRPK` (`44 52 50 4b`), then `00 00
 | `d3dparams.ini` | `StartWindowed`, `InitialScreenWidth` (ships as `1024`), `InitialScreenHeight` (ships as `768`), `MaxRefreshRate`, `AllowNonPow2Textures`, `WantMotionBlur`, `VertexBufferFlushNumVertices`, `MaxPointPrimitiveCount`, `MaxLinePrimitiveCount`, `MaxTrianglePrimitiveCount`, `FullScreenPresentationInterval` |
 | `gfx.ini` | `BatchLoadCharacterGfx`, `CreateLogFile`, `TreeAnimationBasicSwing`, `TreeAnimationMaxRndDelta`, `TreeAnimationPeriodMs`, `TreeAnimationMaxRndPeriodDeltaMS` |
 
-`D-014` sets the port default to the lowest HUD-safe original resolution confirmed by OWN-2 (`OPEN-015`), using `800x600` as the provisional planning baseline.
+OWN-2 (`L1-03`) confirmed `800x600` as the lowest HUD-safe original resolution under `D-014` and `OPEN-015`. In Act I Hillbrandt under Wine32+Xvfb, `Options -> Video` lists `800x600` and `1024x768` at 32 bpp and 60 Hz. Forcing `640x480` via `d3dparams.ini` clips fixed-pixel quick-slots 7–9, overlaps the mana orb vine frame with the log box, and clips the bottom log frame.
+
+The OWN-2 save persistence observation (`L1-03` / `L1-10`) found a 117-byte `Documents/Inquisitor_SaveGames/<slot>/info.dat` with `u8(0)`, a 16-byte Win32 `SYSTEMTIME`, and a 100-byte NUL-padded area name. The slot also contains `save.dpk`, a `DRPK`-prefixed archive. Temporary session data uses `Local/Temp/Inquisitor_CurrentGame`. The full `FMT-8` layout is tracked under `L1-10`.
 
 ## Community leads and clean-room boundary
 

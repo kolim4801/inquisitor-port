@@ -2,7 +2,7 @@
 
 ## 0. Scope & Evidence Rules
 
-Build a clean-room, pure C11 and SDL2 port for Linux `x86_64` and `aarch64`, with the Khadas VIM1S as the minimum hardware target. Preserve strict 1:1 Classic Mode parity with the owner's GOG v1.10.18 copy. Owner-approved decisions are `D-003a..d`, `D-014`, `D-015` (event-driven, dirty-tracked engine pacing), and `D-016` (1:1 original VM/Wine visual and behavioral comparison rounds). Default to the lowest HUD-safe original supported resolution confirmed in OWN-2 (`OPEN-015`; provisional planning baseline `800x600` under `D-014`) so figures render at their largest relative to the viewport. Single-player only. Zero C++, Python, or networking.
+Build a clean-room, pure C11 and SDL2 port for Linux `x86_64` and `aarch64`, with the Khadas VIM1S as the minimum hardware target. Preserve strict 1:1 Classic Mode parity with the owner's GOG v1.10.18 copy. Owner-approved decisions are `D-003a..d`, `D-014`, `D-015` (event-driven, dirty-tracked engine pacing), and `D-016` (1:1 original VM/Wine visual and behavioral comparison rounds). Default to **`800x600`**, the lowest HUD-safe original resolution confirmed in OWN-2 under `OPEN-015` and `D-014`, so figures render at their largest relative to the viewport. Single-player only. Zero C++, Python, or networking.
 
 | Tag | Evidence |
 | --- | --- |
@@ -51,7 +51,7 @@ Build a clean-room, pure C11 and SDL2 port for Linux `x86_64` and `aarch64`, wit
 | `F-034` | Reserved coverage for error recovery | `O/A` | L0/L5 |
 | `F-035` | Reserved coverage for deterministic replay state checks | `O/A` | L0/L5 |
 | `F-036` | Keyboard and mouse as the 1:1 reference input | `O/Q` | L2/L3 |
-| `F-037` | Default display scaling at the lowest HUD-safe original resolution (provisional `800x600` baseline under `D-014` / `OPEN-015`) for the largest figures, with higher resolutions selectable | `A/O` | L2/L4 |
+| `F-037` | Default display scaling at **`800x600`**, the lowest HUD-safe original resolution confirmed by OWN-2 under `D-014` and `OPEN-015`, for the largest figures, with higher resolutions selectable | `A/O` | L2/L4 |
 | `F-038` | All four GOG v1.10.18 languages (`EN`, `CZ`, `FR`, `ES`), Windows-1250/1252 to UTF-8 | `A/D-003c` | L1/L4 |
 | `F-039` | Full controller navigation and gameplay actions | `A/D-003b` | L0/L3 |
 | `F-040` | Full touch across menus and isometric gameplay with `SDL_TOUCH_MOUSEID` deduplication | `A/D-003a` | L0/L3 |
@@ -117,7 +117,7 @@ Use SDL2 for platform services and input. Run simulation at a fixed tick with se
 
 ## 6. Khadas VIM1S budgets — hard acceptance criteria
 
-The VIM1S budgets apply to the Amlogic S905Y4 with 4× Cortex-A35 @ 2 GHz, Mali-G31 MP2, 2 GB LPDDR4, and 16 GB eMMC. Measure at the provisional lowest native logical default, `800x600` (or lower if confirmed HUD-safe under `OPEN-015` / `D-014`), and at `1024x768`.
+The VIM1S budgets apply to the Amlogic S905Y4 with 4× Cortex-A35 @ 2 GHz, Mali-G31 MP2, 2 GB LPDDR4, and 16 GB eMMC. Measure at the lowest HUD-safe logical default, **`800x600`** (confirmed by OWN-2 under `OPEN-015` and `D-014`), and at `1024x768`.
 
 | Metric | Budget |
 | --- | --- |
@@ -189,7 +189,7 @@ Dispatch one repo and one writer per slice. Allow `<= 35` tool calls and target 
 | `OPEN-012` | Exhaustive named census of acts, quests, NPCs, items, and spells (`OWN-2`) |
 | `OPEN-013` | Inquisition trial and evidence state machine, including four torture devices (`OWN-2`) |
 | `OPEN-014` | Companion AI and global party commands (`A`/`F`/`G`/`Z`/auto-potion) (`OWN-2`) |
-| `OPEN-015` | Lowest HUD-safe resolution (`800x600` vs lower, `D-014`) and VIM1S KMSDRM/GLES2 stack (`OWN-2`/`OWN-4`) |
+| `OPEN-015` | OWN-2 confirmed **`800x600`** as the lowest HUD-safe resolution under `D-014` (`640x480` clips quick-slots 7–9 and the bottom HUD). Only VIM1S KMSDRM/GLES2 hardware stack bring-up remains open under `OWN-4`. |
 | `OPEN-016` | Complete screen/options/`d3dparams.ini`/`gfx.ini` graph (`OWN-2`) |
 | `OPEN-017` | EN/CZ/FR/ES Win-1250/1252 font and glyph parity (`OWN-3`) |
 | `OPEN-018` | Controller and full-touch ergonomic mapping (`D-003a`/`D-003b`) |

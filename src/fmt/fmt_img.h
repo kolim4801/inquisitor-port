@@ -118,6 +118,7 @@ enum inq_ani_kind {
 
 struct inq_ani_frame {
     int32_t dx, dy;
+    int32_t quad[8];
     uint32_t delay_ms;
     uint16_t color_key;
     uint8_t has_quad;

@@ -88,6 +88,10 @@ static void hash_ani(struct inq_hash64 *hash, const struct inq_ani *ani)
         inq_hash64_u32_le(hash, f->delay_ms);
         inq_hash64_u32_le(hash, f->color_key);
         inq_hash64_u32_le(hash, f->has_quad);
+        if (f->has_quad) {
+            for (size_t q = 0; q < 8; ++q)
+                inq_hash64_i64_le(hash, f->quad[q]);
+        }
         size_t n = strnlen(f->path, sizeof f->path);
         inq_hash64_u64_le(hash, n);
         inq_hash64_bytes(hash, f->path, n);

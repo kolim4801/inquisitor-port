@@ -186,6 +186,14 @@ static int test_ani(struct inq_hash64 *h)
                            [43] = 9, [47] = 10, [51] = 11};
         size_t str = 55 + 24u * quad, footer = str + 4 + sizeof(ani_path) - 1 + 8;
         v1[42] = quad; v1[str] = sizeof(ani_path) - 1;
+        const int32_t quad_coords[] = {10, 11, -257, 512, -4097, 8192, -65537, 131072};
+        if (quad == 1) {
+            for (size_t q = 2; q < 8; ++q) {
+                uint32_t coord = (uint32_t)quad_coords[q];
+                for (unsigned byte = 0; byte < 4; ++byte)
+                    v1[47 + q * 4 + byte] = (uint8_t)(coord >> (byte * 8));
+            }
+        }
         memcpy(v1 + str + 4, ani_path, sizeof(ani_path) - 1);
         v1[footer + 5] = 1; v1[footer + 10] = (uint8_t)(1u + quad);
         enum inq_fmt_err status = inq_ani_parse(v1, footer + 7 + (quad ? 23u : 45u), &ani);
@@ -193,6 +201,11 @@ static int test_ani(struct inq_hash64 *h)
                  ani.frame_count == 1 && ani.frames[0].has_quad == quad &&
                  ani.frames[0].delay_ms == 9 && ani.frames[0].dx == 10 && ani.frames[0].dy == 11 &&
                  !strcmp(ani.frames[0].path, "ui/btn/ok.tga");
+        if (ok && quad == 1) {
+            ok = ani.frames[0].quad[0] == 10 && ani.frames[0].quad[1] == 11;
+            for (size_t q = 2; q < 8; ++q)
+                ok = ok && ani.frames[0].quad[q] == quad_coords[q];
+        }
         if (ok) inq_hash64_u32_le(h, ani.frames[0].has_quad);
         inq_ani_free(&ani); CHECK(ok);
     }

@@ -100,6 +100,10 @@ static enum inq_fmt_err parse_frame(const uint8_t *buf, size_t len, size_t *pos,
             return INQ_FMT_ERR_TRUNCATED;
         frame->dx = inq_i32le(buf + p);
         frame->dy = inq_i32le(buf + p + 4);
+        if (frame->has_quad) {
+            for (size_t q = 0; q < 8; ++q)
+                frame->quad[q] = inq_i32le(buf + p + q * 4u);
+        }
         p += coords;
     }
     size_t trailing = ver ? 8u : 36u;

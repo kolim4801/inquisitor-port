@@ -15,7 +15,7 @@
 | D-011 | Planning baseline | Fit VIM1S 2 GB RAM with a streaming VFS (`01_*.dat` → `02_patch.dat`), an LRU sprite/atlas cache capped at 64 MiB, and an indexed text/dialogue page cache capped at 8 MiB. |
 | D-012 | Binding workflow | One repo, one writer. Use at most 35 tool calls per slice and run `check-clean` and the `aio-review-gate` pre-commit hook. |
 | D-013 | Planning baseline | Preserve Classic 1:1 save integrity with the `FMT-8` binary save adapter and Classic native snapshots. Eternal Mode has an isolated namespace for saves, stash, grail, and martyrs. |
-| D-014 | Binding, owner-approved 2026-11-26 | Default logical presentation resolution is the lowest HUD-safe original supported resolution (provisional `800x600` baseline, exact lowest HUD-safe floor confirmed in OWN-2 / `OPEN-015`), aspect-fit scaled to the display so figures and characters render largest (also cutting Khadas VIM1S pixel fillrate ~40% vs. `1024x768`). Higher original resolutions (`1024x768`, etc.) remain selectable in Video Options. |
+| D-014 | Binding, owner-approved 2026-11-26 | Default logical presentation resolution is `800x600`, the lowest HUD-safe original resolution confirmed by OWN-2 (`OPEN-015`) in Act I Hillbrandt under Wine32+Xvfb. `Options -> Video` lists only `800x600` and `1024x768` in that setup. Forcing `640x480` via `d3dparams.ini` clips fixed-pixel quick-slots 7–9, overlaps the mana orb vine frame with the message log, and clips the bottom log frame. Aspect-fit scaling keeps figures as large as possible and reduces VIM1S pixel fill demand by about 40% compared with `1024x768`. Higher original resolutions (`1024x768`, etc.) remain selectable in Video Options. |
 
 ## D-003 approved additions
 
