@@ -194,6 +194,59 @@ static bool write_overlap_drpk(const char *path)
     return ok;
 }
 
+static bool write_root_only_drpk(const char *path, const char *name,
+                                 const uint8_t *raw, size_t raw_len,
+                                 uint32_t dir_off)
+{
+    const size_t name_sz = strlen(name) + 1u;
+    if (raw_len > UINT16_MAX - 1u || name_sz > UINT32_MAX ||
+        name_sz > SIZE_MAX - raw_len - 51u) {
+        return false;
+    }
+
+    const size_t comp = raw_len ? 2u + 1u + raw_len + 2u : 2u;
+    const size_t size = 6u + comp + 24u + name_sz + 16u;
+    uint8_t *buf = calloc(size, 1u);
+    if (!buf) {
+        return false;
+    }
+
+    memcpy(buf, "DRPK\0\0", 6u);
+    if (raw_len) {
+        put_u16_le(buf + 6u, (uint16_t)(1u + raw_len));
+        buf[8] = INQ_DRPK_CHUNK_RAW;
+        memcpy(buf + 9u, raw, raw_len);
+    }
+    put_u16_le(buf + 6u + comp - 2u, 0u);
+
+    uint8_t *record = buf + 6u + comp;
+    put_u32_le(record, dir_off);
+    put_u32_le(record + 8u, (uint32_t)raw_len);
+    put_u32_le(record + 12u, (uint32_t)comp);
+    put_u32_le(record + 16u, 6u);
+    put_u16_le(record + 20u, raw_len ? (uint16_t)(1u + raw_len) : 0u);
+    memcpy(record + 24u, name, name_sz);
+
+    uint8_t *footer = record + 24u + name_sz;
+    put_u32_le(footer, 1u);
+    put_u32_le(footer + 8u, (uint32_t)name_sz);
+    put_u32_le(footer + 12u, (uint32_t)raw_len);
+    for (size_t i = 6u; i < size; ++i) {
+        buf[i] ^= INQ_DRPK_XOR_KEY;
+    }
+
+    FILE *fp = fopen(path, "wb");
+    bool ok = false;
+    if (fp) {
+        ok = fwrite(buf, 1u, size, fp) == size;
+        if (fclose(fp) != 0) {
+            ok = false;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
 static bool write_header_footer_only(const char *path,
                                      uint32_t file_count,
                                      uint32_t dir_sz,
@@ -555,6 +608,32 @@ int main(void)
     CHECK(inq_vfs_mount_gamedata(lvfs, tie_dir, NULL) == INQ_VFS_ERR_IO);
     CHECK(unlink(bad_link) == 0);
     inq_vfs_destroy(lvfs);
+
+    const uint8_t save_payload[] = "save-payload";
+    wn = snprintf(bad_link, sizeof(bad_link), "%s/save_ok.dat", tie_dir);
+    CHECK(wn >= 0 && (size_t)wn < sizeof(bad_link));
+    CHECK(write_root_only_drpk(bad_link, "root_entry.bin", save_payload,
+                               sizeof(save_payload) - 1u, UINT32_MAX));
+    CHECK(inq_drpk_open(bad_link, &bad_arc) == INQ_VFS_OK);
+    CHECK(inq_drpk_entry_count(bad_arc) == 1u);
+    char root_path[INQ_VFS_PATH_MAX];
+    CHECK(inq_drpk_entry_path(bad_arc, 0u, root_path, sizeof(root_path)) == INQ_VFS_OK);
+    CHECK(strcmp(root_path, "root_entry.bin") == 0);
+    CHECK(inq_drpk_read_entry(bad_arc, 0u, &rd, &rlen, NULL) == INQ_VFS_OK);
+    CHECK(rlen == sizeof(save_payload) - 1u);
+    CHECK(memcmp(rd, save_payload, rlen) == 0);
+    free(rd);
+    rd = NULL;
+    inq_drpk_close(bad_arc);
+    bad_arc = NULL;
+    CHECK(unlink(bad_link) == 0);
+
+    wn = snprintf(bad_link, sizeof(bad_link), "%s/save_bad.dat", tie_dir);
+    CHECK(wn >= 0 && (size_t)wn < sizeof(bad_link));
+    CHECK(write_root_only_drpk(bad_link, "root_entry.bin", save_payload,
+                               sizeof(save_payload) - 1u, 1u));
+    CHECK(inq_drpk_open(bad_link, &bad_arc) == INQ_VFS_ERR_BAD_INDEX);
+    CHECK(unlink(bad_link) == 0);
     rmdir(tie_dir);
 
     printf("VFS_DIGEST=0x%016" PRIx64 " files=%zu overrides=%zu\n",

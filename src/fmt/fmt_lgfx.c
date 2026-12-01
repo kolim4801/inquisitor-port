@@ -63,8 +63,8 @@ enum inq_fmt_err inq_lgfx_parse(const uint8_t *buf, size_t len,
                 uint8_t en = buf[p++];
                 status = INQ_FMT_ERR_BAD_DATA;
                 if (en <= 1u)
-                    status = inq_ani_parse_cursor(buf, len, &p, true,
-                                                  i + 1u < anim_cnt, &out->anims[i]);
+                    status = inq_ani_parse_lgfx_cursor(buf, len, &p,
+                                                       i + 1u < anim_cnt, &out->anims[i]);
             }
             if (status != INQ_FMT_OK) {
                 inq_ani_free(&out->anims[i]);
@@ -77,10 +77,96 @@ enum inq_fmt_err inq_lgfx_parse(const uint8_t *buf, size_t len,
 
     out->tail_offset = p;
     out->tail_bytes = len - p;
-    if (out->tail_bytes >= 9u) {
-        out->has_tail_counts = 1;
-        out->root_grp_count = inq_u32le(buf + p + 1u);
-        out->root_widget_count = inq_u32le(buf + p + 5u);
+    enum inq_fmt_err tail_err = inq_lgfx_validate_root_tail(buf, len, p, out);
+    if (tail_err != INQ_FMT_OK) {
+        inq_lgfx_free(out);
+        return tail_err;
+    }
+    return INQ_FMT_OK;
+}
+
+enum inq_fmt_err inq_lgfx_validate_root_tail(const uint8_t *buf, size_t len,
+                                             size_t pos, struct inq_lgfx *out)
+{
+    if (!buf || pos >= len)
+        return INQ_FMT_ERR_TRUNCATED;
+
+    size_t counts_offset;
+    uint32_t mw = 0u, mh = 0u, cw = 0u, ch = 0u;
+    if (buf[pos] == 1u) {
+        if (len - pos < 29u)
+            return INQ_FMT_ERR_TRUNCATED;
+        mw = inq_u32le(buf + pos + 13u);
+        mh = inq_u32le(buf + pos + 17u);
+        cw = inq_u32le(buf + pos + 21u);
+        ch = inq_u32le(buf + pos + 25u);
+        if (mw > INQ_FMT_ZGRID_MAX_DIM || mh > INQ_FMT_ZGRID_MAX_DIM)
+            return INQ_FMT_ERR_OVERFLOW;
+        if ((uint64_t)mw * mh > (len - pos - 29u) / 2u)
+            return INQ_FMT_ERR_TRUNCATED;
+        counts_offset = pos + 29u + (size_t)mw * (size_t)mh * 2u;
+    } else if (buf[pos] == 0u) {
+        counts_offset = pos + 1u;
+    } else {
+        return INQ_FMT_ERR_BAD_DATA;
+    }
+
+    /* Root ends with sequential [u32 count][items] lists List 0..List 6 (28B when empty). */
+    if (len - counts_offset < 28u)
+        return INQ_FMT_ERR_TRUNCATED;
+    size_t avail = len - counts_offset - 28u;
+    uint32_t root_grp = inq_u32le(buf + counts_offset);
+    uint32_t root_widget = inq_u32le(buf + counts_offset + 4u);
+    if (root_grp > 0u)
+        return INQ_FMT_ERR_UNSUPPORTED;
+    if (root_widget > 0u) {
+        if (root_widget > INQ_FMT_LGFX_MAX_ANIMS)
+            return INQ_FMT_ERR_OVERFLOW;
+        if ((uint64_t)root_widget * 25u > (uint64_t)avail)
+            return INQ_FMT_ERR_TRUNCATED;
+    } else {
+        uint32_t c2 = inq_u32le(buf + counts_offset + 8u);
+        uint32_t c3 = inq_u32le(buf + counts_offset + 12u);
+        uint32_t c4 = inq_u32le(buf + counts_offset + 16u);
+        uint32_t c5 = inq_u32le(buf + counts_offset + 20u);
+        uint32_t c6 = inq_u32le(buf + counts_offset + 24u);
+        if (c2 > 0u)
+            return INQ_FMT_ERR_UNSUPPORTED;
+        if (c3 > 0u) {
+            if (c3 > INQ_FMT_LGFX_MAX_ANIMS)
+                return INQ_FMT_ERR_OVERFLOW;
+            if ((uint64_t)c3 * 18u > (uint64_t)avail)
+                return INQ_FMT_ERR_TRUNCATED;
+        } else if (c4 > 0u) {
+            if (c4 > INQ_FMT_LGFX_MAX_ANIMS)
+                return INQ_FMT_ERR_OVERFLOW;
+            if ((uint64_t)c4 * 56u > (uint64_t)avail)
+                return INQ_FMT_ERR_TRUNCATED;
+        } else if (c5 > 0u) {
+            return INQ_FMT_ERR_UNSUPPORTED;
+        } else if (c6 > 0u) {
+            if (c6 > INQ_FMT_LGFX_MAX_ANIMS)
+                return INQ_FMT_ERR_OVERFLOW;
+            if ((uint64_t)c6 * 37u > (uint64_t)avail)
+                return INQ_FMT_ERR_TRUNCATED;
+            if ((uint64_t)c6 * 37u < (uint64_t)avail)
+                return INQ_FMT_ERR_BAD_DATA;
+        } else if (avail != 0u) {
+            return INQ_FMT_ERR_BAD_DATA;
+        }
+    }
+
+    if (out) {
+        if (buf[pos] == 1u) {
+            out->has_zgrid = 1u;
+            out->zgrid_mw = mw;
+            out->zgrid_mh = mh;
+            out->zgrid_cw = cw;
+            out->zgrid_ch = ch;
+        }
+        out->has_tail_counts = 1u;
+        out->root_grp_count = root_grp;
+        out->root_widget_count = root_widget;
     }
     return INQ_FMT_OK;
 }

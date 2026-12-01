@@ -17,7 +17,9 @@
 #define INQ_FMT_FPF_MAX_CHUNKS 4096u
 #define INQ_FMT_FPF_MAX_POINTS 65536u
 #define INQ_FMT_FPF_MAX_RECS 4096u
-#define INQ_FMT_LGFX_MAX_ANIMS 4096u
+#define INQ_FMT_LGFX_MAX_ANIMS 16384u
+#define INQ_FMT_ZGRID_MAX_DIM 1024u
+#define INQ_FMT_FX_MAX_KEYFRAMES 1024u
 #define INQ_FMT_PATH_MAX 256u
 
 enum inq_fmt_err {
@@ -130,6 +132,9 @@ struct inq_ani {
     uint32_t version;
     int32_t box[4];
     uint8_t has_fx, has_pdc;
+    uint8_t has_zgrid;
+    uint32_t zgrid_mw, zgrid_mh, zgrid_cw, zgrid_ch;
+    uint32_t fx_kind, fx_keyframe_count;
     uint32_t pdc_count;
     struct inq_ani_frame *frames;
     size_t frame_count;
@@ -148,6 +153,8 @@ struct inq_lgfx {
     struct inq_ani *anims;
     size_t anim_count;
     size_t tail_offset, tail_bytes;
+    uint8_t has_zgrid;
+    uint32_t zgrid_mw, zgrid_mh, zgrid_cw, zgrid_ch;
     uint8_t has_tail_counts;
     uint32_t root_grp_count, root_widget_count;
 };

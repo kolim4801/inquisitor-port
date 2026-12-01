@@ -8,7 +8,7 @@ are little-endian. Sizes below are in bytes unless otherwise specified.
 
 ## Census and limits
 
-The table counts physical entries across the base archives and `02_patch.dat`, while the deduplicated VFS overlay (`fmt3dump verify`) resolves 104,613 active FMT-3 winners (94,666 TGA, 1 TGA-named ANIM, 2 BMP, 3 BFI, 7,613 FPF, 2,168 ANI, and 160 UI LGFX) plus 143 deferred non-UI LGFX winners.
+The table counts physical entries across the base and patch archives, while the deduplicated VFS overlay (`fmt3dump verify`) resolves 104,613 UI/base FMT-3 winners (94,666 TGA, 1 TGA-named ANIM, 2 BMP, 3 BFI, 7,613 FPF, 2,168 ANI, and 160 UI LGFX) plus 143 non-UI LGFX winners (`fmt3dump verify --include-deferred-lgfx` reports 104,756 ok, 303 UI and level `.gfx` files, 0 failures, and 0 deferred).
 
 | Resource | Observed count |
 | --- | ---: |
@@ -27,8 +27,9 @@ and patch LGFX resources are deferred to FMT-5.
 
 Apply `max_dim=4096`, `max_pixels=16M` (16,777,216), and
 `max_bytes=64 MiB` to image decoding. Apply `max_glyphs=65536`,
-`max_frames=4096`, `max_fpf_recs=4096`, `max_fpf_points=65536`, and
-`max_lgfx_anims=4096` to the corresponding counts.
+`max_frames=4096`, `max_fpf_recs=4096`, `max_fpf_points=65536`,
+`max_lgfx_anims=16384`, `zgrid_max_dim=1024`, and `fx_max_keyframes=1024`
+to the corresponding counts and dimensions.
 `INQ_SPRITE_CACHE_MAX_BYTES=64 MiB` bounds the sprite cache. Check spans,
 products, and offsets before reading or allocating.
 
@@ -125,7 +126,7 @@ Each offset `off` points to `u16 colorkey`, then `u32 str_off` equal
 to `off + 6`, followed by a NUL-terminated resource reference. Check
 that the entire record and its terminator fall within the input span.
 
-## UI LGFX
+## LGFX (UI and Level Roots)
 
 The header is `LGFX`, `u32 ver == 1`, `u8 tag`, and
 `i32 root_rect[4]`. Observed root box widths are 800–1680 and heights
@@ -133,10 +134,33 @@ are 600–1005. Eighteen boxes are 800×600.
 
 The root node starts with `u32 id`, `u8 flag`, `u32 nlen`,
 `name[nlen]`, 21 layout bytes, and `u32 anim_cnt`. Embedded ANIM v1
-entries follow. The embedded footer's `f5` FX extension has observed
-spans of 45 bytes for kind 1 and 23 bytes for kind 2. The `f6` field
-governs embedded .pdc streams. After the animation array come `u8`,
-`u32 root_grp_cnt`, and `u32 root_widget_cnt`.
+entries follow.
+
+The embedded ANIM footer starts with `u8 has_zgrid` (0 or 1). A value
+of 1 adds a 28-byte header with `u32 mw, mh, cw, ch` at offsets
+`+12..+27`, followed by `mw * mh * 2` cell bytes. The remaining fields
+are `u32 flags`, `u8 has_fx`, and `u8 has_pdc`, with the corresponding
+payloads when present.
+
+Kind 1 FX stores `u32 kf_cnt` at offset `+17` and spans
+`25 + kf_cnt * 20` bytes. Across all 303 files, observed counts range
+from 0 to 27. A count of 1 matches the 45-byte UI observation, and a
+count of 0 spans 25 bytes. Kind 2 spans 23 bytes.
+
+Each `.pdc` header starts with `u32 pdc_ver` at offset 0. Across the
+verified corpus, `pdc_ver == 0` always carries a 6-byte trailer
+(42/42 standalone `.ani`), and `pdc_ver == 1` carries a 14-byte trailer
+(101/101 standalone `.ani` and 3,006/3,006 `.gfx` `.pdc` streams,
+0 exceptions). In LGFX, trailer length is deterministic from `pdc_ver`
+with no fallback (`pdc_ver == 0` -> 6 bytes, `pdc_ver == 1` -> 14 bytes).
+Every valid LGFX root requires `u8 has_zgrid` (with a valid z-grid payload
+when set), followed sequentially by seven `[u32 count][items]` sections
+(`List 0..List 6`, 28 bytes total when all seven are empty). Unobserved
+nonzero `List 0` (`root_grp_cnt`), `List 2`, and `List 5` counts are rejected
+as unsupported; the first nonzero deferred list requires minimum per-record
+bytes beyond the 28 empty-count baseline (`List 1` / `root_widget_cnt`: 25 B,
+`List 3`: 18 B, `List 4`: 56 B, `List 6`: exact 37 B per record), and
+empty roots require exact EOF after 28 bytes.
 
 Observed widget tails depend on the control subtype. The `_btn` and
 `_btr` tails span 35 bytes, `_vpb` tails span 45 bytes, and automap

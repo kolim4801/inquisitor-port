@@ -41,7 +41,7 @@ Section offsets are computed backwards from `footer_offset = file_size - 16` usi
 
 | Offset | Type | Field | Description |
 | --- | --- | --- | --- |
-| `0x00` | `uint32_t` | `dir_offset` | Byte offset into `dir_table` (`0` if `dir_table_size == 0`; `< dir_table_size` otherwise). |
+| `0x00` | `uint32_t` | `dir_offset` | Byte offset into `dir_table` (`0` or `0xFFFFFFFF`/`UINT32_MAX`, used in root-only save containers, when `dir_table_size == 0`; `< dir_table_size` otherwise). |
 | `0x04` | `uint32_t` | `name_offset` | Byte offset into `name_table` (`< name_table_size`, must point to a non-empty string). |
 | `0x08` | `uint32_t` | `uncompressed_size` | Expected output size in bytes after chunk decoding. |
 | `0x0C` | `uint32_t` | `compressed_size` | Compressed stream size in bytes starting at `data_offset`. |

@@ -32,5 +32,10 @@ bool inq_fmt_norm_path(const char *src, size_t src_len, char *dst, size_t dst_ca
 enum inq_fmt_err inq_ani_parse_cursor(const uint8_t *buf, size_t len, size_t *pos,
                                      bool embedded, bool has_more_siblings,
                                      struct inq_ani *out);
+enum inq_fmt_err inq_ani_parse_lgfx_cursor(const uint8_t *buf, size_t len, size_t *pos,
+                                          bool has_more_siblings,
+                                          struct inq_ani *out);
+enum inq_fmt_err inq_lgfx_validate_root_tail(const uint8_t *buf, size_t len,
+                                             size_t pos, struct inq_lgfx *out);
 
 #endif /* INQ_FMT_FMT_IMG_INTERNAL_H */

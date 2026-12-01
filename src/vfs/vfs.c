@@ -514,7 +514,7 @@ static enum inq_vfs_error drpk_open_at_bounded(int dir_fd,
             e->first_chunk_len = read_u16_le(p + 20u);
             e->reserved = read_u16_le(p + 22u);
 
-            if ((dir_sz > 0u ? e->dir_offset >= dir_sz : e->dir_offset != 0u) ||
+            if ((dir_sz > 0u ? e->dir_offset >= dir_sz : (e->dir_offset != 0u && e->dir_offset != UINT32_MAX)) ||
                 name_sz == 0u || e->name_offset >= name_sz ||
                 e->uncompressed_size > max_uncomp ||
                 (e->compressed_size == 0u ?

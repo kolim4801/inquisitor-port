@@ -3,6 +3,7 @@
 #include "../src/core/lru.h"
 #include "../src/fmt/fmt_img.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%d: %s\n", __LINE__, #cond); return 1; } } while (0)
 #define ERR(call, expected) do { enum inq_fmt_err e = (call); CHECK(e == (expected)); inq_hash64_u32_le(h, (uint32_t)e); } while (0)
@@ -196,6 +197,32 @@ static int test_ani(struct inq_hash64 *h)
         }
         memcpy(v1 + str + 4, ani_path, sizeof(ani_path) - 1);
         v1[footer + 5] = 1; v1[footer + 10] = (uint8_t)(1u + quad);
+        if (!quad) v1[footer + 6 + 17] = 1;
+        if (!quad) {
+            for (uint8_t count = 0u; count <= 2u; count += 2u) {
+                uint8_t sample[sizeof v1 + 36u + 65u] = {0};
+                memcpy(sample, v1, footer);
+                sample[footer] = 1u;
+                sample[footer + 13u] = 2u;
+                sample[footer + 17u] = 2u;
+                sample[footer + 21u] = 3u;
+                sample[footer + 25u] = 4u;
+                size_t fx = footer + 36u + 6u;
+                sample[fx - 1u] = 1u;
+                sample[fx + 4u] = 1u;
+                sample[fx + 17u] = count;
+                struct inq_ani parsed;
+                if (inq_ani_parse(sample, fx + 25u + (size_t)count * 20u + 1u,
+                                  &parsed) != INQ_FMT_OK ||
+                    !parsed.has_fx || parsed.fx_kind != 1u ||
+                    parsed.fx_keyframe_count != count ||
+                    !parsed.has_zgrid || parsed.zgrid_mw != 2u ||
+                    parsed.zgrid_mh != 2u || parsed.zgrid_cw != 3u ||
+                    parsed.zgrid_ch != 4u)
+                    abort();
+                inq_ani_free(&parsed);
+            }
+        }
         enum inq_fmt_err status = inq_ani_parse(v1, footer + 7 + (quad ? 23u : 45u), &ani);
         int ok = status == INQ_FMT_OK && ani.version == 1 && ani.has_fx == 1 && !ani.has_pdc &&
                  ani.frame_count == 1 && ani.frames[0].has_quad == quad &&
@@ -238,31 +265,94 @@ static int test_ani(struct inq_hash64 *h)
 static int test_lgfx(struct inq_hash64 *h)
 {
     enum { FIRST = 64, SECOND = FIRST + 49 + 24 + 6 + 1, TAIL = SECOND + 49 + 24 + 14 };
-    /* The nonzero byte at TAIL - 8 rules out the short final PDC trailer. */
-    uint8_t data[TAIL + 10] = {'L', 'G', 'F', 'X', [4] = 1, [8] = 1, [17] = 32, [18] = 3,
-                              [21] = 88, [22] = 2, [25] = 7, [29] = 1, [30] = 4,
-                              [59] = 2, [FIRST - 1] = 1, [SECOND - 1] = 1, [TAIL - 8] = 2,
-                              [TAIL + 1] = 3, [TAIL + 5] = 4};
+    /* pdc_ver == 0 selects a 6-byte trailer; pdc_ver == 1 selects 14 bytes. */
+    uint8_t data[TAIL + 79] = {'L', 'G', 'F', 'X', [4] = 1, [8] = 1, [17] = 32, [18] = 3,
+                               [21] = 88, [22] = 2, [25] = 7, [29] = 1, [30] = 4,
+                               [59] = 2, [FIRST - 1] = 1, [SECOND - 1] = 1, [TAIL - 8] = 2,
+                               [TAIL + 5] = 2};
     memcpy(data + 34, "root", 4);
     memcpy(data + FIRST, "ANIM", 4); memcpy(data + SECOND, "ANIM", 4);
     data[FIRST + 4] = data[SECOND + 4] = 1;
     data[FIRST + 48] = data[SECOND + 48] = 1;
+    data[SECOND + 49] = 1;
     struct inq_lgfx lgfx = {0};
     enum inq_fmt_err status = inq_lgfx_parse(data, sizeof(data), &lgfx);
     int ok = status == INQ_FMT_OK && lgfx.version == 1 && lgfx.root_tag == 1 &&
              lgfx.root_rect[2] == 800 && lgfx.root_rect[3] == 600 && lgfx.root_id == 7 &&
              lgfx.root_flag == 1 && !strcmp(lgfx.root_name, "root") && lgfx.anim_count == 2 &&
              lgfx.anims[0].has_pdc && lgfx.anims[1].has_pdc && lgfx.tail_offset == TAIL &&
-             lgfx.tail_bytes == 10 && lgfx.has_tail_counts &&
-             lgfx.root_grp_count == 3 && lgfx.root_widget_count == 4;
+             lgfx.tail_bytes == 79 && lgfx.has_tail_counts &&
+             lgfx.root_grp_count == 0 && lgfx.root_widget_count == 2;
     if (ok) inq_hash64_u32_le(h, lgfx.root_grp_count * 16u + lgfx.root_widget_count);
     inq_lgfx_free(&lgfx); CHECK(ok);
+    REJECT(inq_lgfx_parse(data, TAIL + 78, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    REJECT(inq_lgfx_parse(data, TAIL + 10, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    data[TAIL] = 1;
+    REJECT(inq_lgfx_parse(data, TAIL + 10, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    data[TAIL] = 0;
+    data[TAIL + 1] = 1;
+    REJECT(inq_lgfx_parse(data, sizeof(data), &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
+    data[TAIL + 1] = 0;
+    data[SECOND + 49] = 0;
+    REJECT(inq_lgfx_parse(data, sizeof(data), &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
+    data[SECOND + 49] = 1;
     data[0] = 0; REJECT(inq_lgfx_parse(data, sizeof(data), &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_MAGIC);
     data[0] = 'L'; data[4] = 2;
     REJECT(inq_lgfx_parse(data, sizeof(data), &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
     data[4] = 1; REJECT(inq_lgfx_parse(data, 22, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
     data[FIRST + 4] = 2;
     REJECT(inq_lgfx_parse(data, sizeof(data), &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
+
+    uint8_t rz[63 + 29 + 8 + 28 + 25] = {
+        'L', 'G', 'F', 'X', [4] = 1, [30] = 4,
+        [63] = 1, [63 + 13] = 2, [63 + 17] = 2,
+        [63 + 21] = 28, [63 + 25] = 20, [104] = 1
+    };
+    memcpy(rz + 34, "root", 4);
+    CHECK(inq_lgfx_parse(rz, sizeof(rz), &lgfx) == INQ_FMT_OK);
+    ok = lgfx.has_zgrid == 1 && lgfx.zgrid_mw == 2 && lgfx.zgrid_mh == 2 &&
+         lgfx.zgrid_cw == 28 && lgfx.zgrid_ch == 20 && lgfx.has_tail_counts &&
+         lgfx.root_grp_count == 0 && lgfx.root_widget_count == 1;
+    if (ok) {
+        inq_hash64_u32_le(h, lgfx.zgrid_mw);
+        inq_hash64_u32_le(h, lgfx.zgrid_mh);
+        inq_hash64_u32_le(h, lgfx.zgrid_cw);
+        inq_hash64_u32_le(h, lgfx.zgrid_ch);
+        inq_hash64_u32_le(h, lgfx.root_grp_count * 16u + lgfx.root_widget_count);
+    }
+    inq_lgfx_free(&lgfx); CHECK(ok);
+    REJECT(inq_lgfx_parse(rz, 99u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    REJECT(inq_lgfx_parse(rz, 127u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    REJECT(inq_lgfx_parse(rz, sizeof(rz) - 1u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+
+    uint8_t r2[63 + 1 + 28 + 56 + 1] = {'L', 'G', 'F', 'X', [4] = 1, [30] = 4};
+    memcpy(r2 + 34, "root", 4);
+    enum { T2 = 64 };
+    CHECK(inq_lgfx_parse(r2, T2 + 28u, &lgfx) == INQ_FMT_OK);
+    inq_lgfx_free(&lgfx);
+    REJECT(inq_lgfx_parse(r2, T2 + 27u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    REJECT(inq_lgfx_parse(r2, T2 + 29u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
+    r2[T2 + 8] = 1;
+    REJECT(inq_lgfx_parse(r2, T2 + 28u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
+    r2[T2 + 8] = 0;
+    r2[T2 + 12] = 1;
+    REJECT(inq_lgfx_parse(r2, T2 + 28u + 17u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    CHECK(inq_lgfx_parse(r2, T2 + 28u + 18u, &lgfx) == INQ_FMT_OK);
+    inq_lgfx_free(&lgfx);
+    r2[T2 + 12] = 0;
+    r2[T2 + 16] = 1;
+    REJECT(inq_lgfx_parse(r2, T2 + 28u + 55u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    CHECK(inq_lgfx_parse(r2, T2 + 28u + 56u, &lgfx) == INQ_FMT_OK);
+    inq_lgfx_free(&lgfx);
+    r2[T2 + 16] = 0;
+    r2[T2 + 20] = 1;
+    REJECT(inq_lgfx_parse(r2, T2 + 28u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
+    r2[T2 + 20] = 0;
+    r2[T2 + 24] = 1;
+    REJECT(inq_lgfx_parse(r2, T2 + 28u + 36u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    CHECK(inq_lgfx_parse(r2, T2 + 28u + 37u, &lgfx) == INQ_FMT_OK);
+    inq_lgfx_free(&lgfx);
+    REJECT(inq_lgfx_parse(r2, T2 + 28u + 38u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
     return 0;
 }
 
