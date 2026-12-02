@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "core/core.h"
 #include "input/input.h"
 #include "sim/sim.h"
 #include "sim/world.h"
@@ -370,6 +371,8 @@ static int test_world_dialogue_long_utf8(void);
 static int test_world_dialogue_edge_cases(void);
 static int test_world_gamedata_hillbrandt_and_transition(void);
 static int test_world_save_and_dialogue_close(void);
+static int test_world_combat_and_spells(void);
+static int test_world_gamedata_combat_and_lp2(void);
 
 int main(void)
 {
@@ -842,6 +845,8 @@ int main(void)
     CHECK(test_world_dialogue_edge_cases() == 0);
     CHECK(test_world_gamedata_hillbrandt_and_transition() == 0);
     CHECK(test_world_save_and_dialogue_close() == 0);
+    CHECK(test_world_combat_and_spells() == 0);
+    CHECK(test_world_gamedata_combat_and_lp2() == 0);
     return 0;
 }
 
@@ -1811,7 +1816,7 @@ static int test_world_dialogue_edge_cases(void)
         "<inc name=\"deep15\"/>"
         "<P><text id=\"013\"/><action>setquest QFail; givenewitem SomeReward</action></P>"
         "<P><text id=\"011\"/><action>givemoney 50; typo_unknown_verb 1</action></P>"
-        "<P><text id=\"014\"/><action>givemoney 50; attack; eod</action></P>"
+        "<P><text id=\"014\"/><action>givemoney 50; unimplemented_verb; eod</action></P>"
         "<P><text id=\"012\"/>"
         "<action>givemoney 3; heal; eod; givemoney 999; bogus_after_eod</action></P>"
         "<P><text id=\"015\"/><action>givemoney 5; addexp 10; destroyitem Keepsake; "
@@ -2083,18 +2088,46 @@ cleanup:
     return cleanup_dialogue_archive(w, &paths, result);
 }
 
+static int probe_gamedata(const char *archive, const char **gamedata_dir)
+{
+    const char *env_dir = getenv("INQ_GAMEDATA");
+    const bool configured = env_dir && env_dir[0];
+    const char *candidate = configured ? env_dir :
+        "/srv/storage/games/inquisitor-port/installed/app/GameData";
+    const int len = snprintf(NULL, 0, "%s/%s", candidate, archive);
+    const size_t path_size = len < 0 ? 0u : (size_t)len + 1u;
+    char *path = path_size ? malloc(path_size) : NULL;
+
+    *gamedata_dir = NULL;
+    if (!path) {
+        fprintf(stderr, "ERROR: cannot allocate GameData probe path\n");
+        return 1;
+    }
+    snprintf(path, path_size, "%s/%s", candidate, archive);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "%s cannot open %s\n", configured ? "ERROR:" : "SKIP", path);
+        free(path);
+        return configured ? 1 : 0;
+    }
+    free(path);
+    fclose(fp);
+    *gamedata_dir = candidate;
+    return 0;
+}
+
 static int test_world_gamedata_hillbrandt_and_transition(void)
 {
-    FILE *fp = fopen("/srv/storage/games/inquisitor-port/installed/app/GameData/01_levels.dat", "rb");
-    if (!fp)
-        return 0;
-    fclose(fp);
+    const char *gamedata_dir;
+    const int probe_result = probe_gamedata("01_levels.dat", &gamedata_dir);
+    if (!gamedata_dir)
+        return probe_result;
 
     int result = 1;
     struct inq_world_save hill_save = {0};
     struct inq_world *w = calloc(1u, sizeof *w);
     CHECK(w != NULL);
-    CHECK(inq_world_init(w, "/srv/storage/games/inquisitor-port/installed/app/GameData",
+    CHECK(inq_world_init(w, gamedata_dir,
                          "hillbrandt", false, 0, 0, 800u, 600u));
     CHECK(w->npc_count == 102u && w->chr_count >= 25u);
     CHECK(w->has_automap_gfx && w->npcs[0].vis_name[0] != '\0');
@@ -2212,6 +2245,7 @@ static int test_world_save_and_dialogue_close(void)
     w->max_stamina = 100;
     w->mana = 42;
     w->max_mana = 100;
+    inq_world_combat_reset_player(w);
     w->gold = 44;
     w->exp = 150;
     w->reputation = 12;
@@ -2234,6 +2268,9 @@ static int test_world_save_and_dialogue_close(void)
     w->quest_count = w->quest_cap = 1u;
     w->note_count = w->note_cap = 1u;
     w->level_delta_count = w->level_delta_cap = 1u;
+    w->level_deltas[0] = (struct inq_world_level_delta){
+        .level_name = "testarea", .kind = 0u, .val = 1u,
+    };
     w->npc_count = 1u;
     w->npcs[0] = (struct inq_world_npc){
         .id = "guard", .x = 310, .y = 420,
@@ -2335,8 +2372,10 @@ static int test_world_save_and_dialogue_close(void)
     CHECK(w->player_x == save.player_x);
 
     const uint64_t restored_digest = inq_world_digest(w);
+    struct inq_world_npc bad_npc = save.npcs[0];
     bad = save;
-    memset(bad.npcs[0].id, 'n', sizeof bad.npcs[0].id);
+    bad.npcs = &bad_npc;
+    memset(bad_npc.id, 'n', sizeof bad_npc.id);
     CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
     CHECK(w->npc_count == 1u && memcmp(w->npcs[0].id, "guard", sizeof "guard") == 0);
     CHECK(w->quest_count == 1u && memcmp(w->quests[0].id, "Q1", sizeof "Q1") == 0);
@@ -2360,6 +2399,108 @@ static int test_world_save_and_dialogue_close(void)
     bad.active_npc_index = -2;
     CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
     CHECK(w->active_npc_index == 0 && inq_world_digest(w) == restored_digest);
+
+    bad = save;
+    bad.level = -5;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    bad = save;
+    bad.level = 0;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    bad = save;
+    bad.level = 100;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->level == save.level && inq_world_digest(w) == restored_digest);
+
+    bad = save;
+    bad.intel = -50;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.str = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.dex = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.con = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.cha = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.hp = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.stamina = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.mana = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+
+    bad = save;
+    bad.hp = save.max_hp + 1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.stamina = save.max_stamina + 1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+    bad = save;
+    bad.mana = save.max_mana + 1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+
+    bad_npc = save.npcs[0];
+    bad_npc.hp = bad_npc.max_hp + 1;
+    bad = save;
+    bad.npcs = &bad_npc;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+
+    bad_npc = save.npcs[0];
+    bad_npc.dead = true;
+    bad_npc.max_hp = 20;
+    bad_npc.hp = 5;
+    bad_npc.combat_state = INQ_NPC_DEAD;
+    bad_npc.moving = false;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+
+    bad_npc = save.npcs[0];
+    bad_npc.dead = true;
+    bad_npc.hp = 0;
+    bad_npc.combat_state = INQ_NPC_CHASE;
+    bad_npc.moving = false;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+
+    bad_npc = save.npcs[0];
+    bad_npc.dead = true;
+    bad_npc.hp = 0;
+    bad_npc.combat_state = INQ_NPC_DEAD;
+    bad_npc.moving = true;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+
+    bad_npc = save.npcs[0];
+    bad_npc.dead = false;
+    bad_npc.combat_state = INQ_NPC_DEAD;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
+
+    bad_npc = save.npcs[0];
+    bad_npc.dead = false;
+    bad_npc.max_hp = 20;
+    bad_npc.hp = 0;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(inq_world_digest(w) == restored_digest);
 
     CHECK(w->npc_count == 1u && w->npcs[0].x == 310 && w->npcs[0].y == 420 &&
           w->npcs[0].dir == 5u && w->npcs[0].moving && w->npcs[0].wp_index == 2u &&
@@ -2386,6 +2527,1227 @@ static int test_world_save_and_dialogue_close(void)
     CHECK(!w->dlg.active && w->pending_ui_action == INQ_WORLD_UI_NONE);
     result = 0;
 cleanup:
+    inq_world_save_free(&save);
+    inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static size_t combat_inventory_index(const struct inq_world *w, const char *id)
+{
+    size_t i = 0u;
+    while (i < w->inventory_count && strcmp(w->inventory[i].item_id, id) != 0)
+        ++i;
+    return i;
+}
+
+static int test_world_combat_and_spells(void)
+{
+    static const struct inq_item_def items[] = {
+        { .name = "KozenaZbroj", .type = 0, .quality = 12 },
+        { .name = "PlatovaZbroj", .type = 0, .quality = 30, .req_level = 1 },
+        { .name = "Tesak", .type = 2, .hit_min = 8, .hit_max = 14 },
+        { .name = "Obourucak", .type = 2, .hit_min = 12, .hit_max = 20, .two_handed = true },
+        { .name = "PestniStit", .type = 1, .quality = 5 },
+        { .name = "Lektvar", .type = 3, .potion_type = 0 },
+        { .name = "ManaPot", .type = 3, .potion_type = 1 },
+        { .name = "../evil", .type = 0, .quality = 1 },
+    };
+    static const char dlg[] =
+        "<P><N><text id=\"000\"/>"
+        "<P><text id=\"001\"/><action>attack; eod</action></P>"
+        "<P><text id=\"002\"/><action>grpattack; eod</action></P>"
+        "</N></P>";
+    static const char dlt[] =
+        "<strings><string id=\"000\">Halt.</string>"
+        "<string id=\"001\">Challenge this guard.</string>"
+        "<string id=\"002\">Challenge both guards.</string></strings>";
+    static const char xp_dlg[] =
+        "<P><N><text id=\"000\"/>"
+        "<P><text id=\"001\"/><action>addexp 600; eod</action></P>"
+        "<P><text id=\"002\"/><action>addexp 600; getmoney 999999; eod</action></P>"
+        "</N></P>";
+    static const char xp_dlt[] =
+        "<strings><string id=\"000\">Claim experience.</string>"
+        "<string id=\"001\">Accept the reward.</string>"
+        "<string id=\"002\">Accept the reward and pay the fee.</string></strings>";
+    static const struct dialogue_archive_file files[] = {
+        { "combat_pal.dlg", dlg, sizeof dlg - 1u, DIALOGUE_DLG },
+        { "combat_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "xp_pal.dlg", xp_dlg, sizeof xp_dlg - 1u, DIALOGUE_DLG },
+        { "xp_pal.dlt", xp_dlt, sizeof xp_dlt - 1u, DIALOGUE_DLG },
+    };
+    int result = 1;
+    struct dialogue_archive_paths paths = {0};
+    struct inq_world_save save = {0};
+    struct inq_world_save big = {0};
+    struct inq_world *tmp = NULL;
+    struct inq_world *w = calloc(1, sizeof *w);
+    CHECK(w != NULL);
+    w->hp = w->max_hp = 100;
+    w->stamina = w->max_stamina = 100;
+    w->mana = w->max_mana = 100;
+    strcpy(w->level_name, "combat_test");
+    w->active_npc_index = w->pending_index = -1;
+    w->itm_db.items = malloc(sizeof items);
+    CHECK(w->itm_db.items != NULL);
+    w->itm_db.count = 2u;
+    memcpy(w->itm_db.items, items, w->itm_db.count * sizeof items[0]);
+    w->has_itm_db = true;
+    inq_world_combat_reset_player(w);
+    CHECK(w->equip[INQ_EQUIP_WEAPON][0] == '\0');
+    CHECK(w->equip[INQ_EQUIP_SHIELD][0] == '\0');
+    CHECK(!inq_world_combat_has_nondefault_state(w));
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    CHECK(w->equip[INQ_EQUIP_WEAPON][0] == '\0' && w->equip[INQ_EQUIP_SHIELD][0] == '\0');
+    CHECK(!inq_world_combat_has_nondefault_state(w));
+
+    char long_id[56];
+    memset(long_id, 'a', sizeof long_id - 1u);
+    long_id[sizeof long_id - 1u] = '\0';
+    w->itm_db.items[2] = items[0];
+    strcpy(w->itm_db.items[2].name, long_id);
+    w->itm_db.count = 3u;
+    CHECK(inq_itm_find(&w->itm_db, long_id) == &w->itm_db.items[2]);
+    CHECK(!inq_world_combat_valid_equip_slot(w, INQ_EQUIP_ARMOR, long_id));
+
+    memcpy(w->itm_db.items, items, sizeof items);
+    w->itm_db.count = sizeof items / sizeof items[0];
+    inq_world_combat_reset_player(w);
+
+    CHECK(inq_world_add_inventory(w, "../evil", "Evil", 1u));
+    CHECK(!inq_world_use_or_equip_inv(w, combat_inventory_index(w, "../evil")));
+    CHECK(w->inventory_count == 1u && w->equip[INQ_EQUIP_ARMOR][0] == '\0');
+    w->inventory[0] = (struct inq_world_inv_item){ 0 };
+    w->inventory_count = 0u;
+
+    const int32_t base_armor = inq_world_player_armor(w);
+    CHECK(inq_world_add_inventory(w, "KozenaZbroj", "Leather armor", 1u));
+    CHECK(inq_world_add_inventory(w, "PlatovaZbroj", "Plate armor", 1u));
+    CHECK(inq_world_add_inventory(w, "Lektvar", "Health potion", 2u));
+    CHECK(inq_world_add_inventory(w, "ManaPot", "Mana potion", 1u));
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "KozenaZbroj")));
+    CHECK(inq_world_player_armor(w) == base_armor + 12);
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PlatovaZbroj")));
+    CHECK(strcmp(w->equip[INQ_EQUIP_ARMOR], "PlatovaZbroj") == 0);
+    CHECK(inq_world_player_armor(w) == base_armor + 30);
+    CHECK(combat_inventory_index(w, "KozenaZbroj") < w->inventory_count);
+    CHECK(combat_inventory_index(w, "PlatovaZbroj") == w->inventory_count);
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_ARMOR));
+    CHECK(w->equip[INQ_EQUIP_ARMOR][0] == '\0');
+    CHECK(inq_world_player_armor(w) == base_armor);
+    size_t item = combat_inventory_index(w, "PlatovaZbroj");
+    CHECK(item < w->inventory_count && w->inventory[item].count == 1u);
+
+    w->hp = 0;
+    CHECK(!inq_world_use_or_equip_inv(w, item));
+    CHECK(!inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
+    CHECK(w->equip[INQ_EQUIP_ARMOR][0] == '\0');
+    CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "Tesak") == 0);
+
+    w->hp = 50;
+    w->mana = 40;
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "Lektvar")));
+    item = combat_inventory_index(w, "Lektvar");
+    CHECK(w->hp == 85 && item < w->inventory_count && w->inventory[item].count == 1u);
+    const size_t bag_count = w->inventory_count;
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "ManaPot")));
+    CHECK(w->mana == 75 && w->inventory_count == bag_count - 1u);
+    CHECK(combat_inventory_index(w, "ManaPot") == w->inventory_count);
+
+    CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "Tesak") == 0);
+    CHECK(strcmp(w->equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
+    CHECK(inq_world_add_inventory(w, "Obourucak", "Two-hander", 1u));
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "Obourucak")));
+    CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "Obourucak") == 0);
+    CHECK(w->equip[INQ_EQUIP_SHIELD][0] == '\0');
+    CHECK(combat_inventory_index(w, "Tesak") < w->inventory_count);
+    CHECK(combat_inventory_index(w, "PestniStit") < w->inventory_count);
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PestniStit")));
+    CHECK(strcmp(w->equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
+    CHECK(w->equip[INQ_EQUIP_WEAPON][0] == '\0');
+    CHECK(combat_inventory_index(w, "Obourucak") < w->inventory_count);
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "Tesak")));
+
+    const size_t clean_count = w->inventory_count;
+    struct inq_world_inv_item clean_inventory[INQ_WORLD_MAX_INVENTORY];
+    memcpy(clean_inventory, w->inventory, sizeof clean_inventory);
+    for (size_t i = 0u; i < INQ_WORLD_MAX_INVENTORY - clean_count; ++i) {
+        char id[sizeof w->inventory[0].item_id];
+        snprintf(id, sizeof id, "Fill_%zu", i);
+        CHECK(inq_world_add_inventory(w, id, NULL, 1u));
+    }
+    item = combat_inventory_index(w, "Obourucak");
+    CHECK(item < w->inventory_count && w->inventory[item].count == 1u);
+    CHECK(w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+    CHECK(!inq_world_use_or_equip_inv(w, item));
+    CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "Tesak") == 0);
+    CHECK(strcmp(w->equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
+    CHECK(w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+    CHECK(strcmp(w->inventory[item].item_id, "Obourucak") == 0 &&
+          w->inventory[item].count == 1u);
+    w->inventory[clean_count] = (struct inq_world_inv_item){
+        .item_id = "Tesak", .vis_name = "Sword", .count = 1u,
+    };
+    CHECK(inq_world_use_or_equip_inv(w, item));
+    CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "Obourucak") == 0);
+    CHECK(w->equip[INQ_EQUIP_SHIELD][0] == '\0');
+    const size_t t_idx = combat_inventory_index(w, "Tesak");
+    CHECK(t_idx < w->inventory_count && w->inventory[t_idx].count == 2u);
+    CHECK(combat_inventory_index(w, "PestniStit") < w->inventory_count);
+    CHECK(w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+
+    memcpy(w->inventory, clean_inventory, sizeof clean_inventory);
+    w->inventory_count = clean_count;
+    strcpy(w->equip[INQ_EQUIP_WEAPON], "Tesak");
+    strcpy(w->equip[INQ_EQUIP_SHIELD], "PestniStit");
+
+    w->player_x = w->player_y = 200;
+    w->player_x_q16 = w->player_y_q16 = 200 * INT64_C(65536);
+    w->npc_count = 2u;
+    w->npcs[0] = (struct inq_world_npc){
+        .id = "melee", .chr_index = -1, .x = 340, .y = 200,
+        .x_q16 = 340 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 30, .max_hp = 30, .attack_min = 6, .attack_max = 8,
+        .exp_gain = 260, .min_money = 12, .max_money = 12, .vis_range = 320,
+        .combat_state = INQ_NPC_IDLE,
+    };
+    w->npcs[1] = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 320, .y = 200,
+        .x_q16 = 320 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 200, .max_hp = 200, .vis_range = 50,
+        .combat_state = INQ_NPC_IDLE,
+    };
+    struct inq_world_npc *melee = &w->npcs[0];
+    const struct inq_world_npc initial_melee = *melee;
+    const uint64_t ch0 = inq_world_combat_hash(w);
+    ++melee->armor;
+    CHECK(inq_world_combat_hash(w) != ch0);
+    melee->armor = initial_melee.armor;
+    ++melee->attack_min;
+    CHECK(inq_world_combat_hash(w) != ch0);
+    melee->attack_min = initial_melee.attack_min;
+    ++melee->attack_max;
+    CHECK(inq_world_combat_hash(w) != ch0);
+    melee->attack_max = initial_melee.attack_max;
+    ++melee->vis_range;
+    CHECK(inq_world_combat_hash(w) != ch0);
+    melee->vis_range = initial_melee.vis_range;
+    melee->map_index = 2u;
+    CHECK(inq_world_combat_hash(w) != ch0);
+    melee->map_index = initial_melee.map_index;
+    CHECK(inq_world_combat_hash(w) == ch0);
+
+    w->objects = calloc(1u, sizeof *w->objects);
+    CHECK(w->objects != NULL);
+    w->objects[0] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .x = 240, .y = 200, .opened = false,
+    };
+    w->object_count = 1u;
+    w->object_cap = 1u;
+    /* A three-unit chase step from x = 277 reaches the door's radius. */
+    melee->x = 277;
+    melee->x_q16 = 277 * INT64_C(65536);
+    inq_world_step(w, 800u, 600u);
+    CHECK(melee->x == 277 && melee->y == 200 && !melee->moving);
+
+    melee->x = 280;
+    melee->x_q16 = 280 * INT64_C(65536);
+    w->player_x = 225;
+    w->player_x_q16 = 225 * INT64_C(65536);
+    const int32_t door_hp = w->hp;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->hp == door_hp && melee->x > 276 && melee->x <= 280 && melee->y == 200);
+    melee->x = 280;
+    melee->x_q16 = 280 * INT64_C(65536);
+    w->attack_cd = 0;
+    CHECK(!inq_world_combat_attack_npc(w, 0u));
+    CHECK(w->attack_cd == 0);
+    w->objects[0].opened = true;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->hp < door_hp && melee->combat_state == INQ_NPC_ATTACK);
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+
+    w->player_x = 200;
+    w->player_x_q16 = 200 * INT64_C(65536);
+    w->hp = door_hp;
+    *melee = initial_melee;
+    w->attack_cd = 0;
+    w->objects[0].opened = false;
+    struct inq_world_npc *ranged = &w->npcs[1];
+    const struct inq_world_npc initial_ranged = *ranged;
+    ranged->x = 280;
+    ranged->x_q16 = 280 * INT64_C(65536);
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell(w, 8u, 280, 200));
+    for (unsigned tick = 0u; tick < 32u && !w->projs[0].impacted; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].active && w->projs[0].impacted);
+    CHECK(w->projs[0].x < 240 && w->projs[0].anim_tick == 0u);
+    CHECK(ranged->hp == initial_ranged.hp);
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].active && w->projs[0].anim_tick == 1u);
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].active && w->projs[0].anim_tick == 2u);
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+    w->object_count = 0u;
+    *ranged = initial_ranged;
+    *melee = initial_melee;
+
+    {
+        struct inq_mps_vert verts[] = {
+            { .x = 1000, .y = 1000 },
+            { .x = 1020, .y = 1000 },
+            { .x = 1020, .y = 1020 },
+        };
+        struct inq_mps_poly poly = {
+            .vert_count = 3u, .min_x = 1000, .min_y = 1000, .max_x = 1020, .max_y = 1020,
+        };
+        const struct inq_mps saved_mps = w->level_mps;
+        w->level_mps = (struct inq_mps){
+            .polys = &poly, .poly_count = 1u, .verts = verts, .vert_count = 3u,
+        };
+        w->has_level_mps = true;
+        melee->x = melee->y = 200;
+        melee->x_q16 = melee->y_q16 = 200 * INT64_C(65536);
+        melee->moving = true;
+        inq_world_step(w, 800u, 600u);
+        w->has_level_mps = false;
+        w->level_mps = saved_mps;
+        CHECK(!melee->moving && melee->x == 200 && melee->y == 200);
+        *melee = initial_melee;
+    }
+
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->npcs[0].x < 340 && w->npcs[0].combat_state == INQ_NPC_CHASE);
+    for (unsigned tick = 0u; tick < 120u && w->hp >= 85; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->npcs[0].y == w->player_y && abs(w->npcs[0].x - w->player_x) <= 56);
+    CHECK(w->hp < 85 && w->npcs[0].combat_state == INQ_NPC_ATTACK);
+
+    melee->hp = melee->max_hp = 80;
+    melee->attack_cd = 0u;
+    w->attack_cd = 0;
+    w->tick = 0u;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(melee->combat_state == INQ_NPC_HIT && melee->state_ticks == 8u && !melee->moving);
+    const int32_t hit_x = melee->x, hit_y = melee->y, hit_hp = w->hp;
+    inq_world_step(w, 800u, 600u);
+    CHECK(melee->combat_state == INQ_NPC_HIT && melee->state_ticks == 7u && !melee->moving);
+    CHECK(melee->x == hit_x && melee->y == hit_y && w->hp == hit_hp);
+    melee->attack_cd = 28u;
+    for (unsigned tick = 0u; tick < 7u; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(melee->state_ticks == 0u && melee->combat_state != INQ_NPC_HIT);
+    melee->hp = melee->max_hp = 30;
+
+    w->attack_cd = 0;
+    for (unsigned hit = 0u; hit < 10u && !w->npcs[0].dead; ++hit) {
+        CHECK(inq_world_combat_attack_npc(w, 0u));
+        CHECK(w->attack_cd > 0 && !inq_world_combat_attack_npc(w, 0u));
+        for (unsigned tick = 0u; tick < 32u && w->attack_cd > 0; ++tick)
+            inq_world_step(w, 800u, 600u);
+        CHECK(w->attack_cd == 0);
+    }
+    CHECK(w->npcs[0].dead && w->npcs[0].hp == 0 &&
+          w->npcs[0].combat_state == INQ_NPC_DEAD);
+    CHECK(w->exp >= 260 && w->level >= 2 && w->stat_points >= 3 && w->gold >= 12);
+
+    const int32_t points = w->stat_points;
+    const int32_t str = w->str, dex = w->dex, con = w->con, max_hp = w->max_hp;
+    CHECK(inq_world_spend_stat(w, 0u) && w->str == str + 1);
+    CHECK(inq_world_spend_stat(w, 1u) && w->dex == dex + 1);
+    CHECK(inq_world_spend_stat(w, 2u) && w->con == con + 1 && w->max_hp == max_hp + 10);
+    CHECK(w->stat_points == points - 3);
+
+    w->hp = w->stamina = 30;
+    for (uint8_t slot = 0u; slot < 5u; ++slot) {
+        int32_t low, high, buffed_low, buffed_high;
+        const int32_t armor = inq_world_player_armor(w);
+        inq_world_player_dmg_range(w, &low, &high);
+        w->mana = w->max_mana;
+        inq_world_select_spell(w, slot);
+        CHECK(w->selected_spell == slot);
+        CHECK(inq_world_cast_spell(w, slot, w->player_x, w->player_y));
+        CHECK(w->mana == w->max_mana - inq_world_spell_mana_cost(slot));
+        inq_world_player_dmg_range(w, &buffed_low, &buffed_high);
+        switch (slot) {
+        case 0: CHECK(w->hp > 30 && w->hp <= w->max_hp); break;
+        case 1: CHECK(w->stamina > 30 && w->stamina <= w->max_stamina); break;
+        case 2:
+            CHECK(w->buff_bless_ticks > 0u && buffed_low > low && buffed_high > high);
+            break;
+        case 3: CHECK(w->buff_shield_ticks > 0u && inq_world_player_armor(w) > armor); break;
+        case 4:
+            CHECK(w->buff_fire_ticks > 0u && buffed_low > low && buffed_high > high);
+            break;
+        }
+    }
+
+    CHECK(w->npcs[1].x == 320 && w->npcs[1].y == 200 && w->npcs[1].hp == 200);
+    for (uint8_t slot = 5u; slot <= 8u; ++slot) {
+        const int32_t hp = w->npcs[1].hp;
+        w->mana = w->max_mana;
+        inq_world_select_spell(w, slot);
+        CHECK(w->selected_spell == slot);
+        if (slot == 8u) {
+            const struct inq_input_cmd cmd = {
+                .kind = INQ_CMD_SECONDARY_ACTION, .param = 1u,
+                .x = 320 - w->cam_x, .y = 200 - w->cam_y,
+            };
+            CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+        } else {
+            CHECK(inq_world_cast_spell(w, slot, 320, 200));
+        }
+        CHECK(w->mana == w->max_mana - inq_world_spell_mana_cost(slot));
+        const struct inq_world_projectile *proj = &w->projs[0];
+        CHECK(proj->active && proj->spell_slot == slot && !proj->impacted);
+        inq_world_step(w, 800u, 600u);
+        CHECK(proj->active && !proj->impacted && proj->dist_traveled > 0u);
+        CHECK(w->npcs[1].hp == hp);
+        for (unsigned tick = 0u; tick < 32u && !proj->impacted; ++tick)
+            inq_world_step(w, 800u, 600u);
+        CHECK(proj->active && proj->impacted && w->npcs[1].hp < hp);
+        for (unsigned tick = 0u; tick < 16u && proj->active; ++tick)
+            inq_world_step(w, 800u, 600u);
+        CHECK(!proj->active);
+    }
+
+    item = combat_inventory_index(w, "Lektvar");
+    CHECK(item < w->inventory_count);
+    w->hp = 0;
+    w->tick = 29u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->tick == 30u && w->hp == 0);
+    CHECK(!inq_world_use_or_equip_inv(w, item) && w->hp == 0);
+    w->stat_points = 1;
+    CHECK(!inq_world_spend_stat(w, 2u));
+    CHECK(w->hp == 0 && w->stat_points == 1);
+
+    w->hp = w->max_hp = 100;
+    w->mana = w->max_mana;
+    CHECK(w->player_x == 200 && w->player_y == 200);
+    CHECK(w->npcs[1].x == 320 && w->npcs[1].y == 200 &&
+          !w->npcs[1].dead && w->npcs[1].hostile && w->npcs[1].vis_range == 50);
+    w->npcs[1].hp = w->npcs[1].max_hp = 200;
+    const int32_t pre_hp = w->npcs[1].hp;
+    CHECK(inq_world_cast_spell(w, 8u, 320, 200));
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].active && !w->projs[0].impacted);
+    const struct inq_world_projectile flying = w->projs[0];
+    const int32_t player_hp = w->hp;
+    /* Put the player within melee range of the hostile NPC. */
+    w->player_x = 270;
+    w->player_x_q16 = 270 * INT64_C(65536);
+    ranged->attack_cd = 0u;
+    CHECK(inq_world_segment_walkable(w, ranged->x, ranged->y, w->player_x, w->player_y));
+    w->dlg.active = true;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->dlg.active && w->hp == player_hp && ranged->attack_cd == 0u);
+    CHECK(w->projs[0].active && !w->projs[0].impacted);
+    CHECK(w->projs[0].x == flying.x && w->projs[0].y == flying.y &&
+          w->projs[0].dist_traveled == flying.dist_traveled);
+    w->dlg.active = false;
+    w->player_x = 200;
+    w->player_x_q16 = 200 * INT64_C(65536);
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(save.projs[0].active && !save.projs[0].impacted && save.projs[0].spell_slot == 8u &&
+          strcmp(save.projs[0].proj_name, "goraphiel") == 0);
+    {
+        struct inq_world_save bad = save;
+        bad.projs[0].dir = 8u;
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+        bad.projs[0] = save.projs[0];
+        bad.projs[0].spell_slot = 7u;
+        strcpy(bad.projs[0].proj_name, "bogus_missing");
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+        bad.projs[0].spell_slot = 0u;
+        strcpy(bad.projs[0].proj_name, "fireball");
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+
+        bad.projs[0] = save.projs[0];
+        bad.projs[0].vx = 0;
+        bad.projs[0].vy = 0;
+        bad.projs[0].vx_q16 = 1;
+        bad.projs[0].vy_q16 = 0;
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+        bad.projs[0].vx = 10;
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+        bad.projs[0].vx = 0;
+        bad.projs[0].vx_q16 = 1000 * INT64_C(65536);
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    }
+    {
+        CHECK(save.npc_count == 2u && save.npcs[0].dead && save.npcs[0].max_hp > 0);
+        CHECK(save.level_delta_count == 1u && save.level_deltas[0].kind == 4u &&
+              save.level_deltas[0].val == 1u &&
+              save.level_deltas[0].map_index == save.npcs[0].map_index &&
+              strcmp(save.level_deltas[0].level_name, save.level_name) == 0);
+        struct inq_world_npc revived_npcs[] = { save.npcs[0], save.npcs[1] };
+        struct inq_world_save bad = save;
+        revived_npcs[0].dead = false;
+        revived_npcs[0].hp = revived_npcs[0].max_hp;
+        revived_npcs[0].combat_state = INQ_NPC_IDLE;
+        bad.npcs = revived_npcs;
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+
+        bad = save;
+        bad.level_delta_count = 0u;
+        CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    }
+    {
+        struct inq_world_save bad_2h = save;
+        strcpy(bad_2h.equip[INQ_EQUIP_WEAPON], "Obourucak");
+        strcpy(bad_2h.equip[INQ_EQUIP_SHIELD], "PestniStit");
+        CHECK(!inq_world_save_restore(w, &bad_2h, 800u, 600u));
+    }
+    memset(w->projs, 0, sizeof w->projs);
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    CHECK(w->projs[0].active && w->projs[0].spell_slot == 8u && !w->projs[0].impacted);
+    for (unsigned tick = 0u; tick < 32u && !w->projs[0].impacted; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->npcs[1].hp < pre_hp);
+
+    w->npc_count = 4u;
+    w->npcs[2] = (struct inq_world_npc){
+        .id = "guard_a", .dialogue = "combat", .chr_index = -1, .map_index = 2u,
+        .x = 210, .y = 200, .alignment = 10, .hp = 20, .max_hp = 20,
+    };
+    w->npcs[3] = (struct inq_world_npc){
+        .id = "guard_b", .dialogue = "combat", .chr_index = -1, .map_index = 3u,
+        .x = 380, .y = 200, .alignment = 10, .hp = 20, .max_hp = 20,
+    };
+    CHECK(mount_dialogue_archive(w, &paths, files, sizeof files / sizeof files[0]));
+    CHECK(inq_world_start_dialogue(w, 2u, 800u, 600u));
+    CHECK(w->dlg.active && w->dlg.choice_count == 2u);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(!w->dlg.active && w->npcs[2].hostile && !w->npcs[3].hostile);
+    w->npcs[2].hostile = false;
+    CHECK(inq_world_start_dialogue(w, 2u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 1u, 800u, 600u));
+    CHECK(!w->dlg.active && w->npcs[2].hostile && w->npcs[3].hostile);
+
+    CHECK(inq_world_save_capture(w, &save));
+    w->level = w->stat_points = w->str = w->dex = w->con = w->intel = w->cha = -1;
+    memset(w->equip, 0, sizeof w->equip);
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        w->npcs[i].dead = !save.npcs[i].dead;
+        w->npcs[i].hostile = !save.npcs[i].hostile;
+        w->npcs[i].hp = -1;
+    }
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    CHECK(w->level == save.level && w->stat_points == save.stat_points);
+    CHECK(w->str == save.str && w->dex == save.dex && w->con == save.con &&
+          w->intel == save.intel && w->cha == save.cha);
+    CHECK(memcmp(w->equip, save.equip, sizeof w->equip) == 0);
+    CHECK(w->npc_count == save.npc_count);
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        CHECK(w->npcs[i].dead == save.npcs[i].dead && w->npcs[i].hp == save.npcs[i].hp &&
+              w->npcs[i].hostile == save.npcs[i].hostile &&
+              w->npcs[i].combat_state == save.npcs[i].combat_state);
+    }
+
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+    w->npc_count = 2u;
+    w->active_npc_index = -1;
+    w->hp = w->max_hp = 100;
+    w->mana = w->max_mana;
+    ranged = &w->npcs[1];
+    CHECK(w->player_x == 200 && w->player_y == 200);
+    CHECK(!ranged->dead && ranged->hostile && ranged->x == 320 && ranged->y == 200);
+    ranged->hp = ranged->max_hp = 5;
+    ranged->exp_gain = 1000;
+    CHECK(inq_world_cast_spell(w, 8u, 320, 200));
+    CHECK(w->projs[0].active && !w->projs[0].impacted);
+    const int32_t prev_level = w->level;
+    w->hp = 0;
+    for (unsigned tick = 0u; tick < 32u && !ranged->dead; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(ranged->dead && w->level > prev_level && w->hp == 0);
+
+    w->hp = w->max_hp;
+    w->npc_count = 3u;
+    strcpy(w->npcs[2].dialogue, "xp");
+    w->npcs[2].hostile = false;
+    w->gold = 0;
+    const int32_t pre_level = w->level;
+    const int32_t pre_stat = w->stat_points;
+    const int32_t pre_max_hp = w->max_hp;
+    const int32_t pre_exp = w->exp;
+    CHECK(inq_world_start_dialogue(w, 2u, 800u, 600u));
+    CHECK(w->dlg.choice_count == 2u);
+    CHECK(!inq_world_dialogue_choose(w, 1u, 800u, 600u));
+    CHECK(w->level == pre_level && w->stat_points == pre_stat &&
+          w->max_hp == pre_max_hp && w->exp == pre_exp);
+    inq_world_dialogue_close(w);
+
+    CHECK(inq_world_start_dialogue(w, 2u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->level > pre_level && w->stat_points >= pre_stat + 3 && !w->dlg.active);
+
+    w->player_x = w->player_y = 200;
+    w->player_x_q16 = w->player_y_q16 = 200 * INT64_C(65536);
+    w->hp = w->max_hp = 100;
+    w->mana = w->max_mana;
+    w->npc_count = 2u;
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 268, .y = 200,
+        .x_q16 = 268 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 50,
+    };
+    memset(w->projs, 0, sizeof w->projs);
+    CHECK(inq_world_cast_spell(w, 8u, 268, 200));
+    CHECK(w->projs[0].vx == 16 && w->projs[0].vy == 0);
+    w->projs[0].max_range = 35u;
+    /* Isolate direct collision from slot 8's splash damage. */
+    w->projs[0].aoe_radius = 0;
+    for (unsigned tick = 0u; tick < 3u && !w->projs[0].impacted; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].x <= 235 && w->projs[0].dist_traveled == 35u &&
+          w->projs[0].impacted && ranged->hp == 100);
+
+    const struct inq_world_npc ranged_before = *ranged;
+    CHECK(w->npcs[0].dead && w->npcs[0].hp == 0 &&
+          w->npcs[0].combat_state == INQ_NPC_DEAD);
+    w->player_x = w->player_y = 200;
+    w->player_x_q16 = w->player_y_q16 = 200 * INT64_C(65536);
+    w->mana = w->max_mana;
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 180, .y = 200,
+        .x_q16 = 180 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    w->projs[0] = (struct inq_world_projectile){0};
+    CHECK(inq_world_cast_spell(w, 8u, 320, 200));
+    w->projs[0].aoe_radius = 0;
+    inq_world_step(w, 800u, 600u);
+    inq_world_step(w, 800u, 600u);
+    CHECK(ranged->hp == 100 && w->projs[0].active &&
+          !w->projs[0].impacted && w->projs[0].x > 210);
+    w->projs[0] = (struct inq_world_projectile){0};
+
+    w->player_x = w->player_y = 200;
+    w->player_x_q16 = w->player_y_q16 = 200 * INT64_C(65536);
+    w->hp = w->max_hp = 100;
+    w->mana = w->max_mana;
+    w->npc_count = 2u;
+    memset(w->projs, 0, sizeof w->projs);
+    *ranged = (struct inq_world_npc){
+        .id = "swept", .chr_index = -1, .map_index = 1u, .x = 224, .y = 227,
+        .x_q16 = 224 * INT64_C(65536), .y_q16 = 227 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    CHECK(inq_world_cast_spell(w, 8u, 320, 200));
+    CHECK(w->projs[0].vx == 16 && w->projs[0].vy == 0);
+    w->projs[0].aoe_radius = 0;
+    /* At y = 200, x = 216 and 232 are sqrt(793) pixels away.
+       Their midpoint is 27 pixels away, inside the 28-pixel hit radius. */
+    inq_world_step(w, 800u, 600u);
+    CHECK(!w->projs[0].impacted && w->projs[0].x == 216);
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->projs[0].x == 217 && ranged->hp < 100);
+
+    memset(w->projs, 0, sizeof w->projs);
+    w->mana = w->max_mana;
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 353, .y = 200,
+        .x_q16 = 353 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    /* The target is between projectile steps, exactly 80 pixels from the NPC. */
+    CHECK(inq_world_cast_spell(w, 8u, 273, 200));
+    CHECK(w->projs[0].aoe_radius == 80);
+    for (unsigned tick = 0u; tick < 16u && !w->projs[0].impacted; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->projs[0].x == 273 && w->projs[0].y == 200 &&
+          ranged->hp < 100);
+
+    const struct inq_world_npc melee_saved = w->npcs[0];
+    w->npcs[0] = (struct inq_world_npc){
+        .id = "melee", .chr_index = -1, .map_index = 0u, .x = 232, .y = 200,
+        .x_q16 = 232 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 212, .y = 227,
+        .x_q16 = 212 * INT64_C(65536), .y_q16 = 227 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    CHECK(w->player_x == 200 && w->player_y == 200);
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+    w->mana = w->max_mana;
+    /* The on-axis NPC's hit circle is entered first. */
+    CHECK(inq_world_cast_spell(w, 8u, 320, 200));
+    w->projs[0].aoe_radius = 0;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->npcs[0].hp < 100 && ranged->hp == 100);
+    w->npcs[0] = melee_saved;
+
+    w->object_count = 1u;
+    w->player_x = 195;
+    w->player_x_q16 = 195 * INT64_C(65536);
+    ranged->x = 202;
+    ranged->y = 200;
+    ranged->x_q16 = 202 * INT64_C(65536);
+    ranged->y_q16 = 200 * INT64_C(65536);
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+    w->mana = w->max_mana;
+    /* The NPC is in front of the door, whose blocking radius begins at x = 204. */
+    CHECK(inq_world_cast_spell(w, 8u, 280, 200));
+    w->projs[0].aoe_radius = 0;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->projs[0].x < 204 && ranged->hp < 100);
+    w->object_count = 0u;
+
+    w->player_x = 200;
+    w->player_x_q16 = 200 * INT64_C(65536);
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 280, .y = 200,
+        .x_q16 = 280 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell(w, 8u, 200, 200));
+    CHECK(w->projs[0].aoe_radius == 80);
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->projs[0].x == 200 && w->projs[0].y == 200 &&
+          w->projs[0].dist_traveled == 0u && ranged->hp < 100);
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 400, .y = 284,
+        .x_q16 = 400 * INT64_C(65536), .y_q16 = 284 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    w->mana = w->max_mana;
+    /* The NPC sits exactly 80 pixels from the shallow-angle aim point. */
+    CHECK(inq_world_cast_spell(w, 8u, 400, 204));
+    CHECK(w->projs[0].aoe_radius == 80);
+    for (unsigned tick = 0u; tick < 32u && !w->projs[0].impacted; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->projs[0].x == 400 && w->projs[0].y == 204 &&
+          ranged->hp < 100);
+
+    w->npc_count = 1u;
+    w->projs[0] = (struct inq_world_projectile){
+        .active = true, .x = 200, .y = 200, .vx = 16, .vy = 3,
+        .max_range = 16u, .dist_traveled = 0u, .aoe_radius = 0,
+        .spell_slot = 8u, .proj_name = "goraphiel",
+    };
+    inq_world_step(w, 800u, 600u);
+    const int64_t pdx = (int64_t)w->projs[0].x - 200;
+    const int64_t pdy = (int64_t)w->projs[0].y - 200;
+    CHECK(w->projs[0].impacted && pdx * pdx + pdy * pdy <= 16 * 16);
+
+    w->npc_count = 0u;
+    struct inq_world_projectile *shot = &w->projs[0];
+    CHECK(inq_world_segment_walkable(w, 200, 200, 216, 200));
+    *shot = (struct inq_world_projectile){
+        .active = true, .spell_slot = 7u, .proj_name = "fireball",
+        .x = 200, .y = 200, .dir = 4u,
+        .x_q16 = 200 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .vx = 16, .vx_q16 = 16 * INT64_C(65536),
+        .target_x = 195, .target_y = 200, .max_range = 240u, .aoe_radius = 64,
+    };
+    inq_world_step(w, 800u, 600u);
+    CHECK(shot->active && !shot->impacted && shot->x == 216 && shot->y == 200);
+
+    *shot = (struct inq_world_projectile){
+        .active = true, .spell_slot = 7u, .proj_name = "fireball",
+        .x = INT32_MAX - 2, .y = 200, .dir = 4u,
+        .x_q16 = (INT32_MAX - 2) * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .vx = 10, .vx_q16 = 10 * INT64_C(65536),
+        .target_x = INT32_MAX, .target_y = 300, .max_range = 240u, .aoe_radius = 64,
+    };
+    for (unsigned tick = 0u; tick < 2u && shot->active && !shot->impacted; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(shot->impacted || !shot->active);
+
+    /* A (7, 7) step is just under 10 px. Charging 10 px per tick expires early. */
+    CHECK(inq_world_segment_walkable(w, 200, 200, 500, 500));
+    *shot = (struct inq_world_projectile){
+        .active = true, .spell_slot = 7u, .proj_name = "fireball",
+        .x = 200, .y = 200, .dir = 5u,
+        .x_q16 = 200 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .vx = 7, .vy = 7, .vx_q16 = 7 * INT64_C(65536), .vy_q16 = 7 * INT64_C(65536),
+        .target_x = 500, .target_y = 500, .max_range = 240u, .aoe_radius = 64,
+    };
+    for (unsigned tick = 0u; tick < 32u && shot->active && !shot->impacted; ++tick)
+        inq_world_step(w, 800u, 600u);
+    CHECK(shot->impacted || !shot->active);
+    const double diag_x = (double)shot->x - 200.0, diag_y = (double)shot->y - 200.0;
+    const double diag_dist_sq = diag_x * diag_x + diag_y * diag_y;
+    CHECK(diag_dist_sq >= 238.0 * 238.0 && diag_dist_sq <= 240.0 * 240.0);
+
+    {
+        CHECK(!w->has_proj_db && w->proj_db.items == NULL && w->proj_db.count == 0u);
+        struct inq_proj_detail detail = { .name = "fireball", .speed = 640, .range = 60 };
+        w->proj_db = (struct inq_proj_db){ .items = &detail, .count = 1u };
+        w->has_proj_db = true;
+        w->projs[0] = (struct inq_world_projectile){0};
+        w->mana = w->max_mana;
+        const bool cast = inq_world_cast_spell(w, 7u, 500, 200);
+        w->has_proj_db = false;
+        w->proj_db = (struct inq_proj_db){0};
+        CHECK(cast && shot->max_range == 60u);
+        for (unsigned tick = 0u; tick < 32u && shot->active && !shot->impacted; ++tick)
+            inq_world_step(w, 800u, 600u);
+        CHECK(shot->impacted || !shot->active);
+        CHECK(shot->dist_traveled_q16 <= (UINT64_C(60) << 16));
+        const double dx = (double)shot->x - 200.0, dy = (double)shot->y - 200.0;
+        CHECK(dx * dx + dy * dy <= 60.0 * 60.0);
+        w->projs[0] = (struct inq_world_projectile){0};
+    }
+
+    w->npc_count = 2u;
+    w->object_count = 1u;
+    w->player_x = 190;
+    w->player_x_q16 = 190 * INT64_C(65536);
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 203, .y = 263,
+        .x_q16 = 203 * INT64_C(65536), .y_q16 = 263 * INT64_C(65536),
+        .hostile = true, .hp = 100, .max_hp = 100, .vis_range = 10,
+    };
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+    w->mana = w->max_mana;
+    /* The NPC is within splash range of the door impact at x = 203. */
+    CHECK(inq_world_cast_spell(w, 7u, 280, 200));
+    CHECK(w->projs[0].aoe_radius == 64);
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->projs[0].impacted && w->projs[0].x > 190 && w->projs[0].x < 204 &&
+          ranged->hp < 100);
+    w->projs[0] = (struct inq_world_projectile){ 0 };
+    w->object_count = 0u;
+    w->player_x = 200;
+    w->player_x_q16 = 200 * INT64_C(65536);
+
+    *ranged = (struct inq_world_npc){
+        .id = "ranged", .chr_index = -1, .map_index = 1u, .x = 240, .y = 200,
+        .x_q16 = 240 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536),
+        .hostile = true, .hp = 1, .max_hp = 10, .vis_range = 10,
+        .exp_gain = 10, .min_money = -100, .max_money = 5,
+    };
+    w->attack_cd = 0u;
+    const int32_t loot_gold_before = w->gold;
+    CHECK(inq_world_combat_attack_npc(w, 1u));
+    CHECK(ranged->dead && w->gold >= loot_gold_before);
+
+    CHECK(!inq_world_combat_valid_equip_slot(w, INQ_EQUIP_COUNT, ""));
+    const int32_t saved_str = w->str;
+    const int32_t saved_sp = w->stat_points;
+    w->str = INT32_MAX;
+    w->stat_points = 1;
+    CHECK(!inq_world_spend_stat(w, 0u) && w->stat_points == 1 && w->str == INT32_MAX);
+    w->str = saved_str;
+    w->stat_points = saved_sp;
+
+    w->level_delta_count = 0u;
+    *ranged = ranged_before;
+    ranged->hp = ranged->max_hp = 1;
+    ranged->exp_gain = 500;
+    ranged->min_money = ranged->max_money = 10;
+    w->attack_cd = 0u;
+    const int32_t exp_before = w->exp;
+    const int32_t gold_before = w->gold;
+    struct inq_world_level_delta *orig_deltas = w->level_deltas;
+    const size_t orig_cnt = w->level_delta_count;
+    const size_t orig_cap = w->level_delta_cap;
+    /* The record limit rejects the write before inspecting the array. */
+    w->level_deltas = NULL;
+    w->level_delta_count = w->level_delta_cap = INQ_WORLD_SAVE_MAX_RECORDS;
+    const uint32_t log_seq_before = w->log_seq;
+    const bool attacked = inq_world_combat_attack_npc(w, 1u);
+    w->level_deltas = orig_deltas;
+    w->level_delta_count = orig_cnt;
+    w->level_delta_cap = orig_cap;
+    CHECK(attacked && !ranged->dead && ranged->hp == 1 &&
+          ranged->combat_state == INQ_NPC_HIT && w->log_seq == log_seq_before);
+    CHECK(w->exp == exp_before && w->gold == gold_before);
+
+    {
+        const bool prev_has_itm = w->has_itm_db;
+        w->has_itm_db = false;
+        w->hp = w->max_hp = 100;
+        strcpy(w->equip[INQ_EQUIP_WEAPON], "Tesak");
+        strcpy(w->equip[INQ_EQUIP_SHIELD], "PestniStit");
+        CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
+        CHECK(inq_world_unequip_slot(w, INQ_EQUIP_SHIELD));
+        CHECK(w->equip[INQ_EQUIP_WEAPON][0] == '\0' &&
+              w->equip[INQ_EQUIP_SHIELD][0] == '\0');
+        CHECK(combat_inventory_index(w, "Tesak") < w->inventory_count);
+        CHECK(combat_inventory_index(w, "PestniStit") < w->inventory_count);
+        CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "Tesak")));
+        CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PestniStit")));
+        CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "Tesak") == 0 &&
+              strcmp(w->equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
+
+        CHECK(!inq_world_combat_valid_equip_slot(w, INQ_EQUIP_ARMOR, "CustomArmor"));
+        struct inq_world_save bad_armor = save;
+        strcpy(bad_armor.equip[INQ_EQUIP_ARMOR], "CustomArmor");
+        CHECK(!inq_world_save_restore(w, &bad_armor, 800u, 600u));
+
+        char saved_armor[sizeof w->equip[INQ_EQUIP_ARMOR]];
+        memcpy(saved_armor, w->equip[INQ_EQUIP_ARMOR], sizeof saved_armor);
+        strcpy(w->equip[INQ_EQUIP_ARMOR], "CustomArmor");
+        const bool unequipped = inq_world_unequip_slot(w, INQ_EQUIP_ARMOR);
+        memcpy(w->equip[INQ_EQUIP_ARMOR], saved_armor, sizeof saved_armor);
+        w->has_itm_db = prev_has_itm;
+        CHECK(!unequipped);
+    }
+
+    {
+        const size_t slot = w->inventory_count;
+        CHECK(w->hp > 0 && slot < INQ_WORLD_MAX_INVENTORY);
+        const struct inq_world_inv_item saved_item = w->inventory[slot];
+        w->inventory[slot] = (struct inq_world_inv_item){ .count = 1u };
+        memset(w->inventory[slot].item_id, 'A', sizeof w->inventory[slot].item_id);
+        w->inventory_count = slot + 1u;
+        const bool used = inq_world_use_or_equip_inv(w, slot);
+        w->inventory[slot] = saved_item;
+        w->inventory_count = slot;
+        CHECK(!used);
+    }
+
+    tmp = calloc(1u, sizeof *tmp);
+    CHECK(tmp != NULL);
+    {
+        struct inq_world_save legacy = {0};
+        struct inq_world_npc legacy_npc = {0};
+        strcpy(legacy.level_name, w->level_name);
+        legacy.hp = 77;
+        legacy.max_hp = 100;
+        legacy.stamina = 65;
+        legacy.max_stamina = 100;
+        legacy.mana = 42;
+        legacy.max_mana = 100;
+        legacy.gold = 55;
+        legacy.active_npc_index = -1;
+        legacy.npcs = &legacy_npc;
+        legacy.npc_count = 1u;
+        strcpy(tmp->level_name, "combat_test");
+
+        for (unsigned pass = 0u; pass < 2u; ++pass) {
+            if (pass == 1u) {
+                tmp->has_itm_db = true;
+                tmp->itm_db = w->itm_db;
+                tmp->npcs[0].hp = tmp->npcs[0].max_hp = 40;
+            }
+            const bool restored = inq_world_save_restore(tmp, &legacy, 800u, 600u);
+            tmp->itm_db = (struct inq_itm_db){0};
+            tmp->has_itm_db = false;
+            CHECK(restored);
+            CHECK(tmp->hp == 77 && tmp->max_hp == 100 &&
+                  tmp->stamina == 65 && tmp->max_stamina == 100 &&
+                  tmp->mana == 42 && tmp->max_mana == 100 &&
+                  tmp->gold == 55 && tmp->active_npc_index == -1);
+            CHECK(tmp->level == 1 && tmp->str == 14 && tmp->dex == 12 &&
+                  tmp->con == 14 && tmp->intel == 10 && tmp->cha == 10 &&
+                  tmp->combat_rng == 1u);
+            CHECK(strcmp(tmp->equip[INQ_EQUIP_WEAPON], "Tesak") == 0 &&
+                  strcmp(tmp->equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
+            CHECK(tmp->npc_count == 1u && tmp->npcs[0].hp == 0 && tmp->npcs[0].max_hp == 0);
+        }
+        struct inq_world_save normalized = {0};
+        const bool captured = inq_world_save_capture(tmp, &normalized);
+        inq_world_save_free(&normalized);
+        CHECK(captured);
+    }
+    inq_world_destroy(tmp);
+    free(tmp);
+
+    tmp = calloc(1u, sizeof *tmp);
+    CHECK(tmp != NULL);
+    strcpy(tmp->level_name, "scale_test");
+    strcpy(big.level_name, tmp->level_name);
+    big.level = 1;
+    big.active_npc_index = -1;
+    big.pending_index = -1;
+    big.npc_count = 64u;
+    big.level_delta_count = big.npc_count / 2u + 2000u;
+    big.npcs = calloc(big.npc_count, sizeof *big.npcs);
+    big.level_deltas = calloc(big.level_delta_count, sizeof *big.level_deltas);
+    CHECK(big.npcs != NULL && big.level_deltas != NULL);
+
+    for (size_t i = 0u; i < big.npc_count; ++i) {
+        const bool dead = i % 2u != 0u;
+        big.npcs[i] = (struct inq_world_npc){
+            .map_index = i, .chr_index = -1, .dead = dead,
+            .hp = dead ? 0 : 100, .max_hp = 100,
+            .combat_state = dead ? INQ_NPC_DEAD : INQ_NPC_IDLE,
+        };
+    }
+    for (size_t i = 0u; i < big.level_delta_count; ++i) {
+        struct inq_world_level_delta *delta = &big.level_deltas[i];
+        strcpy(delta->level_name, big.level_name);
+        if (i < big.npc_count / 2u) {
+            delta->map_index = 2u * i + 1u;
+            delta->kind = 4u;
+            delta->val = 1u;
+        } else {
+            delta->map_index = big.npc_count + i;
+        }
+    }
+    CHECK(inq_world_save_restore(tmp, &big, 800u, 600u));
+    big.npcs[1].map_index = 0u;
+    CHECK(!inq_world_save_restore(tmp, &big, 800u, 600u));
+    big.npcs[1].map_index = 1u;
+    big.level_deltas[0].kind = 0u;
+    CHECK(!inq_world_save_restore(tmp, &big, 800u, 600u));
+
+    result = 0;
+cleanup:
+    inq_world_destroy(tmp);
+    free(tmp);
+    inq_world_save_free(&big);
+    inq_world_save_free(&save);
+    return cleanup_dialogue_archive(w, &paths, result);
+}
+
+static uint64_t combat_player_rgba_digest(const struct inq_world *w)
+{
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    inq_hash64_bytes(&hash, w->player_rgba, (size_t)w->player_w * w->player_h * 4u);
+    return inq_hash64_finish(&hash);
+}
+
+static void combat_break_lp2_slot(const struct inq_lp2 *base,
+                                  const struct inq_lp2_base_slot *slot)
+{
+    for (uint32_t i = 0u; i < slot->frame_count; ++i) {
+        const uint32_t index = slot->frames[i].frame_idx;
+        if (index < base->frame_count && !base->frames[index].empty)
+            base->frames[index].x2 = base->frames[index].x1;
+    }
+}
+
+static const struct inq_world_npc *combat_npc_by_map_index(const struct inq_world *w,
+                                                           size_t map_index)
+{
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        if (w->npcs[i].map_index == map_index)
+            return &w->npcs[i];
+    }
+    return NULL;
+}
+
+static int test_world_gamedata_combat_and_lp2(void)
+{
+    const char *gamedata_dir;
+    const int probe_result = probe_gamedata("01_local.dat", &gamedata_dir);
+    if (!gamedata_dir)
+        return probe_result;
+
+    int result = 1;
+    struct inq_world_save save = {0};
+    struct inq_world_save cached_save = {0};
+    struct inq_lp2_frame_desc *saved_frames = NULL;
+    struct inq_world *w = calloc(1, sizeof *w);
+    CHECK(w != NULL);
+    CHECK(inq_world_init(w, gamedata_dir, "hillbrandt", false, 0, 0, 800u, 600u));
+    for (unsigned i = 0u; i < INQ_WORLD_MAX_PROS; ++i) {
+        char name[32];
+        snprintf(name, sizeof name, "missing_round9_%u", i);
+        CHECK(inq_world_load_pro(w, name, 4u) == NULL);
+    }
+    CHECK(w->pro_count == INQ_WORLD_MAX_PROS);
+    CHECK(inq_world_load_pro(w, "fireball", 4u) != NULL);
+    CHECK(w->pro_count == INQ_WORLD_MAX_PROS);
+    CHECK(inq_world_ensure_player_sprite(w));
+    const uint64_t initial_digest = combat_player_rgba_digest(w);
+    CHECK(w->level == 1);
+    CHECK(inq_world_add_inventory(w, "PlatovaZbroj", "Plate armor", 1u));
+    CHECK(!inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PlatovaZbroj")));
+    w->level = 2;
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PlatovaZbroj")));
+    CHECK(strcmp(w->equip[INQ_EQUIP_ARMOR], "PlatovaZbroj") == 0);
+    CHECK(w->lp2_layers[1].loaded && inq_world_ensure_player_sprite(w));
+    CHECK(combat_player_rgba_digest(w) != initial_digest);
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_ARMOR));
+    CHECK(w->equip[INQ_EQUIP_ARMOR][0] == '\0');
+    CHECK(inq_world_ensure_player_sprite(w));
+    CHECK(combat_player_rgba_digest(w) == initial_digest);
+
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PlatovaZbroj")));
+    CHECK(inq_world_change_level(w, "kes1a", false, 0, 0, 800u, 600u));
+    size_t index = 0u;
+    for (; index < w->npc_count; ++index) {
+        const struct inq_world_npc *npc = &w->npcs[index];
+        if (npc->hostile && !npc->dead && npc->max_hp > 0 && npc->hp > 0)
+            break;
+    }
+    CHECK(index < w->npc_count);
+    const struct inq_world_npc *npc = &w->npcs[index];
+    const size_t map_index = npc->map_index;
+    const int32_t loaded_max_hp = npc->max_hp;
+    const int32_t loaded_hp = npc->hp;
+    struct inq_world_npc legacy_npc = {
+        .map_index = map_index, .level = 3,
+        .x = npc->x, .y = npc->y, .x_q16 = npc->x_q16, .y_q16 = npc->y_q16,
+    };
+    memcpy(legacy_npc.id, npc->id, sizeof legacy_npc.id);
+    struct inq_world_save legacy_kes = {0};
+    strcpy(legacy_kes.level_name, "kes1a");
+    legacy_kes.active_npc_index = -1;
+    legacy_kes.npcs = &legacy_npc;
+    legacy_kes.npc_count = 1u;
+    legacy_kes.player_x = w->player_x;
+    legacy_kes.player_y = w->player_y;
+    legacy_kes.player_x_q16 = w->player_x_q16;
+    legacy_kes.player_y_q16 = w->player_y_q16;
+    const int32_t initial_exp = w->exp;
+    w->hp = w->max_hp = 2000;
+    w->str = 180;
+    w->intel = 60;
+    static const int32_t spawn_offsets[][2] = { {-32, 0}, {32, 0}, {0, -32}, {0, 32} };
+    bool found_spawn = false;
+    for (size_t i = 0u; i < sizeof spawn_offsets / sizeof spawn_offsets[0]; ++i) {
+        w->player_x = npc->x + spawn_offsets[i][0];
+        w->player_y = npc->y + spawn_offsets[i][1];
+        if (inq_world_segment_walkable(w, w->player_x, w->player_y, npc->x, npc->y)) {
+            found_spawn = true;
+            break;
+        }
+    }
+    CHECK(found_spawn);
+    w->player_x_q16 = (int64_t)w->player_x * 65536;
+    w->player_y_q16 = (int64_t)w->player_y * 65536;
+    inq_world_select_spell(w, 8u);
+    CHECK(inq_world_cast_spell(w, 8u, npc->x, npc->y));
+    CHECK(inq_world_combat_attack_npc(w, index));
+    for (unsigned tick = 0u; tick < 600u && !npc->dead && w->hp > 0; ++tick) {
+        inq_world_step(w, 800u, 600u);
+        if (!npc->dead && w->hp > 0 && w->attack_cd == 0)
+            CHECK(inq_world_combat_attack_npc(w, index));
+    }
+    CHECK(npc->dead && npc->hp == 0 && npc->combat_state == INQ_NPC_DEAD && w->exp > initial_exp);
+    CHECK(inq_world_save_capture(w, &save));
+    /* The killing cast can still occupy the first slot in the saved state. */
+    w->projs[0].active = false;
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell(w, 8u, w->player_x + 120, w->player_y));
+    CHECK(w->projs[0].active);
+    CHECK(inq_world_change_level(w, "hillbrandt", false, 0, 0, 800u, 600u));
+    CHECK(!w->projs[0].active);
+    CHECK(inq_world_change_level(w, "kes1a", false, 0, 0, 800u, 600u));
+    npc = combat_npc_by_map_index(w, map_index);
+    CHECK(npc && npc->dead && npc->hp == 0 && npc->combat_state == INQ_NPC_DEAD);
+    CHECK(w->exp == save.exp);
+
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_ARMOR));
+    w->exp = 0;
+    w->level = 0;
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    npc = combat_npc_by_map_index(w, map_index);
+    CHECK(npc && npc->dead && npc->hp == 0 && npc->combat_state == INQ_NPC_DEAD);
+    CHECK(strcmp(w->level_name, "kes1a") == 0 && w->exp == save.exp && w->level == save.level);
+    CHECK(strcmp(w->equip[INQ_EQUIP_ARMOR], "PlatovaZbroj") == 0);
+    CHECK(memcmp(w->equip, save.equip, sizeof w->equip) == 0 && w->lp2_layers[1].loaded);
+    struct inq_world_save bad_lp2 = save;
+    snprintf(bad_lp2.equip[INQ_EQUIP_ARMOR], sizeof bad_lp2.equip[0], "NoSuchArmor999");
+    CHECK(inq_world_ensure_player_sprite(w));
+    const uint64_t prev_digest = combat_player_rgba_digest(w);
+    char prev_armor[sizeof w->equip[0]];
+    memcpy(prev_armor, w->equip[INQ_EQUIP_ARMOR], sizeof prev_armor);
+    CHECK(!inq_world_save_restore(w, &bad_lp2, 800u, 600u));
+    CHECK(strcmp(w->equip[INQ_EQUIP_ARMOR], prev_armor) == 0);
+    CHECK(combat_player_rgba_digest(w) == prev_digest);
+
+    struct inq_world_save bad_path = save;
+    snprintf(bad_path.equip[INQ_EQUIP_ARMOR], sizeof bad_path.equip[0], "../bad");
+    CHECK(!inq_world_save_restore(w, &bad_path, 800u, 600u));
+    CHECK(inq_world_load_pro(w, "../bad", 0u) == NULL);
+
+    const struct inq_item_def *relic = inq_itm_find(&w->itm_db, "relikvie_MichaeluvStit");
+    CHECK(relic != NULL);
+    if (w->level < relic->req_level)
+        w->level = relic->req_level;
+    CHECK(inq_world_add_inventory(w, "relikvie_MichaeluvStit", "Michael's Shield", 1u));
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "relikvie_MichaeluvStit")));
+    CHECK(strcmp(w->equip[INQ_EQUIP_SHIELD], "relikvie_MichaeluvStit") == 0 &&
+          !w->lp2_layers[3].loaded);
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_ARMOR));
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PlatovaZbroj")));
+    CHECK(w->lp2_layers[1].loaded);
+
+    {
+        CHECK(inq_world_ensure_player_sprite(w) && w->cached_valid);
+        const struct inq_lp2 *base = &w->lp2_layers[0].lp2;
+        CHECK(w->cached_slot < base->base_slot_count);
+        const struct inq_lp2_base_slot *slot = &base->base_slots[w->cached_slot];
+        CHECK(slot->present && w->cached_frame < slot->frame_count);
+        const uint32_t frame_index = slot->frames[w->cached_frame].frame_idx;
+        CHECK(frame_index < base->frame_count && !base->frames[frame_index].empty);
+        struct inq_lp2_frame_desc *frame = &base->frames[frame_index];
+        const struct inq_lp2_frame_desc saved_frame = *frame;
+        struct inq_world_save bad = save;
+        bad.player_moving = w->player_moving;
+        bad.player_dir = w->player_dir;
+        bad.anim_frame = w->cached_frame;
+        if (slot->frame_count > 1u) {
+            struct inq_world_save fallback = bad;
+            memcpy(fallback.equip, w->equip, sizeof fallback.equip);
+            frame->x2 = frame->x1;
+            const bool restored = inq_world_save_restore(w, &fallback, 800u, 600u);
+            *frame = saved_frame;
+            CHECK(restored && w->cached_frame != bad.anim_frame);
+        }
+
+        const size_t frame_bytes = base->frame_count * sizeof *saved_frames;
+        saved_frames = malloc(frame_bytes);
+        CHECK(saved_frames != NULL);
+        memcpy(saved_frames, base->frames, frame_bytes);
+        const int32_t pre_gold = w->gold;
+        const uint64_t pre_digest = combat_player_rgba_digest(w);
+        char pre_equip[sizeof w->equip];
+        memcpy(pre_equip, w->equip, sizeof pre_equip);
+        CHECK(pre_gold <= INT32_MAX - 123);
+        bad.gold = pre_gold + 123;
+
+        combat_break_lp2_slot(base, slot);
+        const bool restored = inq_world_save_restore(w, &bad, 800u, 600u);
+        memcpy(base->frames, saved_frames, frame_bytes);
+        CHECK(!restored);
+        CHECK(w->gold == pre_gold && memcmp(w->equip, pre_equip, sizeof pre_equip) == 0);
+        CHECK(combat_player_rgba_digest(w) == pre_digest);
+
+        w->player_moving = false;
+        w->player_dir = 0u;
+        CHECK(inq_world_ensure_player_sprite(w) && w->cached_valid && w->cached_slot == 0u);
+        const uint32_t cached_slot = w->cached_slot;
+        const uint32_t cached_frame = w->cached_frame;
+        const uint64_t cached_digest = combat_player_rgba_digest(w);
+        w->player_moving = true;
+        w->player_dir = 4u;
+        const uint32_t moving_slot = 8u + w->player_dir;
+        CHECK(moving_slot < base->base_slot_count && moving_slot != cached_slot);
+        const struct inq_lp2_base_slot *moving = &base->base_slots[moving_slot];
+        CHECK(moving->present && moving->frame_count > 0u);
+        combat_break_lp2_slot(base, moving);
+        CHECK(inq_world_ensure_player_sprite(w));
+        CHECK(w->cached_slot == cached_slot && w->cached_frame == cached_frame &&
+              combat_player_rgba_digest(w) == cached_digest);
+        CHECK(inq_world_save_capture(w, &cached_save));
+        CHECK(!cached_save.player_moving && cached_save.player_dir == 0u &&
+              cached_save.anim_frame == cached_frame);
+        CHECK(inq_world_save_restore(w, &cached_save, 800u, 600u));
+        memcpy(base->frames, saved_frames, frame_bytes);
+        inq_world_save_free(&cached_save);
+    }
+
+    CHECK(inq_world_change_level(w, "hillbrandt", false, 0, 0, 800u, 600u));
+    CHECK(inq_world_save_restore(w, &legacy_kes, 800u, 600u));
+    CHECK(strcmp(w->level_name, "kes1a") == 0);
+    npc = combat_npc_by_map_index(w, map_index);
+    CHECK(npc && strcmp(npc->id, legacy_npc.id) == 0);
+    CHECK(npc->max_hp == loaded_max_hp && npc->hp == loaded_hp && npc->hostile &&
+          !npc->dead && npc->level == 3);
+    result = 0;
+cleanup:
+    free(saved_frames);
+    inq_world_save_free(&cached_save);
     inq_world_save_free(&save);
     inq_world_destroy(w);
     free(w);

@@ -1,0 +1,1420 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "sim/world.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "core/core.h"
+#include "vfs/vfs.h"
+
+static const char default_equip[INQ_EQUIP_COUNT][64] = {
+    [INQ_EQUIP_WEAPON] = "Tesak",
+    [INQ_EQUIP_SHIELD] = "PestniStit"
+};
+
+static bool has_nul_str(const char *s, size_t n)
+{
+    return s != NULL && memchr(s, '\0', n) != NULL;
+}
+
+static enum inq_equip_slot fallback_default_slot(const char *id)
+{
+    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
+        if (default_equip[i][0] && id && id[0] && strcmp(default_equip[i], id) == 0)
+            return (enum inq_equip_slot)i;
+    }
+    return INQ_EQUIP_COUNT;
+}
+
+static const struct {
+    uint32_t id;
+    const char *name;
+    int32_t cost;
+    const char *projectile;
+    int32_t damage, radius;
+} prayers[INQ_WORLD_PALADIN_SPELLS] = {
+    {43u, "Healing Touch", 12, NULL, 0, 0},
+    {41u, "Endurance", 10, NULL, 0, 0},
+    {40u, "Bless", 15, NULL, 0, 0},
+    {34u, "Shield of Faith", 18, NULL, 0, 0},
+    {62u, "Blade of Fire", 20, NULL, 0, 0},
+    {36u, "Lightning", 22, "azriah-lightning", 25, 0},
+    {58u, "Ball of Lightning", 30, "kulovy blesk multi", 32, 48},
+    {59u, "Rain of Fire", 35, "fireball", 40, 64},
+    {69u, "Divine Wrath", 45, "goraphiel", 55, 80}
+};
+
+bool inq_world_combat_valid_proj_for_slot(uint8_t slot, const char *proj_name)
+{
+    return slot < INQ_WORLD_PALADIN_SPELLS && prayers[slot].projectile != NULL &&
+           proj_name != NULL && strcmp(proj_name, prayers[slot].projectile) == 0;
+}
+
+static char ascii_lower(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+}
+
+static void lowercase(char *text)
+{
+    for (; *text; ++text)
+        *text = ascii_lower(*text);
+}
+
+static bool safe_asset_segment(const char *s)
+{
+    if (!s || !s[0] || strcmp(s, ".") == 0 || strstr(s, ".."))
+        return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p == '/' || *p == '\\' || *p < 0x20u || *p >= 0x7fu)
+            return false;
+    }
+    return true;
+}
+
+bool inq_world_combat_valid_asset_segment(const char *s)
+{
+    return safe_asset_segment(s);
+}
+
+static bool potion_prefix(const char *id)
+{
+    const char *prefix = "lektvar";
+    for (; *prefix; ++prefix, ++id) {
+        if (ascii_lower(*id) != *prefix)
+            return false;
+    }
+    return true;
+}
+
+static int32_t clamp_i32(int64_t value)
+{
+    if (value > INT32_MAX)
+        return INT32_MAX;
+    if (value < INT32_MIN)
+        return INT32_MIN;
+    return (int32_t)value;
+}
+
+static void restore_vital(int32_t *value, int32_t cap, int64_t amount)
+{
+    if (amount <= 0)
+        return;
+    if (*value < cap) {
+        int64_t total = *value + amount;
+        *value = total >= cap ? cap : (int32_t)total;
+    }
+}
+
+static const struct inq_item_def *find_item(const struct inq_world *w, const char *id)
+{
+    return w->has_itm_db && id[0] ? inq_itm_find(&w->itm_db, id) : NULL;
+}
+
+static const char *default_equip_id(const struct inq_world *w, enum inq_equip_slot slot)
+{
+    const char *id = default_equip[slot];
+    if (!id[0])
+        return "";
+    if (!w || !w->has_itm_db)
+        return id;
+    if (!inq_world_combat_valid_equip_slot(w, slot, id))
+        return "";
+    if (slot == INQ_EQUIP_SHIELD) {
+        const char *def_wep = default_equip_id(w, INQ_EQUIP_WEAPON);
+        const struct inq_item_def *weapon = find_item(w, def_wep);
+        if (weapon && weapon->two_handed)
+            return "";
+    }
+    return id;
+}
+
+void inq_world_combat_init_data(struct inq_world *w)
+{
+    if (!w || !w->vfs)
+        return;
+
+    uint8_t *raw = NULL;
+    size_t len = 0u;
+    if (!w->has_itm_db) {
+        if (inq_vfs_read_alloc(w->vfs, "data/main.itm", &raw, &len) == INQ_VFS_OK)
+            w->has_itm_db = inq_itm_parse(raw, len, &w->itm_db) == INQ_FMT_OK;
+        free(raw);
+        raw = NULL;
+        if (w->has_itm_db &&
+            inq_vfs_read_alloc(w->vfs, "local/itdesc.txt", &raw, &len) == INQ_VFS_OK)
+            (void)inq_itm_apply_descs(&w->itm_db, raw, len);
+        free(raw);
+        raw = NULL;
+    }
+    if (!w->has_proj_db) {
+        if (inq_vfs_read_alloc(w->vfs, "data/projdetails.txt", &raw, &len) == INQ_VFS_OK)
+            w->has_proj_db = inq_proj_details_parse(raw, len, &w->proj_db) == INQ_FMT_OK;
+        free(raw);
+        raw = NULL;
+    }
+    if (!w->has_spell_names) {
+        if (inq_vfs_read_alloc(w->vfs, "local/texts.txt", &raw, &len) == INQ_VFS_OK)
+            w->has_spell_names = inq_spell_names_parse(raw, len, &w->spell_names) == INQ_FMT_OK;
+        free(raw);
+    }
+}
+
+void inq_world_combat_free_data(struct inq_world *w)
+{
+    if (!w)
+        return;
+    inq_itm_free(&w->itm_db);
+    inq_proj_details_free(&w->proj_db);
+    inq_spell_names_free(&w->spell_names);
+    w->has_itm_db = false;
+    w->has_proj_db = false;
+    w->has_spell_names = false;
+    for (size_t i = 0; i < w->pro_count; ++i) {
+        if (w->pros[i].loaded)
+            inq_pro_free(&w->pros[i].pro);
+        w->pros[i].loaded = false;
+        w->pros[i].missing = false;
+    }
+    w->pro_count = 0u;
+    w->pro_miss_evict = 0u;
+}
+
+void inq_world_combat_default_equip(const struct inq_world *w, char out_equip[INQ_EQUIP_COUNT][64])
+{
+    memset(out_equip, 0, INQ_EQUIP_COUNT * sizeof out_equip[0]);
+    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
+        const char *id = default_equip_id(w, (enum inq_equip_slot)i);
+        if (id[0])
+            memcpy(out_equip[i], id, strlen(id) + 1u);
+    }
+}
+
+void inq_world_combat_reset_player(struct inq_world *w)
+{
+    if (!w)
+        return;
+    w->level = 1;
+    w->stat_points = 0;
+    w->str = 14;
+    w->dex = 12;
+    w->con = 14;
+    w->intel = 10;
+    w->cha = 10;
+    w->attack_cd = 0;
+    w->hit_ticks = 0;
+    w->buff_bless_ticks = 0u;
+    w->buff_shield_ticks = 0u;
+    w->buff_fire_ticks = 0u;
+    w->selected_spell = 0u;
+    w->combat_rng = 1u;
+    inq_world_combat_default_equip(w, w->equip);
+    memset(w->projs, 0, sizeof w->projs);
+}
+
+static void free_layer(struct inq_world_lp2_layer *layer)
+{
+    inq_lp2_free(&layer->lp2);
+    free(layer->raw);
+    *layer = (struct inq_world_lp2_layer){0};
+}
+
+void inq_world_combat_free_staged_lp2(struct inq_world_lp2_layer staged[3])
+{
+    if (!staged)
+        return;
+    for (size_t i = 0; i < 3u; ++i)
+        free_layer(&staged[i]);
+}
+
+static bool load_lp2_layer(struct inq_vfs *vfs, const char *path,
+                           struct inq_world_lp2_layer *layer)
+{
+    enum inq_vfs_error verr = inq_vfs_read_alloc(vfs, path, &layer->raw, &layer->raw_len);
+    if (verr == INQ_VFS_ERR_NOT_FOUND)
+        return true;
+    if (verr == INQ_VFS_OK &&
+        inq_lp2_parse(layer->raw, layer->raw_len, false, &layer->lp2) == INQ_FMT_OK) {
+        layer->loaded = true;
+        return true;
+    }
+    free_layer(layer);
+    return false;
+}
+
+bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, const char equip[INQ_EQUIP_COUNT][64],
+                                      struct inq_world_lp2_layer out_layers[3])
+{
+    if (!vfs || !equip || !out_layers)
+        return false;
+    memset(out_layers, 0, 3u * sizeof out_layers[0]);
+    for (size_t i = 0; i < 3u; ++i) {
+        struct inq_world_lp2_layer *candidate = &out_layers[i];
+        const char *id = equip[i];
+        if (id[0]) {
+            if (!memchr(id, '\0', sizeof equip[i]) || !safe_asset_segment(id))
+                goto fail;
+            char path[INQ_VFS_PATH_MAX];
+            int n = snprintf(path, sizeof path,
+                             "animations/hlavni_postavy/paladin/%s_v1_k1-noweap-walk.lp2", id);
+            if (n < 0 || (size_t)n >= sizeof path)
+                goto fail;
+            lowercase(path);
+            if (!load_lp2_layer(vfs, path, candidate))
+                goto fail;
+        }
+        if (!candidate->loaded && i == INQ_EQUIP_ARMOR &&
+            !load_lp2_layer(vfs, "animations/hlavni_postavy/paladin/zasteranormal-noweap-walk.lp2",
+                            candidate))
+            goto fail;
+    }
+    return true;
+
+fail:
+    inq_world_combat_free_staged_lp2(out_layers);
+    return false;
+}
+
+void inq_world_combat_commit_player_lp2(struct inq_world *w, struct inq_world_lp2_layer staged[3])
+{
+    if (!w || !staged)
+        return;
+    for (size_t i = 0; i < 3u; ++i) {
+        free_layer(&w->lp2_layers[i + 1u]);
+        w->lp2_layers[i + 1u] = staged[i];
+        staged[i] = (struct inq_world_lp2_layer){0};
+    }
+    w->cached_valid = false;
+}
+
+bool inq_world_combat_reload_player_lp2(struct inq_world *w)
+{
+    if (!w || !w->vfs || !w->lp2_layers[0].loaded)
+        return true;
+
+    struct inq_world_lp2_layer staged[3];
+    /* C11 requires a cast to add const to the elements of an array pointer. */
+    if (!inq_world_combat_stage_player_lp2(w->vfs, (const char (*)[64])w->equip, staged))
+        return false;
+    struct inq_world_lp2_layer old[3];
+    memcpy(old, &w->lp2_layers[1], sizeof old);
+    memcpy(&w->lp2_layers[1], staged, sizeof staged);
+    memset(staged, 0, sizeof staged);
+    w->cached_valid = false;
+    if (!inq_world_ensure_player_sprite(w)) {
+        for (size_t i = 0; i < 3u; ++i)
+            free_layer(&w->lp2_layers[i + 1u]);
+        memcpy(&w->lp2_layers[1], old, sizeof old);
+        w->cached_valid = false;
+        (void)inq_world_ensure_player_sprite(w);
+        return false;
+    }
+    for (size_t i = 0; i < 3u; ++i)
+        free_layer(&old[i]);
+    return true;
+}
+
+const struct inq_pro *inq_world_load_pro(struct inq_world *w, const char *proj_name, uint8_t dir)
+{
+    static const char *const suffixes[8] = {"l", "lu", "u", "ru", "r", "rd", "d", "ld"};
+    char key[sizeof w->pros[0].key];
+    if (!w || !safe_asset_segment(proj_name))
+        return NULL;
+    int n = snprintf(key, sizeof key, "%s_%s", proj_name, suffixes[dir & 7u]);
+    if (n < 0 || (size_t)n >= sizeof key)
+        return NULL;
+    lowercase(key);
+    for (size_t i = 0; i < w->pro_count; ++i) {
+        if ((w->pros[i].loaded || w->pros[i].missing) && strcmp(w->pros[i].key, key) == 0)
+            return w->pros[i].loaded ? &w->pros[i].pro : NULL;
+    }
+    if (!w->vfs)
+        return NULL;
+
+    char path[INQ_VFS_PATH_MAX];
+    n = snprintf(path, sizeof path, "animations/proj/%s/%s.pro", proj_name, key);
+    if (n < 0 || (size_t)n >= sizeof path)
+        return NULL;
+    lowercase(path);
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    struct inq_pro pro = {0};
+    enum inq_vfs_error vfs_err = inq_vfs_read_alloc(w->vfs, path, &raw, &len);
+    enum inq_fmt_err fmt_err = vfs_err == INQ_VFS_OK ?
+        inq_pro_parse(raw, len, &pro) : INQ_FMT_OK;
+    free(raw);
+    if (vfs_err == INQ_VFS_ERR_IO || vfs_err == INQ_VFS_ERR_NOMEM ||
+        fmt_err == INQ_FMT_ERR_OOM) {
+        inq_pro_free(&pro);
+        return NULL;
+    }
+    bool ok = vfs_err == INQ_VFS_OK && fmt_err == INQ_FMT_OK;
+
+    struct inq_world_pro_entry *entry = NULL;
+    if (w->pro_count < INQ_WORLD_MAX_PROS) {
+        entry = &w->pros[w->pro_count++];
+    } else {
+        for (size_t i = 0; i < INQ_WORLD_MAX_PROS; ++i) {
+            size_t idx = (w->pro_miss_evict + i) % INQ_WORLD_MAX_PROS;
+            if (w->pros[idx].missing && !w->pros[idx].loaded) {
+                entry = &w->pros[idx];
+                inq_pro_free(&entry->pro);
+                memset(entry, 0, sizeof *entry);
+                w->pro_miss_evict = (uint8_t)((idx + 1u) % INQ_WORLD_MAX_PROS);
+                break;
+            }
+        }
+    }
+    if (!entry) {
+        inq_pro_free(&pro);
+        return NULL;
+    }
+    memcpy(entry->key, key, strlen(key) + 1u);
+    entry->loaded = ok;
+    entry->missing = !ok;
+    if (!ok) {
+        inq_pro_free(&pro);
+        return NULL;
+    }
+    entry->pro = pro;
+    return &entry->pro;
+}
+
+void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int32_t *out_max)
+{
+    if (!w) {
+        if (out_min)
+            *out_min = 0;
+        if (out_max)
+            *out_max = 0;
+        return;
+    }
+    const char *weapon = w->equip[INQ_EQUIP_WEAPON];
+    const struct inq_item_def *def = find_item(w, weapon);
+    int32_t low = def ? def->hit_min : (weapon[0] ? 4 : 1);
+    int32_t high = def ? def->hit_max : (weapon[0] ? 8 : 3);
+    int32_t bonus = w->str / 4 + (w->buff_bless_ticks ? 3 : 0) +
+                    (w->buff_fire_ticks ? 6 : 0);
+    low = clamp_i32((int64_t)low + bonus);
+    high = clamp_i32((int64_t)high + bonus);
+    if (low < 1)
+        low = 1;
+    if (out_min)
+        *out_min = low;
+    if (out_max)
+        *out_max = high < low ? low : high;
+}
+
+int32_t inq_world_player_armor(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    static const enum inq_equip_slot slots[] = {
+        INQ_EQUIP_ARMOR, INQ_EQUIP_SHIELD, INQ_EQUIP_HELM,
+        INQ_EQUIP_BOOTS, INQ_EQUIP_GLOVES, INQ_EQUIP_BELT
+    };
+    int64_t armor = w->dex / 4 + (w->buff_shield_ticks ? 10 : 0);
+    for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i) {
+        const char *id = w->equip[slots[i]];
+        const struct inq_item_def *def = find_item(w, id);
+        if (def)
+            armor += def->quality;
+        else if (id[0])
+            armor += 2;
+    }
+    return clamp_i32(armor);
+}
+
+static enum inq_equip_slot slot_for_type(uint8_t type)
+{
+    switch (type) {
+    case 0: return INQ_EQUIP_ARMOR;
+    case 1: return INQ_EQUIP_SHIELD;
+    case 2: return INQ_EQUIP_WEAPON;
+    case 7: return INQ_EQUIP_HELM;
+    case 8: return INQ_EQUIP_BOOTS;
+    case 9: return INQ_EQUIP_GLOVES;
+    case 10: return INQ_EQUIP_AMULET;
+    case 11: return INQ_EQUIP_RING;
+    case 12: return INQ_EQUIP_BELT;
+    default: return INQ_EQUIP_COUNT;
+    }
+}
+
+bool inq_world_combat_valid_equip_slot(const struct inq_world *w, enum inq_equip_slot slot,
+                                       const char *id)
+{
+    if ((unsigned int)slot >= INQ_EQUIP_COUNT)
+        return false;
+    if (id && !id[0])
+        return true;
+    if (!safe_asset_segment(id) || strlen(id) >= sizeof(((struct inq_world_inv_item *)0)->item_id))
+        return false;
+    if (!w || !w->has_itm_db)
+        return fallback_default_slot(id) == slot;
+    const struct inq_item_def *def = inq_itm_find(&w->itm_db, id);
+    return def && slot_for_type(def->type) == slot;
+}
+
+static void consume_item(struct inq_world *w, size_t index)
+{
+    if (--w->inventory[index].count == 0u) {
+        --w->inventory_count;
+        memmove(&w->inventory[index], &w->inventory[index + 1u],
+                (w->inventory_count - index) * sizeof w->inventory[0]);
+        w->inventory[w->inventory_count] = (struct inq_world_inv_item){0};
+    }
+}
+
+static const char *item_label(const struct inq_world *w, const char *id)
+{
+    const struct inq_item_def *def = find_item(w, id);
+    return def && def->vis_name && def->vis_name[0] ? def->vis_name : id;
+}
+
+static void log_item(struct inq_world *w, const char *action, const char *name)
+{
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof line, "%s %s", action, name);
+    inq_world_push_log(w, line);
+}
+
+/* Index equal to inventory_count represents unequipping without an incoming item. */
+static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size_t index)
+{
+    struct inq_world_inv_item saved[INQ_WORLD_MAX_INVENTORY];
+    size_t saved_count = w->inventory_count;
+    char saved_equip[INQ_EQUIP_COUNT][64];
+    memcpy(saved, w->inventory, sizeof saved);
+    memcpy(saved_equip, w->equip, sizeof saved_equip);
+    if (!has_nul_str(saved_equip[slot], sizeof saved_equip[slot]))
+        return false;
+    const char *previous = saved_equip[slot];
+
+    bool incoming = index < saved_count;
+    enum inq_equip_slot conflict_slot = INQ_EQUIP_COUNT;
+    if (incoming) {
+        if (!has_nul_str(saved[index].item_id, sizeof saved[index].item_id) ||
+            !has_nul_str(saved[index].vis_name, sizeof saved[index].vis_name))
+            return false;
+        const char *id = saved[index].item_id;
+        if (strlen(id) >= sizeof w->equip[0] ||
+            !inq_world_combat_valid_equip_slot(w, slot, id))
+            return false;
+        const struct inq_item_def *def = find_item(w, id);
+        if (slot == INQ_EQUIP_WEAPON && def && def->two_handed &&
+            saved_equip[INQ_EQUIP_SHIELD][0]) {
+            conflict_slot = INQ_EQUIP_SHIELD;
+        } else if (slot == INQ_EQUIP_SHIELD && saved_equip[INQ_EQUIP_WEAPON][0]) {
+            if (!has_nul_str(saved_equip[INQ_EQUIP_WEAPON], sizeof saved_equip[INQ_EQUIP_WEAPON]))
+                return false;
+            const struct inq_item_def *wdef = find_item(w, saved_equip[INQ_EQUIP_WEAPON]);
+            if (wdef && wdef->two_handed)
+                conflict_slot = INQ_EQUIP_WEAPON;
+        }
+    }
+
+    if (conflict_slot != INQ_EQUIP_COUNT &&
+        !has_nul_str(saved_equip[conflict_slot], sizeof saved_equip[conflict_slot]))
+        return false;
+    if (incoming)
+        consume_item(w, index);
+    if (previous[0] && !inq_world_add_inventory(w, previous, item_label(w, previous), 1u))
+        goto rollback;
+    if (conflict_slot != INQ_EQUIP_COUNT) {
+        const char *conflict = saved_equip[conflict_slot];
+        if (!inq_world_add_inventory(w, conflict, item_label(w, conflict), 1u))
+            goto rollback;
+        memset(w->equip[conflict_slot], 0, sizeof w->equip[conflict_slot]);
+    }
+    memset(w->equip[slot], 0, sizeof w->equip[slot]);
+    if (incoming)
+        memcpy(w->equip[slot], saved[index].item_id, strlen(saved[index].item_id) + 1u);
+    if ((slot <= INQ_EQUIP_SHIELD || conflict_slot <= INQ_EQUIP_SHIELD) &&
+        !inq_world_combat_reload_player_lp2(w))
+        goto rollback;
+
+    if (incoming) {
+        const struct inq_world_inv_item *item = &saved[index];
+        log_item(w, "Equipped", item->vis_name[0] ? item->vis_name : item->item_id);
+    } else {
+        log_item(w, "Unequipped", item_label(w, previous));
+    }
+    return true;
+
+rollback:
+    memcpy(w->equip, saved_equip, sizeof saved_equip);
+    memcpy(w->inventory, saved, sizeof saved);
+    w->inventory_count = saved_count;
+    return false;
+}
+
+bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
+{
+    if (!w || w->hp <= 0 || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (!has_nul_str(item->item_id, sizeof item->item_id) ||
+        !has_nul_str(item->vis_name, sizeof item->vis_name) ||
+        !item->count || !item->item_id[0])
+        return false;
+
+    const struct inq_item_def *def = find_item(w, item->item_id);
+    if (def ? def->type == 3u : !w->has_itm_db && potion_prefix(item->item_id)) {
+        int32_t type = def ? def->potion_type : 0;
+        if (type == 0) {
+            restore_vital(&w->hp, w->max_hp, 35);
+        } else if (type == 1) {
+            restore_vital(&w->mana, w->max_mana, 35);
+        } else {
+            restore_vital(&w->hp, w->max_hp, 25);
+            restore_vital(&w->mana, w->max_mana, 25);
+            restore_vital(&w->stamina, w->max_stamina, 25);
+        }
+        log_item(w, "Used", item->vis_name[0] ? item->vis_name : item->item_id);
+        consume_item(w, inv_idx);
+        return true;
+    }
+    enum inq_equip_slot slot = INQ_EQUIP_COUNT;
+    if (def != NULL) {
+        if (def->req_level > w->level)
+            return false;
+        slot = slot_for_type(def->type);
+    } else if (!w->has_itm_db) {
+        slot = fallback_default_slot(item->item_id);
+    } else {
+        return false;
+    }
+    if (slot == INQ_EQUIP_COUNT || strlen(item->item_id) >= sizeof w->equip[0] ||
+        !inq_world_combat_valid_equip_slot(w, slot, item->item_id))
+        return false;
+    return change_equipment(w, slot, inv_idx);
+}
+
+bool inq_world_unequip_slot(struct inq_world *w, enum inq_equip_slot slot)
+{
+    return w && w->hp > 0 && (unsigned int)slot < INQ_EQUIP_COUNT && w->equip[slot][0] &&
+           has_nul_str(w->equip[slot], sizeof w->equip[slot]) &&
+           (w->has_itm_db || fallback_default_slot(w->equip[slot]) == slot) &&
+           change_equipment(w, slot, w->inventory_count);
+}
+
+bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx)
+{
+    if (!w || w->hp <= 0 || w->stat_points <= 0)
+        return false;
+    int32_t *stats[] = {&w->str, &w->dex, &w->con, &w->intel, &w->cha};
+    if (stat_idx >= sizeof stats / sizeof stats[0] || *stats[stat_idx] >= INT32_MAX)
+        return false;
+    ++*stats[stat_idx];
+    if (stat_idx == 2u) {
+        w->max_hp = clamp_i32((int64_t)w->max_hp + 10);
+        w->hp = clamp_i32((int64_t)w->hp + 10);
+    } else if (stat_idx == 3u) {
+        w->max_mana = clamp_i32((int64_t)w->max_mana + 8);
+        w->mana = clamp_i32((int64_t)w->mana + 8);
+    }
+    if (w->hp > w->max_hp)
+        w->hp = w->max_hp;
+    if (w->mana > w->max_mana)
+        w->mana = w->max_mana;
+    --w->stat_points;
+    return true;
+}
+
+uint32_t inq_world_spell_id_for_slot(uint8_t slot)
+{
+    return slot < INQ_WORLD_PALADIN_SPELLS ? prayers[slot].id : 0u;
+}
+
+const char *inq_world_spell_name(const struct inq_world *w, uint8_t slot)
+{
+    if (!w || slot >= INQ_WORLD_PALADIN_SPELLS)
+        return "";
+    const char *name = w->has_spell_names ? w->spell_names.names[prayers[slot].id] : NULL;
+    return name && name[0] ? name : prayers[slot].name;
+}
+
+int32_t inq_world_spell_mana_cost(uint8_t slot)
+{
+    return slot < INQ_WORLD_PALADIN_SPELLS ? prayers[slot].cost : 0;
+}
+
+void inq_world_select_spell(struct inq_world *w, uint8_t slot)
+{
+    if (w && slot < INQ_WORLD_PALADIN_SPELLS)
+        w->selected_spell = slot;
+}
+
+static uint64_t next_rng(struct inq_world *w)
+{
+    struct inq_rng r = { .state = w->combat_rng };
+    uint64_t v = inq_rng_next_u64(&r);
+    w->combat_rng = r.state;
+    return v;
+}
+
+static int32_t roll_range(struct inq_world *w, int32_t low, int32_t high)
+{
+    if (high < low)
+        high = low;
+    uint64_t span = (uint64_t)((int64_t)high - low) + 1u;
+    struct inq_rng r = { .state = w->combat_rng };
+    uint32_t offset = span <= UINT32_MAX ? inq_rng_range_u32(&r, (uint32_t)span) :
+                                         (uint32_t)(inq_rng_next_u64(&r) >> 32);
+    w->combat_rng = r.state;
+    return (int32_t)((int64_t)low + offset);
+}
+
+static uint8_t combat_chr_dir(int64_t dx, int64_t dy)
+{
+    if (dx == 0 && dy == 0)
+        return 6u;
+    uint64_t ax = dx < 0 ? 0u - (uint64_t)dx : (uint64_t)dx;
+    uint64_t ay = dy < 0 ? 0u - (uint64_t)dy : (uint64_t)dy;
+    if (ay <= (ax / 1000u) * 414u + (ax % 1000u) * 414u / 1000u)
+        return dx < 0 ? 0u : 4u;
+    if (ax <= (ay / 1000u) * 414u + (ay % 1000u) * 414u / 1000u)
+        return dy < 0 ? 2u : 6u;
+    if (dy < 0)
+        return dx < 0 ? 1u : 3u;
+    return dx < 0 ? 7u : 5u;
+}
+
+static void player_facing_delta(uint8_t player_dir, int32_t *out_dx, int32_t *out_dy)
+{
+    static const int32_t dx[] = {0, -1, -1, -1, 0, 1, 1, 1};
+    static const int32_t dy[] = {1, 1, 0, -1, -1, -1, 0, 1};
+    *out_dx = dx[player_dir & 7u];
+    *out_dy = dy[player_dir & 7u];
+}
+
+static bool within_radius(int64_t dx, int64_t dy, int32_t radius)
+{
+    int64_t r = radius;
+    return dx >= -r && dx <= r && dy >= -r && dy <= r &&
+           dx * dx + dy * dy <= r * r;
+}
+
+static bool segment_hits_circle(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                int32_t cx, int32_t cy, int32_t radius,
+                                double *out_t, int32_t *out_hx, int32_t *out_hy)
+{
+    double dx = (double)x1 - (double)x0, dy = (double)y1 - (double)y0;
+    double ox = (double)x0 - (double)cx, oy = (double)y0 - (double)cy;
+    double c = ox * ox + oy * oy - (double)radius * (double)radius;
+    double half_b = ox * dx + oy * dy;
+    double t = 0.0;
+    if (c <= 0.0) {
+        if (half_b > 0.0)
+            return false;
+    } else {
+        double a = dx * dx + dy * dy;
+        if (a <= 0.0)
+            return false;
+        double disc = half_b * half_b - a * c;
+        if (disc < 0.0)
+            return false;
+        t = (-half_b - sqrt(disc)) / a;
+        if (t < 0.0 || t > 1.0)
+            return false;
+    }
+    double hx = (double)x0 + t * dx, hy = (double)y0 + t * dy;
+    *out_t = t;
+    *out_hx = clamp_i32((int64_t)llround(hx));
+    *out_hy = clamp_i32((int64_t)llround(hy));
+    return true;
+}
+
+static uint64_t combat_isqrt(uint64_t n)
+{
+    uint64_t root = 0u;
+    uint64_t bit = UINT64_C(1) << 62;
+    while (bit > n)
+        bit >>= 2;
+    for (; bit != 0u; bit >>= 2) {
+        if (n >= root + bit) {
+            n -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+    }
+    return root;
+}
+
+static int32_t q16_to_px_combat(int64_t q16)
+{
+    int64_t fraction = q16 % 65536;
+    return clamp_i32(q16 / 65536 + (fraction >= 32768) - (fraction <= -32768));
+}
+
+static int64_t add_q16(int64_t pos, int64_t velocity)
+{
+    if (velocity > 0 && pos > INT64_MAX - velocity)
+        return INT64_MAX;
+    if (velocity < 0 && pos < INT64_MIN - velocity)
+        return INT64_MIN;
+    return pos + velocity;
+}
+
+static void combat_velocity(int64_t dx, int64_t dy, int32_t speed,
+                            int32_t *vx, int32_t *vy)
+{
+    if ((dx == 0 && dy == 0) || speed <= 0) {
+        *vx = 0;
+        *vy = 0;
+        return;
+    }
+    if (speed > 65536) {
+        double length = sqrt((double)dx * dx + (double)dy * dy);
+        *vx = clamp_i32((int64_t)llround(speed * (dx / length)));
+        *vy = clamp_i32((int64_t)llround(speed * (dy / length)));
+        return;
+    }
+    /* Bound the coordinates before computing a Q12 length. */
+    const int64_t axis_limit = INT64_C(1) << 18;
+    while (dx < -axis_limit || dx > axis_limit || dy < -axis_limit || dy > axis_limit) {
+        dx /= 2;
+        dy /= 2;
+    }
+    int64_t length = (int64_t)combat_isqrt((uint64_t)(dx * dx + dy * dy) << 24);
+    if (length <= 0) {
+        *vx = 0;
+        *vy = 0;
+        return;
+    }
+    int64_t scale = (int64_t)speed * 4096;
+    int64_t x = dx * scale, y = dy * scale;
+    *vx = (int32_t)((x + (x < 0 ? -length / 2 : length / 2)) / length);
+    *vy = (int32_t)((y + (y < 0 ? -length / 2 : length / 2)) / length);
+}
+
+static bool death_delta_matches(const struct inq_world *w,
+                                const struct inq_world_level_delta *delta,
+                                size_t map_index)
+{
+    if (delta->kind != 4u || delta->map_index != map_index)
+        return false;
+    for (size_t i = 0; i < sizeof delta->level_name; ++i) {
+        if (ascii_lower(delta->level_name[i]) != ascii_lower(w->level_name[i]))
+            return false;
+        if (!delta->level_name[i])
+            return true;
+    }
+    return true;
+}
+
+bool inq_world_combat_npc_is_dead_delta(const struct inq_world *w, size_t map_index)
+{
+    if (!w || !w->level_deltas)
+        return false;
+    for (size_t i = 0; i < w->level_delta_count; ++i) {
+        const struct inq_world_level_delta *delta = &w->level_deltas[i];
+        if (delta->val != 0u && death_delta_matches(w, delta, map_index))
+            return true;
+    }
+    return false;
+}
+
+bool inq_world_combat_record_death_delta(struct inq_world *w, size_t map_index)
+{
+    if (!w)
+        return false;
+    if (w->level_deltas) {
+        for (size_t i = 0; i < w->level_delta_count; ++i) {
+            struct inq_world_level_delta *delta = &w->level_deltas[i];
+            if (death_delta_matches(w, delta, map_index)) {
+                delta->val = 1u;
+                return true;
+            }
+        }
+    }
+    if (w->level_delta_count >= INQ_WORLD_SAVE_MAX_RECORDS)
+        return false;
+    if (!w->level_deltas || w->level_delta_count >= w->level_delta_cap) {
+        size_t max_cap = SIZE_MAX / sizeof *w->level_deltas;
+        if (w->level_delta_cap > max_cap / 2u)
+            return false;
+        size_t cap = w->level_delta_cap ? w->level_delta_cap * 2u : 64u;
+        if (cap <= w->level_delta_count || cap > max_cap)
+            return false;
+        struct inq_world_level_delta *deltas = realloc(w->level_deltas, cap * sizeof *deltas);
+        if (!deltas)
+            return false;
+        w->level_deltas = deltas;
+        w->level_delta_cap = cap;
+    }
+    struct inq_world_level_delta *delta = &w->level_deltas[w->level_delta_count++];
+    *delta = (struct inq_world_level_delta){.kind = 4u, .map_index = map_index, .val = 1u};
+    memcpy(delta->level_name, w->level_name, sizeof delta->level_name - 1u);
+    lowercase(delta->level_name);
+    return true;
+}
+
+void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount)
+{
+    if (!w)
+        return;
+    w->exp = clamp_i32((int64_t)w->exp + amount);
+    if (w->level < 1)
+        w->level = 1;
+    while (w->level < 99 && w->exp >= (int64_t)w->level * 250) {
+        ++w->level;
+        w->stat_points = clamp_i32((int64_t)w->stat_points + 3);
+        w->max_hp = clamp_i32((int64_t)w->max_hp + 12);
+        w->max_mana = clamp_i32((int64_t)w->max_mana + 6);
+        if (w->hp > 0) {
+            w->hp = w->max_hp;
+            w->mana = w->max_mana;
+        }
+        inq_world_push_log(w, "Level up!");
+    }
+}
+
+static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_dmg)
+{
+    if (npc_index >= w->npc_count || w->npcs[npc_index].dead)
+        return;
+    struct inq_world_npc *npc = &w->npcs[npc_index];
+    npc->hostile = true;
+    int64_t dmg = (int64_t)raw_dmg - npc->armor / 4;
+    int64_t hp = (int64_t)npc->hp - (dmg < 1 ? 1 : dmg);
+    if (hp > 0) {
+        npc->hp = (int32_t)hp;
+        npc->combat_state = INQ_NPC_HIT;
+        npc->state_ticks = 8u;
+        npc->moving = false;
+        return;
+    }
+
+    bool already_recorded = inq_world_combat_npc_is_dead_delta(w, npc->map_index);
+    if (!inq_world_combat_record_death_delta(w, npc->map_index)) {
+        npc->hp = 1;
+        npc->dead = false;
+        npc->combat_state = INQ_NPC_HIT;
+        npc->state_ticks = 8u;
+        npc->moving = false;
+        return;
+    }
+
+    npc->hp = 0;
+    npc->dead = true;
+    npc->combat_state = INQ_NPC_DEAD;
+    npc->moving = false;
+    npc->state_ticks = 0u;
+    if (!already_recorded) {
+        int32_t exp_gain = npc->exp_gain > 0 ? npc->exp_gain : 15;
+        inq_world_combat_gain_exp(w, exp_gain);
+        int32_t min_money = npc->min_money < 0 ? 0 : npc->min_money;
+        if (npc->max_money >= min_money && npc->max_money > 0) {
+            int32_t gold = roll_range(w, min_money, npc->max_money);
+            w->gold = clamp_i32((int64_t)w->gold + gold);
+        }
+    }
+    log_item(w, "Killed", npc->vis_name[0] ? npc->vis_name : npc->id);
+}
+
+bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
+{
+    if (!w || w->dlg.active || w->hp <= 0 || w->attack_cd > 0 ||
+        npc_index >= w->npc_count || w->npcs[npc_index].dead)
+        return false;
+    const struct inq_world_npc *npc = &w->npcs[npc_index];
+    int64_t dx = (int64_t)npc->x - w->player_x;
+    int64_t dy = (int64_t)npc->y - w->player_y;
+    if (!within_radius(dx, dy, 88) ||
+        !inq_world_segment_walkable(w, w->player_x, w->player_y, npc->x, npc->y))
+        return false;
+
+    w->attack_cd = 16;
+    w->player_dir = dx || dy ? (combat_chr_dir(dx, dy) + 2u) & 7u : 4u;
+    int32_t low, high;
+    inq_world_player_dmg_range(w, &low, &high);
+    apply_npc_damage(w, npc_index, roll_range(w, low, high));
+    return true;
+}
+
+void inq_world_combat_set_hostile(struct inq_world *w, size_t npc_index, bool group)
+{
+    if (!w || npc_index >= w->npc_count || w->npcs[npc_index].dead)
+        return;
+    struct inq_world_npc *npc = &w->npcs[npc_index];
+    npc->hostile = true;
+    (void)next_rng(w);
+    if (!group)
+        return;
+
+    for (size_t i = 0; i < w->npc_count; ++i) {
+        struct inq_world_npc *other = &w->npcs[i];
+        if (!other->dead && other->alignment == npc->alignment &&
+            within_radius((int64_t)other->x - npc->x, (int64_t)other->y - npc->y, 400))
+            other->hostile = true;
+    }
+}
+
+static bool launch_projectile(struct inq_world *w, uint8_t slot, int32_t target_x,
+                              int32_t target_y)
+{
+    struct inq_world_projectile *proj = NULL;
+    for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
+        if (!w->projs[i].active) {
+            proj = &w->projs[i];
+            break;
+        }
+    }
+    if (!proj)
+        return false;
+
+    const char *name = prayers[slot].projectile;
+    const struct inq_proj_detail *def = w->has_proj_db ?
+        inq_proj_details_find(&w->proj_db, name) : NULL;
+    int32_t speed = def ? def->speed / 40 : 16;
+    if (speed < 10)
+        speed = 10;
+    if (speed > 28)
+        speed = 28;
+
+    int64_t dx = (int64_t)target_x - w->player_x;
+    int64_t dy = (int64_t)target_y - w->player_y;
+    if (!dx && !dy) {
+        int32_t facing_x, facing_y;
+        player_facing_delta(w->player_dir, &facing_x, &facing_y);
+        dx = facing_x;
+        dy = facing_y;
+    }
+    *proj = (struct inq_world_projectile){
+        .active = true, .spell_slot = slot,
+        .x = w->player_x, .y = w->player_y,
+        .x_q16 = (int64_t)w->player_x * 65536,
+        .y_q16 = (int64_t)w->player_y * 65536,
+        .target_x = target_x, .target_y = target_y,
+        .damage = clamp_i32((int64_t)prayers[slot].damage + w->intel),
+        .aoe_radius = prayers[slot].radius,
+        .max_range = def && def->range > 0 ?
+            (def->range > 16384 ? 16384u : (uint32_t)def->range) : 240u
+    };
+    double len = sqrt((double)dx * dx + (double)dy * dy);
+    proj->vx_q16 = (int64_t)llround((double)dx * speed * 65536.0 / len);
+    proj->vy_q16 = (int64_t)llround((double)dy * speed * 65536.0 / len);
+    proj->vx = q16_to_px_combat(proj->vx_q16);
+    proj->vy = q16_to_px_combat(proj->vy_q16);
+    proj->dir = combat_chr_dir(proj->vx_q16, proj->vy_q16);
+    snprintf(proj->proj_name, sizeof proj->proj_name, "%s", name);
+    (void)inq_world_load_pro(w, proj->proj_name, proj->dir);
+    return true;
+}
+
+bool inq_world_cast_spell(struct inq_world *w, uint8_t slot, int32_t target_x, int32_t target_y)
+{
+    if (!w || w->dlg.active || w->hp <= 0 ||
+        slot >= INQ_WORLD_PALADIN_SPELLS || w->mana < prayers[slot].cost)
+        return false;
+    if (prayers[slot].projectile && !launch_projectile(w, slot, target_x, target_y))
+        return false;
+
+    w->mana -= prayers[slot].cost;
+    switch (slot) {
+    case 0:
+        restore_vital(&w->hp, w->max_hp, INT64_C(40) + (int64_t)w->intel * 2);
+        break;
+    case 1:
+        restore_vital(&w->stamina, w->max_stamina, INT64_C(50) + w->intel);
+        break;
+    case 2: w->buff_bless_ticks = 300u; break;
+    case 3: w->buff_shield_ticks = 300u; break;
+    case 4: w->buff_fire_ticks = 300u; break;
+    default: break;
+    }
+    log_item(w, "Cast", inq_world_spell_name(w, slot));
+    return true;
+}
+
+static void tick_projectile(struct inq_world *w, struct inq_world_projectile *proj)
+{
+    if (!proj->active)
+        return;
+    if ((proj->dist_traveled_q16 >> 16) != (uint64_t)proj->dist_traveled)
+        proj->dist_traveled_q16 = (uint64_t)proj->dist_traveled << 16;
+    if (proj->impacted) {
+        ++proj->anim_tick;
+        if (proj->impact_ticks > 0u)
+            --proj->impact_ticks;
+        if (proj->impact_ticks == 0u)
+            proj->active = false;
+        return;
+    }
+
+    uint64_t max_range_q16 = (uint64_t)proj->max_range << 16;
+    if (proj->dist_traveled_q16 >= max_range_q16) {
+        proj->active = false;
+        return;
+    }
+    uint64_t rem_q16 = max_range_q16 - proj->dist_traveled_q16;
+    if (proj->vx_q16 == 0 && proj->vy_q16 == 0 && (proj->vx != 0 || proj->vy != 0)) {
+        proj->vx_q16 = (int64_t)proj->vx * 65536;
+        proj->vy_q16 = (int64_t)proj->vy * 65536;
+    }
+    double step_len_q16 = hypot((double)proj->vx_q16, (double)proj->vy_q16);
+    if (step_len_q16 <= 0.0) {
+        proj->active = false;
+        return;
+    }
+    int64_t step_qx = proj->vx_q16, step_qy = proj->vy_q16;
+    if (step_len_q16 > (double)rem_q16) {
+        double scale = (double)rem_q16 / step_len_q16;
+        step_qx = llround((double)step_qx * scale);
+        step_qy = llround((double)step_qy * scale);
+    }
+
+    const int64_t min_q16 = (int64_t)INT32_MIN * 65536;
+    const int64_t max_q16 = (int64_t)INT32_MAX * 65536;
+    int32_t prev_x = proj->x, prev_y = proj->y;
+    int64_t prev_qx = proj->x_q16, prev_qy = proj->y_q16;
+    if (prev_qx < min_q16 || prev_qx > max_q16 || q16_to_px_combat(prev_qx) != prev_x)
+        prev_qx = (int64_t)prev_x * 65536;
+    if (prev_qy < min_q16 || prev_qy > max_q16 || q16_to_px_combat(prev_qy) != prev_y)
+        prev_qy = (int64_t)prev_y * 65536;
+    int64_t raw_qx = add_q16(prev_qx, step_qx);
+    int64_t raw_qy = add_q16(prev_qy, step_qy);
+    bool hit_bounds = raw_qx < min_q16 || raw_qx > max_q16 ||
+                      raw_qy < min_q16 || raw_qy > max_q16;
+    int64_t next_qx = raw_qx < min_q16 ? min_q16 : raw_qx > max_q16 ? max_q16 : raw_qx;
+    int64_t next_qy = raw_qy < min_q16 ? min_q16 : raw_qy > max_q16 ? max_q16 : raw_qy;
+    int64_t dx_step = (int64_t)q16_to_px_combat(next_qx) - prev_x;
+    int64_t dy_step = (int64_t)q16_to_px_combat(next_qy) - prev_y;
+    double rem_px = (double)rem_q16 / 65536.0;
+    bool range_end = step_len_q16 >= (double)rem_q16;
+    /* Rounded pixel endpoints must also fit within the available range. */
+    while (hypot((double)dx_step, (double)dy_step) > rem_px) {
+        if (llabs(dx_step) >= llabs(dy_step)) {
+            dx_step += dx_step < 0 ? 1 : -1;
+            next_qx = dx_step == 0 ? prev_qx : ((int64_t)prev_x + dx_step) * 65536;
+        } else {
+            dy_step += dy_step < 0 ? 1 : -1;
+            next_qy = dy_step == 0 ? prev_qy : ((int64_t)prev_y + dy_step) * 65536;
+        }
+        if (dx_step == 0 && dy_step == 0)
+            range_end = true;
+    }
+
+    int32_t nx = (int32_t)((int64_t)prev_x + dx_step);
+    int32_t ny = (int32_t)((int64_t)prev_y + dy_step);
+    bool arrived = false;
+    if (proj->aoe_radius > 0) {
+        double target_dist = hypot((double)proj->target_x - prev_x,
+                                   (double)proj->target_y - prev_y);
+        int64_t target_qx = (int64_t)proj->target_x * 65536;
+        int64_t target_qy = (int64_t)proj->target_y * 65536;
+        double tx = (double)(target_qx - prev_qx);
+        double ty = (double)(target_qy - prev_qy);
+        bool target_in_range = target_dist <= rem_px && hypot(tx, ty) <= (double)rem_q16;
+        if (target_dist == 0.0 && target_in_range) {
+            next_qx = prev_qx;
+            next_qy = prev_qy;
+            arrived = true;
+        } else {
+            double sdx = (double)(next_qx - prev_qx);
+            double sdy = (double)(next_qy - prev_qy);
+            double seg_len_sq = sdx * sdx + sdy * sdy;
+            double dot = tx * sdx + ty * sdy;
+            double cross = tx * sdy - ty * sdx;
+            if (target_in_range && seg_len_sq > 0.0 && dot >= 0.0 && dot <= seg_len_sq &&
+                cross * cross <= seg_len_sq * (65536.0 * 65536.0)) {
+                next_qx = target_qx;
+                next_qy = target_qy;
+                arrived = true;
+            }
+        }
+        if (arrived) {
+            nx = proj->target_x;
+            ny = proj->target_y;
+        }
+    }
+    bool blocked = (nx != prev_x || ny != prev_y) &&
+                   !inq_world_segment_walkable(w, prev_x, prev_y, nx, ny);
+    size_t hit = w->npc_count;
+    double best_t = 2.0;
+    int32_t best_hx = nx, best_hy = ny;
+    for (size_t i = 0; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        double t;
+        int32_t hx, hy;
+        if (!npc->dead && npc->hostile &&
+            segment_hits_circle(prev_x, prev_y, nx, ny, npc->x, npc->y, 28, &t, &hx, &hy) &&
+            t < best_t &&
+            inq_world_segment_walkable(w, prev_x, prev_y, hx, hy) &&
+            inq_world_segment_walkable(w, hx, hy, npc->x, npc->y)) {
+            hit = i;
+            best_t = t;
+            best_hx = hx;
+            best_hy = hy;
+        }
+    }
+
+    if (hit < w->npc_count) {
+        nx = best_hx;
+        ny = best_hy;
+    } else if (blocked) {
+        int32_t wx = prev_x, wy = prev_y;
+        int64_t dx = (int64_t)nx - prev_x, dy = (int64_t)ny - prev_y;
+        uint64_t adx = (uint64_t)llabs(dx), ady = (uint64_t)llabs(dy);
+        uint64_t span = adx > ady ? adx : ady;
+        uint64_t lo = 0u, hi = span;
+        while (lo + 1u < hi) {
+            uint64_t mid = lo + (hi - lo) / 2u;
+            double t = (double)mid / (double)span;
+            int32_t x = (int32_t)((int64_t)prev_x + llround((double)dx * t));
+            int32_t y = (int32_t)((int64_t)prev_y + llround((double)dy * t));
+            if (inq_world_segment_walkable(w, prev_x, prev_y, x, y)) {
+                lo = mid;
+                wx = x;
+                wy = y;
+            } else {
+                hi = mid;
+            }
+        }
+        nx = wx;
+        ny = wy;
+    }
+    if (blocked || hit < w->npc_count) {
+        next_qx = nx == prev_x ? prev_qx : (int64_t)nx * 65536;
+        next_qy = ny == prev_y ? prev_qy : (int64_t)ny * 65536;
+    }
+
+    uint64_t actual_q16 = (uint64_t)llround(hypot((double)(next_qx - prev_qx),
+                                                (double)(next_qy - prev_qy)));
+    if (actual_q16 > rem_q16 ||
+        (range_end && !hit_bounds && !arrived && !blocked && hit == w->npc_count))
+        actual_q16 = rem_q16;
+    proj->dist_traveled_q16 += actual_q16;
+    proj->dist_traveled = (uint32_t)(proj->dist_traveled_q16 >> 16);
+    proj->x = nx;
+    proj->y = ny;
+    proj->x_q16 = next_qx;
+    proj->y_q16 = next_qy;
+    if (!hit_bounds && !arrived && proj->dist_traveled_q16 < max_range_q16 &&
+        !blocked && hit == w->npc_count) {
+        if (nx != prev_x || ny != prev_y)
+            ++proj->anim_tick;
+        return;
+    }
+
+    proj->impacted = true;
+    proj->impact_ticks = 6u;
+    proj->anim_tick = 0u;
+    if (proj->aoe_radius <= 0) {
+        if (hit < w->npc_count)
+            apply_npc_damage(w, hit, proj->damage);
+        return;
+    }
+    for (size_t i = 0; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (!npc->dead && npc->hostile &&
+            within_radius((int64_t)npc->x - proj->x, (int64_t)npc->y - proj->y,
+                          proj->aoe_radius) &&
+            inq_world_segment_walkable(w, proj->x, proj->y, npc->x, npc->y))
+            apply_npc_damage(w, i, proj->damage);
+    }
+}
+
+static void tick_npc_combat(struct inq_world *w, struct inq_world_npc *npc)
+{
+    if (npc->dead)
+        return;
+    if (npc->state_ticks > 0u && --npc->state_ticks == 0u &&
+        (npc->combat_state == INQ_NPC_HIT || npc->combat_state == INQ_NPC_ATTACK))
+        npc->combat_state = npc->hostile ? INQ_NPC_CHASE : INQ_NPC_IDLE;
+    if (npc->attack_cd > 0u)
+        --npc->attack_cd;
+    if (!npc->hostile)
+        return;
+    if ((npc->combat_state == INQ_NPC_HIT || npc->combat_state == INQ_NPC_ATTACK) &&
+        npc->state_ticks > 0u) {
+        npc->moving = false;
+        return;
+    }
+
+    if (w->hp <= 0) {
+        if (npc->combat_state == INQ_NPC_CHASE) {
+            npc->combat_state = INQ_NPC_IDLE;
+            npc->moving = false;
+        }
+        return;
+    }
+    int64_t dx = (int64_t)w->player_x - npc->x;
+    int64_t dy = (int64_t)w->player_y - npc->y;
+    if (within_radius(dx, dy, 56) &&
+        inq_world_segment_walkable(w, npc->x, npc->y, w->player_x, w->player_y)) {
+        npc->moving = false;
+        npc->dir = combat_chr_dir(dx, dy);
+        if (npc->attack_cd == 0u) {
+            npc->combat_state = INQ_NPC_ATTACK;
+            npc->state_ticks = 8u;
+            npc->attack_cd = 28u;
+            int64_t dmg = (int64_t)roll_range(w, npc->attack_min, npc->attack_max) -
+                          inq_world_player_armor(w) / 4;
+            int64_t hp = (int64_t)w->hp - (dmg < 1 ? 1 : dmg);
+            w->hp = hp > 0 ? (int32_t)hp : 0;
+            w->hit_ticks = 6;
+        }
+        return;
+    }
+
+    int32_t vis_range = npc->vis_range > 0 ? npc->vis_range : 320;
+    if (!within_radius(dx, dy, vis_range)) {
+        if (npc->combat_state == INQ_NPC_CHASE) {
+            npc->combat_state = INQ_NPC_IDLE;
+            npc->moving = false;
+        }
+        return;
+    }
+    int32_t vx, vy;
+    if (dx == 0 && dy == 0) {
+        npc->moving = false;
+        return;
+    }
+    combat_velocity(dx, dy, 3, &vx, &vy);
+    int32_t nx = clamp_i32((int64_t)npc->x + vx);
+    int32_t ny = clamp_i32((int64_t)npc->y + vy);
+    npc->combat_state = INQ_NPC_CHASE;
+    npc->dir = combat_chr_dir(dx, dy);
+    if (!inq_world_segment_walkable(w, npc->x, npc->y, nx, ny)) {
+        if (nx != npc->x && inq_world_segment_walkable(w, npc->x, npc->y, nx, npc->y)) {
+            ny = npc->y;
+        } else if (ny != npc->y && inq_world_segment_walkable(w, npc->x, npc->y, npc->x, ny)) {
+            nx = npc->x;
+        } else {
+            npc->moving = false;
+            return;
+        }
+    }
+    npc->moving = true;
+    npc->x = nx;
+    npc->y = ny;
+    npc->x_q16 = (int64_t)npc->x * 65536;
+    npc->y_q16 = (int64_t)npc->y * 65536;
+    ++npc->anim_tick;
+}
+
+void inq_world_combat_tick(struct inq_world *w)
+{
+    if (!w || w->dlg.active)
+        return;
+    if (w->attack_cd > 0)
+        --w->attack_cd;
+    if (w->hit_ticks > 0)
+        --w->hit_ticks;
+    if (w->buff_bless_ticks > 0u)
+        --w->buff_bless_ticks;
+    if (w->buff_shield_ticks > 0u)
+        --w->buff_shield_ticks;
+    if (w->buff_fire_ticks > 0u)
+        --w->buff_fire_ticks;
+    if (w->hp > 0 && w->tick > 0u && w->tick % 30u == 0u) {
+        restore_vital(&w->hp, w->max_hp, 1);
+        restore_vital(&w->stamina, w->max_stamina, 1);
+        restore_vital(&w->mana, w->max_mana, 1);
+    }
+    for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i)
+        tick_projectile(w, &w->projs[i]);
+    for (size_t i = 0; i < w->npc_count; ++i)
+        tick_npc_combat(w, &w->npcs[i]);
+}
+
+bool inq_world_combat_has_nondefault_state(const struct inq_world *w)
+{
+    if (!w)
+        return false;
+    if (w->level != 1 || w->stat_points != 0 || w->str != 14 || w->dex != 12 ||
+        w->con != 14 || w->intel != 10 || w->cha != 10 || w->attack_cd != 0 ||
+        w->hit_ticks != 0 || w->buff_bless_ticks || w->buff_shield_ticks ||
+        w->buff_fire_ticks || w->selected_spell || w->combat_rng != 1u ||
+        w->hp != 100 || w->max_hp != 100 || w->stamina != 100 || w->max_stamina != 100 ||
+        w->mana != 100 || w->max_mana != 100)
+        return true;
+    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
+        if (strcmp(w->equip[i], default_equip_id(w, (enum inq_equip_slot)i)) != 0)
+            return true;
+    }
+    for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
+        if (w->projs[i].active)
+            return true;
+    }
+    for (size_t i = 0; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (npc->dead || npc->combat_state != INQ_NPC_IDLE || npc->hp != npc->max_hp ||
+            npc->state_ticks != 0u || npc->attack_cd != 0u)
+            return true;
+    }
+    return false;
+}
+
+uint64_t inq_world_combat_hash(const struct inq_world *w)
+{
+    struct inq_hash64 h;
+    inq_hash64_init(&h);
+    if (!w)
+        return inq_hash64_finish(&h);
+
+    const uint32_t stats[] = {
+        (uint32_t)w->level, (uint32_t)w->stat_points, (uint32_t)w->str,
+        (uint32_t)w->dex, (uint32_t)w->con, (uint32_t)w->intel, (uint32_t)w->cha,
+        (uint32_t)w->hp, (uint32_t)w->max_hp, (uint32_t)w->stamina,
+        (uint32_t)w->max_stamina, (uint32_t)w->mana, (uint32_t)w->max_mana,
+        w->buff_bless_ticks, w->buff_shield_ticks, w->buff_fire_ticks,
+        w->selected_spell, (uint32_t)w->hit_ticks, (uint32_t)w->attack_cd
+    };
+    for (size_t i = 0; i < sizeof stats / sizeof stats[0]; ++i)
+        inq_hash64_u32_le(&h, stats[i]);
+    inq_hash64_u64_le(&h, w->combat_rng);
+    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i)
+        inq_hash64_bytes(&h, w->equip[i], strlen(w->equip[i]) + 1u);
+
+    for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
+        const struct inq_world_projectile *proj = &w->projs[i];
+        inq_hash64_u32_le(&h, proj->active ? 1u : 0u);
+        if (!proj->active)
+            continue;
+        const uint32_t fields[] = {
+            proj->spell_slot, proj->dir, (uint32_t)proj->x, (uint32_t)proj->y,
+            (uint32_t)proj->vx, (uint32_t)proj->vy, (uint32_t)proj->target_x,
+            (uint32_t)proj->target_y, (uint32_t)proj->damage, (uint32_t)proj->aoe_radius,
+            proj->dist_traveled, proj->max_range, proj->anim_tick,
+            proj->impacted ? 1u : 0u, proj->impact_ticks
+        };
+        inq_hash64_bytes(&h, proj->proj_name, strlen(proj->proj_name) + 1u);
+        for (size_t j = 0; j < sizeof fields / sizeof fields[0]; ++j)
+            inq_hash64_u32_le(&h, fields[j]);
+        inq_hash64_u64_le(&h, (uint64_t)proj->x_q16);
+        inq_hash64_u64_le(&h, (uint64_t)proj->y_q16);
+        inq_hash64_u64_le(&h, (uint64_t)proj->vx_q16);
+        inq_hash64_u64_le(&h, (uint64_t)proj->vy_q16);
+        inq_hash64_u64_le(&h, proj->dist_traveled_q16);
+    }
+    inq_hash64_u64_le(&h, (uint64_t)w->npc_count);
+    for (size_t i = 0; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        inq_hash64_u64_le(&h, (uint64_t)npc->map_index);
+        inq_hash64_u32_le(&h, (uint32_t)npc->alignment);
+        inq_hash64_u32_le(&h, (uint32_t)npc->hp);
+        inq_hash64_u32_le(&h, (uint32_t)npc->max_hp);
+        inq_hash64_u32_le(&h, (uint32_t)npc->attack_min);
+        inq_hash64_u32_le(&h, (uint32_t)npc->attack_max);
+        inq_hash64_u32_le(&h, (uint32_t)npc->armor);
+        inq_hash64_u32_le(&h, (uint32_t)npc->exp_gain);
+        inq_hash64_u32_le(&h, (uint32_t)npc->min_money);
+        inq_hash64_u32_le(&h, (uint32_t)npc->max_money);
+        inq_hash64_u32_le(&h, (uint32_t)npc->vis_range);
+        inq_hash64_u32_le(&h, (uint32_t)npc->level);
+        inq_hash64_u32_le(&h, npc->combat_state);
+        inq_hash64_u32_le(&h, npc->hostile ? 1u : 0u);
+        inq_hash64_u32_le(&h, npc->dead ? 1u : 0u);
+        inq_hash64_u32_le(&h, npc->state_ticks);
+        inq_hash64_u32_le(&h, npc->attack_cd);
+    }
+    return inq_hash64_finish(&h);
+}

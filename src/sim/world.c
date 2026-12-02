@@ -303,14 +303,23 @@ static int32_t load_chr(struct inq_world *w, const char *name)
     return (int32_t)w->chr_count++;
 }
 
+static int32_t clamp_coord(int64_t value, int32_t low, int32_t high);
+
 struct npc_xml {
     struct inq_world *w;
-    bool active, in_char_attribs;
-    enum { NPC_NO_FIELD, NPC_NAME, NPC_LAYER, NPC_DIALOGUE, NPC_LEVEL, NPC_AIFLAGS } field;
+    bool active, in_char_attribs, in_default_weapon, in_default_armour;
+    enum {
+        NPC_NO_FIELD, NPC_NAME, NPC_LAYER, NPC_DIALOGUE, NPC_LEVEL, NPC_AIFLAGS,
+        NPC_ATTS, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_MIN_MONEY,
+        NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR
+    } field;
     char id[41];
     char layer[64];
     char dialogue[41];
+    char def_weapon[64], def_armour[64];
     int32_t level;
+    int32_t str, dex, con, intel, cha;
+    int32_t alignment, exp_gain, vis_range, min_money, max_money;
     uint32_t ai_flags;
 };
 
@@ -329,21 +338,45 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             copy_slice(ctx->layer, sizeof(ctx->layer), text, len);
         else if (ctx->field == NPC_DIALOGUE)
             copy_slice(ctx->dialogue, sizeof(ctx->dialogue), text, len);
-        else if (ctx->field == NPC_LEVEL || ctx->field == NPC_AIFLAGS) {
-            char number[32];
-            if (len >= sizeof(number))
+        else if (ctx->field == NPC_WEAPON && len < sizeof(ctx->def_weapon))
+            copy_slice(ctx->def_weapon, sizeof(ctx->def_weapon), text, len);
+        else if (ctx->field == NPC_ARMOUR && len < sizeof(ctx->def_armour))
+            copy_slice(ctx->def_armour, sizeof(ctx->def_armour), text, len);
+        else if (ctx->field >= NPC_LEVEL && ctx->field <= NPC_MAX_MONEY) {
+            char numbers[128];
+            if (len >= sizeof(numbers))
                 return true;
-            copy_slice(number, sizeof(number), text, len);
-            if (ctx->field == NPC_LEVEL)
-                ctx->level = (int32_t)strtol(number, NULL, 10);
-            else
-                ctx->ai_flags = (uint32_t)strtoul(number, NULL, 10);
+            copy_slice(numbers, sizeof(numbers), text, len);
+            if (ctx->field == NPC_AIFLAGS) {
+                ctx->ai_flags = (uint32_t)strtoul(numbers, NULL, 10);
+            } else if (ctx->field == NPC_ATTS) {
+                int32_t *const attrs[] = { &ctx->str, &ctx->dex, &ctx->con, &ctx->intel, &ctx->cha };
+                const char *p = numbers;
+                for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); ++i) {
+                    char *end;
+                    intmax_t value = strtoimax(p, &end, 10);
+                    if (end == p || (*end && !isspace((unsigned char)*end)))
+                        break;
+                    *attrs[i] = clamp_coord(value, INT32_MIN, INT32_MAX);
+                    p = end;
+                }
+            } else {
+                int32_t *const fields[] = {
+                    [NPC_LEVEL] = &ctx->level, [NPC_ALIGNMENT] = &ctx->alignment,
+                    [NPC_EXPERIENCE] = &ctx->exp_gain, [NPC_VIS_RANGE] = &ctx->vis_range,
+                    [NPC_MIN_MONEY] = &ctx->min_money, [NPC_MAX_MONEY] = &ctx->max_money
+                };
+                *fields[ctx->field] = clamp_coord(strtoimax(numbers, NULL, 10), INT32_MIN, INT32_MAX);
+            }
         }
     } else if (tag_is(tok, "CharType")) {
         if (tok->kind == INQ_XML_TOK_CLOSE && ctx->active && ctx->id[0]) {
             lower_string(ctx->layer);
             int32_t index = -1;
             bool matched = false;
+            const struct inq_item_def *weapon = inq_itm_find(&ctx->w->itm_db, ctx->def_weapon);
+            const struct inq_item_def *armour = inq_itm_find(&ctx->w->itm_db, ctx->def_armour);
+            int32_t level = ctx->level > 0 ? ctx->level : 1;
             for (size_t i = 0; i < ctx->w->npc_count; ++i) {
                 struct inq_world_npc *npc = &ctx->w->npcs[i];
                 if (!slice_equal(ctx->id, strlen(ctx->id), npc->id))
@@ -351,6 +384,21 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 memcpy(npc->dialogue, ctx->dialogue, sizeof(npc->dialogue));
                 npc->level = ctx->level;
                 npc->ai_flags = ctx->ai_flags;
+                npc->max_hp = clamp_coord(20 + (int64_t)ctx->con * 4 + (int64_t)level * 8,
+                                          20, INT32_MAX);
+                npc->hp = npc->max_hp;
+                npc->attack_min = clamp_coord(weapon ? weapon->hit_min : 2 + ctx->str / 4,
+                                              1, INT32_MAX);
+                npc->attack_max = clamp_coord(weapon ? weapon->hit_max : 5 + ctx->str / 3,
+                                              1, INT32_MAX);
+                npc->armor = armour ? armour->quality : ctx->dex / 4;
+                npc->alignment = ctx->alignment;
+                npc->exp_gain = ctx->exp_gain;
+                npc->min_money = ctx->min_money;
+                npc->max_money = ctx->max_money;
+                npc->vis_range = ctx->vis_range > 0 ? ctx->vis_range : 320;
+                npc->hostile = (ctx->ai_flags & 0x02u) != 0u ||
+                               ((ctx->ai_flags & 0x40u) != 0u && ctx->alignment <= 0);
                 if (npc->chr_index < 0 && ctx->layer[0]) {
                     if (!matched) {
                         index = load_chr(ctx->w, ctx->layer);
@@ -365,9 +413,32 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
     } else if (tag_is(tok, "CharAttribs")) {
         ctx->in_char_attribs = tok->kind == INQ_XML_TOK_OPEN;
         ctx->field = NPC_NO_FIELD;
+    } else if (tag_is(tok, "DefaultWeapon")) {
+        ctx->in_default_weapon = tok->kind == INQ_XML_TOK_OPEN;
+        ctx->field = NPC_NO_FIELD;
+    } else if (tag_is(tok, "DefaultArmour")) {
+        ctx->in_default_armour = tok->kind == INQ_XML_TOK_OPEN;
+        ctx->field = NPC_NO_FIELD;
     } else {
         ctx->field = NPC_NO_FIELD;
-        if (ctx->active && tok->kind == INQ_XML_TOK_OPEN && ctx->in_char_attribs) {
+        if (!ctx->active || tok->kind != INQ_XML_TOK_OPEN)
+            return true;
+        if (ctx->in_default_weapon || ctx->in_default_armour) {
+            if (tag_is(tok, "name"))
+                ctx->field = ctx->in_default_weapon ? NPC_WEAPON : NPC_ARMOUR;
+        } else if (tag_is(tok, "atts"))
+            ctx->field = NPC_ATTS;
+        else if (tag_is(tok, "Alignment"))
+            ctx->field = NPC_ALIGNMENT;
+        else if (tag_is(tok, "ExperienceGain"))
+            ctx->field = NPC_EXPERIENCE;
+        else if (tag_is(tok, "VisRange"))
+            ctx->field = NPC_VIS_RANGE;
+        else if (tag_is(tok, "MinMoney"))
+            ctx->field = NPC_MIN_MONEY;
+        else if (tag_is(tok, "MaxMoney"))
+            ctx->field = NPC_MAX_MONEY;
+        else if (ctx->in_char_attribs) {
             if (tag_is(tok, "name"))
                 ctx->field = NPC_NAME;
             else if (tag_is(tok, "dialogue"))
@@ -376,7 +447,7 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 ctx->field = NPC_LEVEL;
             else if (tag_is(tok, "AIFlags"))
                 ctx->field = NPC_AIFLAGS;
-        } else if (ctx->active && tok->kind == INQ_XML_TOK_OPEN && tag_is(tok, "MainLayer"))
+        } else if (tag_is(tok, "MainLayer"))
             ctx->field = NPC_LAYER;
     }
     return true;
@@ -450,7 +521,8 @@ static void load_npcs(struct inq_world *w)
         *npc = (struct inq_world_npc){
             .x = src->x, .y = src->y, .dir = 6u, .chr_index = -1,
             .x_q16 = (int64_t)src->x * WORLD_Q16, .y_q16 = (int64_t)src->y * WORLD_Q16,
-            .map_index = i, .level = 1
+            .map_index = i, .level = 1, .max_hp = 40, .hp = 40,
+            .attack_min = 3, .attack_max = 6, .vis_range = 320, .combat_state = INQ_NPC_IDLE
         };
         copy_slice(npc->id, sizeof(npc->id), src->id, strlen(src->id));
         copy_slice(npc->vis_name, sizeof(npc->vis_name), src->id, strlen(src->id));
@@ -470,6 +542,15 @@ static void load_npcs(struct inq_world *w)
             struct npc_xml ctx = { .w = w };
             inq_textxml_scan(xml, len, scan_npc, &ctx);
             free(xml);
+        }
+        for (size_t i = 0; i < w->npc_count; ++i) {
+            struct inq_world_npc *npc = &w->npcs[i];
+            if (inq_world_combat_npc_is_dead_delta(w, npc->map_index)) {
+                npc->dead = true;
+                npc->hp = 0;
+                npc->combat_state = INQ_NPC_DEAD;
+                npc->moving = false;
+            }
         }
         load_desc(w, "local/chtdesc.txt", "chtype", true);
     }
@@ -960,6 +1041,7 @@ bool inq_world_change_level(struct inq_world *w, const char *level_name,
         !load_level_content(w, next_name, has_spawn_override, spawn_x, spawn_y, vw, vh, false))
         return false;
     inq_world_dialogue_close(w);
+    memset(w->projs, 0, sizeof(w->projs));
     ++w->level_gen;
     return true;
 }
@@ -1011,6 +1093,8 @@ bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
     if (inq_vfs_read_alloc(w->vfs, "local/notes.txt", &raw, &raw_len) == INQ_VFS_OK)
         w->has_note_db = inq_notes_parse(raw, raw_len, &w->note_db) == INQ_FMT_OK;
     free(raw);
+    inq_world_combat_init_data(w);
+    inq_world_combat_reset_player(w);
     if (!load_level_content(w, init_level, has_spawn_override, spawn_x, spawn_y, vw, vh, true))
         goto fail;
 
@@ -1019,22 +1103,18 @@ bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
     w->has_font_main = load_asset(w->vfs, "local/fnt/nosferatu.bfi", ASSET_FONT, &w->font_main);
     w->has_font_small = load_asset(w->vfs, "local/fnt/nosferatus.bfi", ASSET_FONT, &w->font_small);
 
-    static const char *const paths[INQ_WORLD_MAX_LP2_LAYERS] = {
-        "animations/hlavni_postavy/paladin/base_char-noweap-walk.lp2",
-        "animations/hlavni_postavy/paladin/zasteranormal-noweap-walk.lp2",
-        "animations/hlavni_postavy/paladin/tesak_v1_k1-noweap-walk.lp2",
-        "animations/hlavni_postavy/paladin/pestnistit_v1_k1-noweap-walk.lp2"
-    };
-    for (size_t i = 0; i < INQ_WORLD_MAX_LP2_LAYERS; ++i) {
-        struct inq_world_lp2_layer *layer = &w->lp2_layers[i];
-        if (inq_vfs_read_alloc(w->vfs, paths[i], &layer->raw, &layer->raw_len) == INQ_VFS_OK) {
-            layer->loaded = inq_lp2_parse(layer->raw, layer->raw_len, i == 0u,
-                                          &layer->lp2) == INQ_FMT_OK;
-            if (!layer->loaded) {
-                free(layer->raw);
-                layer->raw = NULL;
-                layer->raw_len = 0;
-            }
+    struct inq_world_lp2_layer *base = &w->lp2_layers[0];
+    if (inq_vfs_read_alloc(w->vfs, "animations/hlavni_postavy/paladin/base_char-noweap-walk.lp2",
+                           &base->raw, &base->raw_len) == INQ_VFS_OK) {
+        base->loaded = inq_lp2_parse(base->raw, base->raw_len, true, &base->lp2) == INQ_FMT_OK;
+        if (base->loaded) {
+            struct inq_world_lp2_layer staged[3];
+            if (inq_world_combat_stage_player_lp2(w->vfs, (const char (*)[64])w->equip, staged))
+                inq_world_combat_commit_player_lp2(w, staged);
+        } else {
+            free(base->raw);
+            base->raw = NULL;
+            base->raw_len = 0;
         }
     }
     inq_world_ensure_player_sprite(w);
@@ -1050,6 +1130,7 @@ void inq_world_destroy(struct inq_world *w)
     if (!w)
         return;
     inq_world_dialogue_close(w);
+    inq_world_combat_free_data(w);
     if (w->has_quest_db)
         inq_quests_free(&w->quest_db);
     if (w->has_note_db)
@@ -1181,15 +1262,18 @@ void inq_world_update_camera(struct inq_world *w, uint32_t vw, uint32_t vh)
     w->cam_y = clamp_coord(cy, w->world_min_y, max_y);
 }
 
-bool inq_world_ensure_player_sprite(struct inq_world *w)
-{
-    if (!w || !w->lp2_layers[0].loaded)
-        return false;
+struct inq_composed_sprite {
+    uint8_t *rgba;
+    size_t rgba_cap;
+    uint32_t w, h;
+    int32_t off_x, off_y;
+    uint32_t slot, frame;
+};
 
-    bool keep_prev = w->cached_valid && w->player_rgba &&
-                     w->player_w > 0u && w->player_h > 0u;
-    const struct inq_lp2 *base = &w->lp2_layers[0].lp2;
-    uint32_t slot = (w->player_moving ? 8u : 0u) + (uint32_t)(w->player_dir & 7u);
+static bool select_base_lp2_slot(const struct inq_lp2 *base, bool moving, uint8_t dir,
+                                 uint32_t *out_slot)
+{
+    uint32_t slot = (moving ? 8u : 0u) + (uint32_t)(dir & 7u);
     const struct inq_lp2_base_slot *bs =
         slot < base->base_slot_count ? &base->base_slots[slot] : NULL;
     if (!bs || !bs->present || bs->frame_count == 0u) {
@@ -1203,7 +1287,19 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
             return false;
     }
 
-    uint32_t f = w->anim_frame % bs->frame_count;
+    *out_slot = slot;
+    return true;
+}
+
+static bool resolve_base_lp2_frame(const struct inq_lp2 *base, bool moving, uint8_t dir,
+                                   uint32_t anim_frame, uint32_t *out_slot,
+                                   uint32_t *out_resolved_f, uint32_t *out_fidx)
+{
+    uint32_t slot;
+    if (!select_base_lp2_slot(base, moving, dir, &slot))
+        return false;
+    const struct inq_lp2_base_slot *bs = &base->base_slots[slot];
+    uint32_t f = anim_frame % bs->frame_count;
     uint32_t resolved_f = f;
     uint32_t fidx = bs->frames[f].frame_idx;
     if (fidx >= base->frame_count || base->frames[fidx].empty) {
@@ -1219,22 +1315,33 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
         }
     }
     if (fidx >= base->frame_count || base->frames[fidx].empty)
-        return keep_prev;
-    if (w->cached_valid && w->cached_slot == slot &&
-        w->cached_frame == resolved_f && w->player_rgba)
-        return true;
+        return false;
+    *out_slot = slot;
+    *out_resolved_f = resolved_f;
+    *out_fidx = fidx;
+    return true;
+}
 
+static bool compose_player_sprite_frame(
+    const struct inq_world_lp2_layer layers[INQ_WORLD_MAX_LP2_LAYERS],
+    uint32_t slot, uint32_t resolved_f, uint32_t fidx, struct inq_composed_sprite *out)
+{
+    const struct inq_lp2 *base = &layers[0].lp2;
     const struct inq_lp2_frame_desc *base_fd = &base->frames[fidx];
     int32_t ux1 = base_fd->x1, uy1 = base_fd->y1;
     int32_t ux2 = base_fd->x2, uy2 = base_fd->y2;
     const struct inq_lp2_frame_desc *frames[INQ_WORLD_MAX_LP2_LAYERS] = {0};
     for (size_t i = 0; i < INQ_WORLD_MAX_LP2_LAYERS; ++i) {
-        const struct inq_world_lp2_layer *layer = &w->lp2_layers[i];
+        const struct inq_world_lp2_layer *layer = &layers[i];
         if (!layer->loaded || fidx >= layer->lp2.frame_count)
             continue;
         const struct inq_lp2_frame_desc *fd = &layer->lp2.frames[fidx];
         if (fd->empty)
             continue;
+        if (fd->w == 0u || fd->h == 0u ||
+            (int64_t)fd->x2 - fd->x1 != fd->w ||
+            (int64_t)fd->y2 - fd->y1 != fd->h)
+            return false;
         frames[i] = fd;
         if (fd->x1 < ux1) ux1 = fd->x1;
         if (fd->y1 < uy1) uy1 = fd->y1;
@@ -1243,25 +1350,25 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
     }
     int64_t width = (int64_t)ux2 - ux1, height = (int64_t)uy2 - uy1;
     if (width <= 0 || height <= 0 || width > 1024 || height > 1024)
-        return keep_prev;
+        return false;
     uint32_t uw = (uint32_t)width, uh = (uint32_t)height;
     size_t pixels = (size_t)uw * uh;
 
     if (pixels > SIZE_MAX / 4u)
-        return keep_prev;
+        return false;
     uint8_t *out_rgba = calloc(pixels, 4u);
     uint8_t *zbuf = calloc(pixels, 1u);
     if (!out_rgba || !zbuf) {
         free(out_rgba);
         free(zbuf);
-        return keep_prev;
+        return false;
     }
 
     for (size_t i = 0; i < INQ_WORLD_MAX_LP2_LAYERS; ++i) {
         const struct inq_lp2_frame_desc *fd = frames[i];
-        if (!fd || fd->w == 0u || fd->h == 0u)
+        if (!fd)
             continue;
-        const struct inq_world_lp2_layer *layer = &w->lp2_layers[i];
+        const struct inq_world_lp2_layer *layer = &layers[i];
         size_t area = (size_t)fd->w * fd->h;
         size_t z_need = fd->z_pixel_count > area ? fd->z_pixel_count : area;
         bool has_z = fd->z_len > 0u && fd->z_pixel_count > 0u;
@@ -1275,7 +1382,7 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
             free(tmp_rgba);
             free(out_rgba);
             free(zbuf);
-            return keep_prev;
+            return false;
         }
 
         size_t x_offset = (size_t)((int64_t)fd->x1 - ux1);
@@ -1299,16 +1406,71 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
         free(tmp_rgba);
     }
     free(zbuf);
+    *out = (struct inq_composed_sprite){
+        .rgba = out_rgba, .rgba_cap = pixels * 4u,
+        .w = uw, .h = uh,
+        .off_x = (int32_t)((int64_t)ux1 - midpoint(base_fd->x1, base_fd->x2)),
+        .off_y = (int32_t)((int64_t)uy1 - base_fd->y2 + 9),
+        .slot = slot, .frame = resolved_f
+    };
+    return true;
+}
+
+static bool compose_player_sprite_layers(
+    const struct inq_world_lp2_layer layers[INQ_WORLD_MAX_LP2_LAYERS],
+    bool moving, uint8_t dir, uint32_t anim_frame, struct inq_composed_sprite *out)
+{
+    const struct inq_lp2 *base = &layers[0].lp2;
+    uint32_t slot;
+    if (!layers[0].loaded || !select_base_lp2_slot(base, moving, dir, &slot))
+        return false;
+
+    const struct inq_lp2_base_slot *bs = &base->base_slots[slot];
+    uint32_t f = anim_frame % bs->frame_count;
+    for (uint32_t step = 0u; step < bs->frame_count; ++step) {
+        uint32_t cand = (uint32_t)(((uint64_t)f + bs->frame_count - step) % bs->frame_count);
+        uint32_t fidx = bs->frames[cand].frame_idx;
+        if (fidx < base->frame_count && !base->frames[fidx].empty &&
+            compose_player_sprite_frame(layers, slot, cand, fidx, out))
+            return true;
+    }
+    return false;
+}
+
+static void commit_player_sprite(struct inq_world *w, struct inq_composed_sprite *sprite)
+{
     free(w->player_rgba);
-    w->player_rgba = out_rgba;
-    w->player_rgba_cap = pixels * 4u;
-    w->player_w = uw;
-    w->player_h = uh;
-    w->player_off_x = (int32_t)((int64_t)ux1 - midpoint(base_fd->x1, base_fd->x2));
-    w->player_off_y = (int32_t)((int64_t)uy1 - base_fd->y2 + 9);
-    w->cached_slot = slot;
-    w->cached_frame = resolved_f;
+    w->player_rgba = sprite->rgba;
+    w->player_rgba_cap = sprite->rgba_cap;
+    w->player_w = sprite->w;
+    w->player_h = sprite->h;
+    w->player_off_x = sprite->off_x;
+    w->player_off_y = sprite->off_y;
+    w->cached_slot = sprite->slot;
+    w->cached_frame = sprite->frame;
     w->cached_valid = true;
+    *sprite = (struct inq_composed_sprite){0};
+}
+
+bool inq_world_ensure_player_sprite(struct inq_world *w)
+{
+    if (!w || !w->lp2_layers[0].loaded)
+        return false;
+
+    bool keep_prev = w->cached_valid && w->player_rgba &&
+                     w->player_w > 0u && w->player_h > 0u;
+    uint32_t slot, resolved_f, fidx;
+    if (w->cached_valid && w->player_rgba &&
+        resolve_base_lp2_frame(&w->lp2_layers[0].lp2, w->player_moving, w->player_dir,
+                               w->anim_frame, &slot, &resolved_f, &fidx) &&
+        w->cached_slot == slot && w->cached_frame == resolved_f)
+        return true;
+
+    struct inq_composed_sprite comp;
+    if (!compose_player_sprite_layers(w->lp2_layers, w->player_moving, w->player_dir,
+                                      w->anim_frame, &comp))
+        return keep_prev;
+    commit_player_sprite(w, &comp);
     return true;
 }
 
@@ -1597,6 +1759,8 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
         }
         for (size_t i = 0; i < w->npc_count; ++i) {
             const struct inq_world_npc *npc = &w->npcs[i];
+            if (npc->dead)
+                continue;
             int64_t dx = (int64_t)wx - npc->x, dy = (int64_t)wy - npc->y;
             if (!(within_radius(dx, dy, 36) ||
                   (dx >= -22 && dx <= 22 && dy >= -84 && dy <= 8)))
@@ -1642,6 +1806,13 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
         return true;
     }
     switch (cmd->kind) {
+    case INQ_CMD_SECONDARY_ACTION: {
+        if (cmd->param == 0u || w->dlg.active || w->hp <= 0)
+            return false;
+        int32_t wx = clamp_coord((int64_t)cmd->x + w->cam_x, INT32_MIN, INT32_MAX);
+        int32_t wy = clamp_coord((int64_t)cmd->y + w->cam_y, INT32_MIN, INT32_MAX);
+        return inq_world_cast_spell(w, w->selected_spell, wx, wy);
+    }
     case INQ_CMD_MOVE_DIR:
         w->pending_kind = INQ_INTERACT_NONE;
         w->pending_index = -1;
@@ -1863,7 +2034,7 @@ static bool segment_blocked_by_door(const struct inq_world *w, int32_t x0, int32
         double best_d2 = bx * bx + by * by;
         double start_d2 = rx * rx + ry * ry;
         double end_d2 = ex * ex + ey * ey;
-        if (best_d2 <= rad_sq && (start_d2 > rad_sq || end_d2 < start_d2))
+        if (best_d2 <= rad_sq && (start_d2 > rad_sq || end_d2 < start_d2 || best_d2 < start_d2))
             return true;
     }
     return false;
@@ -1875,6 +2046,12 @@ static bool world_segment_walkable(const struct inq_world *w, int32_t x0, int32_
     return (!w->has_level_mps || w->level_mps.poly_count == 0u ||
             segment_walkable(&w->level_mps, x0, y0, x1, y1)) &&
            !segment_blocked_by_door(w, x0, y0, x1, y1, ignore_obj_idx);
+}
+
+bool inq_world_segment_walkable(const struct inq_world *w, int32_t x0, int32_t y0,
+                                int32_t x1, int32_t y1)
+{
+    return world_segment_walkable(w, x0, y0, x1, y1, -1);
 }
 
 static bool segment_in_poly(const struct inq_mps *mps, size_t pi,
@@ -3096,6 +3273,13 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
         if (*args)
             return false;
         *out_end = true;
+    } else if (slice_equal(verb, len, "attack") || slice_equal(verb, len, "grpattack")) {
+        if (*args)
+            return false;
+        if (w->active_npc_index >= 0)
+            inq_world_combat_set_hostile(w, (size_t)w->active_npc_index,
+                                         slice_equal(verb, len, "grpattack"));
+        *out_end = true;
     } else if (slice_equal(verb, len, "back")) {
         if (!*args)
             *out_back = 1u;
@@ -3137,7 +3321,7 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
                 return false;
             w->gold -= n;
         } else if (slice_equal(verb, len, "addexp")) {
-            w->exp = clamp_dlg_value((int64_t)w->exp + n);
+            inq_world_combat_gain_exp(w, n);
         } else {
             w->reputation = clamp_dlg_value((int64_t)w->reputation + n);
         }
@@ -3575,6 +3759,8 @@ static bool refresh_dlg_choices(struct inq_world *w, size_t back)
 struct dlg_world_snapshot {
     int32_t gold, exp, reputation;
     int32_t hp, stamina, mana;
+    int32_t level, stat_points, max_hp, max_mana;
+    uint64_t combat_rng;
     size_t log_count, inventory_count;
     uint32_t log_seq;
     char log_lines[INQ_WORLD_LOG_MAX][INQ_WORLD_LOG_LINE_MAX];
@@ -3607,8 +3793,6 @@ static void *copy_dlg_entries(const void *entries, size_t size)
         memcpy(copy, entries, size);
     return copy;
 }
-
-enum { INQ_WORLD_SAVE_MAX_RECORDS = 65536u };
 
 static bool copy_save_array(const void *src, size_t count, size_t elem_size,
                             size_t max_count, void **out)
@@ -3643,9 +3827,168 @@ void inq_world_save_free(struct inq_world_save *save)
     memset(save, 0, sizeof *save);
 }
 
+static bool has_nul(const char *s, size_t n)
+{
+    return memchr(s, '\0', n) != NULL;
+}
+
+static bool valid_saved_equip(const struct inq_world *w, const char equip[INQ_EQUIP_COUNT][64])
+{
+    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
+        if (!has_nul(equip[i], sizeof equip[i]) ||
+            !inq_world_combat_valid_equip_slot(w, (enum inq_equip_slot)i, equip[i]))
+            return false;
+    }
+    if (w->has_itm_db && equip[INQ_EQUIP_WEAPON][0] && equip[INQ_EQUIP_SHIELD][0]) {
+        const struct inq_item_def *wdef = inq_itm_find(&w->itm_db, equip[INQ_EQUIP_WEAPON]);
+        if (wdef && wdef->two_handed)
+            return false;
+    }
+    return true;
+}
+
+static bool valid_saved_projectile(const struct inq_world_projectile *p)
+{
+    /* A pixel-only projectile is synchronized on its next combat tick. */
+    if (!has_nul(p->proj_name, sizeof p->proj_name) ||
+        !inq_world_combat_valid_asset_segment(p->proj_name) ||
+        !inq_world_combat_valid_proj_for_slot(p->spell_slot, p->proj_name) ||
+        p->dir >= 8u || p->max_range == 0u || p->max_range > 16384u ||
+        p->dist_traveled > p->max_range ||
+        p->dist_traveled_q16 > ((uint64_t)p->max_range << 16) ||
+        (p->dist_traveled_q16 != 0u && (p->dist_traveled_q16 >> 16) != p->dist_traveled) ||
+        p->aoe_radius < 0 || p->aoe_radius > 1024)
+        return false;
+
+    if (p->impacted)
+        return true;
+
+    /* Check signed bounds before taking absolute values of saved velocities. */
+    const int64_t max_q16 = 256LL * 65536;
+    if (p->vx < -256 || p->vx > 256 || p->vy < -256 || p->vy > 256 ||
+        p->vx_q16 < -max_q16 || p->vx_q16 > max_q16 ||
+        p->vy_q16 < -max_q16 || p->vy_q16 > max_q16)
+        return false;
+    if (p->vx_q16 == 0 && p->vy_q16 == 0)
+        return p->vx != 0 || p->vy != 0;
+    uint64_t vx_abs = (uint64_t)llabs(p->vx_q16);
+    uint64_t vy_abs = (uint64_t)llabs(p->vy_q16);
+    return vx_abs * vx_abs + vy_abs * vy_abs >= UINT64_C(65536) * UINT64_C(65536);
+}
+
+static bool valid_saved_npcs(const struct inq_world_npc *npcs, size_t npc_count,
+                              const struct inq_world_level_delta *deltas, size_t delta_count,
+                              const char level_name[64])
+{
+    if (!has_nul(level_name, sizeof(((struct inq_world_save *)0)->level_name)) ||
+        npc_count > INQ_WORLD_MAX_NPCS)
+        return false;
+
+    _Static_assert(INQ_WORLD_MAX_NPCS * 2u <= 512u, "npc table capacity");
+    struct {
+        size_t map_index;
+        bool used;
+        bool dead;
+        bool has_death_delta;
+    } table[512] = {0};
+    for (size_t i = 0; i < npc_count; ++i) {
+        const struct inq_world_npc *npc = &npcs[i];
+        if (!has_nul(npc->id, sizeof npc->id) ||
+            !has_nul(npc->vis_name, sizeof npc->vis_name) ||
+            !has_nul(npc->dialogue, sizeof npc->dialogue) ||
+            npc->combat_state > INQ_NPC_DEAD || npc->max_hp < 0 ||
+            npc->hp < 0 || npc->hp > npc->max_hp ||
+            (npc->dead && (npc->hp != 0 || npc->combat_state != INQ_NPC_DEAD ||
+                           npc->moving || npc->state_ticks != 0u)) ||
+            (!npc->dead && (npc->combat_state == INQ_NPC_DEAD ||
+                            (npc->max_hp > 0 && npc->hp == 0))))
+            return false;
+
+        size_t pos = (size_t)(((uint64_t)npc->map_index * UINT64_C(0x9e3779b97f4a7c15)) >> 55) & 511u;
+        while (table[pos].used && table[pos].map_index != npc->map_index)
+            pos = (pos + 1u) & 511u;
+        if (table[pos].used)
+            return false;
+        table[pos].map_index = npc->map_index;
+        table[pos].used = true;
+        table[pos].dead = npc->dead;
+    }
+
+    size_t level_len = strlen(level_name);
+    for (size_t i = 0; i < delta_count; ++i) {
+        const struct inq_world_level_delta *delta = &deltas[i];
+        if (!has_nul(delta->level_name, sizeof delta->level_name) ||
+            (delta->kind == 4u && delta->val == 0u))
+            return false;
+        if (npc_count > 0u && delta->kind == 4u && delta->val != 0u &&
+            slice_equal(level_name, level_len, delta->level_name)) {
+            size_t pos = (size_t)(((uint64_t)delta->map_index * UINT64_C(0x9e3779b97f4a7c15)) >> 55) & 511u;
+            while (table[pos].used && table[pos].map_index != delta->map_index)
+                pos = (pos + 1u) & 511u;
+            if (table[pos].used)
+                table[pos].has_death_delta = true;
+        }
+    }
+    for (size_t i = 0; i < 512u; ++i) {
+        if (table[i].used && table[i].dead != table[i].has_death_delta)
+            return false;
+    }
+    return true;
+}
+
+static bool valid_saved_records(const struct inq_world *w, const struct inq_world_save *save)
+{
+    if (save->script_flag_count > INQ_WORLD_SAVE_MAX_RECORDS ||
+        save->level_delta_count > INQ_WORLD_SAVE_MAX_RECORDS ||
+        save->quest_count > INQ_WORLD_SAVE_MAX_RECORDS ||
+        save->note_count > INQ_WORLD_SAVE_MAX_RECORDS ||
+        (save->script_flag_count && !save->script_flags) ||
+        (save->level_delta_count && !save->level_deltas) ||
+        (save->quest_count && !save->quests) || (save->note_count && !save->notes) ||
+        (save->npc_count && !save->npcs) ||
+        !valid_saved_equip(w, save->equip) ||
+        !valid_saved_npcs(save->npcs, save->npc_count, save->level_deltas,
+                          save->level_delta_count, save->level_name))
+        return false;
+
+    for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
+        if (save->projs[i].active && !valid_saved_projectile(&save->projs[i]))
+            return false;
+    }
+    for (size_t i = 0; i < save->inventory_count; ++i) {
+        if (!has_nul(save->inventory[i].item_id, sizeof save->inventory[i].item_id) ||
+            !has_nul(save->inventory[i].vis_name, sizeof save->inventory[i].vis_name))
+            return false;
+    }
+    for (size_t i = 0; i < save->log_count; ++i) {
+        if (!has_nul(save->log_lines[i], sizeof save->log_lines[i]))
+            return false;
+    }
+    for (size_t i = 0; i < save->script_flag_count; ++i) {
+        const struct inq_world_script_var *flag = &save->script_flags[i];
+        if (!has_nul(flag->scope, sizeof flag->scope) || !has_nul(flag->name, sizeof flag->name))
+            return false;
+    }
+    for (size_t i = 0; i < save->quest_count; ++i) {
+        if (!has_nul(save->quests[i].id, sizeof save->quests[i].id))
+            return false;
+    }
+    for (size_t i = 0; i < save->note_count; ++i) {
+        if (!has_nul(save->notes[i].id, sizeof save->notes[i].id))
+            return false;
+    }
+    return true;
+}
+
 bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *out)
 {
     if (!w || !out || w->dlg.active ||
+        w->str < 0 || w->dex < 0 || w->con < 0 || w->intel < 0 || w->cha < 0 ||
+        w->hp < 0 || w->stamina < 0 || w->mana < 0 ||
+        w->level < 1 || w->level > 99 || w->stat_points < 0 ||
+        w->max_hp < 0 || w->max_stamina < 0 || w->max_mana < 0 ||
+        w->hp > w->max_hp || w->stamina > w->max_stamina || w->mana > w->max_mana ||
+        w->attack_cd < 0 || w->hit_ticks < 0 ||
         w->inventory_count > INQ_WORLD_MAX_INVENTORY ||
         w->log_count > INQ_WORLD_LOG_MAX ||
         w->npc_count > INQ_WORLD_MAX_NPCS ||
@@ -3681,6 +4024,25 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
     snap.max_stamina = w->max_stamina;
     snap.mana = w->mana;
     snap.max_mana = w->max_mana;
+    snap.level = w->level;
+    snap.stat_points = w->stat_points;
+    snap.str = w->str;
+    snap.dex = w->dex;
+    snap.con = w->con;
+    snap.intel = w->intel;
+    snap.cha = w->cha;
+    snap.attack_cd = w->attack_cd;
+    snap.hit_ticks = w->hit_ticks;
+    snap.buff_bless_ticks = w->buff_bless_ticks;
+    snap.buff_shield_ticks = w->buff_shield_ticks;
+    snap.buff_fire_ticks = w->buff_fire_ticks;
+    snap.selected_spell = w->selected_spell;
+    snap.combat_rng = w->combat_rng;
+    for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
+        if (w->projs[i].active)
+            snap.projs[i] = w->projs[i];
+    }
+    memcpy(snap.equip, w->equip, sizeof(snap.equip));
     snap.gold = w->gold;
     snap.exp = w->exp;
     snap.reputation = w->reputation;
@@ -3721,6 +4083,33 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
         goto fail;
     snap.npcs = tmp_ptr;
     snap.npc_count = w->npc_count;
+    if (!valid_saved_records(w, &snap))
+        goto fail;
+
+    if (w->lp2_layers[0].loaded) {
+        uint32_t c_slot, c_rf, c_fidx;
+        bool on_cached = w->cached_valid && w->player_rgba &&
+            resolve_base_lp2_frame(&w->lp2_layers[0].lp2, snap.player_moving,
+                                   snap.player_dir, snap.anim_frame, &c_slot, &c_rf, &c_fidx) &&
+            w->cached_slot == c_slot && w->cached_frame == c_rf;
+        if (!on_cached) {
+            struct inq_composed_sprite probe = {0};
+            if (compose_player_sprite_layers(w->lp2_layers, snap.player_moving,
+                                             snap.player_dir, snap.anim_frame, &probe)) {
+                free(probe.rgba);
+            } else if (w->cached_valid && w->player_rgba && w->cached_slot < 16u &&
+                       compose_player_sprite_layers(w->lp2_layers, w->cached_slot >= 8u,
+                                                    (uint8_t)(w->cached_slot & 7u),
+                                                    w->cached_frame, &probe)) {
+                free(probe.rgba);
+                snap.player_moving = w->cached_slot >= 8u;
+                snap.player_dir = (uint8_t)(w->cached_slot & 7u);
+                snap.anim_frame = w->cached_frame;
+            } else {
+                goto fail;
+            }
+        }
+    }
 
     inq_world_save_free(out);
     *out = snap;
@@ -3731,15 +4120,54 @@ fail:
     return false;
 }
 
-static bool has_nul(const char *s, size_t n)
+static bool is_legacy_combat_save(const struct inq_world_save *save)
 {
-    return memchr(s, '\0', n) != NULL;
+    if (save->level != 0 || save->stat_points != 0 ||
+        save->str != 0 || save->dex != 0 || save->con != 0 ||
+        save->intel != 0 || save->cha != 0 ||
+        save->attack_cd != 0 || save->hit_ticks != 0 ||
+        save->buff_bless_ticks != 0u || save->buff_shield_ticks != 0u ||
+        save->buff_fire_ticks != 0u || save->selected_spell != 0u || save->combat_rng != 0u)
+        return false;
+    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
+        if (save->equip[i][0] != '\0')
+            return false;
+    }
+    for (size_t i = 0; i < sizeof save->projs / sizeof save->projs[0]; ++i) {
+        if (save->projs[i].active)
+            return false;
+    }
+    return true;
 }
 
 bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *save,
                             uint32_t vw, uint32_t vh)
 {
-    if (!w || !save ||
+    if (!w || !save)
+        return false;
+
+    struct inq_world_save norm;
+    bool legacy_save = is_legacy_combat_save(save);
+    if (legacy_save) {
+        norm = *save;
+        norm.level = 1;
+        norm.str = 14;
+        norm.dex = 12;
+        norm.con = 14;
+        norm.intel = 10;
+        norm.cha = 10;
+        norm.combat_rng = 1u;
+        inq_world_combat_default_equip(w, norm.equip);
+        save = &norm;
+    }
+
+    if (save->str < 0 || save->dex < 0 || save->con < 0 || save->intel < 0 ||
+        save->cha < 0 || save->hp < 0 || save->stamina < 0 || save->mana < 0 ||
+        save->level < 1 || save->level > 99 || save->stat_points < 0 ||
+        save->max_hp < 0 || save->max_stamina < 0 || save->max_mana < 0 ||
+        save->hp > save->max_hp || save->stamina > save->max_stamina ||
+        save->mana > save->max_mana ||
+        save->attack_cd < 0 || save->hit_ticks < 0 ||
         save->inventory_count > INQ_WORLD_MAX_INVENTORY ||
         save->log_count > INQ_WORLD_LOG_MAX ||
         save->npc_count > INQ_WORLD_MAX_NPCS ||
@@ -3748,7 +4176,10 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
          (size_t)save->active_npc_index >= save->npc_count) ||
         save->path_count > INQ_WORLD_PATH_MAX || save->path_index > save->path_count ||
         (unsigned int)save->pending_kind > INQ_INTERACT_ITEM ||
+        save->selected_spell >= INQ_WORLD_PALADIN_SPELLS ||
         (save->pending_kind != INQ_INTERACT_NONE && save->pending_index < 0))
+        return false;
+    if (!valid_saved_records(w, save))
         return false;
 
     struct inq_world_script_var *flags = NULL;
@@ -3756,6 +4187,9 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     struct inq_world_quest *quests = NULL;
     struct inq_world_note *notes = NULL;
     struct inq_world_npc *npcs = NULL;
+    struct inq_world_lp2_layer staged_lp2[3];
+    struct inq_composed_sprite staged_sprite = {0};
+    bool has_staged_lp2 = false;
     void *tmp_ptr;
 
     if (!copy_save_array(save->script_flags, save->script_flag_count, sizeof(*save->script_flags),
@@ -3779,44 +4213,21 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         goto fail;
     npcs = tmp_ptr;
 
-    if (!has_nul(save->level_name, sizeof(save->level_name)))
-        goto fail;
-    for (size_t i = 0; i < save->inventory_count; ++i) {
-        if (!has_nul(save->inventory[i].item_id, sizeof(save->inventory[i].item_id)) ||
-            !has_nul(save->inventory[i].vis_name, sizeof(save->inventory[i].vis_name)))
-            goto fail;
-    }
-    for (size_t i = 0; i < save->log_count; ++i) {
-        if (!has_nul(save->log_lines[i], sizeof(save->log_lines[i])))
-            goto fail;
-    }
-    for (size_t i = 0; i < save->script_flag_count; ++i) {
-        if (!has_nul(flags[i].scope, sizeof(flags[i].scope)) ||
-            !has_nul(flags[i].name, sizeof(flags[i].name)))
-            goto fail;
-    }
-    for (size_t i = 0; i < save->level_delta_count; ++i) {
-        if (!has_nul(deltas[i].level_name, sizeof(deltas[i].level_name)))
-            goto fail;
-    }
-    for (size_t i = 0; i < save->quest_count; ++i) {
-        if (!has_nul(quests[i].id, sizeof(quests[i].id)))
-            goto fail;
-    }
-    for (size_t i = 0; i < save->note_count; ++i) {
-        if (!has_nul(notes[i].id, sizeof(notes[i].id)))
-            goto fail;
-    }
-    for (size_t i = 0; i < save->npc_count; ++i) {
-        if (!has_nul(npcs[i].id, sizeof(npcs[i].id)) ||
-            !has_nul(npcs[i].vis_name, sizeof(npcs[i].vis_name)) ||
-            !has_nul(npcs[i].dialogue, sizeof(npcs[i].dialogue)))
-            goto fail;
-    }
-
     if (save->pending_kind == INQ_INTERACT_NPC &&
         (save->pending_index < 0 || (size_t)save->pending_index >= save->npc_count))
         goto fail;
+
+    if (w->vfs && w->lp2_layers[0].loaded) {
+        if (!inq_world_combat_stage_player_lp2(w->vfs, save->equip, staged_lp2))
+            goto fail;
+        has_staged_lp2 = true;
+        struct inq_world_lp2_layer trial[INQ_WORLD_MAX_LP2_LAYERS] = {
+            w->lp2_layers[0], staged_lp2[0], staged_lp2[1], staged_lp2[2]
+        };
+        if (!compose_player_sprite_layers(trial, save->player_moving, save->player_dir,
+                                          save->anim_frame, &staged_sprite))
+            goto fail;
+    }
 
     int32_t restored_active_npc = -1;
     int32_t restored_pending_npc = -1;
@@ -3859,6 +4270,29 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
             w->npcs[j].moving = npcs[i].moving;
             w->npcs[j].wp_index = npcs[i].wp_index;
             w->npcs[j].wait_ticks = npcs[i].wait_ticks;
+            if (legacy_save && npcs[i].max_hp == 0 && npcs[i].hp == 0 && !npcs[i].dead &&
+                npcs[i].attack_min == 0 && npcs[i].attack_max == 0 &&
+                npcs[i].vis_range == 0) {
+                if (npcs[i].level > 0)
+                    w->npcs[j].level = npcs[i].level;
+                continue;
+            }
+            w->npcs[j].alignment = npcs[i].alignment;
+            w->npcs[j].hp = npcs[i].hp;
+            w->npcs[j].max_hp = npcs[i].max_hp;
+            w->npcs[j].attack_min = npcs[i].attack_min;
+            w->npcs[j].attack_max = npcs[i].attack_max;
+            w->npcs[j].armor = npcs[i].armor;
+            w->npcs[j].exp_gain = npcs[i].exp_gain;
+            w->npcs[j].min_money = npcs[i].min_money;
+            w->npcs[j].max_money = npcs[i].max_money;
+            w->npcs[j].vis_range = npcs[i].vis_range;
+            w->npcs[j].level = npcs[i].level;
+            w->npcs[j].state_ticks = npcs[i].state_ticks;
+            w->npcs[j].attack_cd = npcs[i].attack_cd;
+            w->npcs[j].combat_state = npcs[i].combat_state;
+            w->npcs[j].hostile = npcs[i].hostile;
+            w->npcs[j].dead = npcs[i].dead;
         }
     } else {
         if (strcmp(w->level_name, save->level_name) != 0)
@@ -3897,6 +4331,29 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     w->max_stamina = save->max_stamina;
     w->mana = save->mana;
     w->max_mana = save->max_mana;
+    w->level = save->level;
+    w->stat_points = save->stat_points;
+    w->str = save->str;
+    w->dex = save->dex;
+    w->con = save->con;
+    w->intel = save->intel;
+    w->cha = save->cha;
+    w->attack_cd = save->attack_cd;
+    w->hit_ticks = save->hit_ticks;
+    w->buff_bless_ticks = save->buff_bless_ticks;
+    w->buff_shield_ticks = save->buff_shield_ticks;
+    w->buff_fire_ticks = save->buff_fire_ticks;
+    w->selected_spell = save->selected_spell;
+    w->combat_rng = save->combat_rng;
+    memcpy(w->equip, save->equip, sizeof(w->equip));
+    memset(w->projs, 0, sizeof(w->projs));
+    for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
+        if (!save->projs[i].active)
+            continue;
+        w->projs[i] = save->projs[i];
+        if (w->vfs != NULL)
+            (void)inq_world_load_pro(w, w->projs[i].proj_name, w->projs[i].dir);
+    }
     w->gold = save->gold;
     w->exp = save->exp;
     w->reputation = save->reputation;
@@ -3935,14 +4392,22 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     w->active_npc_index = restored_active_npc;
     w->pending_ui_action = INQ_WORLD_UI_NONE;
 
+    if (has_staged_lp2) {
+        inq_world_combat_commit_player_lp2(w, staged_lp2);
+        commit_player_sprite(w, &staged_sprite);
+    } else {
+        if (w->lp2_layers[0].loaded)
+            w->cached_valid = false;
+        (void)inq_world_ensure_player_sprite(w);
+    }
     inq_world_update_camera(w, vw, vh);
-    if (w->lp2_layers[0].loaded)
-        w->cached_valid = false;
-    (void)inq_world_ensure_player_sprite(w);
     free(npcs);
     return true;
 
 fail:
+    free(staged_sprite.rgba);
+    if (has_staged_lp2)
+        inq_world_combat_free_staged_lp2(staged_lp2);
     free(flags);
     free(deltas);
     free(quests);
@@ -3959,6 +4424,11 @@ static bool capture_dlg_snapshot(const struct inq_world *w, struct dlg_world_sna
     snap->hp = w->hp;
     snap->stamina = w->stamina;
     snap->mana = w->mana;
+    snap->level = w->level;
+    snap->stat_points = w->stat_points;
+    snap->max_hp = w->max_hp;
+    snap->max_mana = w->max_mana;
+    snap->combat_rng = w->combat_rng;
     snap->log_count = w->log_count;
     snap->log_seq = w->log_seq;
     memcpy(snap->log_lines, w->log_lines, sizeof(snap->log_lines));
@@ -4021,6 +4491,11 @@ static void restore_dlg_snapshot(struct inq_world *w, struct dlg_world_snapshot 
     w->hp = snap->hp;
     w->stamina = snap->stamina;
     w->mana = snap->mana;
+    w->level = snap->level;
+    w->stat_points = snap->stat_points;
+    w->max_hp = snap->max_hp;
+    w->max_mana = snap->max_mana;
+    w->combat_rng = snap->combat_rng;
     w->log_count = snap->log_count;
     w->log_seq = snap->log_seq;
     memcpy(w->log_lines, snap->log_lines, sizeof(w->log_lines));
@@ -4590,10 +5065,16 @@ static bool step_pending_interaction(struct inq_world *w, uint32_t vw, uint32_t 
     w->player_x_q16 = (int64_t)w->player_x * WORLD_Q16;
     w->player_y_q16 = (int64_t)w->player_y * WORLD_Q16;
     if (npc) {
+        if (npc->dead)
+            return false;
         int64_t dx = (int64_t)npc->x - w->player_x;
         int64_t dy = (int64_t)npc->y - w->player_y;
         w->player_dir = player_dir_from_delta(dx, dy);
         npc->dir = chr_dir_from_delta(-dx, -dy);
+        if (npc->hostile) {
+            (void)inq_world_combat_attack_npc(w, idx);
+            return false;
+        }
         w->active_npc_index = (int32_t)idx;
         if (!inq_world_start_dialogue(w, idx, vw, vh))
             inq_world_push_log(w, npc->vis_name[0] ? npc->vis_name : npc->id);
@@ -4618,6 +5099,10 @@ static void step_npcs(struct inq_world *w)
 {
     for (size_t i = 0; i < w->npc_count; ++i) {
         struct inq_world_npc *npc = &w->npcs[i];
+        if (npc->dead || (npc->hostile &&
+            (npc->combat_state == INQ_NPC_CHASE || npc->combat_state == INQ_NPC_ATTACK ||
+             npc->combat_state == INQ_NPC_HIT)))
+            continue;
         if (!w->has_level_map || npc->map_index >= w->level_map.npc_count)
             continue;
         const struct inq_map_npc *src = &w->level_map.npcs[npc->map_index];
@@ -4893,6 +5378,7 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
         ++w->anim_frame;
     }
     step_npcs(w);
+    inq_world_combat_tick(w);
     inq_world_update_camera(w, vw, vh);
 }
 
@@ -4994,6 +5480,8 @@ uint64_t inq_world_digest(const struct inq_world *w)
         for (size_t i = 0u; i < w->note_count; ++i)
             inq_hash64_bytes(&h, w->notes[i].id, strlen(w->notes[i].id) + 1u);
         inq_hash64_u64_le(&h, inq_world_dialogue_hash(w));
+        if (inq_world_combat_has_nondefault_state(w))
+            inq_hash64_u64_le(&h, inq_world_combat_hash(w));
     }
     return inq_hash64_finish(&h);
 }

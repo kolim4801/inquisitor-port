@@ -10,6 +10,7 @@
 #include "fmt/fmt_anim2.h"
 #include "fmt/fmt_dlg.h"
 #include "fmt/fmt_img.h"
+#include "fmt/fmt_itm.h"
 #include "fmt/fmt_map.h"
 #include "fmt/fmt_mps.h"
 
@@ -26,6 +27,7 @@ struct inq_input_cmd;
 struct inq_vfs;
 
 enum { INQ_WORLD_MAX_HUD_OFFSETS = 128 };
+enum { INQ_WORLD_PALADIN_SPELLS = 9u, INQ_WORLD_MAX_PROJS = 16u };
 struct inq_world_hud_offset { int32_t x, y; };
 
 enum inq_world_obj_kind {
@@ -52,6 +54,28 @@ enum inq_world_ui_action {
     INQ_WORLD_UI_CHARACTER,
     INQ_WORLD_UI_SPELLS,
     INQ_WORLD_UI_DIALOGUE
+};
+
+enum inq_equip_slot {
+    INQ_EQUIP_ARMOR = 0,
+    INQ_EQUIP_WEAPON,
+    INQ_EQUIP_SHIELD,
+    INQ_EQUIP_HELM,
+    INQ_EQUIP_BOOTS,
+    INQ_EQUIP_GLOVES,
+    INQ_EQUIP_AMULET,
+    INQ_EQUIP_RING,
+    INQ_EQUIP_BELT,
+    INQ_EQUIP_COUNT
+};
+
+enum inq_npc_state {
+    INQ_NPC_IDLE = 0,
+    INQ_NPC_PATROL,
+    INQ_NPC_CHASE,
+    INQ_NPC_ATTACK,
+    INQ_NPC_HIT,
+    INQ_NPC_DEAD
 };
 
 struct inq_world_lp2_layer {
@@ -83,6 +107,24 @@ struct inq_world_npc {
     char dialogue[41];
     uint32_t ai_flags;
     int32_t level;
+    int32_t alignment, hp, max_hp, attack_min, attack_max, armor;
+    int32_t exp_gain, min_money, max_money, vis_range;
+    uint16_t state_ticks, attack_cd;
+    uint8_t combat_state;
+    bool hostile, dead;
+};
+
+struct inq_world_projectile {
+    bool active;
+    char proj_name[48];
+    uint8_t spell_slot, dir;
+    int32_t x, y, vx, vy, target_x, target_y, damage, aoe_radius;
+    int64_t x_q16, y_q16, vx_q16, vy_q16;
+    uint32_t dist_traveled, max_range;
+    uint64_t dist_traveled_q16;
+    uint16_t anim_tick;
+    bool impacted;
+    uint16_t impact_ticks;
 };
 
 struct inq_world_object {
@@ -107,7 +149,7 @@ struct inq_world_item {
 
 struct inq_world_level_delta {
     char level_name[64];
-    uint8_t kind; /* 0=item, 1=door, 2=container, 3=script_obj */
+    uint8_t kind; /* 0=item, 1=door, 2=container, 3=script_obj, 4=dead_npc */
     size_t map_index;
     uint8_t val;
 };
@@ -174,6 +216,15 @@ struct inq_world_dialogue {
     int32_t selected_choice;
     int32_t scroll_offset;
     uint32_t rng_state;
+};
+
+enum { INQ_WORLD_MAX_PROS = 64u };
+
+struct inq_world_pro_entry {
+    char key[96];
+    struct inq_pro pro;
+    bool loaded;
+    bool missing;
 };
 
 struct inq_world {
@@ -283,6 +334,20 @@ struct inq_world {
     size_t note_cap;
     struct inq_world_dialogue dlg;
     uint64_t tick;
+    struct inq_itm_db itm_db;
+    struct inq_proj_db proj_db;
+    struct inq_spell_names spell_names;
+    bool has_itm_db, has_proj_db, has_spell_names;
+    int32_t level, stat_points, str, dex, con, intel, cha;
+    int32_t attack_cd, hit_ticks;
+    uint16_t buff_bless_ticks, buff_shield_ticks, buff_fire_ticks;
+    char equip[INQ_EQUIP_COUNT][64];
+    uint8_t selected_spell;
+    uint64_t combat_rng;
+    struct inq_world_projectile projs[INQ_WORLD_MAX_PROJS];
+    struct inq_world_pro_entry pros[INQ_WORLD_MAX_PROS];
+    size_t pro_count;
+    uint8_t pro_miss_evict;
 };
 
 struct inq_world_save {
@@ -335,6 +400,12 @@ struct inq_world_save {
     size_t quest_count;
     struct inq_world_note *notes;
     size_t note_count;
+    int32_t level, stat_points, str, dex, con, intel, cha, attack_cd, hit_ticks;
+    uint16_t buff_bless_ticks, buff_shield_ticks, buff_fire_ticks;
+    char equip[INQ_EQUIP_COUNT][64];
+    uint8_t selected_spell;
+    uint64_t combat_rng;
+    struct inq_world_projectile projs[INQ_WORLD_MAX_PROJS];
 };
 
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
@@ -373,5 +444,44 @@ bool inq_world_dialogue_choose(struct inq_world *w, size_t choice_idx,
                                uint32_t vw, uint32_t vh);
 void inq_world_dialogue_close(struct inq_world *w);
 uint64_t inq_world_dialogue_hash(const struct inq_world *w);
+
+void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int32_t *out_max);
+int32_t inq_world_player_armor(const struct inq_world *w);
+uint32_t inq_world_spell_id_for_slot(uint8_t slot);
+const char *inq_world_spell_name(const struct inq_world *w, uint8_t slot);
+int32_t inq_world_spell_mana_cost(uint8_t slot);
+bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx);
+bool inq_world_unequip_slot(struct inq_world *w, enum inq_equip_slot slot);
+bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx);
+bool inq_world_cast_spell(struct inq_world *w, uint8_t slot, int32_t target_x, int32_t target_y);
+void inq_world_select_spell(struct inq_world *w, uint8_t slot);
+uint64_t inq_world_combat_hash(const struct inq_world *w);
+const struct inq_pro *inq_world_load_pro(struct inq_world *w, const char *proj_name, uint8_t dir);
+
+/* Internal world/combat hooks. */
+bool inq_world_combat_valid_asset_segment(const char *s);
+bool inq_world_combat_valid_proj_for_slot(uint8_t slot, const char *proj_name);
+bool inq_world_combat_valid_equip_slot(const struct inq_world *w, enum inq_equip_slot slot,
+                                      const char *id);
+enum { INQ_WORLD_SAVE_MAX_RECORDS = 65536u };
+
+bool inq_world_segment_walkable(const struct inq_world *w, int32_t x0, int32_t y0,
+                                int32_t x1, int32_t y1);
+void inq_world_combat_init_data(struct inq_world *w);
+void inq_world_combat_free_data(struct inq_world *w);
+void inq_world_combat_default_equip(const struct inq_world *w, char out_equip[INQ_EQUIP_COUNT][64]);
+void inq_world_combat_reset_player(struct inq_world *w);
+void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount);
+void inq_world_combat_tick(struct inq_world *w);
+bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index);
+void inq_world_combat_set_hostile(struct inq_world *w, size_t npc_index, bool group);
+bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, const char equip[INQ_EQUIP_COUNT][64],
+                                      struct inq_world_lp2_layer out_layers[3]);
+void inq_world_combat_commit_player_lp2(struct inq_world *w, struct inq_world_lp2_layer staged[3]);
+void inq_world_combat_free_staged_lp2(struct inq_world_lp2_layer staged[3]);
+bool inq_world_combat_reload_player_lp2(struct inq_world *w);
+bool inq_world_combat_npc_is_dead_delta(const struct inq_world *w, size_t map_index);
+bool inq_world_combat_record_death_delta(struct inq_world *w, size_t map_index);
+bool inq_world_combat_has_nondefault_state(const struct inq_world *w);
 
 #endif

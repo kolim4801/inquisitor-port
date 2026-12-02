@@ -84,6 +84,7 @@ target_sources(inq_fmt PRIVATE
     src/fmt/fmt_mps.c
     src/fmt/fmt_textxml.c
     src/fmt/fmt_dlg.c
+    src/fmt/fmt_itm.c
     src/fmt/fmt_lp2.c
     src/fmt/fmt_chr.c
     src/fmt/fmt_pro.c
@@ -96,7 +97,7 @@ target_link_libraries(inq_sim PUBLIC inq_ai inq_fmt inq_vfs inq_text inq_input i
 target_link_libraries(inq_endgame PUBLIC inq_sim inq_fmt inq_core m)
 target_link_libraries(inq_render PUBLIC inq_fmt inq_vfs inq_core m PRIVATE inq_sdl2)
 target_link_libraries(inq_ui PUBLIC inq_sim inq_endgame inq_text inq_render inq_core m)
-target_sources(inq_sim PRIVATE src/sim/world.c)
+target_sources(inq_sim PRIVATE src/sim/world.c src/sim/world_combat.c)
 target_sources(inq_ui PRIVATE src/ui/world_render.c)
 target_link_libraries(inq_audio PUBLIC inq_vfs inq_fmt inq_core m PRIVATE inq_sdl2)
 target_link_libraries(inq_video PUBLIC inq_vfs inq_fmt inq_core m)

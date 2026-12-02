@@ -119,6 +119,7 @@ struct visual_snapshot {
     uint64_t world_vis_npc_hash;
     uint64_t world_obj_hash;
     uint64_t world_dlg_hash;
+    uint64_t world_combat_hash;
     uint8_t world_journal_tab;
     int32_t world_journal_detail_scroll;
     int32_t world_gold;
@@ -291,6 +292,7 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_vis_npc_hash = inq_world_visible_npc_hash(ctx->world, ctx->cfg->width, ctx->cfg->height);
         v.world_obj_hash = inq_world_object_state_hash(ctx->world);
         v.world_dlg_hash = inq_world_dialogue_hash(ctx->world);
+        v.world_combat_hash = inq_world_combat_hash(ctx->world);
         v.world_journal_tab = ctx->world->journal_tab;
         v.world_journal_detail_scroll = ctx->world->journal_detail_scroll;
         v.world_gold = ctx->world->gold;
@@ -315,6 +317,7 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_vis_npc_hash != b->world_vis_npc_hash ||
           a->world_obj_hash != b->world_obj_hash ||
           a->world_dlg_hash != b->world_dlg_hash ||
+          a->world_combat_hash != b->world_combat_hash ||
           a->world_journal_tab != b->world_journal_tab ||
           a->world_journal_detail_scroll != b->world_journal_detail_scroll ||
           a->world_gold != b->world_gold ||
@@ -470,7 +473,10 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
         default: n = 0u; break;
         }
     } else if (ctx->world && ctx->ui_screen == 1) {
-        n = ctx->world->inventory_count;
+        n = ctx->world->inventory_count > INQ_EQUIP_COUNT
+            ? ctx->world->inventory_count : INQ_EQUIP_COUNT;
+    } else if (ctx->world && ctx->ui_screen == 5) {
+        n = INQ_WORLD_PALADIN_SPELLS;
     } else {
         return 120;
     }
@@ -731,8 +737,8 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             break;
         }
         int64_t next = (int64_t)ctx->scroll_offset + d * INT64_C(8);
-        int32_t min_scroll = ctx->world && (ctx->ui_screen == 1 || ctx->ui_screen == 2)
-            ? 0 : -120;
+        int32_t min_scroll = ctx->world &&
+            (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5) ? 0 : -120;
         int32_t max_scroll = world_panel_max_scroll(ctx);
         if (next < min_scroll) next = min_scroll;
         else if (next > max_scroll) next = max_scroll;
@@ -760,7 +766,9 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                                             ctx->cfg->width, ctx->cfg->height)) break;
                 if (ctx->ui_screen == 6) ctx->ui_screen = 0;
                 if (ctx->ui_screen == ctx->quicksave_ui_screen) {
-                    int32_t min_s = (ctx->ui_screen == 1 || ctx->ui_screen == 2) ? 0 : -120;
+                    int32_t min_s =
+                        (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
+                        ? 0 : -120;
                     int32_t max_s = world_panel_max_scroll(ctx);
                     if (max_s < min_s) max_s = min_s;
                     ctx->scroll_offset = clamp_i32_local(ctx->quicksave_scroll, min_s, max_s);
@@ -853,6 +861,22 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 break;
             }
             if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
+                if (ctx->ui_screen == 1) {
+                    int32_t inv_row = inq_world_inv_row_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height,
+                        ctx->scroll_offset, cmd->x, cmd->y);
+                    if (inv_row >= 0) {
+                        (void)inq_world_use_or_equip_inv(ctx->world, (size_t)inv_row);
+                        break;
+                    }
+                    int32_t eq_slot = inq_world_equip_slot_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height,
+                        ctx->scroll_offset, cmd->x, cmd->y);
+                    if (eq_slot >= 0) {
+                        (void)inq_world_unequip_slot(ctx->world, (enum inq_equip_slot)eq_slot);
+                        break;
+                    }
+                }
                 if (ctx->ui_screen == 2) {
                     int32_t jb = inq_world_journal_btn_at(ctx->world, ctx->cfg->width,
                                                           ctx->cfg->height, cmd->x, cmd->y);
@@ -871,6 +895,27 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                         int32_t pl = inq_world_journal_detail_page_lines(
                             ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
                         scroll_world_journal(ctx, (int64_t)pl, INT64_C(8));
+                        break;
+                    }
+                }
+                if (ctx->ui_screen == 4) {
+                    int32_t stat_btn = inq_world_stat_btn_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                    if (stat_btn >= 0) {
+                        (void)inq_world_spend_stat(ctx->world, (uint8_t)stat_btn);
+                        break;
+                    }
+                }
+                if (ctx->ui_screen == 5) {
+                    int32_t sp_row = inq_world_spell_row_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height,
+                        ctx->scroll_offset, cmd->x, cmd->y);
+                    if (sp_row >= 0) {
+                        inq_world_select_spell(ctx->world, (uint8_t)sp_row);
+                        if (sp_row < 5) {
+                            (void)inq_world_cast_spell(ctx->world, (uint8_t)sp_row,
+                                                       ctx->world->player_x, ctx->world->player_y);
+                        }
                         break;
                     }
                 }

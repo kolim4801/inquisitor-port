@@ -697,6 +697,10 @@ static int test_world_render_npc_and_panels(void)
         { .path = "tex/loiter.tga" },
         { .path = "" },
     };
+    struct inq_ani_frame death_frames[] = {
+        { .path = "tex/hero.tga" },
+        { .path = "tex/mask.bmp" },
+    };
     int result = 1;
     struct inq_world *w = calloc(1u, sizeof *w);
     struct inq_scene *scene = NULL;
@@ -749,7 +753,7 @@ static int test_world_render_npc_and_panels(void)
     };
     w->chr_count = 1u;
     struct inq_chr *chr = &w->chrs[0].chr;
-    chr->slot_count = 24u;
+    chr->slot_count = 40u;
     chr->slots = calloc(chr->slot_count, sizeof *chr->slots);
     CHECK_PIPELINE(chr->slots != NULL);
     chr->slots[6] = (struct inq_chr_slot){
@@ -1178,10 +1182,342 @@ static int test_world_render_npc_and_panels(void)
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
     CHECK_PIPELINE(!pixel_is(&fb, 504u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+
+    inq_world_combat_reset_player(w);
+    w->hp = w->max_hp = 100;
+    CHECK_PIPELINE(inq_world_add_inventory(w, "test_item", "Test Item", 1u));
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 1, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+
+    const struct inq_bfi_font *font = &w->font_main;
+    const int32_t step = inq_render_measure_bfi_height(font, 0, "M");
+    CHECK_PIPELINE(step > 0);
+    const int32_t text_y = 152 * 600 / 768;
+    const int32_t ix = 204 * 800 / 1024 + 10;
+    const int32_t iy = text_y + 2 * step + step / 2;
+    const int32_t right_x = 542 * 800 / 1024;
+    const int32_t eq_y = text_y + step + step / 2;
+    CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 600u, 0, ix, iy) == 0);
+    CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 600u, 8, ix, iy) == 0);
+    CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 600u, 0, right_x + 10, eq_y) == 0);
+    CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 600u, 0, ix, eq_y) == -1);
+
+    w->stat_points = 3;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const int32_t stat_x = right_x + 270 * 800 / 1024 - 10;
+    for (int32_t stat = 0; stat < 5; ++stat) {
+        const int32_t stat_y = iy + stat * step;
+        CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, stat_x, stat_y) == stat);
+    }
+    const int32_t sp0_y = text_y + step + step / 2;
+    CHECK_PIPELINE(!w->has_font_small);
+    w->has_font_main = false;
+    CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 600u, 0, ix, iy) == -1);
+    CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 600u, 0, right_x + 10, eq_y) == -1);
+    CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 600u, 0, ix, sp0_y) == -1);
+    CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, stat_x, iy) == -1);
+    w->has_font_main = true;
+    w->stat_points = 0;
+    CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, stat_x, iy) == -1);
+
+    {
+        struct inq_lgfx_widget stats_widgets[] = {
+            { .name = "stats-up-strength_btr", .primary_anim_idx = 0 },
+            { .name = "stats-up-dex_btr", .primary_anim_idx = 1 },
+            { .name = "stats-up-int_btr", .primary_anim_idx = 2 },
+            { .name = "stats-up-const_btr", .primary_anim_idx = 3 },
+            { .name = "stats-up-speed_btr", .primary_anim_idx = 4 },
+            { .name = "stats-name_dw", .primary_anim_idx = 5 },
+            { .name = "stats-strength_dw", .primary_anim_idx = 6 },
+            { .name = "stats-attrpoints_dw", .primary_anim_idx = 7 },
+            { .name = "stats-skillstable-title_dw", .primary_anim_idx = 8 },
+            { .name = "skillstable_ca_sb", .primary_anim_idx = 9 },
+        };
+        struct inq_ani stats_anims[] = {
+            { .enabled = true, .box = { 328, 270, 17, 20 } },
+            { .enabled = true, .box = { 328, 294, 17, 20 } },
+            { .enabled = true, .box = { 328, 318, 17, 20 } },
+            { .enabled = true, .box = { 328, 342, 17, 20 } },
+            { .enabled = true, .box = { 328, 366, 17, 20 } },
+            { .enabled = true, .box = { 210, 141, 168, 16 } },
+            { .enabled = true, .box = { 299, 273, 26, 16 } },
+            { .enabled = true, .box = { 556, 529, 25, 16 } },
+            { .enabled = true, .box = { 629, 131, 168, 16 } },
+            { .enabled = true, .box = { 597, 148, 241, 445 } },
+        };
+        struct inq_lgfx_node stats_node = {
+            .name = "stats_uic",
+            .widgets = stats_widgets,
+            .widget_count = sizeof stats_widgets / sizeof stats_widgets[0],
+            .anims = stats_anims,
+            .anim_count = sizeof stats_anims / sizeof stats_anims[0],
+        };
+        struct inq_lgfx_node unislots_panel = {
+            .name = "unislots_uic", .child_count = 1u, .children = &stats_node,
+        };
+        const int32_t expected_stats[] = { 0, 1, 3, 2, 4 };
+        enum { STAT_BUTTON_COUNT = sizeof expected_stats / sizeof expected_stats[0] };
+        int32_t center_x[STAT_BUTTON_COUNT];
+        int32_t center_y[STAT_BUTTON_COUNT];
+
+        w->ui_gfx.children = &unislots_panel;
+        w->ui_gfx.child_count = 1u;
+        w->stat_points = 3;
+        for (size_t i = 0; i < STAT_BUTTON_COUNT; ++i) {
+            const int32_t *box = stats_anims[i].box;
+            center_x[i] = (box[0] + box[2] / 2) * 800 / 1024;
+            center_y[i] = (box[1] + box[3] / 2) * 600 / 768;
+            CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u,
+                                                center_x[i], center_y[i]) == expected_stats[i]);
+        }
+        struct inq_lgfx_node partial_stats_node = stats_node;
+        partial_stats_node.widget_count = 1u;
+        partial_stats_node.anim_count = 1u;
+        unislots_panel.children = &partial_stats_node;
+        for (int32_t stat = 0; stat < STAT_BUTTON_COUNT; ++stat) {
+            const int32_t stat_y = iy + stat * step;
+            CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, stat_x, stat_y) == stat);
+        }
+        unislots_panel.children = &stats_node;
+        w->has_font_main = false;
+        CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, center_x[0], center_y[0]) == -1);
+        w->has_font_main = true;
+        CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, 100, 100) == -1);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+
+        w->stat_points = 0;
+        CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, center_x[0], center_y[0]) == -1);
+
+        w->ui_gfx.children = &stats_node;
+        w->ui_gfx.child_count = 1u;
+        w->stat_points = 1;
+        CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, center_x[3], center_y[3]) == 2);
+
+        w->stat_points = 0;
+        w->ui_gfx.children = panels;
+        w->ui_gfx.child_count = sizeof panels / sizeof panels[0];
+    }
+
+    w->selected_spell = 3u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_sp3 = inq_sw_fb_digest(&fb);
+    w->selected_spell = 5u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_sp5 = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_sp3 != d_sp5);
+    CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 600u, 0, ix, sp0_y) == 0);
+    CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 600u, 0, ix, sp0_y + 8 * step) == 8);
+    CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 600u, 0, ix, sp0_y + 9 * step) == -1);
+
+    {
+        /* Reuse the backing buffer at the shorter viewport height. */
+        struct inq_sw_fb short_fb = fb;
+        short_fb.h = 220u;
+        const int32_t text_y_220 = 152 * 220 / 768;
+        const int32_t first_y = text_y_220 + step;
+        const int32_t short_iy = text_y_220 + 2 * step + step / 2;
+        const int32_t bottom = 545 * 220 / 768;
+        CHECK_PIPELINE(first_y < bottom);
+        const int32_t last_row = (bottom - 1 - first_y) / step;
+        CHECK_PIPELINE(last_row < INQ_EQUIP_BELT && last_row < 8);
+        const int32_t last_y = first_y + last_row * step;
+        const int32_t y = last_y + (bottom - last_y) / 2;
+        const int32_t rx = right_x + 10;
+
+        inq_world_render_scene(scene, w, 800u, 220u, 100, 100, 1, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
+        const uint64_t eq_unscrolled = inq_sw_fb_digest(&short_fb);
+        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 0, rx, y) == last_row);
+        inq_world_render_scene(scene, w, 800u, 220u, 100, 100, 1, false, 64, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
+        CHECK_PIPELINE(inq_sw_fb_digest(&short_fb) != eq_unscrolled);
+        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 64, rx, y) == INQ_EQUIP_BELT);
+        CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 220u, 64, ix, short_iy) == 0);
+
+        struct inq_world_inv_item saved_items[11];
+        const size_t saved_count = w->inventory_count;
+        memcpy(saved_items, &w->inventory[1], sizeof saved_items);
+        for (size_t i = 1u; i < 12u; ++i) {
+            w->inventory[i] = (struct inq_world_inv_item){
+                .item_id = "dummy", .vis_name = "Dummy Item", .count = 1u,
+            };
+        }
+        w->inventory_count = 12u;
+        const int32_t unscrolled_row = inq_world_inv_row_at(w, 800u, 220u, 0, ix, short_iy);
+        const int32_t scrolled_row = inq_world_inv_row_at(w, 800u, 220u, 8, ix, short_iy);
+        memcpy(&w->inventory[1], saved_items, sizeof saved_items);
+        w->inventory_count = saved_count;
+        CHECK_PIPELINE(unscrolled_row == 0);
+        CHECK_PIPELINE(scrolled_row == 1);
+
+        w->selected_spell = 8u;
+        inq_world_render_scene(scene, w, 800u, 220u, 100, 100, 5, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
+        const uint64_t prayers_unscrolled = inq_sw_fb_digest(&short_fb);
+        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 220u, 0, ix, y) == last_row);
+        inq_world_render_scene(scene, w, 800u, 220u, 100, 100, 5, false, 64, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
+        CHECK_PIPELINE(inq_sw_fb_digest(&short_fb) != prayers_unscrolled);
+        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 220u, 64, ix, y) == 8);
+        w->selected_spell = 5u;
+    }
+
+    /* Direction 6 uses attack slot 22 and death slot 38. */
+    chr->slots[22] = chr->slots[14];
+    chr->slots[38] = (struct inq_chr_slot){
+        .present = true, .ani = { .frames = death_frames, .frame_count = 2u },
+    };
+    w->tick = 0u;
+    struct inq_world_npc *npc = &w->npcs[0];
+    npc->hostile = false;
+    npc->dead = false;
+    npc->moving = false;
+    npc->combat_state = INQ_NPC_IDLE;
+    npc->hp = npc->max_hp = 100;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_friendly = inq_sw_fb_digest(&fb);
+
+    npc->hostile = true;
+    npc->hp = 50;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_hostile = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_hostile != d_friendly);
+    CHECK_PIPELINE(pixel_is(&fb, 283u, 299u, (struct inq_rgba8){ 200u, 40u, 42u, 255u }));
+    CHECK_PIPELINE(pixel_is(&fb, 300u, 299u, (struct inq_rgba8){ 35u, 18u, 20u, 255u }));
+
+    npc->combat_state = INQ_NPC_ATTACK;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(inq_sw_fb_digest(&fb) != d_hostile);
+
+    npc->dead = true;
+    npc->combat_state = INQ_NPC_DEAD;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_dead = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_dead != d_hostile && d_dead != d_friendly);
+
+    const struct inq_chr_slot saved_death_slot = chr->slots[38];
+    chr->slots[38] = (struct inq_chr_slot){ 0 };
+    chr->slots[32] = saved_death_slot;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    chr->slots[32] = (struct inq_chr_slot){ 0 };
+    chr->slots[38] = saved_death_slot;
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_dead_fallback = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_dead_fallback == d_dead && d_dead_fallback != d_friendly);
+
+    chr->slots[38] = (struct inq_chr_slot){ 0 };
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    chr->slots[38] = saved_death_slot;
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_dead_missing = inq_sw_fb_digest(&fb);
+
+    w->npc_count = 0u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    w->npc_count = 1u;
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_no_npc = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_dead_missing == d_no_npc && d_dead_missing != d_friendly);
+
+    npc->hostile = false;
+    npc->dead = false;
+    npc->combat_state = INQ_NPC_IDLE;
+    npc->hp = npc->max_hp;
+    w->projs[0] = (struct inq_world_projectile){
+        .active = true, .proj_name = "missing_test_projectile", .x = 100, .y = 100, .dir = 4u,
+    };
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(w->pro_count == 1u &&
+                   strcmp(w->pros[0].key, "missing_test_projectile_r") == 0 &&
+                   w->pros[0].missing && !w->pros[0].loaded);
+    CHECK_PIPELINE(inq_world_load_pro(w, "missing_test_projectile", 4u) == NULL &&
+                   w->pro_count == 1u);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_proj = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_proj != d_friendly);
+
+    struct inq_ani_frame impact_frames[] = {
+        { .path = "tex/hero.tga" },
+        { .path = "tex/mask.bmp" },
+    };
+    struct inq_pro_entry flight_entry = { .ani = { .frames = &idle, .frame_count = 1u } };
+    struct inq_pro_entry impact_entry = { .ani = { .frames = impact_frames, .frame_count = 2u } };
+    struct inq_pro_phase phases[] = {
+        { .entry_count = 1u, .entries = &flight_entry },
+        { .entry_count = 1u, .entries = &impact_entry },
+    };
+    struct inq_pro pro = { .phase_count = 2u, .phases = phases };
+    w->pros[1] = (struct inq_world_pro_entry){ .key = "impact_test_r", .pro = pro, .loaded = true };
+    w->pro_count = 2u;
+    w->projs[0] = (struct inq_world_projectile){
+        .active = true, .proj_name = "impact_test", .dir = 4u, .x = 120, .y = 120,
+        .impacted = true, .impact_ticks = 6u, .anim_tick = 0u,
+    };
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_imp0 = inq_sw_fb_digest(&fb);
+    w->projs[0].anim_tick = 1u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_imp1 = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_imp0 != d_imp1);
+
+    for (unsigned i = 0u; i <= INQ_WORLD_MAX_PROS; ++i) {
+        char name[16];
+        snprintf(name, sizeof name, "miss_%u", i);
+        CHECK_PIPELINE(inq_world_load_pro(w, name, 4u) == NULL);
+        CHECK_PIPELINE(w->pro_count <= INQ_WORLD_MAX_PROS);
+    }
+    CHECK_PIPELINE(w->pro_count == INQ_WORLD_MAX_PROS);
+    CHECK_PIPELINE(inq_world_load_pro(w, "impact_test", 4u) == &w->pros[1].pro);
+    char last_key[sizeof w->pros[0].key];
+    snprintf(last_key, sizeof last_key, "miss_%u_r", (unsigned)INQ_WORLD_MAX_PROS);
+    bool cached_last_miss = false;
+    for (size_t i = 0u; i < w->pro_count; ++i) {
+        const struct inq_world_pro_entry *entry = &w->pros[i];
+        if (entry->missing && !entry->loaded && strcmp(entry->key, last_key) == 0)
+            cached_last_miss = true;
+    }
+    CHECK_PIPELINE(cached_last_miss);
     result = 0;
 
 cleanup:
     if (w) {
+        w->pro_count = 0u;
+        w->pro_miss_evict = 0u;
+        memset(w->pros, 0, sizeof w->pros);
+        w->projs[0] = (struct inq_world_projectile){ 0 };
+        w->npcs[0] = (struct inq_world_npc){ 0 };
+        w->npc_count = 0u;
+        w->inventory[0] = (struct inq_world_inv_item){ 0 };
+        w->inventory_count = 0u;
+        memset(w->equip, 0, sizeof w->equip);
         w->dlg.history_count = 0u;
         w->dlg.choices = NULL;
         w->dlg.choice_count = 0u;
