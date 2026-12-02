@@ -13,6 +13,13 @@ if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(test_sim PRIVATE -static)
 endif()
 
+add_executable(test_save_io test_save_io.c)
+target_include_directories(test_save_io PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_save_io PRIVATE inq_sim inq_core m)
+if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(test_save_io PRIVATE -static)
+endif()
+
 add_executable(test_input test_input.c)
 target_include_directories(test_input PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_input PRIVATE inq_input inq_core inq_sdl2 m)
@@ -87,6 +94,9 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME components COMMAND test_components)
     add_test(NAME core COMMAND test_core)
     add_test(NAME sim COMMAND test_sim)
+    add_test(NAME save_io_codec COMMAND test_save_io --codec-only)
+    add_test(NAME save_io_disk COMMAND test_save_io --disk-only)
+    set_tests_properties(save_io_disk PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME input COMMAND test_input)
     add_test(NAME render COMMAND test_render)
     add_test(NAME budgets COMMAND test_budgets)
@@ -143,6 +153,35 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --pace adaptive --max-ticks 1 --seed 42)
     set_tests_properties(cli_interactive_smoke PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME cli_save_requires_gamedata COMMAND ${CMAKE_COMMAND}
+            -DEXPECTED_RC=2
+            -DSTREAM=STDERR
+            "-DEXPECT_REGEX=require --gamedata|unsupported in this environment"
+            -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+            -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --load-save /nonexistent)
+        add_test(NAME cli_dump_save_conflict COMMAND ${CMAKE_COMMAND}
+            -DEXPECTED_RC=2
+            -DSTREAM=STDERR
+            "-DEXPECT_REGEX=mutually exclusive|cannot be combined|unsupported in this environment"
+            -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+            -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --dump-frame a.ppm --save-file b.inqs)
+        add_test(NAME cli_load_save_level_conflict COMMAND ${CMAKE_COMMAND}
+            -DEXPECTED_RC=2
+            -DSTREAM=STDERR
+            "-DEXPECT_REGEX=cannot be combined|unsupported in this environment"
+            -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+            -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --load-save b.inqs --level hillbrandt)
+        add_test(NAME cli_load_save_spawn_conflict COMMAND ${CMAKE_COMMAND}
+            -DEXPECTED_RC=2
+            -DSTREAM=STDERR
+            "-DEXPECT_REGEX=cannot be combined|unsupported in this environment"
+            -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+            -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --load-save b.inqs --spawn 100,200)
+        if(CMAKE_CROSSCOMPILING)
+            set_tests_properties(cli_save_requires_gamedata cli_dump_save_conflict cli_load_save_level_conflict cli_load_save_spawn_conflict PROPERTIES CROSSCOMPILING_EMULATOR "")
+        endif()
+    endif()
     add_test(NAME cli_pace_event_smoke COMMAND ${CMAKE_COMMAND}
         -DEXPECTED_RC=0
         -DSTREAM=STDOUT

@@ -408,9 +408,13 @@ struct inq_world_save {
     struct inq_world_projectile projs[INQ_WORLD_MAX_PROJS];
 };
 
+bool inq_world_valid_level_name(const char *name, size_t cap);
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
                     const char *level_name, bool has_spawn_override,
                     int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh);
+bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
+                              const struct inq_world_save *save,
+                              uint32_t vw, uint32_t vh);
 bool inq_world_change_level(struct inq_world *w, const char *level_name,
                             bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
                             uint32_t vw, uint32_t vh);

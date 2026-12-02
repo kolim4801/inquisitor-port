@@ -1028,11 +1028,30 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
     return true;
 }
 
+bool inq_world_valid_level_name(const char *name, size_t cap)
+{
+    if (!name || cap == 0u)
+        return false;
+    size_t len = 0u;
+    while (len < cap && name[len] != '\0') {
+        unsigned char c = (unsigned char)name[len];
+        if (c < 0x20u || c == 0x7fu || c == '/' || c == '\\')
+            return false;
+        ++len;
+    }
+    if (len == 0u || len >= cap)
+        return false;
+    if ((len == 1u && name[0] == '.') ||
+        (len == 2u && name[0] == '.' && name[1] == '.'))
+        return false;
+    return true;
+}
+
 bool inq_world_change_level(struct inq_world *w, const char *level_name,
                             bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
                             uint32_t vw, uint32_t vh)
 {
-    if (!w || !w->vfs || !level_name || !level_name[0] || strlen(level_name) >= sizeof(w->level_name))
+    if (!w || !w->vfs || !inq_world_valid_level_name(level_name, sizeof(w->level_name)))
         return false;
     char next_name[64];
     copy_slice(next_name, sizeof(next_name), level_name, strlen(level_name));
@@ -1046,25 +1065,14 @@ bool inq_world_change_level(struct inq_world *w, const char *level_name,
     return true;
 }
 
-bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
-                    const char *level_name, bool has_spawn_override,
-                    int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh)
+static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir)
 {
-    if (!w || !gamedata_dir || !gamedata_dir[0])
-        return false;
     memset(w, 0, sizeof(*w));
     w->active_npc_index = -1;
     w->hp = w->max_hp = 100;
     w->stamina = w->max_stamina = 100;
     w->mana = w->max_mana = 100;
     copy_slice(w->gamedata_dir, sizeof(w->gamedata_dir), gamedata_dir, strlen(gamedata_dir));
-    if (!level_name || !level_name[0])
-        level_name = "hillbrandt";
-    char init_level[sizeof(w->level_name)];
-    if (strlen(level_name) >= sizeof(init_level))
-        goto fail;
-    copy_slice(init_level, sizeof(init_level), level_name, strlen(level_name));
-    lower_string(init_level);
 
     struct inq_vfs_mount_opts opts;
     inq_vfs_mount_opts_default(&opts);
@@ -1072,10 +1080,10 @@ bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
     opts.include_video = false;
     w->vfs = inq_vfs_create();
     if (!w->vfs || inq_vfs_mount_gamedata(w->vfs, gamedata_dir, &opts) != INQ_VFS_OK)
-        goto fail;
+        return false;
     w->img_cache = inq_img_cache_create(48u * 1024u * 1024u, 512u);
     if (!w->img_cache)
-        goto fail;
+        return false;
 
     size_t xml_len;
     char *xml = load_xml(w, "local/texts.txt", &xml_len);
@@ -1095,9 +1103,11 @@ bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
     free(raw);
     inq_world_combat_init_data(w);
     inq_world_combat_reset_player(w);
-    if (!load_level_content(w, init_level, has_spawn_override, spawn_x, spawn_y, vw, vh, true))
-        goto fail;
+    return true;
+}
 
+static void world_init_ui_and_base_lp2(struct inq_world *w)
+{
     w->has_ui_gfx = load_asset(w->vfs, "graphics/ui/paladin.gfx", ASSET_GFX, &w->ui_gfx);
     w->has_portrait = has_valid_tga(w->vfs, "graphics/ui/portraits/portrait_paladin_1.tga");
     w->has_font_main = load_asset(w->vfs, "local/fnt/nosferatu.bfi", ASSET_FONT, &w->font_main);
@@ -1107,17 +1117,68 @@ bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
     if (inq_vfs_read_alloc(w->vfs, "animations/hlavni_postavy/paladin/base_char-noweap-walk.lp2",
                            &base->raw, &base->raw_len) == INQ_VFS_OK) {
         base->loaded = inq_lp2_parse(base->raw, base->raw_len, true, &base->lp2) == INQ_FMT_OK;
-        if (base->loaded) {
-            struct inq_world_lp2_layer staged[3];
-            if (inq_world_combat_stage_player_lp2(w->vfs, (const char (*)[64])w->equip, staged))
-                inq_world_combat_commit_player_lp2(w, staged);
-        } else {
+        if (!base->loaded) {
             free(base->raw);
             base->raw = NULL;
             base->raw_len = 0;
         }
     }
+}
+
+bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
+                    const char *level_name, bool has_spawn_override,
+                    int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh)
+{
+    if (!w || !gamedata_dir || !gamedata_dir[0])
+        return false;
+    if (!level_name || !level_name[0])
+        level_name = "hillbrandt";
+    char init_level[sizeof(w->level_name)];
+    if (!inq_world_valid_level_name(level_name, sizeof(init_level))) {
+        memset(w, 0, sizeof(*w));
+        return false;
+    }
+    copy_slice(init_level, sizeof(init_level), level_name, strlen(level_name));
+    lower_string(init_level);
+
+    if (!world_init_vfs_and_dbs(w, gamedata_dir))
+        goto fail;
+    if (!load_level_content(w, init_level, has_spawn_override, spawn_x, spawn_y, vw, vh, true))
+        goto fail;
+    world_init_ui_and_base_lp2(w);
+    if (w->lp2_layers[0].loaded) {
+        struct inq_world_lp2_layer staged[3];
+        if (inq_world_combat_stage_player_lp2(w->vfs, (const char (*)[64])w->equip, staged))
+            inq_world_combat_commit_player_lp2(w, staged);
+    }
     inq_world_ensure_player_sprite(w);
+    return true;
+
+fail:
+    inq_world_destroy(w);
+    return false;
+}
+
+bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
+                              const struct inq_world_save *save,
+                              uint32_t vw, uint32_t vh)
+{
+    if (!w || !gamedata_dir || !gamedata_dir[0] || !save ||
+        !inq_world_valid_level_name(save->level_name, sizeof(save->level_name)) ||
+        strlen(save->level_name) >= sizeof(w->level_name))
+        return false;
+
+    char init_level[sizeof(w->level_name)];
+    copy_slice(init_level, sizeof(init_level), save->level_name, strlen(save->level_name));
+    lower_string(init_level);
+
+    if (!world_init_vfs_and_dbs(w, gamedata_dir))
+        goto fail;
+    if (!level_gfx_exists(w->vfs, init_level))
+        goto fail;
+    world_init_ui_and_base_lp2(w);
+    if (!inq_world_save_restore(w, save, vw, vh))
+        goto fail;
     return true;
 
 fail:
@@ -3956,7 +4017,8 @@ static bool valid_saved_records(const struct inq_world *w, const struct inq_worl
             return false;
     }
     for (size_t i = 0; i < save->inventory_count; ++i) {
-        if (!has_nul(save->inventory[i].item_id, sizeof save->inventory[i].item_id) ||
+        if (save->inventory[i].item_id[0] == '\0' || save->inventory[i].count == 0u ||
+            !has_nul(save->inventory[i].item_id, sizeof save->inventory[i].item_id) ||
             !has_nul(save->inventory[i].vis_name, sizeof save->inventory[i].vis_name))
             return false;
     }

@@ -1,0 +1,1367 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
+#include "sim/world_save_io.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "core/core.h"
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); \
+        goto cleanup; \
+    } \
+} while (0)
+
+enum {
+    VIEW_W = 800, VIEW_H = 600,
+    PATH_COUNT = 2, INVENTORY_COUNT = 1, LOG_COUNT = 2,
+    HEADER_BYTES = 32, VERSION_OFFSET = 4, MODE_OFFSET = 8, FLAGS_OFFSET = 12,
+    PAYLOAD_OFFSET = 16, HASH_OFFSET = 24,
+    PADDING_OFFSET = HEADER_BYTES + 10, LABEL_OFFSET = HEADER_BYTES + 12,
+    PLAYER_X_Q16_OFFSET = HEADER_BYTES + 152,
+    PLAYER_DIR_OFFSET = HEADER_BYTES + 168, MOVING_OFFSET = PLAYER_DIR_OFFSET + 1,
+    MAX_HP_OFFSET = HEADER_BYTES + 204, LEVEL_OFFSET = HEADER_BYTES + 264,
+    PREFIX_BYTES = 320,
+    PROJS_OFFSET = HEADER_BYTES + PREFIX_BYTES + INQ_EQUIP_COUNT * 64
+        + 8 + PATH_COUNT * 8 + 4 + INVENTORY_COUNT * 119
+        + 4 + LOG_COUNT * INQ_WORLD_LOG_LINE_MAX,
+    PROJ_VX_Q16_OFFSET = PROJS_OFFSET + 1 + 48 + 4 + 8 * 4 + 2 * 8,
+    /* The fixture has one active projectile in addition to the per-slot bools. */
+    SCRIPT_COUNT_OFFSET = PROJS_OFFSET + INQ_WORLD_MAX_PROJS + 136,
+    /* One script flag, one level delta, two quests, and one note. */
+    NPC_COUNT_OFFSET = SCRIPT_COUNT_OFFSET + (4 + 100) + (4 + 76) + (4 + 2 * 65) + (4 + 64),
+    NPC_ATTACK_MIN_OFFSET = NPC_COUNT_OFFSET + 4 + 226
+};
+
+static const struct inq_save_meta slot = {
+    .mode = INQ_SAVE_MODE_CLASSIC, .saved_unix_sec = INT64_C(1796200000),
+    .player_class = 1u, .lang = INQ_LANG_CZ, .label = "HillbrandtSlot"
+};
+
+static bool meta_matches(const struct inq_save_meta *meta, const struct inq_world *w)
+{
+    return meta->mode == slot.mode && meta->saved_unix_sec == slot.saved_unix_sec &&
+           meta->player_class == slot.player_class && meta->lang == slot.lang &&
+           strcmp(meta->label, slot.label) == 0 &&
+           strcmp(meta->level_name, w->level_name) == 0 && meta->level == w->level &&
+           meta->hp == w->hp && meta->max_hp == w->max_hp && meta->gold == w->gold &&
+           meta->tick == w->tick;
+}
+
+static bool populate_world(struct inq_world *w)
+{
+    strcpy(w->level_name, "testarea");
+    w->player_x = 120;
+    w->player_y = 240;
+    w->player_x_q16 = 120 * INT64_C(65536) + 32;
+    w->player_y_q16 = 240 * INT64_C(65536) + 64;
+    w->player_dir = 3u;
+    w->player_moving = w->has_target = true;
+    w->target_x = 400;
+    w->target_y = 500;
+    w->move_dir_x = 1;
+    w->move_dir_y = -1;
+    w->path_count = PATH_COUNT;
+    w->path_index = 1u;
+    w->path[0] = (struct inq_world_point){200, 300};
+    w->path[1] = (struct inq_world_point){400, 500};
+    w->pending_kind = INQ_INTERACT_NPC;
+    w->pending_index = w->active_npc_index = 0;
+    w->anim_frame = 2u;
+    w->anim_elapsed_ms = 31u;
+
+    w->npc_count = 2u;
+    w->npcs[0] = (struct inq_world_npc){
+        .id = "guard", .vis_name = "Guard", .map_index = 0u, .chr_index = -1,
+        .x = 310, .y = 420, .x_q16 = 310 * INT64_C(65536),
+        .y_q16 = 420 * INT64_C(65536), .dir = 5u, .moving = true,
+        .wp_index = 2u, .wait_ticks = 7u, .level = 2, .hp = 16, .max_hp = 25,
+        .attack_min = 3, .attack_max = 7, .min_money = 2, .max_money = 5
+    };
+    w->npcs[1] = (struct inq_world_npc){
+        .id = "raider", .map_index = 1u, .chr_index = -1, .max_hp = 12,
+        .dead = true, .combat_state = INQ_NPC_DEAD
+    };
+
+    w->script_flags = calloc(1u, sizeof *w->script_flags);
+    w->level_deltas = calloc(1u, sizeof *w->level_deltas);
+    w->quests = calloc(2u, sizeof *w->quests);
+    w->notes = calloc(1u, sizeof *w->notes);
+    if (!w->script_flags || !w->level_deltas || !w->quests || !w->notes)
+        return false;
+
+    w->script_flag_count = w->script_flag_cap = 1u;
+    w->script_flags[0] = (struct inq_world_script_var){
+        .scope = "testarea", .name = "gate_seen", .value = -3
+    };
+    w->level_delta_count = w->level_delta_cap = 1u;
+    w->level_deltas[0] = (struct inq_world_level_delta){
+        .level_name = "testarea", .kind = 4u, .map_index = 1u, .val = 1u
+    };
+    w->quest_count = w->quest_cap = 2u;
+    w->quests[0] = (struct inq_world_quest){.id = "Q1", .state = 1u}; /* ACTIVE */
+    w->quests[1] = (struct inq_world_quest){.id = "Q2", .state = 2u}; /* DONE */
+    w->note_count = w->note_cap = 1u;
+    strcpy(w->notes[0].id, "N1");
+
+    inq_world_combat_reset_player(w);
+    w->hp = 77;
+    w->max_hp = 100;
+    w->stamina = 65;
+    w->max_stamina = 90;
+    w->mana = 42;
+    w->max_mana = 70;
+    w->gold = 44;
+    w->exp = 150;
+    w->reputation = 12;
+    w->level = 3;
+    w->stat_points = 2;
+    w->str = 16;
+    w->intel = 15;
+    w->journal_tab = 1u;
+    w->journal_detail_scroll = 3;
+    w->hotbar_slot = 4u;
+    w->selected_spell = 7u;
+    w->tick = 99u;
+    struct inq_rng rng;
+    inq_rng_seed_stream(&rng, 42u, INQ_RNG_COMBAT);
+    (void)inq_rng_next_u64(&rng);
+    w->combat_rng = rng.state;
+    w->projs[0] = (struct inq_world_projectile){
+        .active = true, .proj_name = "fireball", .spell_slot = 7u,
+        .x = 136, .y = 240, .vx = 16, .target_x = 300, .target_y = 240,
+        .x_q16 = 136 * INT64_C(65536), .y_q16 = 240 * INT64_C(65536),
+        .vx_q16 = 16 * INT64_C(65536), .max_range = 240u, .damage = 40,
+        .dist_traveled = 16u, .dist_traveled_q16 = 16 * UINT64_C(65536)
+    };
+    inq_world_push_log(w, "Gate reached");
+    inq_world_push_log(w, "Relic found");
+    inq_world_update_camera(w, VIEW_W, VIEW_H);
+    return inq_world_add_inventory(w, "Relic01", "Ancient Relic", 2u);
+}
+
+static void put_le(uint8_t *dst, uint64_t value, size_t width)
+{
+    for (size_t i = 0; i < width; ++i) {
+        dst[i] = (uint8_t)value;
+        value >>= 8;
+    }
+}
+
+static void refresh_hash(uint8_t *buf, size_t len)
+{
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    inq_hash64_bytes(&hash, buf, HASH_OFFSET);
+    inq_hash64_bytes(&hash, buf + HEADER_BYTES, len - HEADER_BYTES);
+    put_le(buf + HASH_OFFSET, inq_hash64_finish(&hash), 8u);
+}
+
+static bool encodes_identically(const struct inq_world_save *save,
+                                const struct inq_save_meta *meta,
+                                const uint8_t *original, size_t len)
+{
+    uint8_t *encoded = NULL;
+    size_t encoded_len = 0u;
+    bool ok = inq_world_save_encode(save, meta, &encoded, &encoded_len) &&
+              encoded_len == len && memcmp(encoded, original, len) == 0;
+    free(encoded);
+    return ok;
+}
+
+static bool rejects_corruption(const uint8_t *original, size_t len,
+                               struct inq_world_save *save, struct inq_save_meta *meta)
+{
+    static const struct {
+        const char *name;
+        size_t offset, width;
+        uint64_t value;
+        bool rehash;
+    } cases[] = {
+        {"magic", 0u, 1u, 'X', false},
+        {"version", VERSION_OFFSET, 4u, INQ_SAVE_FORMAT_VERSION + 1u, false},
+        {"flags", FLAGS_OFFSET, 4u, 1u, false},
+        {"padding", PADDING_OFFSET, 1u, 1u, true},
+        {"wrong mode", 0u, 0u, 0u, false},
+        {"mode bit flip", MODE_OFFSET, 1u, INQ_SAVE_MODE_ETERNAL, false},
+        {"payload bit flip", HEADER_BYTES, 1u, 0u, false},
+        {"truncation", 0u, 0u, 0u, false},
+        {"trailing byte", 0u, 0u, 0u, false},
+        {"record count", SCRIPT_COUNT_OFFSET, 4u, INQ_WORLD_SAVE_MAX_RECORDS + 1u, true},
+        {"player_moving", MOVING_OFFSET, 1u, 2u, true},
+        {"unterminated label", LABEL_OFFSET, 64u, 0u, true},
+        {"player_dir", PLAYER_DIR_OFFSET, 1u, 8u, true},
+        {"max_hp", MAX_HP_OFFSET, 4u, 0xffffffffu, true},
+        {"level", LEVEL_OFFSET, 4u, 0u, true},
+        {"player_x_q16", PLAYER_X_Q16_OFFSET, 8u, (uint64_t)INT64_MAX, true},
+        {"projectile vx_q16", PROJ_VX_Q16_OFFSET, 8u, (uint64_t)(1024 * INT64_C(65536)), true},
+        {"NPC attack range", NPC_ATTACK_MIN_OFFSET, 4u, 8u, true}
+    };
+    enum { WRONG_MODE = 4, MODE_FLIP, BIT_FLIP, TRUNCATED, TRAILING, UNTERMINATED_LABEL = 11 };
+    bool ok = false;
+    uint8_t *buf = malloc(len + 1u);
+    if (!buf)
+        return false;
+    /* Check the fixture bytes at the offsets used for field mutations. */
+    uint8_t player_x_q16[8], proj_vx_q16[8];
+    put_le(player_x_q16, 120 * UINT64_C(65536) + 32, sizeof player_x_q16);
+    put_le(proj_vx_q16, 16 * UINT64_C(65536), sizeof proj_vx_q16);
+    if (len < NPC_ATTACK_MIN_OFFSET + 8u ||
+        memcmp(original + SCRIPT_COUNT_OFFSET, "\1\0\0\0", 4u) != 0 ||
+        memcmp(original + NPC_COUNT_OFFSET, "\2\0\0\0", 4u) != 0 ||
+        memcmp(original + NPC_ATTACK_MIN_OFFSET, "\3\0\0\0\7\0\0\0", 8u) != 0 ||
+        original[PLAYER_DIR_OFFSET] != 3u || original[MOVING_OFFSET] != 1u ||
+        memcmp(original + MAX_HP_OFFSET, "\x64\0\0\0", 4u) != 0 ||
+        memcmp(original + LEVEL_OFFSET, "\3\0\0\0", 4u) != 0 ||
+        memcmp(original + PLAYER_X_Q16_OFFSET, player_x_q16, sizeof player_x_q16) != 0 ||
+        original[PROJS_OFFSET] != 1u ||
+        memcmp(original + PROJ_VX_Q16_OFFSET, proj_vx_q16, sizeof proj_vx_q16) != 0) {
+        fprintf(stderr, "Unexpected synthetic save wire layout\n");
+        goto cleanup;
+    }
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        size_t input_len = len;
+        enum inq_save_mode mode = (i == WRONG_MODE || i == MODE_FLIP)
+            ? INQ_SAVE_MODE_ETERNAL : INQ_SAVE_MODE_CLASSIC;
+        const struct inq_world_script_var *flags = save->script_flags;
+        const struct inq_world_level_delta *deltas = save->level_deltas;
+        const struct inq_world_quest *quests = save->quests;
+        const struct inq_world_note *notes = save->notes;
+        const struct inq_world_npc *npcs = save->npcs;
+        memcpy(buf, original, len);
+        switch (i) {
+        case WRONG_MODE: break;
+        case BIT_FLIP: buf[HEADER_BYTES] ^= 1u; break;
+        case TRUNCATED: --input_len; break;
+        case TRAILING: buf[input_len++] = 0u; break;
+        case UNTERMINATED_LABEL: memset(buf + LABEL_OFFSET, 'X', cases[i].width); break;
+        default: put_le(buf + cases[i].offset, cases[i].value, cases[i].width); break;
+        }
+        if (cases[i].rehash)
+            refresh_hash(buf, input_len);
+        if (inq_world_save_decode(buf, input_len, mode, save, meta)) {
+            fprintf(stderr, "Accepted corrupt save (%s)\n", cases[i].name);
+            goto cleanup;
+        }
+        if (save->script_flags != flags || save->level_deltas != deltas ||
+            save->quests != quests || save->notes != notes || save->npcs != npcs ||
+            !encodes_identically(save, meta, original, len)) {
+            fprintf(stderr, "Failed decode modified the existing save (%s)\n", cases[i].name);
+            goto cleanup;
+        }
+    }
+    ok = true;
+
+cleanup:
+    free(buf);
+    return ok;
+}
+
+static bool rejects_invalid_npc_ranges(const struct inq_world_save *save)
+{
+    struct inq_world_npc npcs[2];
+    if (save->npc_count != sizeof npcs / sizeof npcs[0])
+        return false;
+    memcpy(npcs, save->npcs, sizeof npcs);
+    struct inq_world_save invalid = *save;
+    invalid.npcs = npcs;
+    static const char *const cases[] = {
+        "reversed attack range", "reversed money range", "excessive max_money"
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        npcs[0] = save->npcs[0];
+        switch (i) {
+        case 0: npcs[0].attack_min = npcs[0].attack_max + 1; break;
+        case 1: npcs[0].min_money = npcs[0].max_money + 1; break;
+        case 2: npcs[0].max_money = INT32_MAX; break;
+        }
+        uint8_t *buf = NULL;
+        size_t len = 0u;
+        bool encoded = inq_world_save_encode(&invalid, &slot, &buf, &len);
+        free(buf);
+        if (encoded) {
+            fprintf(stderr, "Encoded invalid NPC (%s)\n", cases[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int test_memory_codec(void)
+{
+    int result = 1;
+    struct inq_world *source = calloc(1u, sizeof *source);
+    struct inq_world *restored = calloc(1u, sizeof *restored);
+    struct inq_world *step_w = calloc(1u, sizeof *step_w);
+    struct inq_world_save save = {0}, decoded = {0};
+    struct inq_world_save step_snap = {0};
+    struct inq_save_meta meta = {0};
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    char err[96] = {0};
+
+    CHECK(source && restored && step_w);
+    CHECK(populate_world(source));
+    const uint64_t digest = inq_world_digest(source);
+    /* A world without a VFS must already have the snapshot's level name. */
+    strcpy(restored->level_name, source->level_name);
+
+    CHECK(inq_world_save_capture(source, &save));
+    CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
+    CHECK(rejects_invalid_npc_ranges(&save));
+    CHECK(inq_world_save_decode(buf, len, slot.mode, &decoded, &meta));
+    CHECK(meta_matches(&meta, source));
+    CHECK(inq_world_save_restore(restored, &decoded, VIEW_W, VIEW_H));
+    CHECK(inq_world_digest(restored) == digest);
+    CHECK(restored->log_count == source->log_count);
+    for (size_t i = 0; i < source->log_count; ++i)
+        CHECK(strcmp(restored->log_lines[i], source->log_lines[i]) == 0);
+    CHECK(rejects_corruption(buf, len, &decoded, &meta));
+#if defined(__linux__) && defined(O_PATH)
+    CHECK(!inq_world_save_read_file("/dev/null", slot.mode, &decoded, &meta));
+    CHECK(!inq_world_save_read_meta("/dev/null", &meta));
+    CHECK(!inq_world_save_check_path(".inqs.lock", slot.mode, slot.player_class, err, sizeof err));
+#else
+    CHECK(!inq_world_save_disk_supported());
+    const char *path = "unsupported.inqs";
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(!inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(strcmp(err, "disk save I/O requires Linux with O_PATH") == 0);
+    CHECK(!inq_world_save_read_file(path, slot.mode, &decoded, &meta));
+    CHECK(!inq_world_save_read_private_file(path, slot.mode, &decoded, &meta));
+    CHECK(!inq_world_save_read_meta(path, &meta));
+#endif
+
+    free(buf);
+    buf = NULL;
+    struct inq_save_meta eternal_slot = slot;
+    eternal_slot.mode = INQ_SAVE_MODE_ETERNAL;
+    CHECK(inq_world_save_encode(&save, &eternal_slot, &buf, &len));
+    CHECK(inq_world_save_decode(buf, len, eternal_slot.mode, &decoded, &meta));
+    CHECK(meta.mode == eternal_slot.mode);
+
+    free(buf);
+    buf = NULL;
+    CHECK(inq_world_save_encode(&save, NULL, &buf, &len));
+    CHECK(inq_world_save_decode(buf, len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+    CHECK(inq_world_save_restore(restored, &decoded, VIEW_W, VIEW_H));
+    CHECK(inq_world_digest(restored) == digest);
+
+    free(buf);
+    buf = NULL;
+    inq_world_save_free(&save);
+    source->move_dir_x = 32767;
+    source->move_dir_y = -32768;
+    source->exp = -250;
+    source->gold = INT32_MAX;
+    source->reputation = -2000000;
+    source->tick = UINT64_MAX;
+    CHECK(inq_world_save_capture(source, &save));
+    CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
+    CHECK(inq_world_save_decode(buf, len, slot.mode, &decoded, NULL));
+    CHECK(inq_world_save_restore(restored, &decoded, VIEW_W, VIEW_H));
+    CHECK(restored->move_dir_x == 32767 && restored->move_dir_y == -32768);
+    CHECK(restored->exp == -250 && restored->gold == INT32_MAX &&
+          restored->reputation == -2000000);
+    CHECK(restored->tick == UINT64_MAX);
+
+    strcpy(step_w->level_name, "hillbrandt");
+    step_w->level = 1;
+    step_w->pending_index = -1;
+    step_w->active_npc_index = -1;
+    step_w->tick = UINT64_MAX;
+    inq_world_step(step_w, VIEW_W, VIEW_H);
+    CHECK(step_w->tick == 0u);
+    const uint64_t wrapped_digest = inq_world_digest(step_w);
+    CHECK(inq_world_save_capture(step_w, &step_snap));
+
+    free(buf);
+    buf = NULL;
+    CHECK(inq_world_save_encode(&step_snap, &slot, &buf, &len));
+    CHECK(inq_world_save_decode(buf, len, slot.mode, &decoded, &meta));
+    CHECK(meta.tick == 0u);
+    CHECK(inq_world_save_restore(step_w, &decoded, VIEW_W, VIEW_H));
+    CHECK(step_w->tick == 0u);
+    CHECK(inq_world_digest(step_w) == wrapped_digest);
+
+    free(buf);
+    buf = NULL;
+    struct inq_world_save invalid = save;
+    invalid.move_dir_x = 32768;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    invalid.move_dir_y = -32769;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    invalid.gold = -1;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    invalid.script_flags = NULL;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    invalid.pending_kind = INQ_INTERACT_OBJECT;
+    invalid.pending_index = (int32_t)INQ_FMT_MAP_MAX_RECORDS;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid.pending_kind = INQ_INTERACT_ITEM;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid.pending_kind = INQ_INTERACT_NONE;
+    invalid.pending_index = 0;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    CHECK(save.inventory_count > 0u);
+    invalid = save;
+    invalid.inventory[0].count = 0u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    invalid.inventory[0].item_id[0] = '\0';
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    struct inq_world_quest quests[] = {
+        {.id = "Q1", .state = 1u},
+        {.id = "q1", .state = 2u},
+    };
+    invalid = save;
+    invalid.quests = quests;
+    invalid.quest_count = 2u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    quests[0].id[0] = '\0';
+    invalid.quest_count = 1u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    struct inq_world_note notes[] = {{.id = "N1"}, {.id = "n1"}};
+    invalid = save;
+    invalid.notes = notes;
+    invalid.note_count = 2u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    struct inq_world_script_var flags[] = {
+        {.scope = "testarea", .name = "gate_seen", .value = 1},
+        {.scope = "TESTAREA", .name = "GATE_SEEN", .value = 2},
+    };
+    invalid = save;
+    invalid.script_flags = flags;
+    invalid.script_flag_count = 2u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    struct inq_world_level_delta duplicate_deltas[] = {
+        {.level_name = "testarea", .kind = 4u, .map_index = 1u, .val = 1u},
+        {.level_name = "TESTAREA", .kind = 4u, .map_index = 1u, .val = 2u},
+    };
+    invalid = save;
+    invalid.level_deltas = duplicate_deltas;
+    invalid.level_delta_count = 2u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    invalid = save;
+    invalid.inventory[0] = (struct inq_world_inv_item){.item_id = "Relic01", .count = 1u};
+    invalid.inventory[1] = (struct inq_world_inv_item){.item_id = "relic01", .count = 1u};
+    invalid.inventory_count = 2u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    const char *const invalid_level_names[] = {
+        "", ".", "..", "../hillbrandt", "sub/hillbrandt", "a\\b",
+        "bad\nname", "bad\x7f"
+    };
+    invalid = save;
+    for (size_t i = 0; i < sizeof invalid_level_names / sizeof invalid_level_names[0]; ++i) {
+        strcpy(invalid.level_name, invalid_level_names[i]);
+        CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    }
+
+    const char *const safe_level_names[] = {
+        "hill.brandt", "hill brandt", "act1..2", "hrad_\xc4\x8d" "esk\xc3\xbd"
+    };
+    CHECK(save.level_delta_count == 1u);
+    struct inq_world_save safe = save;
+    struct inq_world_level_delta safe_delta = save.level_deltas[0];
+    safe.level_deltas = &safe_delta;
+    for (size_t i = 0; i < sizeof safe_level_names / sizeof safe_level_names[0]; ++i) {
+        uint8_t *safe_buf = NULL;
+        size_t safe_len = 0u;
+        struct inq_world_save safe_dec = {0};
+        struct inq_save_meta safe_meta = {0};
+        strcpy(safe.level_name, safe_level_names[i]);
+        strcpy(safe_delta.level_name, safe_level_names[i]);
+        bool round_trip = inq_world_save_encode(&safe, &slot, &safe_buf, &safe_len) &&
+                          inq_world_save_decode(safe_buf, safe_len, slot.mode, &safe_dec, &safe_meta) &&
+                          strcmp(safe_dec.level_name, safe_level_names[i]) == 0 &&
+                          strcmp(safe_meta.level_name, safe_level_names[i]) == 0 &&
+                          safe_dec.level_delta_count == 1u &&
+                          strcmp(safe_dec.level_deltas[0].level_name, safe_level_names[i]) == 0;
+        free(safe_buf);
+        inq_world_save_free(&safe_dec);
+        CHECK(round_trip);
+    }
+
+    struct inq_world_npc npcs[2];
+    CHECK(save.npc_count == sizeof npcs / sizeof npcs[0]);
+    memcpy(npcs, save.npcs, sizeof npcs);
+    npcs[0].map_index = INQ_FMT_MAP_MAX_RECORDS;
+    invalid = save;
+    invalid.npcs = npcs;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    npcs[0].map_index = save.npcs[0].map_index;
+    npcs[0].wp_index = INQ_FMT_MAP_MAX_TOTAL_SUBRECORDS;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    npcs[0].wp_index = SIZE_MAX;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    npcs[0].wp_index = save.npcs[0].wp_index;
+    npcs[1].map_index = npcs[0].map_index;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    npcs[1].map_index = save.npcs[1].map_index;
+    npcs[1].dead = false;
+    npcs[1].combat_state = npcs[0].combat_state;
+    npcs[1].hp = npcs[1].max_hp;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+
+    struct inq_world_level_delta level_deltas[1];
+    CHECK(save.level_delta_count == sizeof level_deltas / sizeof level_deltas[0]);
+    memcpy(level_deltas, save.level_deltas, sizeof level_deltas);
+    level_deltas[0].map_index = INQ_FMT_MAP_MAX_RECORDS;
+    invalid = save;
+    invalid.level_deltas = level_deltas;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    level_deltas[0].map_index = save.level_deltas[0].map_index;
+    strcpy(level_deltas[0].level_name, "../evil");
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    level_deltas[0] = save.level_deltas[0];
+    level_deltas[0].kind = 1u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+#if defined(__linux__) && defined(O_PATH)
+    CHECK(!inq_world_save_check_path("", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path("/", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(".", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path("..", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(".inqs.tmp.deadbeef", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(".INQS.LOCK", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(".INQS.TMP.DEADBEEF", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(".inqs.tmp", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(".INQS.TMP", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(".INQS.TMP", &save, &slot) == INQ_SAVE_WRITE_FAILED);
+#endif
+    result = 0;
+
+cleanup:
+    free(buf);
+    inq_world_save_free(&step_snap);
+    inq_world_save_free(&decoded);
+    inq_world_save_free(&save);
+    inq_world_destroy(step_w);
+    inq_world_destroy(restored);
+    inq_world_destroy(source);
+    free(step_w);
+    free(restored);
+    free(source);
+    return result;
+}
+
+#if defined(__linux__) && defined(O_PATH)
+static char *join_path(const char *dir, const char *name);
+
+static bool procfs_fd_accessible(const char *dir)
+{
+    int dir_fd;
+    do {
+        dir_fd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    } while (dir_fd < 0 && errno == EINTR);
+    if (dir_fd < 0)
+        return false;
+
+    bool accessible = false;
+    struct stat dir_stat;
+    char fd_path[64];
+    if (fstat(dir_fd, &dir_stat) == 0) {
+        int len = snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", dir_fd);
+        if (len > 0 && (size_t)len < sizeof fd_path) {
+            int proc_fd;
+            do {
+                proc_fd = open(fd_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            } while (proc_fd < 0 && errno == EINTR);
+            if (proc_fd >= 0) {
+                struct stat proc_stat;
+                accessible = fstat(proc_fd, &proc_stat) == 0 &&
+                             dir_stat.st_dev == proc_stat.st_dev &&
+                             dir_stat.st_ino == proc_stat.st_ino;
+                (void)close(proc_fd);
+            }
+        }
+    }
+    (void)close(dir_fd);
+    return accessible;
+}
+
+static int test_synthetic(const char *dir, const char *path, const char *sym_path)
+{
+    int result = 1;
+    int lock_fd = -1;
+    int saved_cwd_fd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    enum syn_clean { SYN_CLEAN_NONE, SYN_CLEAN_UNLINK, SYN_CLEAN_RMDIR };
+    enum syn_id {
+        SYN_SUB_DIR,
+        SYN_PRIV_DIR,
+        SYN_PRIV_SAVE,
+        SYN_PRIV_LOCK,
+        SYN_WORLD_DIR,
+        SYN_WORLD_PRIV_DIR,
+        SYN_WORLD_SAVE,
+        SYN_WORLD_LOCK,
+        SYN_SHARED_DIR,
+        SYN_SHARED_SAVE,
+        SYN_RO_DIR,
+        SYN_RO_SAVE,
+        SYN_RO_LOCK,
+        SYN_UM_DIR,
+        SYN_UM_SAVE,
+        SYN_UM_LOCK,
+        SYN_HARDLINK,
+        SYN_STAGING,
+        SYN_NEW_SAVE,
+        SYN_LOCK,
+        SYN_FIFO,
+        SYN_PREFIX,
+        SYN_OTHER,
+        SYN_GARBAGE,
+        SYN_ETERNAL,
+        SYN_RESERVED_TMP,
+        SYN_UPPER_LOCK,
+        SYN_UPPER_TMP,
+        SYN_UPPER_STAGING,
+        SYN_SYM_PARENT,
+        SYN_DIR_SLASH,
+        SYN_SYM_SAVE,
+        SYN_DOTDOT_SAVE,
+        SYN_COUNT
+    };
+    static const struct {
+        const char *rel;
+        enum syn_clean clean;
+    } syn_spec[SYN_COUNT] = {
+        [SYN_SUB_DIR] = { "sub", SYN_CLEAN_RMDIR },
+        [SYN_PRIV_DIR] = { "sub/priv", SYN_CLEAN_RMDIR },
+        [SYN_PRIV_SAVE] = { "sub/priv/ok.inqs", SYN_CLEAN_UNLINK },
+        [SYN_PRIV_LOCK] = { "sub/priv/.inqs.lock", SYN_CLEAN_UNLINK },
+        [SYN_WORLD_DIR] = { "world", SYN_CLEAN_RMDIR },
+        [SYN_WORLD_PRIV_DIR] = { "world/priv", SYN_CLEAN_RMDIR },
+        [SYN_WORLD_SAVE] = { "world/priv/out.inqs", SYN_CLEAN_UNLINK },
+        [SYN_WORLD_LOCK] = { "world/priv/.inqs.lock", SYN_CLEAN_UNLINK },
+        [SYN_SHARED_DIR] = { "shared", SYN_CLEAN_RMDIR },
+        [SYN_SHARED_SAVE] = { "shared/out.inqs", SYN_CLEAN_UNLINK },
+        [SYN_RO_DIR] = { "ro", SYN_CLEAN_RMDIR },
+        [SYN_RO_SAVE] = { "ro/save.inqs", SYN_CLEAN_UNLINK },
+        [SYN_RO_LOCK] = { "ro/.inqs.lock", SYN_CLEAN_UNLINK },
+        [SYN_UM_DIR] = { "um", SYN_CLEAN_RMDIR },
+        [SYN_UM_SAVE] = { "um/save.inqs", SYN_CLEAN_UNLINK },
+        [SYN_UM_LOCK] = { "um/.inqs.lock", SYN_CLEAN_UNLINK },
+        [SYN_HARDLINK] = { "hardlink.inqs", SYN_CLEAN_UNLINK },
+        [SYN_STAGING] = { ".inqs.tmp", SYN_CLEAN_UNLINK },
+        [SYN_NEW_SAVE] = { "fresh-blocked.inqs", SYN_CLEAN_UNLINK },
+        [SYN_LOCK] = { ".inqs.lock", SYN_CLEAN_UNLINK },
+        [SYN_FIFO] = { "synthetic.fifo", SYN_CLEAN_UNLINK },
+        [SYN_PREFIX] = { "prefix-only.inqs", SYN_CLEAN_UNLINK },
+        [SYN_OTHER] = { "other.txt", SYN_CLEAN_UNLINK },
+        [SYN_GARBAGE] = { "garbage.inqs", SYN_CLEAN_UNLINK },
+        [SYN_ETERNAL] = { "eternal.inqs", SYN_CLEAN_UNLINK },
+        [SYN_RESERVED_TMP] = { ".inqs.tmp.deadbeef", SYN_CLEAN_UNLINK },
+        [SYN_UPPER_LOCK] = { ".INQS.LOCK", SYN_CLEAN_UNLINK },
+        [SYN_UPPER_TMP] = { ".INQS.TMP.DEADBEEF", SYN_CLEAN_UNLINK },
+        [SYN_UPPER_STAGING] = { ".INQS.TMP", SYN_CLEAN_UNLINK },
+        [SYN_SYM_PARENT] = { "sym_parent", SYN_CLEAN_UNLINK },
+        [SYN_DIR_SLASH] = { "", SYN_CLEAN_NONE },
+        [SYN_SYM_SAVE] = { "sym_parent/priv/ok.inqs", SYN_CLEAN_NONE },
+        [SYN_DOTDOT_SAVE] = { "sub/../sub/priv/ok.inqs", SYN_CLEAN_NONE },
+    };
+    char *paths[SYN_COUNT] = {0};
+    struct inq_world *source = calloc(1u, sizeof *source);
+    struct inq_world *restored = calloc(1u, sizeof *restored);
+    struct inq_world_save save = {0}, decoded = {0}, disk = {0};
+    struct inq_save_meta meta = {0};
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    char err[96] = {0};
+
+    CHECK(saved_cwd_fd >= 0);
+    for (size_t i = 0u; i < SYN_COUNT; ++i) {
+        paths[i] = join_path(dir, syn_spec[i].rel);
+        CHECK(paths[i]);
+    }
+    CHECK(source && restored);
+
+    const char *sub_dir = paths[SYN_SUB_DIR];
+    const char *priv_dir = paths[SYN_PRIV_DIR];
+    const char *priv_save = paths[SYN_PRIV_SAVE];
+    const char *world_dir = paths[SYN_WORLD_DIR];
+    const char *world_priv_dir = paths[SYN_WORLD_PRIV_DIR];
+    const char *world_save = paths[SYN_WORLD_SAVE];
+    const char *shared_dir = paths[SYN_SHARED_DIR];
+    const char *shared_save = paths[SYN_SHARED_SAVE];
+    const char *ro_dir = paths[SYN_RO_DIR];
+    const char *ro_save = paths[SYN_RO_SAVE];
+    const char *um_dir = paths[SYN_UM_DIR];
+    const char *um_save = paths[SYN_UM_SAVE];
+    const char *um_lock = paths[SYN_UM_LOCK];
+    const char *hardlink_path = paths[SYN_HARDLINK];
+    const char *staging_path = paths[SYN_STAGING];
+    const char *new_save_path = paths[SYN_NEW_SAVE];
+    const char *lock_path = paths[SYN_LOCK];
+    const char *fifo_path = paths[SYN_FIFO];
+    const char *prefix_path = paths[SYN_PREFIX];
+    const char *other_path = paths[SYN_OTHER];
+    const char *garbage_path = paths[SYN_GARBAGE];
+    const char *eternal_path = paths[SYN_ETERNAL];
+    const char *reserved_tmp = paths[SYN_RESERVED_TMP];
+    const char *upper_lock = paths[SYN_UPPER_LOCK];
+    const char *upper_tmp = paths[SYN_UPPER_TMP];
+    const char *upper_staging = paths[SYN_UPPER_STAGING];
+    const char *sym_parent = paths[SYN_SYM_PARENT];
+    const char *dir_slash = paths[SYN_DIR_SLASH];
+    const char *sym_save = paths[SYN_SYM_SAVE];
+    const char *dotdot_save = paths[SYN_DOTDOT_SAVE];
+
+    CHECK(populate_world(source));
+    const uint64_t digest = inq_world_digest(source);
+    /* A world without a VFS must already have the snapshot's level name. */
+    strcpy(restored->level_name, source->level_name);
+
+    CHECK(inq_world_save_capture(source, &save));
+    CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
+
+    CHECK(mkdir(sub_dir, 0700) == 0);
+    CHECK(chmod(sub_dir, 0700) == 0);
+    CHECK(mkdir(priv_dir, 0700) == 0);
+    CHECK(chmod(priv_dir, 0700) == 0);
+    CHECK(inq_world_save_check_path(priv_save, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(priv_save, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_private_file(priv_save, slot.mode, &disk, &meta));
+    inq_world_save_free(&disk);
+
+    CHECK(symlink("sub", sym_parent) == 0);
+    CHECK(!inq_world_save_check_path(sym_save, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(sym_save, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(!inq_world_save_read_private_file(sym_save, slot.mode, &disk, &meta));
+
+    CHECK(!inq_world_save_check_path(dotdot_save, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(dotdot_save, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(!inq_world_save_read_private_file(dotdot_save, slot.mode, &disk, &meta));
+
+    CHECK(mkdir(world_dir, 0777) == 0);
+    CHECK(chmod(world_dir, 0777) == 0);
+    CHECK(mkdir(world_priv_dir, 0700) == 0);
+    CHECK(chmod(world_priv_dir, 0700) == 0);
+    CHECK(!inq_world_save_check_path(world_save, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(world_save, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(chmod(world_dir, 0770) == 0);
+    CHECK(!inq_world_save_check_path(world_save, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(world_save, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(chmod(world_dir, 01770) == 0);
+    CHECK(inq_world_save_check_path(world_save, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(chdir(priv_dir) == 0);
+    CHECK(inq_world_save_check_path("ok.inqs", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_read_private_file("ok.inqs", slot.mode, &disk, &meta));
+    CHECK(chmod(world_dir, 0777) == 0);
+    CHECK(chdir(world_priv_dir) == 0);
+    CHECK(!inq_world_save_check_path("out.inqs", slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file("out.inqs", &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(fchdir(saved_cwd_fd) == 0);
+
+    CHECK(inq_world_save_write_file(reserved_tmp, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file(lock_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(!inq_world_save_check_path(upper_lock, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(upper_tmp, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(!inq_world_save_check_path(upper_staging, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(upper_lock, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file(upper_tmp, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file(upper_staging, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(mkdir(shared_dir, 0700) == 0);
+    CHECK(chmod(shared_dir, 0755) == 0);
+    CHECK(inq_world_save_write_file(shared_save, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(!inq_world_save_check_path(shared_save, slot.mode, slot.player_class, err, sizeof err) && err[0]);
+    FILE *shared_file = fopen(shared_save, "wb");
+    CHECK(shared_file);
+    size_t shared_written = fwrite(buf, 1u, len, shared_file);
+    int shared_close = fclose(shared_file);
+    CHECK(shared_written == len && shared_close == 0);
+    CHECK(inq_world_save_read_file(shared_save, slot.mode, &disk, &meta));
+    CHECK(!inq_world_save_read_private_file(shared_save, slot.mode, &disk, &meta));
+    struct stat st;
+
+    CHECK(mkdir(ro_dir, 0700) == 0);
+    CHECK(chmod(ro_dir, 0700) == 0);
+    CHECK(inq_world_save_write_file(ro_save, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(chmod(ro_dir, 0500) == 0);
+    CHECK(!inq_world_save_read_private_file(ro_save, slot.mode, &disk, &meta));
+    CHECK(!inq_world_save_check_path(ro_save, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(ro_save, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+
+    CHECK(mkdir(um_dir, 0700) == 0);
+    CHECK(chmod(um_dir, 0700) == 0);
+    mode_t old_umask = umask(0777);
+    enum inq_save_write_status um_status = inq_world_save_write_file(um_save, &save, &slot);
+    enum inq_save_write_status um_second_status = inq_world_save_write_file(um_save, &save, &slot);
+    (void)umask(old_umask);
+    CHECK(um_status == INQ_SAVE_WRITE_OK);
+    CHECK(um_second_status == INQ_SAVE_WRITE_OK);
+    CHECK(lstat(um_save, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    CHECK(lstat(um_lock, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    CHECK(unlink(um_save) == 0);
+    CHECK(unlink(um_lock) == 0);
+    CHECK(rmdir(um_dir) == 0);
+
+    CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    CHECK(chmod(path, 0644) == 0);
+    CHECK(!inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(!inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(chmod(path, 0600) == 0);
+
+    CHECK(link(path, hardlink_path) == 0);
+    CHECK(!inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(!inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(unlink(hardlink_path) == 0);
+    CHECK(inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+
+    CHECK(link(path, staging_path) == 0);
+    CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(lstat(staging_path, &st) == 0);
+    CHECK(inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(lstat(staging_path, &st) != 0 && errno == ENOENT);
+    CHECK(lstat(path, &st) == 0 && st.st_nlink == 1);
+
+    static const char other_contents[] = "not-a-save-file\n";
+    FILE *other_file = fopen(other_path, "wb");
+    CHECK(other_file);
+    size_t other_written = fwrite(other_contents, 1u, sizeof other_contents - 1u, other_file);
+    int other_close = fclose(other_file);
+    CHECK(other_written == sizeof other_contents - 1u && other_close == 0);
+    CHECK(chmod(other_path, 0600) == 0);
+
+    static const char stale_contents[] = "INQSpartial-temp";
+    FILE *stale_file = fopen(staging_path, "wb");
+    CHECK(stale_file);
+    size_t stale_written = fwrite(stale_contents, 1u, sizeof stale_contents - 1u, stale_file);
+    CHECK(fclose(stale_file) == 0 && stale_written == sizeof stale_contents - 1u);
+    CHECK(chmod(staging_path, 0600) == 0);
+
+    CHECK(inq_world_save_write_file(other_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(lstat(staging_path, &st) == 0);
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(lstat(staging_path, &st) != 0 && errno == ENOENT);
+
+    CHECK(lstat(lock_path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    CHECK(chmod(lock_path, 0000) == 0);
+    CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(lstat(lock_path, &st) == 0 && (st.st_mode & 0777) == 0000);
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(lstat(lock_path, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    FILE *blocked_file = fopen(staging_path, "wb");
+    CHECK(blocked_file);
+    int blocked_written = fputc('x', blocked_file);
+    CHECK(fclose(blocked_file) == 0 && blocked_written == 'x');
+    CHECK(chmod(staging_path, 0644) == 0);
+    CHECK(!inq_world_save_check_path(new_save_path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(new_save_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(lstat(new_save_path, &st) != 0 && errno == ENOENT);
+    CHECK(unlink(staging_path) == 0);
+
+    CHECK(chmod(lock_path, 0644) == 0);
+    CHECK(!inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err) && err[0]);
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(chmod(lock_path, 0600) == 0);
+    CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    lock_fd = open(lock_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    CHECK(lock_fd >= 0);
+    CHECK(flock(lock_fd, LOCK_EX | LOCK_NB) == 0);
+    CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    int lock_close = close(lock_fd);
+    lock_fd = -1;
+    CHECK(lock_close == 0);
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    meta = (struct inq_save_meta){0};
+    CHECK(inq_world_save_read_meta(path, &meta));
+    CHECK(meta_matches(&meta, source));
+    meta = (struct inq_save_meta){0};
+    CHECK(inq_world_save_read_file(path, slot.mode, &disk, &meta));
+    CHECK(meta_matches(&meta, source));
+    CHECK(inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(meta_matches(&meta, source));
+    CHECK(inq_world_save_restore(restored, &disk, VIEW_W, VIEW_H));
+    CHECK(inq_world_digest(restored) == digest);
+
+    struct inq_world_save invalid = save;
+    invalid.script_flags = NULL;
+    CHECK(inq_world_save_write_file(path, &invalid, &slot) == INQ_SAVE_WRITE_FAILED);
+    inq_world_save_free(&disk);
+    CHECK(inq_world_save_read_file(path, slot.mode, &disk, &meta));
+    CHECK(meta_matches(&meta, source));
+    CHECK(encodes_identically(&disk, &meta, buf, len));
+
+    char other_readback[sizeof other_contents];
+    other_file = fopen(other_path, "rb");
+    CHECK(other_file);
+    size_t other_read = fread(other_readback, 1u, sizeof other_readback, other_file);
+    bool other_eof = feof(other_file) && !ferror(other_file);
+    other_close = fclose(other_file);
+    CHECK(other_read == sizeof other_contents - 1u && other_eof && other_close == 0);
+    CHECK(memcmp(other_readback, other_contents, other_read) == 0);
+
+    static const char garbage_contents[] = "INQS0123456789ABCDEF0123456789ABCDEF";
+    FILE *garbage_file = fopen(garbage_path, "wb");
+    CHECK(garbage_file);
+    size_t garbage_written = fwrite(garbage_contents, 1u, sizeof garbage_contents - 1u,
+                                    garbage_file);
+    int garbage_close = fclose(garbage_file);
+    CHECK(garbage_written == sizeof garbage_contents - 1u && garbage_close == 0);
+    CHECK(inq_world_save_write_file(garbage_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+
+    char garbage_readback[sizeof garbage_contents];
+    garbage_file = fopen(garbage_path, "rb");
+    CHECK(garbage_file);
+    size_t garbage_read = fread(garbage_readback, 1u, sizeof garbage_readback, garbage_file);
+    bool garbage_eof = feof(garbage_file) && !ferror(garbage_file);
+    garbage_close = fclose(garbage_file);
+    CHECK(garbage_read == sizeof garbage_contents - 1u && garbage_eof && garbage_close == 0);
+    CHECK(memcmp(garbage_readback, garbage_contents, garbage_read) == 0);
+
+    /* Resolve the target from the link's directory, even with relative TMPDIR. */
+    const char *target = path[0] == '/' ? path : strrchr(path, '/') + 1;
+    CHECK(symlink(target, sym_path) == 0);
+    CHECK(inq_world_save_write_file(sym_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(lstat(sym_path, &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(!inq_world_save_read_file(sym_path, slot.mode, &disk, &meta));
+    CHECK(!inq_world_save_read_meta(sym_path, &meta));
+
+    CHECK(mkfifo(fifo_path, 0600) == 0);
+    CHECK(inq_world_save_write_file(fifo_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(lstat(fifo_path, &st) == 0 && S_ISFIFO(st.st_mode));
+    CHECK(!inq_world_save_read_file(fifo_path, slot.mode, &disk, &meta));
+    CHECK(!inq_world_save_read_meta(fifo_path, &meta));
+
+    uint8_t prefix_only[HEADER_BYTES + PREFIX_BYTES];
+    CHECK(len >= sizeof prefix_only);
+    memcpy(prefix_only, buf, sizeof prefix_only);
+    put_le(prefix_only + PAYLOAD_OFFSET, PREFIX_BYTES, 8u);
+    refresh_hash(prefix_only, sizeof prefix_only);
+    FILE *prefix_file = fopen(prefix_path, "wb");
+    CHECK(prefix_file);
+    size_t written = fwrite(prefix_only, 1u, sizeof prefix_only, prefix_file);
+    int close_result = fclose(prefix_file);
+    CHECK(written == sizeof prefix_only && close_result == 0);
+    CHECK(!inq_world_save_read_meta(prefix_path, &meta));
+    CHECK(!inq_world_save_read_file(prefix_path, slot.mode, &disk, &meta));
+    CHECK(!inq_world_save_check_path(prefix_path, slot.mode, slot.player_class, err, sizeof err));
+    CHECK(inq_world_save_write_file(prefix_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+
+    free(buf);
+    buf = NULL;
+    struct inq_save_meta eternal_slot = slot;
+    eternal_slot.mode = INQ_SAVE_MODE_ETERNAL;
+    CHECK(inq_world_save_encode(&save, &eternal_slot, &buf, &len));
+    CHECK(inq_world_save_write_file(eternal_path, &save, &eternal_slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_write_file(eternal_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    err[0] = '\0';
+    CHECK(!inq_world_save_check_path(eternal_path, slot.mode, slot.player_class, err, sizeof err) && err[0]);
+    CHECK(inq_world_save_read_file(eternal_path, INQ_SAVE_MODE_ETERNAL, &disk, &meta));
+    CHECK(encodes_identically(&disk, &meta, buf, len));
+
+    struct inq_save_meta paladin_slot = slot;
+    paladin_slot.player_class = 0u;
+    CHECK(inq_world_save_write_file(path, &save, &paladin_slot) == INQ_SAVE_WRITE_FAILED);
+    err[0] = '\0';
+    CHECK(!inq_world_save_check_path(path, slot.mode, paladin_slot.player_class, err, sizeof err) && err[0]);
+    CHECK(!inq_world_save_check_path(path, slot.mode, 3u, err, sizeof err) && err[0]);
+    CHECK(inq_world_save_read_file(path, slot.mode, &disk, &meta) && meta.player_class == slot.player_class);
+
+    CHECK(inq_world_save_read_file(path, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+    CHECK(inq_world_save_restore(restored, &decoded, VIEW_W, VIEW_H));
+    CHECK(inq_world_digest(restored) == digest);
+    CHECK(inq_world_save_write_file(dir_slash, &save, NULL) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file("/", &save, NULL) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file(".", &save, NULL) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file("..", &save, NULL) == INQ_SAVE_WRITE_FAILED);
+    result = 0;
+
+cleanup:
+    if (saved_cwd_fd >= 0) {
+        (void)fchdir(saved_cwd_fd);
+        (void)close(saved_cwd_fd);
+        saved_cwd_fd = -1;
+    }
+    if (lock_fd >= 0)
+        (void)close(lock_fd);
+    if (paths[SYN_RO_DIR])
+        (void)chmod(paths[SYN_RO_DIR], 0700);
+    if (paths[SYN_WORLD_DIR])
+        (void)chmod(paths[SYN_WORLD_DIR], 0700);
+    for (size_t i = SYN_COUNT; i-- > 0u;) {
+        if (!paths[i])
+            continue;
+        if (syn_spec[i].clean == SYN_CLEAN_UNLINK)
+            (void)unlink(paths[i]);
+        else if (syn_spec[i].clean == SYN_CLEAN_RMDIR)
+            (void)rmdir(paths[i]);
+        free(paths[i]);
+        paths[i] = NULL;
+    }
+    (void)unlink(sym_path);
+    (void)unlink(path);
+    free(buf);
+    inq_world_save_free(&disk);
+    inq_world_save_free(&decoded);
+    inq_world_save_free(&save);
+    inq_world_destroy(restored);
+    inq_world_destroy(source);
+    free(restored);
+    free(source);
+    return result;
+}
+
+static char *join_path(const char *dir, const char *name)
+{
+    int len = snprintf(NULL, 0, "%s/%s", dir, name);
+    if (len < 0)
+        return NULL;
+    size_t size = (size_t)len + 1u;
+    char *path = malloc(size);
+    if (path)
+        snprintf(path, size, "%s/%s", dir, name);
+    return path;
+}
+
+static int test_mounted(const char *path)
+{
+    const char *dir = getenv("INQ_GAMEDATA");
+    if (!dir) {
+        fputs("SKIP mounted save_io: INQ_GAMEDATA not set\n", stderr);
+        return 0;
+    }
+    char *probe_path = join_path(dir, "01_local.dat");
+    int result = 1;
+    struct inq_world *w = NULL;
+    struct inq_world_save save = {0}, decoded = {0}, recaptured = {0};
+    struct inq_save_meta meta = {0};
+    uint8_t *buf = NULL, *buf2 = NULL;
+    size_t len = 0u, len2 = 0u;
+
+    CHECK(probe_path);
+    FILE *probe = dir[0] ? fopen(probe_path, "rb") : NULL;
+    if (!probe) {
+        fprintf(stderr, "ERROR: cannot open %s\n", probe_path);
+        goto cleanup;
+    }
+    CHECK(fclose(probe) == 0);
+
+    w = calloc(1u, sizeof *w);
+    CHECK(w);
+    CHECK(inq_world_init(w, dir, "hillbrandt", false, 0, 0, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 0u);
+    inq_world_step(w, VIEW_W, VIEW_H);
+    CHECK(inq_world_add_inventory(w, "Tesak", "Test blade", 1u));
+    w->gold += 37;
+    ++w->stat_points;
+    ++w->str;
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
+    inq_world_save_free(&save);
+
+    inq_world_destroy(w);
+    CHECK(inq_world_init(w, dir, "hillbrandt", false, 0, 0, VIEW_W, VIEW_H));
+    CHECK(inq_world_change_level(w, "muc1", true, 385, 285, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 1u);
+    CHECK(strcmp(w->level_name, "muc1") == 0);
+    CHECK(inq_world_save_read_file(path, slot.mode, &decoded, &meta));
+    CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 2u);
+    CHECK(strcmp(w->level_name, "hillbrandt") == 0);
+    CHECK(meta_matches(&meta, w));
+    CHECK(inq_world_save_capture(w, &recaptured));
+    CHECK(encodes_identically(&recaptured, &slot, buf, len));
+    inq_world_save_free(&recaptured);
+
+    CHECK(inq_world_change_level(w, "muc1", true, 385, 285, VIEW_W, VIEW_H));
+    CHECK(inq_world_change_level(w, "hillbrandt", true, 6440, 4300, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 4u);
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_encode(&save, &slot, &buf2, &len2));
+    inq_world_save_free(&save);
+
+    inq_world_destroy(w);
+    CHECK(inq_world_init(w, dir, "muc1", false, 0, 0, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 0u);
+    CHECK(inq_world_save_read_file(path, slot.mode, &decoded, &meta));
+    CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 1u);
+    CHECK(strcmp(w->level_name, "hillbrandt") == 0);
+    CHECK(meta_matches(&meta, w));
+    CHECK(inq_world_save_capture(w, &recaptured));
+    CHECK(encodes_identically(&recaptured, &slot, buf2, len2));
+    recaptured.tick = UINT64_MAX;
+    CHECK(inq_world_save_restore(w, &recaptured, VIEW_W, VIEW_H));
+    CHECK(w->tick == UINT64_MAX);
+    inq_world_step(w, VIEW_W, VIEW_H);
+    CHECK(w->tick == 0u);
+    inq_world_save_free(&recaptured);
+    CHECK(inq_world_save_capture(w, &recaptured));
+    CHECK(recaptured.tick == 0u);
+    free(buf);
+    buf = NULL;
+    CHECK(inq_world_save_encode(&recaptured, &slot, &buf, &len));
+    const uint32_t gen_before = w->level_gen;
+    CHECK(inq_world_save_write_file(path, &recaptured, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_file(path, slot.mode, &decoded, &meta));
+    CHECK(meta.tick == 0u);
+    CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == gen_before + 1u);
+    CHECK(w->tick == 0u);
+    inq_world_save_free(&recaptured);
+    CHECK(inq_world_save_capture(w, &recaptured));
+    CHECK(encodes_identically(&recaptured, &slot, buf, len));
+    inq_world_destroy(w);
+    CHECK(inq_world_init_from_save(w, dir, &decoded, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 1u);
+    CHECK(strcmp(w->level_name, "hillbrandt") == 0);
+    CHECK(w->tick == 0u);
+    const uint64_t init_from_save_digest = inq_world_digest(w);
+    inq_world_save_free(&recaptured);
+    CHECK(inq_world_save_capture(w, &recaptured));
+    CHECK(encodes_identically(&recaptured, &slot, buf, len));
+    inq_world_destroy(w);
+    CHECK(inq_world_init(w, dir, "muc1", false, 0, 0, VIEW_W, VIEW_H));
+    CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));
+    CHECK(w->level_gen == 1u);
+    CHECK(inq_world_digest(w) == init_from_save_digest);
+    strcpy(decoded.level_name, "no_such_level_xyz");
+    inq_world_destroy(w);
+    CHECK(!inq_world_init_from_save(w, dir, &decoded, VIEW_W, VIEW_H));
+    CHECK(w->vfs == NULL && !w->has_level_gfx);
+    CHECK(inq_world_valid_level_name("hill.brandt", 64u));
+    CHECK(inq_world_valid_level_name("hill brandt", 64u));
+    CHECK(inq_world_valid_level_name("act1..2", 64u));
+    CHECK(inq_world_valid_level_name("hrad_\xc4\x8d" "esk\xc3\xbd", 64u));
+    CHECK(!inq_world_valid_level_name("../hillbrandt", 64u));
+    CHECK(!inq_world_init(w, dir, "../hillbrandt", false, 0, 0, VIEW_W, VIEW_H));
+    CHECK(inq_world_init(w, dir, "hillbrandt", false, 0, 0, VIEW_W, VIEW_H));
+    CHECK(!inq_world_change_level(w, "a/b", false, 0, 0, VIEW_W, VIEW_H));
+    result = 0;
+
+cleanup:
+    (void)unlink(path);
+    free(buf);
+    free(buf2);
+    inq_world_save_free(&recaptured);
+    inq_world_save_free(&decoded);
+    inq_world_save_free(&save);
+    inq_world_destroy(w);
+    free(w);
+    free(probe_path);
+    return result;
+}
+
+static bool is_under_dir(const char *path, const char *base)
+{
+    size_t len = strlen(base);
+    return strcmp(path, base) == 0 || (strncmp(path, base, len) == 0 && path[len] == '/');
+}
+
+static bool safe_ancestor_fd(int dir_fd, uid_t euid)
+{
+    struct stat st;
+    return fstat(dir_fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+        (st.st_uid == 0 || st.st_uid == euid) &&
+        !((st.st_mode & (S_IWGRP | S_IWOTH)) && !(st.st_mode & S_ISVTX));
+}
+
+static bool canonical_dir_has_safe_ancestors(const char *abs_dir)
+{
+    if (!abs_dir || abs_dir[0] != '/')
+        return false;
+
+    uid_t euid = geteuid();
+    int cur_fd;
+    do {
+        cur_fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    } while (cur_fd < 0 && errno == EINTR);
+    if (cur_fd < 0)
+        return false;
+
+    const char *p = abs_dir;
+    for (;;) {
+        while (*p == '/')
+            ++p;
+        if (*p == '\0')
+            break;
+        const char *start = p;
+        while (*p != '/' && *p != '\0')
+            ++p;
+        size_t len = (size_t)(p - start);
+        char comp[256];
+        if ((len == 1u && start[0] == '.') ||
+            (len == 2u && start[0] == '.' && start[1] == '.') ||
+            len >= sizeof comp || !safe_ancestor_fd(cur_fd, euid)) {
+            close(cur_fd);
+            return false;
+        }
+
+        memcpy(comp, start, len);
+        comp[len] = '\0';
+        int next_fd;
+        do {
+            next_fd = openat(cur_fd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        } while (next_fd < 0 && errno == EINTR);
+        close(cur_fd);
+        if (next_fd < 0)
+            return false;
+        cur_fd = next_fd;
+    }
+
+    bool safe = safe_ancestor_fd(cur_fd, euid) &&
+        faccessat(cur_fd, ".", W_OK | X_OK, AT_EACCESS) == 0;
+    close(cur_fd);
+    return safe;
+}
+
+static char *canonical_writable_dir(const char *cand)
+{
+    if (!cand || !cand[0])
+        return NULL;
+    char *real = realpath(cand, NULL);
+    if (real && !is_under_dir(real, "/tmp") && canonical_dir_has_safe_ancestors(real))
+        return real;
+    free(real);
+    return NULL;
+}
+
+/*
+ * Keep all disk save_io fixtures strictly inside /srv/storage/tmp (honoring
+ * TMPDIR only when it canonicalizes inside /srv/storage/tmp). Never write
+ * fixtures under /tmp or arbitrary directories outside /srv/storage/tmp.
+ */
+static char *resolve_temp_root(void)
+{
+    char *storage = canonical_writable_dir("/srv/storage/tmp");
+    if (!storage || strcmp(storage, "/srv/storage/tmp") != 0) {
+        free(storage);
+        return NULL;
+    }
+    char *env = canonical_writable_dir(getenv("TMPDIR"));
+    if (env && is_under_dir(env, storage)) {
+        free(storage);
+        return env;
+    }
+    free(env);
+    return storage;
+}
+#endif
+
+enum { INQ_TEST_SKIP_RC = 77 };
+
+static int run_disk_tests(bool skip_on_unsupported)
+{
+#if defined(__linux__) && defined(O_PATH)
+    (void)umask(0077);
+
+    char name[64];
+    int len = snprintf(name, sizeof name, "inq-save-io-%jd-XXXXXX", (intmax_t)getpid());
+    char *root = NULL, *dir = NULL, *synthetic = NULL, *sym = NULL, *mounted = NULL;
+    char *main_lock = NULL;
+    bool created = false;
+    int result = 1;
+
+    CHECK(len > 0 && (size_t)len < sizeof name);
+    root = resolve_temp_root();
+    if (!root) {
+        fputs("SKIP disk save_io: /srv/storage/tmp unavailable\n", stderr);
+        result = skip_on_unsupported ? INQ_TEST_SKIP_RC : 0;
+        goto cleanup;
+    }
+    dir = join_path(root, name);
+    CHECK(dir);
+    CHECK(mkdtemp(dir) != NULL);
+    created = true;
+    CHECK(chmod(dir, 0700) == 0);
+    synthetic = join_path(dir, "synthetic.inqs");
+    sym = join_path(dir, "synthetic-link.inqs");
+    mounted = join_path(dir, "mounted.inqs");
+    main_lock = join_path(dir, ".inqs.lock");
+    CHECK(synthetic && sym && mounted && main_lock);
+    bool runtime_probe_ok = procfs_fd_accessible("/") || procfs_fd_accessible(".") ||
+                            procfs_fd_accessible("/proc/self/fd");
+    CHECK(inq_world_save_disk_supported() == runtime_probe_ok);
+    bool procfs_ok = procfs_fd_accessible(dir);
+    if (!procfs_ok) {
+        char err[96] = {0};
+        CHECK(!inq_world_save_check_path(synthetic, slot.mode, slot.player_class, err, sizeof err));
+        CHECK(strstr(err, "/proc/self/fd") != NULL);
+        fputs("SKIP disk save_io: /proc/self/fd unavailable\n", stderr);
+        result = skip_on_unsupported ? INQ_TEST_SKIP_RC : 0;
+        goto cleanup;
+    }
+    CHECK(test_synthetic(dir, synthetic, sym) == 0);
+    CHECK(test_mounted(mounted) == 0);
+    result = 0;
+
+cleanup:
+    if (main_lock)
+        (void)unlink(main_lock);
+    if (created && rmdir(dir) != 0) {
+        perror(dir);
+        result = 1;
+    }
+    free(main_lock);
+    free(mounted);
+    free(sym);
+    free(synthetic);
+    free(dir);
+    free(root);
+    return result;
+#else
+    if (skip_on_unsupported) {
+        fputs("SKIP disk save_io: Linux O_PATH unavailable\n", stderr);
+        return INQ_TEST_SKIP_RC;
+    }
+    return 0;
+#endif
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 1) {
+        int result = test_memory_codec();
+        if (result != 0)
+            return result;
+        return run_disk_tests(false);
+    }
+    if (argc == 2 && strcmp(argv[1], "--codec-only") == 0)
+        return test_memory_codec();
+    if (argc == 2 && strcmp(argv[1], "--disk-only") == 0)
+        return run_disk_tests(true);
+
+    fputs("usage: test_save_io [--codec-only|--disk-only]\n", stderr);
+    return 2;
+}
