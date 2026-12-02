@@ -83,6 +83,7 @@ target_sources(inq_fmt PRIVATE
     src/fmt/fmt_map.c
     src/fmt/fmt_mps.c
     src/fmt/fmt_textxml.c
+    src/fmt/fmt_dlg.c
     src/fmt/fmt_lp2.c
     src/fmt/fmt_chr.c
     src/fmt/fmt_pro.c

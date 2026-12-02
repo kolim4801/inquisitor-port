@@ -118,6 +118,9 @@ struct visual_snapshot {
     uint32_t world_level_gen;
     uint64_t world_vis_npc_hash;
     uint64_t world_obj_hash;
+    uint64_t world_dlg_hash;
+    uint8_t world_journal_tab;
+    int32_t world_journal_detail_scroll;
     int32_t world_gold;
     uint32_t world_inv_count;
     uint32_t world_hotbar_slot;
@@ -153,8 +156,11 @@ struct interactive_ctx {
     uint32_t ui_confirm_count;
     uint32_t quicksave_flash;
     bool has_quicksave;
+    bool has_world_quicksave;
+    struct inq_world_save quicksave_world;
     struct inq_sim_state quicksave_sim;
     int32_t quicksave_scroll;
+    int32_t quicksave_ui_screen;
     int32_t quicksave_menu_index;
     bool have_rendered;
     struct visual_snapshot last_visual;
@@ -284,6 +290,9 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_level_gen = ctx->world->level_gen;
         v.world_vis_npc_hash = inq_world_visible_npc_hash(ctx->world, ctx->cfg->width, ctx->cfg->height);
         v.world_obj_hash = inq_world_object_state_hash(ctx->world);
+        v.world_dlg_hash = inq_world_dialogue_hash(ctx->world);
+        v.world_journal_tab = ctx->world->journal_tab;
+        v.world_journal_detail_scroll = ctx->world->journal_detail_scroll;
         v.world_gold = ctx->world->gold;
         v.world_inv_count = (uint32_t)ctx->world->inventory_count;
         v.world_hotbar_slot = ctx->world->hotbar_slot;
@@ -305,6 +314,9 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_level_gen != b->world_level_gen ||
           a->world_vis_npc_hash != b->world_vis_npc_hash ||
           a->world_obj_hash != b->world_obj_hash ||
+          a->world_dlg_hash != b->world_dlg_hash ||
+          a->world_journal_tab != b->world_journal_tab ||
+          a->world_journal_detail_scroll != b->world_journal_detail_scroll ||
           a->world_gold != b->world_gold ||
           a->world_inv_count != b->world_inv_count ||
           a->world_hotbar_slot != b->world_hotbar_slot))) {
@@ -432,16 +444,99 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
     inq_input_set_ui_mode(ctx->router, want_overlay);
 }
 
+static void reset_world_panel_scroll(struct interactive_ctx *ctx)
+{
+    ctx->scroll_offset = 0;
+    if (ctx->world) ctx->world->journal_detail_scroll = 0;
+}
+
 static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
 {
+    if (ctx->ui_screen == 6 && screen_id != 6 && ctx->world) {
+        inq_world_dialogue_close(ctx->world);
+    }
     ctx->ui_screen = (ctx->ui_screen == screen_id) ? 0 : screen_id;
+    if (ctx->world) reset_world_panel_scroll(ctx);
+}
+
+static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
+{
+    size_t n;
+    if (ctx->world && ctx->ui_screen == 2) {
+        switch (ctx->world->journal_tab) {
+        case 0: n = ctx->world->quest_count > 0u ? ctx->world->quest_count : ctx->world->log_count; break;
+        case 1: n = ctx->world->note_count; break;
+        case 2: n = ctx->world->log_count; break;
+        default: n = 0u; break;
+        }
+    } else if (ctx->world && ctx->ui_screen == 1) {
+        n = ctx->world->inventory_count;
+    } else {
+        return 120;
+    }
+    const int32_t limit = INT32_MAX / 2;
+    size_t idx = n > 0u ? n - 1u : 0u;
+    return idx > (size_t)limit / 8u ? limit : (int32_t)(idx * 8u);
+}
+
+static void scroll_world_journal(struct interactive_ctx *ctx, int64_t delta_lines,
+                                 int64_t entry_step)
+{
+    if (!ctx->world || ctx->ui_screen != 2) return;
+    if ((ctx->world->journal_tab == 0u && ctx->world->quest_count > 0u) ||
+        ctx->world->journal_tab == 1u) {
+        int32_t detail_max = inq_world_journal_detail_max_scroll(
+            ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+        int32_t cur = clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
+        if ((delta_lines > 0 && cur < detail_max) || (delta_lines < 0 && cur > 0)) {
+            int64_t next = (int64_t)cur + delta_lines;
+            if (next < 0) next = 0;
+            else if (next > (int64_t)detail_max) next = detail_max;
+            ctx->world->journal_detail_scroll = (int32_t)next;
+            return;
+        }
+        ctx->world->journal_detail_scroll = cur;
+    }
+
+    int32_t max_panel = world_panel_max_scroll(ctx);
+    int64_t next_panel = (int64_t)ctx->scroll_offset + entry_step;
+    if (next_panel < 0) next_panel = 0;
+    else if (next_panel > (int64_t)max_panel) next_panel = max_panel;
+    int32_t next_scroll = (int32_t)next_panel;
+    if (next_scroll != ctx->scroll_offset) {
+        ctx->scroll_offset = next_scroll;
+        ctx->world->journal_detail_scroll = 0;
+    }
+}
+
+static void scroll_dialogue(struct interactive_ctx *ctx, int64_t delta)
+{
+    int32_t max_scroll = inq_world_dialogue_max_scroll(ctx->world, ctx->cfg->width,
+                                                     ctx->cfg->height);
+    int32_t offset = clamp_i32_local(ctx->world->dlg.scroll_offset, 0, max_scroll);
+    int64_t next = (int64_t)offset + delta;
+    if (next < 0) next = 0;
+    else if (next > max_scroll) next = max_scroll;
+    ctx->world->dlg.scroll_offset = (int32_t)next;
 }
 
 static void perform_quicksave(struct interactive_ctx *ctx)
 {
     if (!tick_limit_reached(ctx)) {
+        if (ctx->world && (ctx->world->dlg.active || ctx->ui_screen == 6)) {
+            inq_world_push_log(ctx->world, "Cannot save during dialogue");
+            return;
+        }
+        if (ctx->world != NULL) {
+            struct inq_world_save snap = {0};
+            if (!inq_world_save_capture(ctx->world, &snap)) return;
+            inq_world_save_free(&ctx->quicksave_world);
+            ctx->quicksave_world = snap;
+            ctx->has_world_quicksave = true;
+        }
         ctx->quicksave_sim = ctx->sim;
         ctx->quicksave_scroll = ctx->scroll_offset;
+        ctx->quicksave_ui_screen = ctx->ui_screen;
         ctx->quicksave_menu_index = ctx->ui_menu_index;
         ctx->has_quicksave = true;
         ctx->quicksave_flash++;
@@ -450,8 +545,7 @@ static void perform_quicksave(struct interactive_ctx *ctx)
 
 static int32_t menu_scroll_row(int32_t scroll_offset)
 {
-    int32_t row = ((scroll_offset + 120) * 4) / 240;
-    return clamp_i32_local(row, 0, 4);
+    return ((clamp_i32_local(scroll_offset, -120, 120) + 120) * 4) / 240;
 }
 
 static void activate_menu_row(struct interactive_ctx *ctx, int32_t row)
@@ -530,6 +624,30 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     switch (cmd->kind) {
     case INQ_CMD_MENU_NAV: {
         int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
+        if (ctx->ui_screen == 6 && ctx->world) {
+            if (!ctx->world->dlg.active) {
+                ctx->ui_screen = 0;
+            } else if (ctx->world->dlg.choice_count > 0u) {
+                int32_t previous = ctx->world->dlg.selected_choice;
+                int32_t n = (int32_t)ctx->world->dlg.choice_count;
+                int32_t next = (int32_t)((((int64_t)previous + step) % n + n) % n);
+                ctx->world->dlg.selected_choice = next;
+                scroll_dialogue(ctx, 0);
+                size_t win_start, win_count;
+                inq_world_dialogue_choice_window(ctx->world, ctx->cfg->width, ctx->cfg->height,
+                                                 &win_start, &win_count);
+                if (!(win_count > 0u && (size_t)next >= win_start &&
+                      (size_t)next < win_start + win_count))
+                    ctx->world->dlg.selected_choice = previous;
+            }
+            break;
+        }
+        if (ctx->world && ctx->ui_screen == 2 && cmd->dx != 0) {
+            ctx->world->journal_tab =
+                (uint8_t)(((int32_t)ctx->world->journal_tab + (cmd->dx > 0 ? 1 : 2)) % 3);
+            reset_world_panel_scroll(ctx);
+            break;
+        }
         if (step != 0) {
             int32_t next = ((ctx->ui_menu_index + step) % 4 + 4) % 4;
             ctx->ui_menu_index = next;
@@ -537,15 +655,50 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     }
     case INQ_CMD_MENU_CONFIRM:
+        if (ctx->ui_screen == 6 && ctx->world) {
+            if (!ctx->world->dlg.active) {
+                ctx->ui_screen = 0;
+            } else {
+                size_t idx = ctx->world->dlg.selected_choice >= 0
+                                 ? (size_t)ctx->world->dlg.selected_choice : 0u;
+                size_t win_start, win_count;
+                inq_world_dialogue_choice_window(ctx->world, ctx->cfg->width, ctx->cfg->height,
+                                                 &win_start, &win_count);
+                /* Execute only visible choices: they can spend gold or items or start
+                   combat. The enforced 640x480 minimum viewport fits at least one row. */
+                if (win_count > 0u && idx >= win_start && idx < win_start + win_count) {
+                    (void)inq_world_dialogue_choose(ctx->world, idx,
+                                                    ctx->cfg->width, ctx->cfg->height);
+                    if (!ctx->world->dlg.active) ctx->ui_screen = 0;
+                }
+            }
+            break;
+        }
         activate_menu_row(ctx, ctx->ui_menu_index);
         break;
     case INQ_CMD_MENU_CANCEL:
         if (ctx->ui_screen != 0) {
+            if (ctx->ui_screen == 6 && ctx->world) {
+                inq_world_dialogue_close(ctx->world);
+            }
             ctx->ui_screen = 0;
         } else if (ctx->static_menu_mode) {
             ctx->quit_requested = true;
         } else {
             ctx->manual_paused = false;
+        }
+        break;
+    case INQ_CMD_HOTBAR_SLOT:
+        if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
+            size_t win_start, win_count;
+            inq_world_dialogue_choice_window(ctx->world, ctx->cfg->width, ctx->cfg->height,
+                                             &win_start, &win_count);
+            if (win_count > 0u && cmd->param >= win_start &&
+                cmd->param < win_start + win_count) {
+                (void)inq_world_dialogue_choose(ctx->world, cmd->param,
+                                                ctx->cfg->width, ctx->cfg->height);
+                if (!ctx->world->dlg.active) ctx->ui_screen = 0;
+            }
         }
         break;
     case INQ_CMD_SCREEN_INVENTORY: toggle_screen(ctx, 1); break;
@@ -554,16 +707,35 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_SCREEN_CHARACTER: toggle_screen(ctx, 4); break;
     case INQ_CMD_SCREEN_SPELLS: toggle_screen(ctx, 5); break;
     case INQ_CMD_SCREEN_NEXT_TAB:
+        if (ctx->ui_screen == 6 && ctx->world) {
+            inq_world_dialogue_close(ctx->world);
+        }
         ctx->ui_screen = (ctx->ui_screen >= 1 && ctx->ui_screen < 5) ? (ctx->ui_screen + 1) : 1;
+        if (ctx->world) reset_world_panel_scroll(ctx);
         break;
     case INQ_CMD_SCREEN_PREV_TAB:
+        if (ctx->ui_screen == 6 && ctx->world) {
+            inq_world_dialogue_close(ctx->world);
+        }
         ctx->ui_screen = (ctx->ui_screen > 1 && ctx->ui_screen <= 5) ? (ctx->ui_screen - 1) : 5;
+        if (ctx->world) reset_world_panel_scroll(ctx);
         break;
     case INQ_CMD_SCROLL: {
         int64_t d = (cmd->dy != 0) ? (int64_t)cmd->dy : (int64_t)cmd->dx;
+        if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
+            scroll_dialogue(ctx, -d);
+            break;
+        }
+        if (ctx->world && ctx->ui_screen == 2) {
+            scroll_world_journal(ctx, d, d * INT64_C(8));
+            break;
+        }
         int64_t next = (int64_t)ctx->scroll_offset + d * INT64_C(8);
-        if (next < -120) next = -120;
-        else if (next > 120) next = 120;
+        int32_t min_scroll = ctx->world && (ctx->ui_screen == 1 || ctx->ui_screen == 2)
+            ? 0 : -120;
+        int32_t max_scroll = world_panel_max_scroll(ctx);
+        if (next < min_scroll) next = min_scroll;
+        else if (next > max_scroll) next = max_scroll;
         ctx->scroll_offset = (int32_t)next;
         break;
     }
@@ -582,9 +754,31 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         perform_quicksave(ctx);
         break;
     case INQ_CMD_QUICKLOAD:
-        if (!sim_locked && ctx->has_quicksave) {
+        if (!sim_locked && ctx->has_quicksave && (!ctx->world || ctx->has_world_quicksave)) {
+            if (ctx->world) {
+                if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
+                                            ctx->cfg->width, ctx->cfg->height)) break;
+                if (ctx->ui_screen == 6) ctx->ui_screen = 0;
+                if (ctx->ui_screen == ctx->quicksave_ui_screen) {
+                    int32_t min_s = (ctx->ui_screen == 1 || ctx->ui_screen == 2) ? 0 : -120;
+                    int32_t max_s = world_panel_max_scroll(ctx);
+                    if (max_s < min_s) max_s = min_s;
+                    ctx->scroll_offset = clamp_i32_local(ctx->quicksave_scroll, min_s, max_s);
+                    int32_t detail_max = INT32_MAX;
+                    if (ctx->ui_screen == 2) {
+                        detail_max = inq_world_journal_detail_max_scroll(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+                    }
+                    ctx->world->journal_detail_scroll =
+                        clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
+                } else {
+                    ctx->scroll_offset = 0;
+                    ctx->world->journal_detail_scroll = 0;
+                }
+            } else {
+                ctx->scroll_offset = ctx->quicksave_scroll;
+            }
             ctx->sim = ctx->quicksave_sim;
-            ctx->scroll_offset = ctx->quicksave_scroll;
             ctx->ui_menu_index = ctx->quicksave_menu_index;
             ctx->stop_on_resume = false;
             ctx->reconcile_pad_on_resume = false;
@@ -629,10 +823,63 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_PRIMARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+            if (ctx->ui_screen == 6 && ctx->world) {
+                if (!ctx->world->dlg.active) {
+                    ctx->ui_screen = 0;
+                    break;
+                }
+                int32_t c = inq_world_dialogue_choice_at(ctx->world, ctx->cfg->width,
+                                                         ctx->cfg->height, cmd->x, cmd->y);
+                if (c >= 0) {
+                    (void)inq_world_dialogue_choose(ctx->world, (size_t)c,
+                                                    ctx->cfg->width, ctx->cfg->height);
+                    if (!ctx->world->dlg.active) ctx->ui_screen = 0;
+                } else if (c == -2) {
+                    scroll_dialogue(ctx, 1);
+                } else if (c == -3) {
+                    scroll_dialogue(ctx, -1);
+                } else if (c == -4 || c == -5) {
+                    size_t win_start, win_count;
+                    inq_world_dialogue_choice_window(ctx->world, ctx->cfg->width, ctx->cfg->height,
+                                                     &win_start, &win_count);
+                    if (c == -4 && win_start > 0u) {
+                        ctx->world->dlg.selected_choice = (int32_t)(win_start - 1u);
+                        ctx->world->dlg.scroll_offset = 0;
+                    } else if (c == -5 && win_start + win_count < ctx->world->dlg.choice_count) {
+                        ctx->world->dlg.selected_choice = (int32_t)(win_start + win_count);
+                        ctx->world->dlg.scroll_offset = 0;
+                    }
+                }
+                break;
+            }
             if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
+                if (ctx->ui_screen == 2) {
+                    int32_t jb = inq_world_journal_btn_at(ctx->world, ctx->cfg->width,
+                                                          ctx->cfg->height, cmd->x, cmd->y);
+                    if (jb >= 0 && jb <= 2) {
+                        ctx->world->journal_tab = (uint8_t)jb;
+                        reset_world_panel_scroll(ctx);
+                        break;
+                    }
+                    if (jb == 3) {
+                        int32_t pl = inq_world_journal_detail_page_lines(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+                        scroll_world_journal(ctx, -(int64_t)pl, -INT64_C(8));
+                        break;
+                    }
+                    if (jb == 4) {
+                        int32_t pl = inq_world_journal_detail_page_lines(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+                        scroll_world_journal(ctx, (int64_t)pl, INT64_C(8));
+                        break;
+                    }
+                }
                 int32_t tab = inq_world_panel_tab_at(ctx->world, ctx->cfg->width,
                                                      ctx->cfg->height, cmd->x, cmd->y);
-                if (tab >= 1 && tab <= 5) ctx->ui_screen = tab;
+                if (tab >= 1 && tab <= 5) {
+                    ctx->ui_screen = tab;
+                    reset_world_panel_scroll(ctx);
+                }
                 break;
             }
             struct menu_layout ml;
@@ -643,6 +890,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                     int32_t tx = ml.tab_x + t * ml.tab_step;
                     if (cmd->x >= tx && cmd->x < tx + ml.tab_w) {
                         ctx->ui_screen = t + 1;
+                        if (ctx->world) reset_world_panel_scroll(ctx);
                         hit = true;
                         break;
                     }
@@ -662,6 +910,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_SECONDARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+            if (ctx->world && ctx->ui_screen == 6) {
+                inq_world_dialogue_close(ctx->world);
+                ctx->ui_screen = 0;
+                ctx->ui_confirm_count++;
+                break;
+            }
             if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
                 ctx->ui_screen = 0;
                 ctx->ui_confirm_count++;
@@ -694,6 +948,10 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
     case INQ_WORLD_UI_MAP:       screen_id = 3; break;
     case INQ_WORLD_UI_CHARACTER: screen_id = 4; break;
     case INQ_WORLD_UI_SPELLS:    screen_id = 5; break;
+    case INQ_WORLD_UI_DIALOGUE:
+        ctx->ui_screen = 6;
+        sync_overlay_state(ctx, at_time_ns);
+        return true;
     case INQ_WORLD_UI_NONE:      break;
     }
     if (screen_id == 0) return false;
@@ -725,6 +983,9 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->manual_paused = false;
                 ctx->ui_screen = 0;
             } else if (ctx->ui_screen != 0) {
+                if (ctx->ui_screen == 6 && ctx->world) {
+                    inq_world_dialogue_close(ctx->world);
+                }
                 ctx->ui_screen = 0;
             } else {
                 ctx->manual_paused = true;
@@ -746,6 +1007,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->stop_on_resume = false;
                 ctx->reconcile_pad_on_resume = false;
             } else if (is_ui_cmd(cmd.kind) ||
+                       (cmd.kind == INQ_CMD_HOTBAR_SLOT && ctx->ui_screen == 6) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
                          cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
                         cmd.param != 0u)) {
@@ -1012,7 +1274,8 @@ static void render_overlay_menu(struct inq_scene *scene, int32_t vw, int32_t vh,
     int32_t mbar_avail = panel_bottom - mbar_top;
     int32_t mbar_h = (mbar_avail >= 16) ? 16 : ((mbar_avail > 0) ? mbar_avail : 1);
     int32_t mbar_span = (mbar_avail > mbar_h) ? (mbar_avail - mbar_h) : 0;
-    int32_t mbar_y = mbar_top + (mbar_span * (vis->scroll_offset + 120)) / 240;
+    int32_t scroll = clamp_i32_local(vis->scroll_offset, -120, 120);
+    int32_t mbar_y = mbar_top + (mbar_span * (scroll + 120)) / 240;
     int32_t mbar_w = (ml.pw >= 10) ? 6 : ((ml.pw > 0) ? ml.pw : 1);
     int32_t mbar_x = (ml.pw >= 10) ? (ml.px + ml.pw - 10) : ml.px;
     (void)inq_scene_push_rect(scene, layer, base_sort + 3,
@@ -1127,7 +1390,8 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                               (struct inq_rgba8){ 36u, 33u, 44u, 220u });
     int32_t thumb_h = (track_h >= 20) ? 20 : track_h;
     int32_t thumb_span = (track_h > thumb_h) ? (track_h - thumb_h) : 0;
-    int32_t thumb_y = track_y + (thumb_span * (vis->scroll_offset + 120)) / 240;
+    int32_t scroll = clamp_i32_local(vis->scroll_offset, -120, 120);
+    int32_t thumb_y = track_y + (thumb_span * (scroll + 120)) / 240;
     (void)inq_scene_push_rect(scene, 1u, 2,
                               (struct inq_rect_i32){ track_x, thumb_y, track_w, (uint32_t)thumb_h },
                               (struct inq_rgba8){ 180u, 160u, 110u, 255u });
@@ -1311,6 +1575,7 @@ cleanup:
     }
     inq_window_destroy(win);
     inq_platform_shutdown();
+    inq_world_save_free(&ctx->quicksave_world);
     if (ctx->world) {
         inq_world_destroy(ctx->world);
         free(ctx->world);

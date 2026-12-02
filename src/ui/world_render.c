@@ -7,6 +7,7 @@
 
 #include <ctype.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -881,7 +882,38 @@ static void push_scaled_lgfx_node(struct inq_scene *scene, struct inq_world *wor
 static const struct inq_lgfx_node *find_panel_node(const struct inq_world *world,
                                                    const char *name)
 {
+    if (!world || !world->has_ui_gfx)
+        return NULL;
     return inq_world_find_ui_child(world->ui_gfx.children, world->ui_gfx.child_count, name);
+}
+
+static const struct inq_ani *find_widget_anim(const struct inq_lgfx_node *node,
+                                              const char *widget_name)
+{
+    if (node && node->anims) {
+        for (size_t i = 0; i < node->widget_count; ++i) {
+            const struct inq_lgfx_widget *widget = &node->widgets[i];
+            int32_t idx = widget->anim_index_count > 0u && widget->anim_indices
+                ? (int32_t)widget->anim_indices[0] : widget->primary_anim_idx;
+            if (strcmp(widget->name, widget_name) == 0 &&
+                idx >= 0 && (size_t)idx < node->anim_count)
+                return &node->anims[idx];
+        }
+    }
+    return NULL;
+}
+
+static bool ui_node_has_widget(const struct inq_lgfx_node *node, const char *name)
+{
+    return find_widget_anim(node, name) != NULL;
+}
+
+static struct inq_rect_i32 ui_widget_rect(const struct inq_lgfx_node *node,
+                                         const char *widget_name, const int32_t fallback[4],
+                                         uint32_t vw, uint32_t vh)
+{
+    const struct inq_ani *anim = find_widget_anim(node, widget_name);
+    return scale_ui_rect(anim ? anim->box : fallback, vw, vh);
 }
 
 static struct inq_rect_i32 panel_tab_rect(const struct inq_lgfx_node *node, int32_t tab,
@@ -890,17 +922,33 @@ static struct inq_rect_i32 panel_tab_rect(const struct inq_lgfx_node *node, int3
     static const char *const names[] = {
         "inv_btn", "journal_btn", "automap_btr", "stats_btn", "ssbook_btn"
     };
-    if (node) {
-        for (size_t i = 0; i < node->widget_count; ++i) {
-            const struct inq_lgfx_widget *widget = &node->widgets[i];
-            int32_t idx = widget->anim_index_count > 0u && widget->anim_indices
-                ? (int32_t)widget->anim_indices[0] : widget->primary_anim_idx;
-            if (strcmp(widget->name, names[tab - 1]) == 0 &&
-                idx >= 0 && (size_t)idx < node->anim_count)
-                return scale_ui_rect(node->anims[idx].box, vw, vh);
-        }
-    }
-    return (struct inq_rect_i32){ 0 };
+    return ui_widget_rect(node, names[tab - 1], (const int32_t[4]){ 0 }, vw, vh);
+}
+
+enum { JOURNAL_BTN_COUNT = 5 };
+
+static const char *journal_btn_name(size_t idx)
+{
+    static const char *const names[JOURNAL_BTN_COUNT] = {
+        "questbook_btn", "notebook_btn", "provebook_btn", "prevpage_btr", "nextpage_btr"
+    };
+    return names[idx];
+}
+
+static struct inq_rect_i32 journal_btn_rect(const struct inq_lgfx_node *node, size_t idx,
+                                           uint32_t vw, uint32_t vh)
+{
+    static const int32_t fallback[JOURNAL_BTN_COUNT][4] = {
+        { 212, 126, 41, 21 }, { 253, 126, 46, 21 }, { 299, 126, 55, 21 },
+        { 457, 554, 30, 24 }, { 531, 555, 29, 24 }
+    };
+    return ui_widget_rect(node, journal_btn_name(idx), fallback[idx], vw, vh);
+}
+
+static bool ui_rect_contains(struct inq_rect_i32 rect, int32_t x, int32_t y)
+{
+    return x >= rect.x && (int64_t)x < (int64_t)rect.x + rect.w &&
+           y >= rect.y && (int64_t)y < (int64_t)rect.y + rect.h;
 }
 
 int32_t inq_world_panel_tab_at(const struct inq_world *world,
@@ -913,11 +961,270 @@ int32_t inq_world_panel_tab_at(const struct inq_world *world,
     const struct inq_lgfx_node *tabs = find_panel_node(world, "framebtns_uic");
     for (int32_t tab = 1; tab <= 5; ++tab) {
         struct inq_rect_i32 rect = panel_tab_rect(tabs, tab, vw, vh);
-        if (x >= rect.x && (int64_t)x < (int64_t)rect.x + rect.w &&
-            y >= rect.y && (int64_t)y < (int64_t)rect.y + rect.h)
+        if (ui_rect_contains(rect, x, y))
             return tab;
     }
     return 0;
+}
+
+int32_t inq_world_journal_btn_at(const struct inq_world *world,
+                                uint32_t vw, uint32_t vh, int32_t x, int32_t y)
+{
+    if (!world)
+        return -1;
+    const struct inq_lgfx_node *unislots = find_panel_node(world, "unislots_uic");
+    const struct inq_lgfx_node *node = unislots
+        ? inq_world_find_ui_child(unislots->children, unislots->child_count, "journal_uic") : NULL;
+    if (!node)
+        node = find_panel_node(world, "journal_uic");
+
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    for (size_t i = 0; i < JOURNAL_BTN_COUNT; ++i) {
+        struct inq_rect_i32 rect = journal_btn_rect(node, i, vw, vh);
+        if (ui_rect_contains(rect, x, y))
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+static struct inq_rect_i32 dialogue_area_rect(const struct inq_world *world,
+                                             uint32_t vw, uint32_t vh)
+{
+    const struct inq_lgfx_node *node = find_panel_node(world, "dialogbox_uic");
+    return ui_widget_rect(node, "dialogbox_ca_sb", (const int32_t[4]){ 258, 114, 510, 418 },
+                          vw, vh);
+}
+
+enum { DIALOGUE_PAGE_CHOICE_MAX = 16 };
+
+static char *prefix_dialogue_text(const char *prefix, const char *text)
+{
+    size_t prefix_len = strlen(prefix);
+    size_t text_size = strlen(text) + 1u;
+    if (text_size > SIZE_MAX - prefix_len)
+        return NULL;
+    char *label = malloc(prefix_len + text_size);
+    if (label) {
+        memcpy(label, prefix, prefix_len);
+        memcpy(label + prefix_len, text, text_size);
+    }
+    return label;
+}
+
+static char *dialogue_choice_label(size_t i, const char *text)
+{
+    char prefix[sizeof(size_t) * CHAR_BIT + sizeof(". ")];
+    snprintf(prefix, sizeof(prefix), "%zu. ", i + 1u);
+    return prefix_dialogue_text(prefix, text);
+}
+
+static size_t dialogue_choice_rects(const struct inq_world *world,
+                                    struct inq_rect_i32 area,
+                                    struct inq_rect_i32 out_rects[DIALOGUE_PAGE_CHOICE_MAX],
+                                    int32_t *out_sep_y, size_t *out_start,
+                                    int32_t *out_single_full_h)
+{
+    const struct inq_bfi_font *font = world->has_font_small ? &world->font_small :
+                                      (world->has_font_main ? &world->font_main : NULL);
+    const int32_t pad_x = 12;
+    int32_t pad_y = area.h >= 40u ? 10 : (int32_t)(area.h / 8u);
+    int32_t min_top = clamp_i32((int64_t)area.y + pad_y);
+    int32_t x = clamp_i32((int64_t)area.x + pad_x);
+    uint32_t w = area.w > 24u ? area.w - 24u : area.w;
+    int32_t bottom = clamp_i32((int64_t)area.y + area.h - pad_y);
+    size_t count = world->dlg.choice_count;
+    int32_t row_heights[DIALOGUE_PAGE_CHOICE_MAX];
+    int32_t min_y = clamp_i32((int64_t)area.y + pad_y + (int64_t)area.h * 40 / 100);
+    int64_t avail_h = bottom > min_y ? (int64_t)bottom - min_y : 0;
+    int64_t max_ch = (int64_t)area.h * 55 / 100;
+    if (max_ch > avail_h)
+        max_ch = avail_h;
+
+    size_t sel = world->dlg.selected_choice > 0 ? (size_t)world->dlg.selected_choice : 0u;
+    if (count > 0u && sel >= count)
+        sel = count - 1u;
+    size_t win_start = 0u, win_count = 0u;
+    int64_t used_h = 0;
+    for (size_t page_start = 0u; page_start < count;) {
+        size_t i = page_start;
+        int64_t sum = 0;
+        while (i < count && i - page_start < DIALOGUE_PAGE_CHOICE_MAX) {
+            const char *text = world->dlg.choices[i].text;
+            if (!text)
+                text = "";
+            char *label = font ? dialogue_choice_label(i, text) : NULL;
+            int32_t row_h = font ? inq_render_measure_bfi_height(font, (int32_t)w,
+                                                                label ? label : text) : 16;
+            free(label);
+            int64_t next_h = sum + row_h + (i == page_start ? 0 : 2);
+            if (i != page_start && next_h > max_ch)
+                break;
+            row_heights[i - page_start] = row_h;
+            sum = next_h;
+            ++i;
+        }
+        if (sel < i) {
+            win_start = page_start;
+            win_count = i - page_start;
+            used_h = sum;
+            break;
+        }
+        page_start = i;
+    }
+
+    int64_t min_ch = (int64_t)area.h * 22 / 100;
+    if (min_ch > avail_h)
+        min_ch = avail_h;
+    int64_t layout_h = win_count > 0u ? (used_h < min_ch ? min_ch : used_h) : 0;
+    int32_t cur_y = clamp_i32((int64_t)bottom - layout_h);
+    if (win_count > 0u && cur_y < min_y)
+        cur_y = min_y;
+
+    int32_t min_line_h = font ? inq_render_measure_bfi_height(font, 0, "M") : 16;
+    if (min_line_h <= 0)
+        min_line_h = 16;
+    int32_t choice_top_min = clamp_i32((int64_t)area.y + pad_y + min_line_h + 12);
+    if (choice_top_min > bottom)
+        choice_top_min = bottom;
+    if (win_count == 1u && used_h > avail_h) {
+        if (world->dlg.history_count > 0u &&
+            (int64_t)bottom - choice_top_min >= (int64_t)min_line_h * 4)
+            choice_top_min = clamp_i32((int64_t)choice_top_min + (int64_t)min_line_h * 2 + 8);
+        cur_y = clamp_i32((int64_t)bottom - used_h);
+        if (cur_y < choice_top_min)
+            cur_y = choice_top_min;
+    }
+    if (win_count > 0u && (int64_t)bottom - cur_y < min_line_h) {
+        int32_t fit_y = clamp_i32((int64_t)bottom - min_line_h);
+        cur_y = fit_y < min_top ? min_top : fit_y;
+    }
+    *out_sep_y = clamp_i32((int64_t)cur_y - 4);
+    *out_start = win_start;
+    if (out_single_full_h)
+        *out_single_full_h = win_count == 1u ? clamp_i32(used_h) : 0;
+
+    size_t drawn = 0u;
+    while (drawn < win_count && cur_y < bottom && (int64_t)bottom - cur_y >= min_line_h) {
+        int32_t row_h = row_heights[drawn];
+        int64_t end_y = (int64_t)cur_y + row_h;
+        if (end_y > bottom)
+            end_y = bottom;
+        if (out_rects)
+            out_rects[drawn] = (struct inq_rect_i32){ x, cur_y, w, (uint32_t)(end_y - cur_y) };
+        ++drawn;
+        cur_y = clamp_i32(end_y + 2);
+    }
+    return drawn;
+}
+
+size_t inq_world_dialogue_choice_window(const struct inq_world *world,
+                                        uint32_t vw, uint32_t vh,
+                                        size_t *out_start, size_t *out_count)
+{
+    size_t win_start = 0u, win_count = 0u;
+    if (world && world->dlg.active) {
+        vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+        vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+        int32_t sep_y;
+        win_count = dialogue_choice_rects(world, dialogue_area_rect(world, vw, vh),
+                                          NULL, &sep_y, &win_start, NULL);
+    }
+    if (out_start != NULL)
+        *out_start = win_start;
+    if (out_count != NULL)
+        *out_count = win_count;
+    return win_count;
+}
+
+struct dialogue_layout {
+    struct inq_rect_i32 area;
+    struct inq_rect_i32 choices[DIALOGUE_PAGE_CHOICE_MAX];
+    size_t win_start, win_count;
+    const struct inq_bfi_font *font;
+    int32_t x, y, sep_y, line_h, history_y, history_bottom;
+    int32_t single_choice_full_h;
+    uint32_t w;
+};
+
+static void measure_dialogue_layout(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    struct dialogue_layout *layout)
+{
+    layout->area = dialogue_area_rect(world, vw, vh);
+    layout->win_count = dialogue_choice_rects(world, layout->area, layout->choices,
+                                              &layout->sep_y, &layout->win_start,
+                                              &layout->single_choice_full_h);
+    layout->x = clamp_i32((int64_t)layout->area.x + 12);
+    layout->w = layout->area.w > 24u ? layout->area.w - 24u : layout->area.w;
+    int32_t pad_y = layout->area.h >= 40u ? 10 : (int32_t)(layout->area.h / 8u);
+    layout->y = clamp_i32((int64_t)layout->area.y + pad_y);
+    layout->history_bottom = clamp_i32((int64_t)layout->sep_y - 4);
+    layout->font = world->has_font_small ? &world->font_small :
+                   (world->has_font_main ? &world->font_main : NULL);
+    layout->line_h = layout->font ? inq_render_measure_bfi_height(layout->font, 0, "M") : 0;
+    layout->history_y = clamp_i32((int64_t)layout->y + layout->line_h + 8);
+}
+
+static bool dialogue_page_btn_rects(const struct dialogue_layout *layout,
+                                      struct inq_rect_i32 *out_prev,
+                                      struct inq_rect_i32 *out_next)
+{
+    if (layout->w < 52u)
+        return false;
+    int32_t btn_w = 22;
+    int32_t btn_h = layout->line_h > 16 ? layout->line_h : 16;
+    int32_t next_x = clamp_i32((int64_t)layout->x + (int64_t)layout->w - btn_w);
+    int32_t prev_x = clamp_i32((int64_t)next_x - 4 - btn_w);
+    *out_prev = (struct inq_rect_i32){ prev_x, layout->y, 22u, (uint32_t)btn_h };
+    *out_next = (struct inq_rect_i32){ next_x, layout->y, 22u, (uint32_t)btn_h };
+    return true;
+}
+
+static const char *const dialogue_scroll_btn_names[2] = {
+    "dialogbox_btnup_sb", "dialogbox_btndn_sb"
+};
+
+static void dialogue_scroll_btn_rects(const struct inq_lgfx_node *node, uint32_t vw,
+                                      uint32_t vh, struct inq_rect_i32 out[2])
+{
+    out[0] =
+        ui_widget_rect(node, dialogue_scroll_btn_names[0], (const int32_t[4]){ 768, 139, 33, 40 },
+                       vw, vh);
+    out[1] =
+        ui_widget_rect(node, dialogue_scroll_btn_names[1], (const int32_t[4]){ 769, 477, 33, 40 },
+                       vw, vh);
+}
+
+int32_t inq_world_dialogue_choice_at(const struct inq_world *world,
+                                    uint32_t vw, uint32_t vh, int32_t x, int32_t y)
+{
+    if (!world || !world->dlg.active)
+        return -1;
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    const struct inq_lgfx_node *node = find_panel_node(world, "dialogbox_uic");
+    struct inq_rect_i32 buttons[2];
+    dialogue_scroll_btn_rects(node, vw, vh, buttons);
+    if (ui_rect_contains(buttons[0], x, y))
+        return -2;
+    if (ui_rect_contains(buttons[1], x, y))
+        return -3;
+
+    struct dialogue_layout layout;
+    measure_dialogue_layout(world, vw, vh, &layout);
+    struct inq_rect_i32 prev, next;
+    if (world->dlg.choice_count > layout.win_count &&
+        dialogue_page_btn_rects(&layout, &prev, &next)) {
+        if (ui_rect_contains(prev, x, y))
+            return -4;
+        if (ui_rect_contains(next, x, y))
+            return -5;
+    }
+    for (size_t k = 0; k < layout.win_count; ++k) {
+        if (ui_rect_contains(layout.choices[k], x, y))
+            return (int32_t)(layout.win_start + k);
+    }
+    return -1;
 }
 
 static uint32_t map_axis_offset(int32_t value, int32_t min, int32_t max, uint32_t extent)
@@ -980,6 +1287,199 @@ static void push_panel_line(struct panel_text *col, const char *line, struct inq
             col->w, col->bottom, line, color);
 }
 
+static void push_panel_fallback_button(struct inq_scene *scene, struct inq_rect_i32 rect,
+                                       bool active, const char *text,
+                                       const struct inq_bfi_font *font, struct inq_surface_view atlas)
+{
+    (void)inq_scene_push_rect(scene, 3u, 27, rect,
+                              active ? panel_gold : (struct inq_rgba8){ 145u, 118u, 65u, 255u });
+    if (rect.w <= 2u || rect.h <= 2u)
+        return;
+    struct inq_rect_i32 inner = {
+        clamp_i32((int64_t)rect.x + 1), clamp_i32((int64_t)rect.y + 1), rect.w - 2u, rect.h - 2u
+    };
+    (void)inq_scene_push_rect(scene, 3u, 28, inner, active
+                              ? (struct inq_rgba8){ 75u, 58u, 30u, 255u }
+                              : (struct inq_rgba8){ 30u, 26u, 24u, 255u });
+    if (font) {
+        int32_t line_h = inq_render_measure_bfi_height(font, 0, text);
+        int64_t spare_h = (int64_t)inner.h - line_h;
+        uint32_t inset = inner.w / 3u;
+        struct panel_text label = {
+            scene, font, atlas, clamp_i32((int64_t)inner.x + inset),
+            clamp_i32((int64_t)inner.y + (spare_h > 0 ? spare_h / 2 : 0)),
+            (int32_t)(inner.w - inset), clamp_i32((int64_t)inner.y + inner.h)
+        };
+        push_panel_line(&label, text, active ? panel_gold : panel_cream);
+    }
+}
+
+static void push_journal_fallback_buttons(struct inq_scene *scene, struct inq_world *world,
+                                          const struct inq_lgfx_node *node,
+                                          uint32_t vw, uint32_t vh)
+{
+    static const char *const labels[JOURNAL_BTN_COUNT] = { "Q", "N", "L", "<", ">" };
+    const struct inq_bfi_font *font = world->has_font_small ? &world->font_small : &world->font_main;
+    const char *atlas_path = world->has_font_small
+        ? "local/fnt/nosferatus.bmp" : "local/fnt/nosferatu.bmp";
+    struct inq_surface_view atlas = { 0 };
+    bool has_label = (world->has_font_small || world->has_font_main) &&
+                     load_sprite(world, atlas_path, true, &atlas);
+    for (size_t i = 0; i < JOURNAL_BTN_COUNT; ++i) {
+        if (ui_node_has_widget(node, journal_btn_name(i)))
+            continue;
+        struct inq_rect_i32 rect = journal_btn_rect(NULL, i, vw, vh);
+        bool active = i < 3u && i == world->journal_tab;
+        push_panel_fallback_button(scene, rect, active, labels[i], has_label ? font : NULL, atlas);
+    }
+}
+
+struct journal_detail_layout {
+    const struct inq_bfi_font *font;
+    const char *title, *body;
+    int32_t right_x, body_y, line_h, max_detail_scroll, page_lines;
+};
+
+static struct inq_rect_i32 panel_text_columns(uint32_t vw, uint32_t vh)
+{
+    return scale_ui_rect((const int32_t[4]){ 204, 152, 270, 0 }, vw, vh);
+}
+
+static int32_t panel_text_bottom(uint32_t vh)
+{
+    return clamp_i32((int64_t)vh * 545 / 768);
+}
+
+static struct journal_detail_layout measure_journal_detail(
+    const struct inq_world *world, uint32_t vw, uint32_t vh, size_t scroll)
+{
+    struct journal_detail_layout detail = { .page_lines = 1 };
+    if (!world)
+        return detail;
+
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    struct inq_rect_i32 columns = panel_text_columns(vw, vh);
+    int32_t bottom = panel_text_bottom(vh);
+    detail.right_x = clamp_i32((int64_t)vw * 542 / 1024);
+    detail.body_y = columns.y;
+    detail.font = world->has_font_small ? &world->font_small :
+                  (world->has_font_main ? &world->font_main : NULL);
+    if (!detail.font)
+        return detail;
+
+    detail.line_h = inq_render_measure_bfi_height(detail.font, 0, "M");
+    if (world->journal_tab != 1u && world->journal_tab != 2u && world->quest_count > 0u) {
+        size_t selected = scroll < world->quest_count ? scroll : world->quest_count - 1u;
+        const char *id = world->quests[selected].id;
+        const struct inq_quest_def *def = inq_quests_find(&world->quest_db, id);
+        detail.title = def && def->title ? def->title : id;
+        detail.body = def ? def->desc : NULL;
+        detail.body_y = clamp_i32((int64_t)columns.y +
+            inq_render_measure_bfi_height(detail.font, (int32_t)columns.w, detail.title));
+    } else if (world->journal_tab == 1u && world->note_count > 0u) {
+        size_t selected = scroll < world->note_count ? scroll : world->note_count - 1u;
+        const struct inq_note_def *def = inq_notes_find(&world->note_db, world->notes[selected].id);
+        detail.body = def && def->text ? def->text : "No journal notes yet.";
+    }
+
+    int64_t pane_h = (int64_t)bottom - detail.body_y;
+    if (pane_h > 0 && detail.line_h > 0) {
+        if (pane_h >= detail.line_h)
+            detail.page_lines = (int32_t)(pane_h / detail.line_h);
+        if (detail.body) {
+            int64_t body_h = inq_render_measure_bfi_height(detail.font, (int32_t)columns.w,
+                                                           detail.body);
+            detail.max_detail_scroll = body_h <= pane_h ? 0 :
+                (int32_t)((body_h - pane_h + detail.line_h - 1) / detail.line_h);
+        }
+    }
+    return detail;
+}
+
+int32_t inq_world_journal_detail_max_scroll(const struct inq_world *world,
+                                            uint32_t vw, uint32_t vh,
+                                            int32_t scroll_offset)
+{
+    size_t scroll = scroll_offset > 0 ? (size_t)(scroll_offset / 8) : 0u;
+    return measure_journal_detail(world, vw, vh, scroll).max_detail_scroll;
+}
+
+int32_t inq_world_journal_detail_page_lines(const struct inq_world *world,
+                                            uint32_t vw, uint32_t vh,
+                                            int32_t scroll_offset)
+{
+    size_t scroll = scroll_offset > 0 ? (size_t)(scroll_offset / 8) : 0u;
+    return measure_journal_detail(world, vw, vh, scroll).page_lines;
+}
+
+static void push_journal(struct panel_text *left, struct panel_text *right,
+                         const struct inq_world *world, size_t scroll,
+                         const struct journal_detail_layout *detail)
+{
+    right->x = detail->right_x;
+    char line[128];
+    switch (world->journal_tab) {
+    default:
+    case 0: {
+        push_panel_line(left, "JOURNAL: QUESTS", panel_gold);
+        if (world->quest_count == 0u) {
+            push_panel_line(right, "No active quests yet.", panel_cream);
+            snprintf(line, sizeof line, "AREA: %s", world->level_name);
+            push_panel_line(left, line, panel_cream);
+            goto log_lines;
+        }
+        size_t selected = scroll < world->quest_count ? scroll : world->quest_count - 1u;
+        for (size_t i = selected; i < world->quest_count && left->y < left->bottom; ++i) {
+            const struct inq_world_quest *quest = &world->quests[i];
+            const struct inq_quest_def *def = inq_quests_find(&world->quest_db, quest->id);
+            const char *title = def && def->title ? def->title : quest->id;
+            snprintf(line, sizeof line, "[%s] %s", quest->state == 2u ? "DONE" : "ACTIVE", title);
+            push_panel_line(left, line, i == selected ? panel_gold : panel_cream);
+        }
+        push_panel_line(right, detail->title, panel_gold);
+        break;
+    }
+    case 1: {
+        push_panel_line(left, "JOURNAL: NOTES", panel_gold);
+        if (world->note_count == 0u) {
+            push_panel_line(right, "No journal notes yet.", panel_cream);
+            return;
+        }
+        size_t selected = scroll < world->note_count ? scroll : world->note_count - 1u;
+        for (size_t i = selected; i < world->note_count && left->y < left->bottom; ++i)
+            push_panel_line(left, world->notes[i].id, i == selected ? panel_gold : panel_cream);
+        break;
+    }
+    case 2:
+        push_panel_line(left, "JOURNAL: LOG", panel_gold);
+        snprintf(line, sizeof line, "AREA: %s", world->level_name);
+        push_panel_line(left, line, panel_cream);
+        snprintf(line, sizeof line, "EXP: %" PRId32, world->exp);
+        push_panel_line(left, line, panel_cream);
+        snprintf(line, sizeof line, "REP: %" PRId32, world->reputation);
+        push_panel_line(left, line, panel_cream);
+        goto log_lines;
+    }
+    right->y = detail->body_y;
+    if (detail->body && right->y < right->bottom) {
+        int32_t detail_scroll = world->journal_detail_scroll;
+        if (detail_scroll < 0)
+            detail_scroll = 0;
+        if (detail_scroll > detail->max_detail_scroll)
+            detail_scroll = detail->max_detail_scroll;
+        inq_render_draw_bfi_text_window(right->scene, 3u, 30, right->font, right->atlas,
+                                       right->x, clamp_i32((int64_t)right->y -
+                                                           (int64_t)detail_scroll * detail->line_h),
+                                       right->w, right->y, right->bottom, detail->body, panel_cream);
+    }
+    return;
+
+log_lines:
+    for (size_t i = scroll; i < world->log_count && right->y < right->bottom; ++i)
+        push_panel_line(right, world->log_lines[world->log_count - 1u - i], panel_cream);
+}
+
 static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
                             uint32_t vw, uint32_t vh, int32_t ui_screen, int32_t scroll_offset)
 {
@@ -991,8 +1491,8 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
         !load_sprite(world, atlas_path, true, &atlas))
         return;
 
-    struct inq_rect_i32 columns = scale_ui_rect((const int32_t[4]){ 204, 152, 270, 0 }, vw, vh);
-    int32_t bottom = clamp_i32((int64_t)vh * 545 / 768);
+    struct inq_rect_i32 columns = panel_text_columns(vw, vh);
+    int32_t bottom = panel_text_bottom(vh);
     struct panel_text left = { scene, font, atlas, columns.x, columns.y, (int32_t)columns.w, bottom };
     struct panel_text right = left;
     right.x = clamp_i32((int64_t)vw * 542 / 1024);
@@ -1020,17 +1520,11 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
         push_panel_line(&right, "WEAPON: FALCHION", panel_cream);
         push_panel_line(&right, "SHIELD: BUCKLER", panel_cream);
         break;
-    case 2:
-        push_panel_line(&left, "JOURNAL", panel_gold);
-        snprintf(line, sizeof line, "AREA: %s", world->level_name);
-        push_panel_line(&left, line, panel_cream);
-        if (world->active_npc_index >= 0 && (size_t)world->active_npc_index < world->npc_count) {
-            snprintf(line, sizeof line, "NPC: %s", world->npcs[world->active_npc_index].vis_name);
-            push_panel_line(&left, line, panel_cream);
-        }
-        for (size_t i = scroll; i < world->log_count && right.y < bottom; ++i)
-            push_panel_line(&right, world->log_lines[world->log_count - 1u - i], panel_cream);
+    case 2: {
+        struct journal_detail_layout detail = measure_journal_detail(world, vw, vh, scroll);
+        push_journal(&left, &right, world, scroll, &detail);
         break;
+    }
     case 3:
         left.y = clamp_i32((int64_t)vh * 515 / 768);
         left.w = (int32_t)((int64_t)vw * 608 / 1024);
@@ -1047,6 +1541,10 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
         snprintf(line, sizeof line, "MANA: %" PRId32 "/%" PRId32, world->mana, world->max_mana);
         push_panel_line(&left, line, panel_cream);
         snprintf(line, sizeof line, "GOLD: %" PRId32, world->gold);
+        push_panel_line(&left, line, panel_cream);
+        snprintf(line, sizeof line, "EXP: %" PRId32, world->exp);
+        push_panel_line(&left, line, panel_cream);
+        snprintf(line, sizeof line, "REP: %" PRId32, world->reputation);
         push_panel_line(&left, line, panel_cream);
         snprintf(line, sizeof line, "AREA: %s", world->level_name);
         push_panel_line(&right, line, panel_gold);
@@ -1065,10 +1563,208 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
     }
 }
 
+static size_t measure_dialogue_history(const struct inq_world *world,
+                                       const struct dialogue_layout *layout,
+                                       int32_t heights[INQ_WORLD_DLG_HISTORY_MAX])
+{
+    size_t count = world->dlg.history_count <= INQ_WORLD_DLG_HISTORY_MAX
+        ? world->dlg.history_count : INQ_WORLD_DLG_HISTORY_MAX;
+    if (count == 0u || !layout->font || layout->history_bottom <= layout->history_y ||
+        layout->w == 0u)
+        return 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const struct inq_world_dlg_line *entry = &world->dlg.history[i];
+        const char *text = entry->text ? entry->text : "";
+        char *label = entry->is_player ? prefix_dialogue_text("> ", text) : NULL;
+        heights[i] = inq_render_measure_bfi_height(layout->font, (int32_t)layout->w,
+                                                   label ? label : text);
+        free(label);
+    }
+    return count;
+}
+
+struct dialogue_scroll_metrics {
+    int64_t line_h, choice_overflow_px, hist_overflow_px;
+    int32_t choice_max_scroll, hist_max_scroll, max_scroll;
+};
+
+static struct dialogue_scroll_metrics dialogue_scroll_metrics(
+    const struct dialogue_layout *layout,
+    const int32_t heights[INQ_WORLD_DLG_HISTORY_MAX], size_t count)
+{
+    int64_t line_h = layout->line_h > 0 ? layout->line_h : 16;
+    struct dialogue_scroll_metrics metrics = { .line_h = line_h };
+    if (layout->win_count == 1u &&
+        (int64_t)layout->single_choice_full_h > layout->choices[0].h) {
+        metrics.choice_overflow_px = (int64_t)layout->single_choice_full_h - layout->choices[0].h;
+        metrics.choice_max_scroll = clamp_i32((metrics.choice_overflow_px + line_h - 1) / line_h);
+    }
+    int64_t pane_h = (int64_t)layout->history_bottom - layout->history_y;
+    int64_t total_h = 0;
+    for (size_t i = 0u; i < count; ++i)
+        total_h += heights[i];
+    if (count > 0u && pane_h >= line_h && total_h > pane_h) {
+        metrics.hist_overflow_px = total_h - pane_h;
+        metrics.hist_max_scroll = clamp_i32((metrics.hist_overflow_px + line_h - 1) / line_h);
+    }
+    metrics.max_scroll = clamp_i32((int64_t)metrics.choice_max_scroll + metrics.hist_max_scroll);
+    return metrics;
+}
+
+static int64_t dialogue_hidden_top(int64_t overflow_px, int64_t line_h, int32_t scroll)
+{
+    int64_t hidden_top = overflow_px - (int64_t)scroll * line_h;
+    return hidden_top > 0 ? hidden_top : 0;
+}
+
+int32_t inq_world_dialogue_max_scroll(const struct inq_world *world,
+                                      uint32_t vw, uint32_t vh)
+{
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    if (!world || !world->dlg.active)
+        return 0;
+
+    struct dialogue_layout layout;
+    measure_dialogue_layout(world, vw, vh, &layout);
+    int32_t heights[INQ_WORLD_DLG_HISTORY_MAX];
+    size_t count = measure_dialogue_history(world, &layout, heights);
+    return dialogue_scroll_metrics(&layout, heights, count).max_scroll;
+}
+
+static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world,
+                                uint32_t vw, uint32_t vh)
+{
+    const struct inq_lgfx_node *node = find_panel_node(world, "dialogbox_uic");
+    struct dialogue_layout layout;
+    measure_dialogue_layout(world, vw, vh, &layout);
+    struct inq_rect_i32 area = layout.area;
+    struct inq_rect_i32 backdrop = node ? area :
+        scale_ui_rect((const int32_t[4]){ 196, 94, 669, 462 }, vw, vh);
+    (void)inq_scene_push_rect(scene, 3u, 4, backdrop, (struct inq_rgba8){ 20u, 18u, 24u, 235u });
+    push_scaled_lgfx_node(scene, world, node, 3u, 5, vw, vh, SIZE_MAX);
+
+    int32_t x = layout.x, y = layout.y, sep_y = layout.sep_y;
+    uint32_t w = layout.w;
+    size_t win_start = layout.win_start, win_count = layout.win_count;
+    int32_t history_bottom = layout.history_bottom;
+    if (sep_y >= y)
+        (void)inq_scene_push_rect(scene, 3u, 29, (struct inq_rect_i32){ x, sep_y, w, 1u },
+                                  (struct inq_rgba8){ 145u, 118u, 65u, 220u });
+    int32_t selected = world->dlg.selected_choice;
+    if (selected >= (int32_t)win_start && (size_t)selected - win_start < win_count)
+        (void)inq_scene_push_rect(scene, 3u, 28, layout.choices[(size_t)selected - win_start],
+                                  (struct inq_rgba8){ 75u, 58u, 30u, 180u });
+
+    const struct inq_bfi_font *font = layout.font;
+    struct inq_surface_view atlas = { 0 };
+    const char *atlas_path = world->has_font_small
+        ? "local/fnt/nosferatus.bmp" : "local/fnt/nosferatu.bmp";
+    bool has_label = font && load_sprite(world, atlas_path, true, &atlas);
+    int32_t header_w = (int32_t)w;
+    struct inq_rect_i32 prev, next;
+    if (world->dlg.choice_count > win_count && dialogue_page_btn_rects(&layout, &prev, &next)) {
+        header_w = prev.x > (int64_t)x + 6 ? clamp_i32((int64_t)prev.x - x - 6) : 0;
+        const struct inq_rect_i32 buttons[] = { prev, next };
+        const bool available[] = { win_start > 0u, win_start + win_count < world->dlg.choice_count };
+        const char *const labels[] = { "<", ">" };
+        for (size_t i = 0; i < 2u; ++i) {
+            struct inq_rect_i32 rect = buttons[i];
+            (void)inq_scene_push_rect(scene, 3u, 28, rect, available[i]
+                                      ? (struct inq_rgba8){ 75u, 58u, 30u, 255u }
+                                      : (struct inq_rgba8){ 30u, 26u, 24u, 255u });
+            if (has_label) {
+                struct panel_text label = {
+                    scene, font, atlas, clamp_i32((int64_t)rect.x + 7), rect.y,
+                    (int32_t)rect.w - 7, clamp_i32((int64_t)rect.y + rect.h)
+                };
+                push_panel_line(&label, labels[i], available[i]
+                                ? panel_gold : (struct inq_rgba8){ 145u, 118u, 65u, 255u });
+            }
+        }
+    }
+    struct inq_rect_i32 scroll_buttons[2];
+    dialogue_scroll_btn_rects(node, vw, vh, scroll_buttons);
+    const char *const scroll_labels[] = { "^", "v" };
+    for (size_t i = 0u; i < 2u; ++i) {
+        if (!ui_node_has_widget(node, dialogue_scroll_btn_names[i]))
+            push_panel_fallback_button(scene, scroll_buttons[i], false, scroll_labels[i],
+                                       has_label ? font : NULL, atlas);
+    }
+    if (!has_label)
+        return;
+
+    /* Nosferatus glyphs can extend below the font's line advance. */
+    int32_t header_bottom = clamp_i32((int64_t)y + layout.line_h + 6);
+    if (header_bottom > history_bottom)
+        header_bottom = history_bottom;
+    struct panel_text header = { scene, font, atlas, x, y, header_w, header_bottom };
+    if (header_w > 0)
+        push_panel_line(&header, world->dlg.npc_name, panel_gold);
+
+    int32_t heights[INQ_WORLD_DLG_HISTORY_MAX];
+    size_t count = measure_dialogue_history(world, &layout, heights);
+    struct dialogue_scroll_metrics metrics = dialogue_scroll_metrics(&layout, heights, count);
+    int32_t scroll = world->dlg.scroll_offset;
+    if (scroll < 0)
+        scroll = 0;
+    if (scroll > metrics.max_scroll)
+        scroll = metrics.max_scroll;
+    int32_t choice_scroll = scroll < metrics.choice_max_scroll ? scroll : metrics.choice_max_scroll;
+    int32_t hist_scroll = scroll > metrics.choice_max_scroll ? scroll - metrics.choice_max_scroll : 0;
+    int64_t hidden_top = dialogue_hidden_top(metrics.hist_overflow_px, metrics.line_h, hist_scroll);
+    int64_t draw_y = (int64_t)layout.history_y - hidden_top;
+    for (size_t i = 0u; i < count; ++i) {
+        int64_t entry_h = heights[i];
+        if (draw_y + entry_h > layout.history_y && draw_y < layout.history_bottom) {
+            const struct inq_world_dlg_line *entry = &world->dlg.history[i];
+            const char *text = entry->text ? entry->text : "";
+            char *label = entry->is_player ? prefix_dialogue_text("> ", text) : NULL;
+            inq_render_draw_bfi_text_window(scene, 3u, 30, font, atlas, x, clamp_i32(draw_y),
+                                            (int32_t)w, layout.history_y, layout.history_bottom,
+                                            label ? label : text, entry->is_player
+                                            ? (struct inq_rgba8){ 195u, 178u, 140u, 255u }
+                                            : panel_cream);
+            free(label);
+        }
+        draw_y += entry_h;
+    }
+    int32_t choice_bottom = clamp_i32((int64_t)area.y + area.h - 2);
+    for (size_t k = 0; k < win_count; ++k) {
+        const char *text = world->dlg.choices[win_start + k].text;
+        if (!text)
+            text = "";
+        char *label = dialogue_choice_label(win_start + k, text);
+        const char *choice = label ? label : text;
+        struct inq_rect_i32 rect = layout.choices[k];
+        bool oversized = metrics.choice_max_scroll > 0 && k == 0u;
+        int32_t row_bottom = clamp_i32((int64_t)rect.y + rect.h + (oversized ? 0 : 6));
+        if (row_bottom > choice_bottom)
+            row_bottom = choice_bottom;
+        struct inq_rgba8 color = (int32_t)(win_start + k) == selected ? panel_gold : panel_cream;
+        if (oversized) {
+            int64_t c_hidden = (int64_t)choice_scroll * metrics.line_h;
+            if (c_hidden < 0) c_hidden = 0;
+            else if (c_hidden > metrics.choice_overflow_px) c_hidden = metrics.choice_overflow_px;
+            inq_render_draw_bfi_text_window(scene, 3u, 30, font, atlas, rect.x,
+                                            clamp_i32((int64_t)rect.y - c_hidden),
+                                            (int32_t)rect.w, rect.y, row_bottom, choice, color);
+        } else {
+            struct panel_text row = { scene, font, atlas, rect.x, rect.y, (int32_t)rect.w, row_bottom };
+            push_panel_line(&row, choice, color);
+        }
+        free(label);
+    }
+}
+
 static void push_panel(struct inq_scene *scene, struct inq_world *world,
                        const struct inq_lgfx_node *unislots, uint32_t vw, uint32_t vh,
                        int32_t ui_screen, int32_t scroll_offset)
 {
+    if (ui_screen == 6 && world->dlg.active) {
+        push_dialogue_panel(scene, world, vw, vh);
+        return;
+    }
     static const char *const names[] = {
         "bagbg-left_uic", "journal_uic", "mapcharbg-left_uic", "stats_uic", "ssbook_uic"
     };
@@ -1111,6 +1807,8 @@ static void push_panel(struct inq_scene *scene, struct inq_world *world,
         (void)inq_scene_push_rect(scene, 3u, 26, active, panel_gold);
     }
 
+    if (ui_screen == 2)
+        push_journal_fallback_buttons(scene, world, node, vw, vh);
     push_panel_text(scene, world, vw, vh, ui_screen, scroll_offset);
 }
 

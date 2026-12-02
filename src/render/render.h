@@ -173,6 +173,15 @@ int32_t inq_render_draw_bfi_text_clipped(struct inq_scene *scene, uint8_t layer,
                                         int32_t max_y, const char *utf8_text,
                                         struct inq_rgba8 color);
 
+int32_t inq_render_draw_bfi_text_window(struct inq_scene *scene, uint8_t layer,
+                                        int32_t y_sort_key,
+                                        const struct inq_bfi_font *font,
+                                        struct inq_surface_view atlas,
+                                        int32_t x, int32_t y, int32_t max_w,
+                                        int32_t min_y, int32_t max_y,
+                                        const char *utf8_text,
+                                        struct inq_rgba8 color);
+
 int32_t inq_render_measure_bfi_height(const struct inq_bfi_font *font,
                                       int32_t max_w, const char *utf8_text);
 

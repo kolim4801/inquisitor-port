@@ -61,18 +61,24 @@ static bool write_synth_drpk(const char *path)
     put_u32_le(bmp + 34u, sizeof bmp - 54u);
     memset(bmp + 54u + 3u * 12u, 128, 12u);
 
-    static const char dirs[] = "tex";
-    static const char names[] = "hero.tga\0mask.bmp\0loiter.tga";
+    static const char dirs[] = "tex\0local/fnt";
+    static const char names[] = "hero.tga\0mask.bmp\0loiter.tga\0nosferatu.bmp";
     const struct {
         const uint8_t *raw;
         uint32_t len;
         uint32_t name_off;
+        uint32_t dir_off;
     } files[] = {
-        { tga, sizeof tga, 0u },
-        { bmp, sizeof bmp, sizeof "hero.tga" },
-        { tga, sizeof tga, sizeof "hero.tga" + sizeof "mask.bmp" },
+        { tga, sizeof tga, 0u, 0u },
+        { bmp, sizeof bmp, sizeof "hero.tga", 0u },
+        { tga, sizeof tga, sizeof "hero.tga" + sizeof "mask.bmp", 0u },
+        { bmp, sizeof bmp, sizeof "hero.tga" + sizeof "mask.bmp" + sizeof "loiter.tga",
+          sizeof "tex" },
     };
-    enum { file_count = sizeof files / sizeof files[0], payload_size = 2u * sizeof tga + sizeof bmp };
+    enum {
+        file_count = sizeof files / sizeof files[0],
+        payload_size = 2u * sizeof tga + 2u * sizeof bmp,
+    };
     uint8_t archive[6u + payload_size + file_count * (5u + 24u)
                     + sizeof dirs + sizeof names + 16u] = { 'D', 'R', 'P', 'K' };
     uint32_t offset = 6u;
@@ -84,6 +90,7 @@ static bool write_synth_drpk(const char *path)
         put_u16_le(archive + offset, (uint16_t)(len + 1u));
         archive[offset + 2u] = INQ_DRPK_CHUNK_RAW;
         memcpy(archive + offset + 3u, files[i].raw, len);
+        put_u32_le(record, files[i].dir_off);
         put_u32_le(record + 4u, files[i].name_off);
         put_u32_le(record + 8u, len);
         put_u32_le(record + 12u, len + 5u);
@@ -619,13 +626,60 @@ static int test_world_render_npc_and_panels(void)
     struct inq_lgfx_widget widgets[TAB_COUNT] = { 0 };
     struct inq_ani anims[TAB_COUNT] = { 0 };
     uint32_t anim_indices[TAB_COUNT];
-    struct inq_lgfx_node tabs = {
-        .name = "framebtns_uic",
-        .widgets = widgets, .widget_count = TAB_COUNT,
-        .anims = anims, .anim_count = TAB_COUNT,
-    };
     struct inq_ani_frame idle = { .path = "tex/hero.tga" };
     struct inq_ani_frame walk = { .path = "tex/mask.bmp" };
+    struct inq_lgfx_widget journal_widgets[] = {
+        { .name = "questbook_btn", .primary_anim_idx = 0 },
+        { .name = "notebook_btn", .primary_anim_idx = 1 },
+        { .name = "provebook_btn", .primary_anim_idx = 2 },
+        { .name = "prevpage_btr", .primary_anim_idx = 3 },
+        { .name = "nextpage_btr", .primary_anim_idx = 4 },
+    };
+    struct inq_ani journal_anims[] = {
+        { .enabled = true, .box = { 212, 126, 41, 21 }, .frames = &idle, .frame_count = 1u },
+        { .enabled = true, .box = { 253, 126, 46, 21 }, .frames = &idle, .frame_count = 1u },
+        { .enabled = true, .box = { 299, 126, 55, 21 }, .frames = &idle, .frame_count = 1u },
+        { .enabled = true, .box = { 457, 554, 30, 24 }, .frames = &idle, .frame_count = 1u },
+        { .enabled = true, .box = { 531, 555, 29, 24 }, .frames = &idle, .frame_count = 1u },
+    };
+    struct inq_lgfx_widget dialogue_widgets[] = {
+        { .name = "dialogbox_ca_sb", .primary_anim_idx = 0 },
+        { .name = "dialogbox_btnup_sb", .primary_anim_idx = 1 },
+        { .name = "dialogbox_btndn_sb", .primary_anim_idx = 2 },
+    };
+    struct inq_ani dialogue_anims[] = {
+        { .enabled = true, .box = { 258, 114, 510, 418 }, .frames = &idle, .frame_count = 1u },
+        { .enabled = true, .box = { 768, 139, 33, 40 }, .frames = &idle, .frame_count = 1u },
+        { .enabled = true, .box = { 769, 477, 33, 40 }, .frames = &idle, .frame_count = 1u },
+    };
+    enum {
+        JOURNAL_WIDGET_COUNT = sizeof journal_widgets / sizeof journal_widgets[0],
+        DIALOGUE_WIDGET_COUNT = sizeof dialogue_widgets / sizeof dialogue_widgets[0],
+        DIALOGUE_ROW_HEIGHT = 18,
+    };
+    struct inq_lgfx_node panels[] = {
+        {
+            .name = "framebtns_uic", .widgets = widgets, .widget_count = TAB_COUNT,
+            .anims = anims, .anim_count = TAB_COUNT,
+        },
+        {
+            .name = "journal_uic", .widgets = journal_widgets, .widget_count = JOURNAL_WIDGET_COUNT,
+            .anims = journal_anims, .anim_count = JOURNAL_WIDGET_COUNT,
+        },
+        {
+            .name = "dialogbox_uic", .widgets = dialogue_widgets, .widget_count = DIALOGUE_WIDGET_COUNT,
+            .anims = dialogue_anims, .anim_count = DIALOGUE_WIDGET_COUNT,
+        },
+    };
+    struct inq_bfi_glyph glyphs[] = {
+        { .codepoint = ' ', .width_b = 2 },
+        { .codepoint = 'A', .u2 = 1.0f, .v2 = 1.0f, .width_b = 4,
+          .rect_right = 4, .rect_bottom = 4 },
+    };
+    struct inq_world_quest quest = { .id = "Q1", .state = 1u };
+    struct inq_quest_def quest_def = { .id = "Q1", .title = "Test Quest", .desc = "Details" };
+    struct inq_world_note note = { .id = "N1" };
+    struct inq_note_def note_def = { .id = "N1", .text = "A clue." };
     struct inq_ani door_anims[2] = {
         { .enabled = true, .box = { 400, 200, 8, 8 }, .frames = &idle, .frame_count = 1u },
         { .enabled = true, .box = { 400, 200, 8, 8 }, .frames = &walk, .frame_count = 1u },
@@ -705,8 +759,9 @@ static int test_world_render_npc_and_panels(void)
         .present = true, .ani = { .frames = &walk, .frame_count = 1u },
     };
 
-    w->ui_gfx.children = &tabs;
-    w->ui_gfx.child_count = 1u;
+    w->has_ui_gfx = true;
+    w->ui_gfx.children = panels;
+    w->ui_gfx.child_count = sizeof panels / sizeof panels[0];
     for (size_t i = 0; i < TAB_COUNT; ++i) {
         const int32_t *box = tab_defs[i].box;
         strcpy(widgets[i].name, tab_defs[i].name);
@@ -722,6 +777,13 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(inq_world_panel_tab_at(w, 800u, 600u, sx, sy) == tab_defs[i].tab);
     }
     CHECK_PIPELINE(inq_world_panel_tab_at(w, 800u, 600u, 10, 10) == 0);
+    for (size_t i = 0u; i < JOURNAL_WIDGET_COUNT; ++i) {
+        const int32_t *box = journal_anims[i].box;
+        int32_t sx = (box[0] + box[2] / 2) * 800 / 1024;
+        int32_t sy = (box[1] + box[3] / 2) * 600 / 768;
+        CHECK_PIPELINE(inq_world_journal_btn_at(w, 800u, 600u, sx, sy) == (int32_t)i);
+    }
+    CHECK_PIPELINE(inq_world_journal_btn_at(w, 800u, 600u, 10, 10) == -1);
 
     scene = malloc(sizeof *scene);
     CHECK_PIPELINE(scene != NULL);
@@ -760,6 +822,337 @@ static int test_world_render_npc_and_panels(void)
             digest = rendered;
         }
     }
+    w->font_main = (struct inq_bfi_font){
+        .glyphs = glyphs, .glyph_count = sizeof glyphs / sizeof glyphs[0],
+        .line_gap = DIALOGUE_ROW_HEIGHT, .default_char = 'A',
+    };
+    w->has_font_main = true;
+    w->quest_db = (struct inq_quest_db){ .items = &quest_def, .count = 1u };
+    w->note_db = (struct inq_note_db){ .items = &note_def, .count = 1u };
+    w->has_quest_db = true;
+    w->has_note_db = true;
+    w->quests = &quest;
+    w->quest_count = 1u;
+    w->notes = &note;
+    w->note_count = 1u;
+    for (uint8_t tab = 0u; tab < 3u; ++tab) {
+        w->journal_tab = tab;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 2, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    }
+
+    w->journal_tab = 0u;
+    quest_def.desc =
+        "A\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\n"
+        "AAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\n"
+        "AAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\n"
+        "AAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\n";
+    int32_t jdm = inq_world_journal_detail_max_scroll(w, 800u, 600u, 0);
+    CHECK_PIPELINE(jdm > 0);
+    CHECK_PIPELINE(inq_world_journal_detail_page_lines(w, 800u, 600u, 0) > 0);
+    w->journal_detail_scroll = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 2, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_j0 = inq_sw_fb_digest(&fb);
+    w->journal_detail_scroll = jdm;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 2, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_jmax = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_j0 != d_jmax);
+    quest_def.desc = "Details";
+    w->journal_detail_scroll = 0;
+
+    struct inq_world_dlg_choice dialogue_choices[24];
+    char welcome[] = "Welcome.";
+    char hello[] = "Hello.";
+    char first_option[] = "First option";
+    char second_option[] = "Second option";
+    w->dlg.choices = dialogue_choices;
+    w->dlg.choice_cap = sizeof(dialogue_choices) / sizeof(dialogue_choices[0]);
+    w->dlg.active = true;
+    strcpy(w->dlg.npc_name, "Sheriff");
+    w->dlg.history[0] = (struct inq_world_dlg_line){ .text = welcome };
+    w->dlg.history[1] = (struct inq_world_dlg_line){ .is_player = true, .text = hello };
+    w->dlg.history_count = 2u;
+    w->dlg.choices[0] = (struct inq_world_dlg_choice){ .text = first_option };
+    w->dlg.choices[1] = (struct inq_world_dlg_choice){ .text = second_option };
+    w->dlg.choice_count = 2u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_dlg = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_dlg != 0u);
+    for (size_t i = 1u; i < DIALOGUE_WIDGET_COUNT; ++i) {
+        const int32_t *box = dialogue_anims[i].box;
+        int32_t sx = (box[0] + box[2] / 2) * 800 / 1024;
+        int32_t sy = (box[1] + box[3] / 2) * 600 / 768;
+        CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, sx, sy) == -(int32_t)i - 1);
+    }
+    const int32_t *area = dialogue_anims[0].box;
+    int32_t choice_x = 300 * 800 / 1024;
+    int32_t area_top = area[1] * 600 / 768;
+    int32_t area_h = (area[3] * 600 + 384) / 768;
+    int32_t bottom = area_top + area_h - 10;
+    int32_t min_ch = area_h * 22 / 100;
+    int32_t total_ch = 2 * (DIALOGUE_ROW_HEIGHT + 2);
+    if (total_ch < min_ch)
+        total_ch = min_ch;
+    int32_t choice_y = bottom - total_ch + DIALOGUE_ROW_HEIGHT / 2;
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, choice_x, choice_y) == 0);
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u,
+                                              choice_x, choice_y + DIALOGUE_ROW_HEIGHT + 2) == 1);
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, 10, 10) == -1);
+
+    CHECK_PIPELINE(inq_world_dialogue_max_scroll(w, 800u, 600u) == 0);
+    w->dlg.history_count = 30u;
+    char dialogue_history_text[30][32];
+    for (size_t i = 0u; i < w->dlg.history_count; ++i) {
+        w->dlg.history[i] = (struct inq_world_dlg_line){ .text = dialogue_history_text[i] };
+        snprintf(dialogue_history_text[i], sizeof dialogue_history_text[i],
+                 "Line %zu %s", i, i < 15u ? "A" : "AAAA AAAA");
+    }
+    int32_t max_scroll = inq_world_dialogue_max_scroll(w, 800u, 600u);
+    CHECK_PIPELINE(max_scroll > 0);
+    w->dlg.scroll_offset = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_bot = inq_sw_fb_digest(&fb);
+    w->dlg.scroll_offset = max_scroll;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_top = inq_sw_fb_digest(&fb);
+    w->dlg.scroll_offset = max_scroll + 5;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_over = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_bot != d_top && d_top == d_over);
+    CHECK_PIPELINE(w->dlg.scroll_offset == max_scroll + 5);
+
+    w->dlg.history_count = 1u;
+    char multiline_history[] =
+        "A\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\n"
+        "AAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\n"
+        "AAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\n";
+    w->dlg.history[0] = (struct inq_world_dlg_line){ .text = multiline_history };
+    int32_t single_max = inq_world_dialogue_max_scroll(w, 800u, 600u);
+    CHECK_PIPELINE(single_max > 0);
+    w->dlg.scroll_offset = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_single_bot = inq_sw_fb_digest(&fb);
+    w->dlg.scroll_offset = single_max;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_single_top = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_single_bot != d_single_top);
+
+    w->dlg.scroll_offset = 0;
+    w->dlg.history_count = 2u;
+    w->dlg.history[0] = (struct inq_world_dlg_line){ .text = welcome };
+    w->dlg.history[1] = (struct inq_world_dlg_line){ .is_player = true, .text = hello };
+
+    char option[] = "Option";
+    w->dlg.choice_count = w->dlg.choice_cap;
+    for (size_t i = 0u; i < w->dlg.choice_count; ++i)
+        w->dlg.choices[i] = (struct inq_world_dlg_choice){ .text = option };
+    w->dlg.selected_choice = 0;
+    size_t win_start, win_count;
+    inq_world_dialogue_choice_window(w, 800u, 600u, &win_start, &win_count);
+    CHECK_PIPELINE(win_start == 0u && win_count > 0u && win_count < w->dlg.choice_count);
+    int32_t area_x = area[0] * 800 / 1024;
+    int32_t area_w = (area[2] * 800 + 512) / 1024;
+    int32_t btn_y = area_top + 10 + 8;
+    int32_t next_cx = area_x + 12 + (area_w - 24) - 11;
+    int32_t prev_cx = next_cx - 26;
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, prev_cx, btn_y) == -4);
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, next_cx, btn_y) == -5);
+    total_ch = (int32_t)win_count * (DIALOGUE_ROW_HEIGHT + 2) - 2;
+    if (total_ch < min_ch)
+        total_ch = min_ch;
+    choice_y = bottom - total_ch + DIALOGUE_ROW_HEIGHT / 2;
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, choice_x, choice_y) == 0);
+
+    size_t last_choice = w->dlg.choice_count - 1u;
+    w->dlg.selected_choice = (int32_t)last_choice;
+    inq_world_dialogue_choice_window(w, 800u, 600u, &win_start, &win_count);
+    CHECK_PIPELINE(win_start > 0u && last_choice >= win_start && last_choice < win_start + win_count);
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+
+    w->dlg.choice_count = 2u;
+    char multiline_option[] =
+        "First line\nSecond line\nThird line\nFourth line\nFifth line\nSixth line\n"
+        "Seventh line\nEighth line\nNinth line\nTenth line\nEleventh line\nTwelfth line";
+    char second[] = "Second";
+    w->dlg.choices[0] = (struct inq_world_dlg_choice){ .text = multiline_option };
+    w->dlg.choices[1] = (struct inq_world_dlg_choice){ .text = second };
+    w->dlg.selected_choice = 0;
+    CHECK_PIPELINE(inq_world_dialogue_choice_window(w, 800u, 600u, &win_start, &win_count) >= 1u);
+    CHECK_PIPELINE(win_start == 0u && win_count == 1u);
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, choice_x, bottom - 1) == 0);
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u, choice_x, bottom) == -1);
+
+    w->dlg.selected_choice = 1;
+    inq_world_dialogue_choice_window(w, 800u, 600u, &win_start, &win_count);
+    CHECK_PIPELINE(win_start == 1u && win_count == 1u);
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    w->dlg.selected_choice = 0;
+    inq_world_render_scene(scene, w, 120u, 60u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_world_dialogue_choice_window(w, 120u, 60u, &win_start, &win_count) == 1u &&
+                   win_count == 1u);
+    inq_world_render_scene(scene, w, 20u, 10u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_world_dialogue_choice_window(w, 20u, 10u, &win_start, &win_count) == 0u &&
+                   win_count == 0u);
+    w->dlg.active = true;
+    w->dlg.history_count = 1u;
+    w->dlg.history[0] = (struct inq_world_dlg_line){ .text = welcome };
+    w->dlg.choice_count = 1u;
+    w->dlg.selected_choice = 0;
+    char scrolling_option[] =
+        "A\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\n"
+        "AAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\n"
+        "AAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\nAAAA AAAA\n";
+    w->dlg.choices[0] = (struct inq_world_dlg_choice){ .text = scrolling_option };
+    int32_t cs = inq_world_dialogue_max_scroll(w, 800u, 600u);
+    CHECK_PIPELINE(cs > 0);
+    w->dlg.scroll_offset = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_choice_top = inq_sw_fb_digest(&fb);
+    w->dlg.scroll_offset = cs;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_choice_bottom = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_choice_top != d_choice_bottom);
+
+    char short_line[] = "A";
+    char wide_line[] = "AAAA AAAA";
+    w->dlg.history_count = 30u;
+    for (size_t i = 0u; i < w->dlg.history_count; ++i) {
+        w->dlg.history[i] = (struct inq_world_dlg_line){ .text = i < 15u ? short_line : wide_line };
+    }
+    int32_t both_max = inq_world_dialogue_max_scroll(w, 800u, 600u);
+    CHECK_PIPELINE(both_max > cs);
+    w->dlg.scroll_offset = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d0 = inq_sw_fb_digest(&fb);
+    w->dlg.scroll_offset = cs;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t dc = inq_sw_fb_digest(&fb);
+    w->dlg.scroll_offset = both_max;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t dmax = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d0 != dc && dc != dmax && d0 != dmax);
+
+    w->dlg.history_count = 1u;
+    w->dlg.scroll_offset = 0;
+    const char *const openings[] = { "Alpha\n", "Beta\n" };
+    uint64_t opening_digests[2];
+    char choice_text[sizeof("Alpha\n") + 24u * (sizeof("Same line\n") - 1u)];
+    w->dlg.choices[0].text = choice_text;
+    for (size_t i = 0u; i < 2u; ++i) {
+        strcpy(choice_text, openings[i]);
+        for (size_t line = 0u; line < 24u; ++line)
+            strcat(choice_text, "Same line\n");
+        CHECK_PIPELINE(inq_world_dialogue_max_scroll(w, 800u, 600u) > 0);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        opening_digests[i] = inq_sw_fb_digest(&fb);
+    }
+    CHECK_PIPELINE(opening_digests[0] != opening_digests[1]);
+
+    w->has_ui_gfx = false;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 6, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u,
+                                              (768 + 33 / 2) * 800 / 1024,
+                                              (139 + 40 / 2) * 600 / 768) == -2);
+    CHECK_PIPELINE(inq_world_dialogue_choice_at(w, 800u, 600u,
+                                              (769 + 33 / 2) * 800 / 1024,
+                                              (477 + 40 / 2) * 600 / 768) == -3);
+
+    w->dlg.history_count = 0u;
+    w->dlg.scroll_offset = 0;
+    w->dlg.active = false;
+    w->dlg.choices = NULL;
+    w->dlg.choice_count = 0u;
+    w->dlg.choice_cap = 0u;
+
+    for (size_t i = 0u; i < JOURNAL_WIDGET_COUNT; ++i) {
+        const int32_t *box = journal_anims[i].box;
+        int32_t sx = (box[0] + box[2] / 2) * 800 / 1024;
+        int32_t sy = (box[1] + box[3] / 2) * 600 / 768;
+        CHECK_PIPELINE(inq_world_journal_btn_at(w, 800u, 600u, sx, sy) == (int32_t)i);
+    }
+    for (uint8_t tab = 0u; tab < 3u; ++tab) {
+        w->journal_tab = tab;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 2, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    }
+    w->has_ui_gfx = true;
+
+    w->journal_tab = 0u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 2, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_full = inq_sw_fb_digest(&fb);
+    panels[1].widget_count = 2u;
+    panels[1].anim_count = 2u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 2, false, 0, NULL, NULL);
+    panels[1].widget_count = JOURNAL_WIDGET_COUNT;
+    panels[1].anim_count = JOURNAL_WIDGET_COUNT;
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_partial = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_partial != d_full);
+
+    struct inq_surface_view test_atlas;
+    CHECK_PIPELINE(inq_render_cache_load_vfs(w->img_cache, w->vfs, "local/fnt/nosferatu.bmp",
+                                            true, &test_atlas) == INQ_FMT_OK);
+    /* Only the first row of the fixture atlas is opaque. */
+    struct inq_bfi_glyph clipped_glyphs[] = {
+        { .codepoint = 'A', .u2 = 1.0f, .v2 = 0.25f, .width_b = 4,
+          .rect_right = 4, .rect_bottom = 20 },
+        { .codepoint = 'B', .u2 = 1.0f, .v2 = 0.25f, .width_b = 4,
+          .rect_right = 4, .rect_bottom = 4 },
+    };
+    const struct inq_bfi_font clipped_font = {
+        .glyphs = clipped_glyphs, .glyph_count = sizeof clipped_glyphs / sizeof clipped_glyphs[0],
+        .line_gap = 6,
+    };
+    const struct inq_rgba8 clear = { 0u, 0u, 0u, 255u };
+    inq_scene_clear(scene, clear);
+    inq_render_draw_bfi_text_clipped(scene, 0u, 0, &clipped_font, test_atlas,
+                                     10, 10, 0, 20, "AB",
+                                     (struct inq_rgba8){ 255u, 255u, 255u, 255u });
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(!pixel_is(&fb, 15u, 11u, clear));
+
     w->has_level_gfx = true;
     w->level_gfx.anims = door_anims;
     w->level_gfx.anim_count = 2u;
@@ -789,6 +1182,22 @@ static int test_world_render_npc_and_panels(void)
 
 cleanup:
     if (w) {
+        w->dlg.history_count = 0u;
+        w->dlg.choices = NULL;
+        w->dlg.choice_count = 0u;
+        w->dlg.choice_cap = 0u;
+        w->quest_db = (struct inq_quest_db){ 0 };
+        w->note_db = (struct inq_note_db){ 0 };
+        w->has_quest_db = false;
+        w->has_note_db = false;
+        w->quests = NULL;
+        w->notes = NULL;
+        w->quest_count = 0u;
+        w->note_count = 0u;
+        w->font_main = (struct inq_bfi_font){ 0 };
+        w->has_font_main = false;
+        w->ui_gfx = (struct inq_lgfx){ 0 };
+        w->has_ui_gfx = false;
         w->level_gfx = (struct inq_lgfx){ 0 };
         w->has_level_gfx = false;
     }

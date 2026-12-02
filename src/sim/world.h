@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "fmt/fmt_anim2.h"
+#include "fmt/fmt_dlg.h"
 #include "fmt/fmt_img.h"
 #include "fmt/fmt_map.h"
 #include "fmt/fmt_mps.h"
@@ -49,7 +50,8 @@ enum inq_world_ui_action {
     INQ_WORLD_UI_JOURNAL,
     INQ_WORLD_UI_MAP,
     INQ_WORLD_UI_CHARACTER,
-    INQ_WORLD_UI_SPELLS
+    INQ_WORLD_UI_SPELLS,
+    INQ_WORLD_UI_DIALOGUE
 };
 
 struct inq_world_lp2_layer {
@@ -131,6 +133,47 @@ struct inq_world_dim_entry {
 struct inq_world_point {
     int32_t x;
     int32_t y;
+};
+
+#define INQ_WORLD_DLG_STACK_MAX 32u
+#define INQ_WORLD_DLG_HISTORY_MAX 32u
+
+struct inq_world_quest {
+    char id[64];
+    uint8_t state; /* 1=ACTIVE, 2=DONE */
+};
+
+struct inq_world_note {
+    char id[64];
+};
+
+struct inq_world_dlg_line {
+    bool is_player;
+    char *text;
+};
+
+struct inq_world_dlg_choice {
+    uint32_t node_idx;
+    bool synthetic_close;
+    char *text;
+};
+
+struct inq_world_dialogue {
+    bool active;
+    char dlg_id[48];
+    char npc_name[64];
+    struct inq_dlg tree;
+    struct inq_dlt strings;
+    uint32_t stack[INQ_WORLD_DLG_STACK_MAX];
+    size_t stack_depth;
+    struct inq_world_dlg_line history[INQ_WORLD_DLG_HISTORY_MAX];
+    size_t history_count;
+    struct inq_world_dlg_choice *choices;
+    size_t choice_count;
+    size_t choice_cap;
+    int32_t selected_choice;
+    int32_t scroll_offset;
+    uint32_t rng_state;
 };
 
 struct inq_world {
@@ -224,7 +267,74 @@ struct inq_world {
     uint32_t log_seq;
     int32_t log_scroll;
     char str_quest_written[96];
+    struct inq_quest_db quest_db;
+    bool has_quest_db;
+    struct inq_note_db note_db;
+    bool has_note_db;
+    int32_t exp;
+    int32_t reputation;
+    uint8_t journal_tab;
+    int32_t journal_detail_scroll;
+    struct inq_world_quest *quests;
+    size_t quest_count;
+    size_t quest_cap;
+    struct inq_world_note *notes;
+    size_t note_count;
+    size_t note_cap;
+    struct inq_world_dialogue dlg;
     uint64_t tick;
+};
+
+struct inq_world_save {
+    struct inq_world_npc *npcs;
+    size_t npc_count;
+    int32_t active_npc_index;
+    char level_name[64];
+    int32_t player_x;
+    int32_t player_y;
+    int64_t player_x_q16;
+    int64_t player_y_q16;
+    uint8_t player_dir;
+    bool player_moving;
+    bool has_target;
+    int32_t target_x;
+    int32_t target_y;
+    struct inq_world_point path[INQ_WORLD_PATH_MAX];
+    size_t path_count;
+    size_t path_index;
+    int32_t move_dir_x;
+    int32_t move_dir_y;
+    enum inq_world_interact_kind pending_kind;
+    int32_t pending_index;
+    uint32_t anim_frame;
+    uint32_t anim_elapsed_ms;
+    int32_t hp;
+    int32_t max_hp;
+    int32_t stamina;
+    int32_t max_stamina;
+    int32_t mana;
+    int32_t max_mana;
+    int32_t gold;
+    int32_t exp;
+    int32_t reputation;
+    int32_t log_scroll;
+    uint8_t journal_tab;
+    int32_t journal_detail_scroll;
+    uint32_t hotbar_slot;
+    uint64_t tick;
+    struct inq_world_inv_item inventory[INQ_WORLD_MAX_INVENTORY];
+    size_t inventory_count;
+    char log_lines[INQ_WORLD_LOG_MAX][INQ_WORLD_LOG_LINE_MAX];
+    size_t log_count;
+    uint32_t log_seq;
+    struct inq_world_script_var *script_flags;
+    size_t script_flag_count;
+    struct inq_world_level_delta *level_deltas;
+    size_t level_delta_count;
+    struct inq_world_quest *quests;
+    size_t quest_count;
+    struct inq_world_note *notes;
+    size_t note_count;
 };
 
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
@@ -234,6 +344,11 @@ bool inq_world_change_level(struct inq_world *w, const char *level_name,
                             bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
                             uint32_t vw, uint32_t vh);
 void inq_world_destroy(struct inq_world *w);
+/* out must be zero-initialized or hold an owned snapshot. */
+bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *out);
+bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *save,
+                            uint32_t vw, uint32_t vh);
+void inq_world_save_free(struct inq_world_save *save);
 const struct inq_lgfx_node *inq_world_find_ui_child(const struct inq_lgfx_node *children,
                                                     size_t count, const char *name);
 const struct inq_lgfx_node *inq_world_main_hud(const struct inq_world *w);
@@ -251,5 +366,12 @@ uint64_t inq_world_object_state_hash(const struct inq_world *w);
 bool inq_world_add_inventory(struct inq_world *w, const char *item_id,
                              const char *vis_name, uint32_t count);
 uint64_t inq_world_digest(const struct inq_world *w);
+
+bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index,
+                              uint32_t vw, uint32_t vh);
+bool inq_world_dialogue_choose(struct inq_world *w, size_t choice_idx,
+                               uint32_t vw, uint32_t vh);
+void inq_world_dialogue_close(struct inq_world *w);
+uint64_t inq_world_dialogue_hash(const struct inq_world *w);
 
 #endif

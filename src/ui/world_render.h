@@ -3,6 +3,7 @@
 #define INQ_UI_WORLD_RENDER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct inq_scene;
@@ -13,6 +14,24 @@ typedef void (*inq_world_overlay_fn)(struct inq_scene *scene, void *ctx);
 int32_t inq_world_panel_tab_at(const struct inq_world *world,
                                uint32_t vw, uint32_t vh,
                                int32_t x, int32_t y);
+
+int32_t inq_world_dialogue_choice_at(const struct inq_world *world,
+                                    uint32_t vw, uint32_t vh,
+                                    int32_t x, int32_t y);
+size_t inq_world_dialogue_choice_window(const struct inq_world *world,
+                                        uint32_t vw, uint32_t vh,
+                                        size_t *out_start, size_t *out_count);
+int32_t inq_world_dialogue_max_scroll(const struct inq_world *world,
+                                      uint32_t vw, uint32_t vh);
+int32_t inq_world_journal_btn_at(const struct inq_world *world,
+                                 uint32_t vw, uint32_t vh,
+                                 int32_t x, int32_t y);
+int32_t inq_world_journal_detail_max_scroll(const struct inq_world *world,
+                                            uint32_t vw, uint32_t vh,
+                                            int32_t scroll_offset);
+int32_t inq_world_journal_detail_page_lines(const struct inq_world *world,
+                                            uint32_t vw, uint32_t vh,
+                                            int32_t scroll_offset);
 
 void inq_world_render_scene(struct inq_scene *scene,
                             struct inq_world *world,

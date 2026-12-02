@@ -955,11 +955,29 @@ static int32_t bfi_atlas_coord(float uv, uint32_t extent)
     return coord >= (float)extent ? (int32_t)extent : (int32_t)coord;
 }
 
+static const struct inq_bfi_glyph *bfi_resolve_glyph(const struct inq_bfi_font *font,
+                                                    uint32_t cp)
+{
+    const struct inq_bfi_glyph *g = inq_bfi_find_glyph(font, cp);
+    if (g && g->codepoint == cp)
+        return g;
+
+    uint32_t fallback;
+    switch (cp) {
+    case 0x2013u: case 0x2014u: fallback = '-'; break;
+    case 0x2018u: case 0x2019u: fallback = '\''; break;
+    case 0x201cu: case 0x201du: fallback = '"'; break;
+    case 0x2026u: fallback = '.'; break;
+    default: return g;
+    }
+    return inq_bfi_find_glyph(font, fallback);
+}
+
 static int32_t bfi_layout_text(struct inq_scene *scene, uint8_t layer,
                                int32_t y_sort_key, const struct inq_bfi_font *font,
                                struct inq_surface_view atlas,
                                int32_t x, int32_t y, int32_t max_w,
-                               int32_t max_y, const char *utf8_text,
+                               int32_t min_y, int32_t max_y, const char *utf8_text,
                                struct inq_rgba8 color)
 {
     if (!font || !utf8_text || utf8_text[0] == '\0') return y;
@@ -986,7 +1004,7 @@ static int32_t bfi_layout_text(struct inq_scene *scene, uint8_t layer,
             continue;
         }
 
-        const struct inq_bfi_glyph *glyph = inq_bfi_find_glyph(font, cp);
+        const struct inq_bfi_glyph *glyph = bfi_resolve_glyph(font, cp);
         bool whitespace = bfi_whitespace(cp);
         const struct inq_bfi_glyph *adv_glyph = glyph;
         if (whitespace && (!glyph || glyph->codepoint != cp)) {
@@ -1001,7 +1019,7 @@ static int32_t bfi_layout_text(struct inq_scene *scene, uint8_t layer,
             while (*end && word_w <= available) {
                 uint32_t next = bfi_decode_utf8(&end);
                 if (bfi_whitespace(next)) break;
-                word_w += bfi_advance(inq_bfi_find_glyph(font, next), fallback);
+                word_w += bfi_advance(bfi_resolve_glyph(font, next), fallback);
             }
             if (word_w > available) {
                 pen_x = x;
@@ -1043,10 +1061,17 @@ static int32_t bfi_layout_text(struct inq_scene *scene, uint8_t layer,
                 int64_t cdx1 = max_w > 0 && dx2 > clip_r ? clip_r : dx2;
                 if (cdx1 <= cdx0 || cdx0 < INT32_MIN || cdx0 > INT32_MAX)
                     goto advance_glyph;
-                if (max_y < INT32_MAX && dy + (int64_t)dh > (int64_t)max_y) {
-                    clipped = true;
-                    break;
+                int64_t dy2 = dy + (int64_t)dh;
+                int64_t cdy0 = (min_y > INT32_MIN && dy < (int64_t)min_y) ? (int64_t)min_y : dy;
+                int64_t cdy1 = (max_y < INT32_MAX && dy2 > (int64_t)max_y) ? (int64_t)max_y : dy2;
+                if (cdy1 <= cdy0 || cdy0 < INT32_MIN || cdy0 > INT32_MAX) {
+                    if (max_y < INT32_MAX && dy2 > (int64_t)max_y)
+                        clipped = true;
+                    goto advance_glyph;
                 }
+                uint32_t cdh = (uint32_t)(cdy1 - cdy0);
+                bool clipped_y = (min_y > INT32_MIN && cdy0 > dy) ||
+                                 (max_y < INT32_MAX && cdy1 < dy2);
                 uint32_t cdw = (uint32_t)(cdx1 - cdx0);
                 if (dx < INT32_MIN || dx > INT32_MAX) goto advance_glyph;
                 bool clipped_x = max_w > 0 && (cdx0 > dx || cdx1 < dx2);
@@ -1061,10 +1086,10 @@ static int32_t bfi_layout_text(struct inq_scene *scene, uint8_t layer,
                         .submit_order = scene->count,
                         .dst = {.x = (int32_t)dx, .y = (int32_t)dy, .w = dw, .h = dh},
                         .src = {.x = sx, .y = sy, .w = sw, .h = sh},
-                        .has_clip = clipped_x,
-                        .clip = clipped_x
-                            ? (struct inq_rect_i32){.x = (int32_t)cdx0, .y = (int32_t)dy,
-                                                    .w = cdw, .h = dh}
+                        .has_clip = (clipped_x || clipped_y),
+                        .clip = (clipped_x || clipped_y)
+                            ? (struct inq_rect_i32){.x = (int32_t)cdx0, .y = (int32_t)cdy0,
+                                                    .w = cdw, .h = cdh}
                             : (struct inq_rect_i32){0},
                         .color = color,
                         .sprite = atlas
@@ -1095,14 +1120,29 @@ int32_t inq_render_draw_bfi_text_clipped(struct inq_scene *scene, uint8_t layer,
 {
     if (!scene) return y;
     return bfi_layout_text(scene, layer, y_sort_key, font, atlas, x, y,
-                           max_w, max_y, utf8_text, color);
+                           max_w, INT32_MIN, max_y, utf8_text, color);
+}
+
+int32_t inq_render_draw_bfi_text_window(struct inq_scene *scene, uint8_t layer,
+                                        int32_t y_sort_key,
+                                        const struct inq_bfi_font *font,
+                                        struct inq_surface_view atlas,
+                                        int32_t x, int32_t y, int32_t max_w,
+                                        int32_t min_y, int32_t max_y,
+                                        const char *utf8_text,
+                                        struct inq_rgba8 color)
+{
+    if (!scene) return y;
+    return bfi_layout_text(scene, layer, y_sort_key, font, atlas, x, y,
+                           max_w, min_y, max_y, utf8_text, color);
 }
 
 int32_t inq_render_measure_bfi_height(const struct inq_bfi_font *font,
                                       int32_t max_w, const char *utf8_text)
 {
     return bfi_layout_text(NULL, 0u, 0, font, (struct inq_surface_view){0},
-                           0, 0, max_w, INT32_MAX, utf8_text, (struct inq_rgba8){0});
+                           0, 0, max_w, INT32_MIN, INT32_MAX, utf8_text,
+                           (struct inq_rgba8){0});
 }
 
 int32_t inq_render_draw_bfi_text(struct inq_scene *scene, uint8_t layer, int32_t y_sort_key,

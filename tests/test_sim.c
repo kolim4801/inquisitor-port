@@ -1,12 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "input/input.h"
 #include "sim/sim.h"
 #include "sim/world.h"
+#include "vfs/vfs.h"
 
 #define CHECK(cond)                                             \
     do {                                                        \
@@ -360,7 +365,11 @@ static int test_world_objects_items_and_scripts(void);
 static int test_world_wall_blocks_interaction(void);
 static int test_world_door_blocking_and_npc_pursuit(void);
 static int test_world_hud_ui_actions_and_recursive_lookup(void);
+static int test_world_dialogue_quests_and_local_vars(void);
+static int test_world_dialogue_long_utf8(void);
+static int test_world_dialogue_edge_cases(void);
 static int test_world_gamedata_hillbrandt_and_transition(void);
+static int test_world_save_and_dialogue_close(void);
 
 int main(void)
 {
@@ -828,7 +837,11 @@ int main(void)
     CHECK(test_world_wall_blocks_interaction() == 0);
     CHECK(test_world_door_blocking_and_npc_pursuit() == 0);
     CHECK(test_world_hud_ui_actions_and_recursive_lookup() == 0);
+    CHECK(test_world_dialogue_quests_and_local_vars() == 0);
+    CHECK(test_world_dialogue_long_utf8() == 0);
+    CHECK(test_world_dialogue_edge_cases() == 0);
     CHECK(test_world_gamedata_hillbrandt_and_transition() == 0);
+    CHECK(test_world_save_and_dialogue_close() == 0);
     return 0;
 }
 
@@ -1467,6 +1480,609 @@ static bool has_portal_to(const struct inq_world *w, const char *level, int32_t 
     return false;
 }
 
+static void put_u32_le(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0u; i < 4u; ++i)
+        p[i] = (uint8_t)(value >> (8u * i));
+}
+
+
+enum dialogue_archive_dir {
+    DIALOGUE_LOCAL,
+    DIALOGUE_DLG,
+    DIALOGUE_GRAPHICS,
+};
+
+struct dialogue_archive_file {
+    const char *name;
+    const char *data;
+    uint32_t len;
+    enum dialogue_archive_dir dir;
+};
+
+static bool write_dialogue_archive(const char *path, const struct dialogue_archive_file *files,
+                                   size_t file_count)
+{
+    static const char dirs[] = "local\0local/dlg\0graphics";
+    static const uint32_t dir_offsets[] = {
+        [DIALOGUE_LOCAL] = 0u,
+        [DIALOGUE_DLG] = sizeof "local",
+        [DIALOGUE_GRAPHICS] = sizeof "local" + sizeof "local/dlg",
+    };
+    size_t records = 6u, names_size = 0u;
+    for (size_t i = 0u; i < file_count; ++i) {
+        records += files[i].len + 5u;
+        names_size += strlen(files[i].name) + 1u;
+    }
+    size_t archive_size = records + file_count * 24u + sizeof dirs + names_size + 16u;
+    uint8_t *archive = calloc(1u, archive_size);
+    if (!archive)
+        return false;
+    memcpy(archive, "DRPK", 4u);
+    uint8_t *tables = archive + records + file_count * 24u;
+    uint8_t *names = tables + sizeof dirs;
+    uint32_t offset = 6u, name_offset = 0u, max_raw = 0u;
+    for (size_t i = 0u; i < file_count; ++i) {
+        uint32_t len = files[i].len;
+        uint32_t chunk_size = len + 1u;
+        uint8_t *chunk = archive + offset;
+        uint8_t *record = archive + records + i * 24u;
+        chunk[0] = (uint8_t)chunk_size;
+        chunk[1] = (uint8_t)(chunk_size >> 8);
+        chunk[2] = INQ_DRPK_CHUNK_RAW;
+        memcpy(chunk + 3u, files[i].data, len);
+        put_u32_le(record, dir_offsets[files[i].dir]);
+        put_u32_le(record + 4u, name_offset);
+        put_u32_le(record + 8u, len);
+        put_u32_le(record + 12u, len + 5u);
+        put_u32_le(record + 16u, offset);
+        put_u32_le(record + 20u, UINT32_C(0xBEEF0000) | chunk_size);
+        offset += len + 5u;
+        size_t name_len = strlen(files[i].name) + 1u;
+        memcpy(names + name_offset, files[i].name, name_len);
+        name_offset += (uint32_t)name_len;
+        if (len > max_raw)
+            max_raw = len;
+    }
+    memcpy(tables, dirs, sizeof dirs);
+    uint8_t *footer = names + names_size;
+    put_u32_le(footer, (uint32_t)file_count);
+    put_u32_le(footer + 4u, sizeof dirs);
+    put_u32_le(footer + 8u, (uint32_t)names_size);
+    put_u32_le(footer + 12u, max_raw);
+    for (size_t i = 6u; i < archive_size; ++i)
+        archive[i] ^= INQ_DRPK_XOR_KEY;
+
+    FILE *fp = fopen(path, "wb");
+    bool ok = false;
+    if (fp) {
+        ok = fwrite(archive, 1u, archive_size, fp) == archive_size;
+        ok = fclose(fp) == 0 && ok;
+    }
+    free(archive);
+    return ok;
+}
+
+enum { DIALOGUE_DIR_CAPACITY = 4000 };
+
+struct dialogue_archive_paths {
+    char dir[DIALOGUE_DIR_CAPACITY];
+    char archive[DIALOGUE_DIR_CAPACITY + sizeof "/01_local.dat"];
+};
+
+static bool mount_dialogue_archive(struct inq_world *w, struct dialogue_archive_paths *paths,
+                                   const struct dialogue_archive_file *files, size_t file_count)
+{
+    const char *roots[] = { getenv("TMPDIR"), "/srv/storage/tmp", "." };
+    for (size_t i = 0u; i < sizeof roots / sizeof roots[0]; ++i) {
+        const char *root = roots[i];
+        if (!root || !*root || strcmp(root, "/tmp") == 0 || strncmp(root, "/tmp/", 5u) == 0)
+            continue;
+        int len = snprintf(paths->dir, sizeof paths->dir, "%s/inq_world_dialogue_XXXXXX", root);
+        if (len >= 0 && (size_t)len < sizeof paths->dir && mkdtemp(paths->dir)) {
+            snprintf(paths->archive, sizeof paths->archive, "%s/01_local.dat", paths->dir);
+            if (!write_dialogue_archive(paths->archive, files, file_count))
+                return false;
+            w->vfs = inq_vfs_create();
+            return w->vfs && inq_vfs_mount_gamedata(w->vfs, paths->dir, NULL) == INQ_VFS_OK;
+        }
+    }
+    return false;
+}
+
+static int cleanup_dialogue_archive(struct inq_world *w, const struct dialogue_archive_paths *paths,
+                                    int result)
+{
+    inq_world_destroy(w);
+    free(w);
+    if (paths->archive[0]) {
+        if (unlink(paths->archive) != 0 && errno != ENOENT) {
+            perror("unlink synthetic dialogue archive");
+            result = 1;
+        }
+        if (rmdir(paths->dir) != 0) {
+            perror("rmdir synthetic dialogue directory");
+            result = 1;
+        }
+    }
+    return result;
+}
+
+static int test_world_dialogue_quests_and_local_vars(void)
+{
+    static const char quests[] =
+        "<quest><id>Q1</id><align>neutral</align><size>minor</size>"
+        "<title>Test Quest</title><desc>Details</desc></quest>";
+    static const char notes[] = "<note><id>N1</id><text>A clue.</text></note>";
+    static const char dlg_a[] =
+        "<vars><var><name>PrvniDialog</name><value>0</value></var>"
+        "<var><name>Asked01</name><value>0</value></var></vars>"
+        "<P cond=\"PrvniDialog == 0\"><action>PrvniDialog = 1</action>"
+        "<N><text id=\"000\"></text>"
+        "<P cond=\"Asked01 == 0\"><text id=\"001\"/>"
+        "<N><text id=\"002\"/><action>Asked01 = 1; addexp 50; givemoney 25; "
+        "setquest Q1; note N1; givenewitem Relikvie; back 1</action></N></P>"
+        "<P><text id=\"003\"/><N><text id=\"004\"/>"
+        "<action>getmoney 10; destroyitem Relikvie; donequest Q1; addrep 15; eod</action>"
+        "</N></P></N></P>"
+        "<P cond=\"PrvniDialog == 1\"><N><text id=\"005\"></text>"
+        "<P><text id=\"003\"></text><action>eod</action></P></N></P>";
+    static const char dlt_a[] =
+        "<strings><string id=\"000\">Welcome.</string>"
+        "<string id=\"001\">Any work?</string><string id=\"002\">Take this relic.</string>"
+        "<string id=\"003\">I am finished.</string><string id=\"004\">Well done.</string>"
+        "<string id=\"005\">Welcome back.</string></strings>";
+    static const char dlg_b[] =
+        "<vars><var><name>PrvniDialog</name><value>0</value></var></vars>"
+        "<P cond=\"PrvniDialog == 0\"><N><text id=\"000\"></text>"
+        "<P><text id=\"001\"></text><action>eod</action></P></N></P>";
+    static const char dlt_b[] =
+        "<strings><string id=\"000\">We have just met.</string>"
+        "<string id=\"001\">Goodbye.</string></strings>";
+    const struct dialogue_archive_file files[] = {
+        { "quests.txt", quests, sizeof quests - 1u, DIALOGUE_LOCAL },
+        { "notes.txt", notes, sizeof notes - 1u, DIALOGUE_LOCAL },
+        { "npc_a_pal.dlg", dlg_a, sizeof dlg_a - 1u, DIALOGUE_DLG },
+        { "npc_a_pal.dlt", dlt_a, sizeof dlt_a - 1u, DIALOGUE_DLG },
+        { "npc_b_pal.dlg", dlg_b, sizeof dlg_b - 1u, DIALOGUE_DLG },
+        { "npc_b_pal.dlt", dlt_b, sizeof dlt_b - 1u, DIALOGUE_DLG },
+    };
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct dialogue_archive_paths paths = {0};
+    uint8_t *raw = NULL;
+    size_t raw_len;
+
+    CHECK(w != NULL);
+    CHECK(mount_dialogue_archive(w, &paths, files, sizeof files / sizeof files[0]));
+    CHECK(inq_vfs_read_alloc(w->vfs, "local/quests.txt", &raw, &raw_len) == INQ_VFS_OK);
+    w->has_quest_db = inq_quests_parse(raw, raw_len, &w->quest_db) == INQ_FMT_OK;
+    CHECK(w->has_quest_db && w->quest_db.count == 1u);
+    free(raw);
+    raw = NULL;
+    CHECK(inq_vfs_read_alloc(w->vfs, "local/notes.txt", &raw, &raw_len) == INQ_VFS_OK);
+    w->has_note_db = inq_notes_parse(raw, raw_len, &w->note_db) == INQ_FMT_OK;
+    CHECK(w->has_note_db && w->note_db.count == 1u);
+    w->npc_count = 2u;
+    w->npcs[0] = (struct inq_world_npc){ .id = "npc_a", .dialogue = "npc_a" };
+    w->npcs[1] = (struct inq_world_npc){ .id = "npc_b", .dialogue = "npc_b" };
+    const uint64_t before = inq_world_digest(w);
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(w->dlg.active && w->dlg.history_count == 1u && w->dlg.choice_count == 2u);
+    CHECK(strcmp(w->dlg.history[0].text, "Welcome.") == 0);
+    CHECK(strcmp(w->dlg.choices[0].text, "Any work?") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->dlg.history_count == 3u && strcmp(w->dlg.history[2].text, "Take this relic.") == 0);
+    CHECK(w->dlg.choice_count == 1u && strcmp(w->dlg.choices[0].text, "I am finished.") == 0);
+    CHECK(w->gold == 25 && w->exp == 50);
+    CHECK(w->quest_count == 1u && w->quests[0].state == 1u);
+    CHECK(w->inventory_count == 1u && strcmp(w->inventory[0].item_id, "Relikvie") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->dlg.active && w->dlg.history_count == 5u);
+    CHECK(strcmp(w->dlg.history[4].text, "Well done.") == 0);
+    CHECK(w->dlg.choice_count == 1u && w->dlg.choices[0].synthetic_close);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u) && !w->dlg.active);
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(w->dlg.active && w->dlg.history_count == 1u && w->dlg.choice_count == 1u);
+    CHECK(strcmp(w->dlg.history[0].text, "Welcome back.") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u) && !w->dlg.active);
+    CHECK(inq_world_start_dialogue(w, 1u, 800u, 600u));
+    CHECK(w->dlg.active && w->dlg.history_count == 1u && w->dlg.choice_count == 1u);
+    CHECK(strcmp(w->dlg.history[0].text, "We have just met.") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u) && !w->dlg.active);
+
+    CHECK(w->gold == 15 && w->exp == 50 && w->reputation == 15);
+    CHECK(w->quest_count == 1u && strcmp(w->quests[0].id, "Q1") == 0 && w->quests[0].state == 2u);
+    CHECK(w->note_count == 1u && strcmp(w->notes[0].id, "N1") == 0);
+    CHECK(w->inventory_count == 0u && inq_world_digest(w) != before);
+    result = 0;
+cleanup:
+    free(raw);
+    return cleanup_dialogue_archive(w, &paths, result);
+}
+
+static int test_world_dialogue_long_utf8(void)
+{
+    static const char dlg[] =
+        "<N><text id=\"000\"/><P><text id=\"001\"/></P></N>";
+    static const char utf8_boundary[] = "\xc5\x99\xc4\x8d\xc4\x9b";
+    char speech[1665];
+    char choice[337];
+    char xml[sizeof speech + sizeof choice + 80u];
+    uint8_t dlt[2u + 2u * sizeof xml];
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct dialogue_archive_paths paths = {0};
+
+    CHECK(w != NULL);
+    memset(speech, 'n', sizeof speech - 1u);
+    speech[sizeof speech - 1u] = '\0';
+    memset(choice, 'p', sizeof choice - 1u);
+    choice[sizeof choice - 1u] = '\0';
+    memcpy(speech + 1534u, utf8_boundary, sizeof utf8_boundary - 1u);
+    memcpy(choice + 254u, utf8_boundary, sizeof utf8_boundary - 1u);
+    int xml_len = snprintf(xml, sizeof xml,
+                           "<strings><string id=\"000\">%s</string>"
+                           "<string id=\"001\">%s</string></strings>", speech, choice);
+    CHECK(xml_len > 0 && (size_t)xml_len < sizeof xml);
+
+    /* Encode this fixture's ASCII and two-byte UTF-8 characters as UTF-16LE. */
+    memcpy(dlt, "\xff\xfe", 2u);
+    size_t dlt_len = 2u;
+    for (size_t i = 0u; i < (size_t)xml_len; ++i) {
+        unsigned int cp = (unsigned char)xml[i];
+        if (cp >= 0xc0u) {
+            ++i;
+            cp = ((cp & 0x1fu) << 6) | ((unsigned char)xml[i] & 0x3fu);
+        }
+        dlt[dlt_len++] = (uint8_t)(cp & 0xffu);
+        dlt[dlt_len++] = (uint8_t)(cp >> 8);
+    }
+
+    const struct dialogue_archive_file files[] = {
+        { "long_pal.dlg", dlg, sizeof dlg - 1u, DIALOGUE_DLG },
+        { "long_pal.dlt", (const char *)dlt, (uint32_t)dlt_len, DIALOGUE_DLG },
+    };
+    CHECK(mount_dialogue_archive(w, &paths, files, sizeof files / sizeof files[0]));
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){ .id = "long", .dialogue = "long" };
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    const struct inq_world_dialogue *d = &w->dlg;
+    CHECK(d->active && d->history_count == 1u && d->choice_count == 1u);
+    CHECK(!d->history[0].is_player && d->history[0].text && d->choices[0].text);
+    CHECK(strlen(d->history[0].text) == strlen(speech) && strcmp(d->history[0].text, speech) == 0);
+    CHECK(strlen(d->choices[0].text) == strlen(choice) && strcmp(d->choices[0].text, choice) == 0);
+
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(d->active && d->history_count == 2u && d->history[1].is_player);
+    CHECK(d->history[0].text && d->history[1].text);
+    CHECK(strlen(d->history[0].text) == strlen(speech) && strcmp(d->history[0].text, speech) == 0);
+    CHECK(strlen(d->history[1].text) == strlen(choice) && strcmp(d->history[1].text, choice) == 0);
+    result = 0;
+cleanup:
+    return cleanup_dialogue_archive(w, &paths, result);
+}
+
+static int test_world_dialogue_edge_cases(void)
+{
+    static const char edge_dlg[] =
+        "<def name=\"da\"><inc name=\"db\"/><P><text id=\"001\"/></P></def>"
+        "<def name=\"db\"><inc name=\"da\"/></def>"
+        "<def name=\"left\"><inc name=\"da\"/></def>"
+        "<def name=\"right\"><inc name=\"da\"/></def>"
+        "<def name=\"deep1\"><inc name=\"deep2\"/></def>"
+        "<def name=\"deep2\"><inc name=\"deep3\"/></def>"
+        "<def name=\"deep3\"><inc name=\"deep4\"/></def>"
+        "<def name=\"deep4\"><inc name=\"deep5\"/></def>"
+        "<def name=\"deep5\"><inc name=\"deep6\"/></def>"
+        "<def name=\"deep6\"><inc name=\"deep7\"/></def>"
+        "<def name=\"deep7\"><inc name=\"deep8\"/></def>"
+        "<def name=\"deep8\"><inc name=\"deep9\"/></def>"
+        "<def name=\"deep9\"><inc name=\"deep10\"/></def>"
+        "<def name=\"deep10\"><inc name=\"deep11\"/></def>"
+        "<def name=\"deep11\"><inc name=\"deep12\"/></def>"
+        "<def name=\"deep12\"><inc name=\"deep13\"/></def>"
+        "<def name=\"deep13\"><inc name=\"deep14\"/></def>"
+        "<def name=\"deep14\"><inc name=\"deep15\"/></def>"
+        "<def name=\"deep15\"><inc name=\"deep16\"/><inc name=\"target\"/></def>"
+        "<def name=\"deep16\"><inc name=\"target\"/></def>"
+        "<def name=\"target\"><P><text id=\"001\"/></P></def>"
+        "<N><text id=\"000\"/><inc name=\"deep1\"/><inc name=\"left\"/><inc name=\"right\"/>"
+        "<P><text id=\"003\"/><action>random 1</action>"
+        "<N cond=\"random == 0\"><text id=\"004\"/>"
+        "<P><text id=\"005\"/><action>back 1</action><N><text id=\"002\"/></N></P>"
+        "</N></P>"
+        "<P><text id=\"006\"/>"
+        "<action>givemoney 50; transferplayer no_such_level_xyz 10 20</action>"
+        "</P>"
+        "<P><text id=\"007\"/><action>if (0) then (givemoney 100;) "
+        "else (if ((1)) then (givemoney 3;) else (givemoney 200;)) "
+        "if (0) then (transferplayer no_such_level 0 0;) givemoney 4</action></P>"
+        "<P><text id=\"008\"/><action>givemoney 50; transferplayer corruptlvl 10 20</action></P>"
+        "<P><text id=\"009\"/><action>givemoney 7; random 8</action>"
+        "<N><action>note rollback; givemoney 50; transferplayer corruptlvl 10 20</action></N></P>"
+        "<P><text id=\"010\"/><action>givemoney 5; eod</action>"
+        "<N><action>transferplayer no_such_level 0 0</action></N>"
+        "</P>"
+        /* Revisit deep15 so its two paths to target fit within the depth limit. */
+        "<inc name=\"deep15\"/>"
+        "<P><text id=\"013\"/><action>setquest QFail; givenewitem SomeReward</action></P>"
+        "<P><text id=\"011\"/><action>givemoney 50; typo_unknown_verb 1</action></P>"
+        "<P><text id=\"014\"/><action>givemoney 50; attack; eod</action></P>"
+        "<P><text id=\"012\"/>"
+        "<action>givemoney 3; heal; eod; givemoney 999; bogus_after_eod</action></P>"
+        "<P><text id=\"015\"/><action>givemoney 5; addexp 10; destroyitem Keepsake; "
+        "getmoney 100; setquest QAfterPayment</action></P>"
+        "<P><text id=\"016\"/><action>setquest QBeforeRemoval; addexp 20; "
+        "destroyitem MissingItem; givemoney 50</action></P>"
+        "</N>";
+    static const char edge_dlt[] =
+        "<strings><string id=\"000\">Welcome.</string>"
+        "<string id=\"001\">Included choice.</string><string id=\"002\">Back reply.</string>"
+        "<string id=\"003\">Roll.</string><string id=\"004\">Rolled zero.</string>"
+        "<string id=\"005\">Go back.</string><string id=\"006\">Fail transfer.</string>"
+        "<string id=\"007\">Conditional reward.</string><string id=\"008\">Corrupt transfer.</string>"
+        "<string id=\"009\">Fail in reply.</string><string id=\"010\">Leave.</string>"
+        "<string id=\"011\">Unknown action.</string><string id=\"012\">Heal.</string>"
+        "<string id=\"013\">Claim reward.</string><string id=\"014\">Attack.</string>"
+        "<string id=\"015\">Pay fee.</string><string id=\"016\">Hand over item.</string>"
+        "</strings>";
+    static const char other_dlg[] =
+        "<vars><var><name>random</name><value>7</value></var></vars>"
+        "<N cond=\"random == 7\"><text id=\"000\"/></N>";
+    static const char other_dlt[] =
+        "<strings><string id=\"000\">Other dialogue.</string></strings>";
+    static const char many_dlg[] =
+        "<N><text id=\"000\"/>"
+        "<P><text id=\"001\"/></P><P><text id=\"002\"/></P><P><text id=\"003\"/></P>"
+        "<P><text id=\"004\"/></P><P><text id=\"005\"/></P><P><text id=\"006\"/></P>"
+        "<P><text id=\"007\"/></P><P><text id=\"008\"/></P><P><text id=\"009\"/></P>"
+        "<P><text id=\"010\"/></P><P><text id=\"011\"/></P><P><text id=\"012\"/></P>"
+        "<P><text id=\"013\"/></P><P><text id=\"014\"/></P><P><text id=\"015\"/></P>"
+        "<P><text id=\"016\"/></P><P><text id=\"017\"/></P><P><text id=\"018\"/></P>"
+        "<P><text id=\"019\"/></P>"
+        "<P><text id=\"020\"/><action>givemoney 9; eod</action></P></N>";
+    static const char many_dlt[] =
+        "<strings><string id=\"000\">Choose a response.</string>"
+        "<string id=\"001\">1</string><string id=\"002\">2</string><string id=\"003\">3</string>"
+        "<string id=\"004\">4</string><string id=\"005\">5</string><string id=\"006\">6</string>"
+        "<string id=\"007\">7</string><string id=\"008\">8</string><string id=\"009\">9</string>"
+        "<string id=\"010\">10</string><string id=\"011\">11</string><string id=\"012\">12</string>"
+        "<string id=\"013\">13</string><string id=\"014\">14</string><string id=\"015\">15</string>"
+        "<string id=\"016\">16</string><string id=\"017\">17</string><string id=\"018\">18</string>"
+        "<string id=\"019\">19</string><string id=\"020\">20</string></strings>";
+    static const char backroot_dlg[] =
+        "<P cond=\"1\"><action>back 1</action>"
+        "<N><text id=\"000\"/><P><text id=\"001\"/></P></N></P>"
+        "<P><text id=\"002\"/></P>";
+    static const char backroot_dlt[] =
+        "<strings><string id=\"000\">Entry reply.</string>"
+        "<string id=\"001\">Nested choice.</string><string id=\"002\">Root choice.</string></strings>";
+    static const char pfollow_dlg[] =
+        "<N><text id=\"000\"/><P><text id=\"001\"/><action>givemoney 5</action>"
+        "<P><text id=\"002\"/><action>givemoney 2</action></P></P></N>";
+    static const char pfollow_dlt[] =
+        "<strings><string id=\"000\">Hello.</string><string id=\"001\">First reward.</string>"
+        "<string id=\"002\">Second reward.</string></strings>";
+    static const char failentry_dlg[] =
+        "<P cond=\"1\"><action>transferplayer corruptlvl 1 1</action></P>";
+    static const char failentry_dlt[] =
+        "<strings><string id=\"000\">Failed entry.</string></strings>";
+    static const char branch_dlg[] =
+        "<N><text id=\"000\"/><P><text id=\"001\"/>"
+        "<action>if (0) then (attack; bogus_unreachable 1;) else (givemoney 6;)</action></P></N>";
+    static const char branch_dlt[] =
+        "<strings><string id=\"000\">Hello.</string>"
+        "<string id=\"001\">Collect reward.</string></strings>";
+    const struct dialogue_archive_file files[] = {
+        { "edge_pal.dlg", edge_dlg, sizeof edge_dlg - 1u, DIALOGUE_DLG },
+        { "edge_pal.dlt", edge_dlt, sizeof edge_dlt - 1u, DIALOGUE_DLG },
+        { "other_pal.dlg", other_dlg, sizeof other_dlg - 1u, DIALOGUE_DLG },
+        { "other_pal.dlt", other_dlt, sizeof other_dlt - 1u, DIALOGUE_DLG },
+        { "many_pal.dlg", many_dlg, sizeof many_dlg - 1u, DIALOGUE_DLG },
+        { "many_pal.dlt", many_dlt, sizeof many_dlt - 1u, DIALOGUE_DLG },
+        { "backroot_pal.dlg", backroot_dlg, sizeof backroot_dlg - 1u, DIALOGUE_DLG },
+        { "backroot_pal.dlt", backroot_dlt, sizeof backroot_dlt - 1u, DIALOGUE_DLG },
+        { "pfollow_pal.dlg", pfollow_dlg, sizeof pfollow_dlg - 1u, DIALOGUE_DLG },
+        { "pfollow_pal.dlt", pfollow_dlt, sizeof pfollow_dlt - 1u, DIALOGUE_DLG },
+        { "failentry_pal.dlg", failentry_dlg, sizeof failentry_dlg - 1u, DIALOGUE_DLG },
+        { "failentry_pal.dlt", failentry_dlt, sizeof failentry_dlt - 1u, DIALOGUE_DLG },
+        { "branch_pal.dlg", branch_dlg, sizeof branch_dlg - 1u, DIALOGUE_DLG },
+        { "branch_pal.dlt", branch_dlt, sizeof branch_dlt - 1u, DIALOGUE_DLG },
+        { "corruptlvl.gfx", "BAD!", 4u, DIALOGUE_GRAPHICS },
+    };
+    struct inq_world_dlg_choice menu[14] = {0};
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct dialogue_archive_paths paths = {0};
+
+    CHECK(w != NULL);
+    CHECK(mount_dialogue_archive(w, &paths, files, sizeof files / sizeof files[0]));
+    w->npc_count = 7u;
+    w->npcs[0] = (struct inq_world_npc){ .id = "edge", .dialogue = "edge" };
+    w->npcs[1] = (struct inq_world_npc){ .id = "other", .dialogue = "other" };
+    w->npcs[2] = (struct inq_world_npc){ .id = "many", .dialogue = "many" };
+    w->npcs[3] = (struct inq_world_npc){ .id = "backroot", .dialogue = "backroot" };
+    w->npcs[4] = (struct inq_world_npc){ .id = "pfollow", .dialogue = "pfollow" };
+    w->npcs[5] = (struct inq_world_npc){ .id = "failentry", .dialogue = "failentry" };
+    w->npcs[6] = (struct inq_world_npc){ .id = "branch", .dialogue = "branch" };
+    w->gold = 10;
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    struct inq_world_dialogue *d = &w->dlg;
+    CHECK(d->active && d->history_count == 1u && d->choice_count == 14u);
+    CHECK(d->tree.var_count == 0u && w->script_flag_count == 0u);
+    CHECK(strcmp(d->choices[0].text, "Included choice.") == 0);
+    CHECK(strcmp(d->choices[1].text, "Roll.") == 0);
+    CHECK(strcmp(d->choices[2].text, "Fail transfer.") == 0);
+    CHECK(strcmp(d->choices[7].text, "Included choice.") == 0);
+    CHECK(d->choices[7].node_idx != d->choices[0].node_idx);
+    const size_t menu_depth = d->stack_depth;
+    for (size_t i = 0u; i < d->choice_count; ++i) {
+        const size_t len = strlen(d->choices[i].text) + 1u;
+        menu[i].node_idx = d->choices[i].node_idx;
+        menu[i].text = malloc(len);
+        CHECK(menu[i].text != NULL);
+        memcpy(menu[i].text, d->choices[i].text, len);
+    }
+
+    CHECK(inq_world_dialogue_choose(w, 1u, 800u, 600u));
+    CHECK(d->history_count == 3u && strcmp(d->history[2].text, "Rolled zero.") == 0);
+    CHECK(w->script_flag_count == 1u && strcmp(w->script_flags[0].scope, "edge") == 0);
+    CHECK(strcmp(w->script_flags[0].name, "random") == 0 && w->script_flags[0].value == 0);
+    CHECK(d->stack_depth == menu_depth + 1u && d->choice_count == 1u);
+    CHECK(strcmp(d->choices[0].text, "Go back.") == 0);
+
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(d->active && d->history_count == 5u && !d->history[4].is_player);
+    CHECK(strcmp(d->history[4].text, "Back reply.") == 0);
+    CHECK(d->stack_depth == menu_depth && d->choice_count == 14u);
+    for (size_t i = 0u; i < d->choice_count; ++i) {
+        CHECK(d->choices[i].node_idx == menu[i].node_idx);
+        CHECK(strcmp(d->choices[i].text, menu[i].text) == 0);
+    }
+
+    const uint32_t menu_node = d->stack[menu_depth - 1u];
+    d->selected_choice = 2;
+    CHECK(!inq_world_dialogue_choose(w, 2u, 800u, 600u));
+    CHECK(w->gold == 10 && d->active && d->history_count == 5u);
+    CHECK(strcmp(d->history[4].text, "Back reply.") == 0);
+    CHECK(d->stack_depth == menu_depth && d->stack[menu_depth - 1u] == menu_node);
+    CHECK(d->choice_count == 14u && d->selected_choice == 2);
+    for (size_t i = 0u; i < d->choice_count; ++i) {
+        CHECK(d->choices[i].node_idx == menu[i].node_idx && !d->choices[i].synthetic_close);
+        CHECK(strcmp(d->choices[i].text, menu[i].text) == 0);
+    }
+
+    CHECK(inq_vfs_exists(w->vfs, "graphics/corruptlvl.gfx"));
+    const uint64_t menu_hash = inq_world_dialogue_hash(w);
+    const uint32_t rng_state = d->rng_state;
+    const uint32_t log_seq = w->log_seq;
+    for (size_t i = 0u; i < 2u; ++i) {
+        CHECK(!inq_world_dialogue_choose(w, 4u, 800u, 600u));
+        CHECK(w->gold == 10 && inq_world_dialogue_hash(w) == menu_hash);
+    }
+    CHECK(!inq_world_dialogue_choose(w, 5u, 800u, 600u));
+    CHECK(w->gold == 10 && inq_world_dialogue_hash(w) == menu_hash);
+    CHECK(d->rng_state == rng_state && w->script_flag_count == 1u && w->script_flags[0].value == 0);
+    CHECK(w->note_count == 0u && w->log_seq == log_seq + 3u);
+    CHECK(strcmp(w->log_lines[w->log_count - 1u], "Cannot apply dialogue action") == 0);
+
+    CHECK(d->choice_count == 14u && strcmp(d->choices[6].text, "Leave.") == 0);
+    const size_t inventory_count = w->inventory_count;
+    for (size_t i = inventory_count; i < INQ_WORLD_MAX_INVENTORY; ++i) {
+        struct inq_world_inv_item *item = &w->inventory[i];
+        snprintf(item->item_id, sizeof item->item_id, "Filler%zu", i);
+        item->count = 1u;
+    }
+    w->inventory_count = INQ_WORLD_MAX_INVENTORY;
+    const bool reward_granted = inq_world_dialogue_choose(w, 8u, 800u, 600u);
+    w->inventory_count = inventory_count;
+    CHECK(!reward_granted && w->quest_count == 0u && d->choice_count == 14u);
+
+    CHECK(inq_world_dialogue_choose(w, 6u, 800u, 600u));
+    CHECK(w->gold == 15 && !d->active);
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(d->choice_count == 14u);
+    const uint64_t strict_menu_hash = inq_world_dialogue_hash(w);
+    CHECK(strcmp(d->choices[9].text, "Unknown action.") == 0);
+    CHECK(!inq_world_dialogue_choose(w, 9u, 800u, 600u));
+    CHECK(w->gold == 15 && d->active && inq_world_dialogue_hash(w) == strict_menu_hash);
+    CHECK(strcmp(d->choices[10].text, "Attack.") == 0);
+    CHECK(!inq_world_dialogue_choose(w, 10u, 800u, 600u));
+    CHECK(w->gold == 15 && d->active && inq_world_dialogue_hash(w) == strict_menu_hash);
+
+    CHECK(w->inventory_count == 0u && w->quest_count == 0u);
+    CHECK(inq_world_add_inventory(w, "Keepsake", NULL, 1u));
+    const int32_t exp_before = w->exp;
+    for (size_t i = 12u; i < 14u; ++i) {
+        CHECK(!inq_world_dialogue_choose(w, i, 800u, 600u));
+        CHECK(w->gold == 15 && w->exp == exp_before && w->quest_count == 0u);
+        CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+        CHECK(strcmp(w->inventory[0].item_id, "Keepsake") == 0);
+        CHECK(d->active && inq_world_dialogue_hash(w) == strict_menu_hash);
+    }
+
+    CHECK(strcmp(d->choices[3].text, "Conditional reward.") == 0);
+    const uint32_t reward_node = d->choices[3].node_idx;
+    CHECK(inq_world_dialogue_choose(w, 3u, 800u, 600u));
+    CHECK(w->gold == 22 && d->active);
+    CHECK(d->stack_depth == menu_depth + 1u && d->stack[menu_depth] == reward_node);
+    CHECK(d->choice_count == 1u && d->choices[0].synthetic_close);
+    CHECK(strcmp(d->choices[0].text, "Farewell.") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->gold == 22 && !d->active);
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(d->choice_count == 14u);
+    w->max_hp = 10;
+    w->max_stamina = 20;
+    w->max_mana = 30;
+    w->hp = 1;
+    w->mana = 1;
+    w->stamina = 1;
+    CHECK(strcmp(d->choices[11].text, "Heal.") == 0);
+    CHECK(inq_world_dialogue_choose(w, 11u, 800u, 600u));
+    CHECK(w->hp == w->max_hp && w->stamina == w->max_stamina && w->mana == w->max_mana);
+    CHECK(w->gold == 25 && !d->active);
+
+    CHECK(inq_world_start_dialogue(w, 1u, 800u, 600u));
+    CHECK(d->active && d->history_count == 1u);
+    CHECK(strcmp(d->history[0].text, "Other dialogue.") == 0);
+
+    CHECK(inq_world_start_dialogue(w, 2u, 800u, 600u));
+    CHECK(d->active && d->stack_depth > 0u && d->choice_count == 20u);
+    const uint64_t many_hash = inq_world_dialogue_hash(w);
+    d->rng_state ^= 1u;
+    CHECK(inq_world_dialogue_hash(w) != many_hash);
+    d->rng_state ^= 1u;
+    d->stack[0] ^= 1u;
+    CHECK(inq_world_dialogue_hash(w) != many_hash);
+    d->stack[0] ^= 1u;
+    d->choices[0].node_idx ^= 1u;
+    CHECK(inq_world_dialogue_hash(w) != many_hash);
+    d->choices[0].node_idx ^= 1u;
+    CHECK(inq_world_dialogue_hash(w) == many_hash);
+    CHECK(inq_world_dialogue_choose(w, 19u, 800u, 600u));
+    CHECK(w->gold == 34 && !d->active);
+
+    CHECK(inq_world_start_dialogue(w, 3u, 800u, 600u));
+    CHECK(d->active && d->stack_depth == 1u && d->history_count == 1u);
+    CHECK(strcmp(d->history[0].text, "Entry reply.") == 0);
+    CHECK(d->choice_count == 2u && strcmp(d->choices[1].text, "Root choice.") == 0);
+
+    CHECK(inq_world_start_dialogue(w, 4u, 800u, 600u));
+    CHECK(w->pending_ui_action == INQ_WORLD_UI_DIALOGUE && w->active_npc_index == 4);
+    CHECK(!inq_world_start_dialogue(w, 5u, 800u, 600u));
+    CHECK(w->dlg.active && strcmp(w->dlg.dlg_id, "pfollow") == 0 &&
+          w->active_npc_index == 4 && w->pending_ui_action == INQ_WORLD_UI_DIALOGUE);
+    CHECK(d->active && d->stack_depth == 2u && d->choice_count == 1u);
+    CHECK(!d->choices[0].synthetic_close && strcmp(d->choices[0].text, "First reward.") == 0);
+    const uint32_t first_reward_node = d->choices[0].node_idx;
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->gold == 39 && d->active);
+    CHECK(d->stack_depth == 3u && d->stack[2] == first_reward_node);
+    CHECK(d->choice_count == 1u);
+    CHECK(!d->choices[0].synthetic_close && strcmp(d->choices[0].text, "Second reward.") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->gold == 41 && d->active && d->choice_count == 1u);
+    CHECK(d->choices[0].synthetic_close && strcmp(d->choices[0].text, "Farewell.") == 0);
+
+    int32_t g_before = w->gold;
+    CHECK(inq_world_start_dialogue(w, 6u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->gold == g_before + 6);
+    result = 0;
+cleanup:
+    for (size_t i = 0u; i < sizeof menu / sizeof menu[0]; ++i)
+        free(menu[i].text);
+    return cleanup_dialogue_archive(w, &paths, result);
+}
+
 static int test_world_gamedata_hillbrandt_and_transition(void)
 {
     FILE *fp = fopen("/srv/storage/games/inquisitor-port/installed/app/GameData/01_levels.dat", "rb");
@@ -1475,6 +2091,7 @@ static int test_world_gamedata_hillbrandt_and_transition(void)
     fclose(fp);
 
     int result = 1;
+    struct inq_world_save hill_save = {0};
     struct inq_world *w = calloc(1u, sizeof *w);
     CHECK(w != NULL);
     CHECK(inq_world_init(w, "/srv/storage/games/inquisitor-port/installed/app/GameData",
@@ -1482,6 +2099,14 @@ static int test_world_gamedata_hillbrandt_and_transition(void)
     CHECK(w->npc_count == 102u && w->chr_count >= 25u);
     CHECK(w->has_automap_gfx && w->npcs[0].vis_name[0] != '\0');
     CHECK(has_portal_to(w, "muc1", 385, 285));
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(w->dlg.active && w->dlg.history_count >= 1u && w->dlg.choice_count >= 2u);
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_DIALOGUE);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->dlg.history_count >= 2u);
+    inq_world_dialogue_close(w);
+    CHECK(!w->dlg.active);
 
     w->gold = 77;
     CHECK(inq_world_add_inventory(w, "TestRelic", "Test Relic", 1u));
@@ -1530,8 +2155,238 @@ static int test_world_gamedata_hillbrandt_and_transition(void)
     CHECK(w->gold == gold_before_travel && w->inventory_count == inventory_before_travel);
     CHECK(door_idx < w->object_count && w->objects[door_idx].opened);
     CHECK(item_idx < w->ground_item_count && w->ground_items[item_idx].collected);
+
+    for (int t = 0; t < 30; ++t)
+        inq_world_step(w, 800u, 600u);
+    size_t patrol_idx = 0u;
+    for (; patrol_idx < w->npc_count; ++patrol_idx) {
+        const struct inq_world_npc *npc = &w->npcs[patrol_idx];
+        if (npc->chr_index >= 0 && (npc->moving || npc->wp_index != 0u ||
+                                    npc->wait_ticks != 0u || npc->anim_tick != 0u))
+            break;
+    }
+    CHECK(patrol_idx < w->npc_count);
+    const struct inq_world_npc saved_patrol = w->npcs[patrol_idx];
+    CHECK(inq_world_save_capture(w, &hill_save));
+    CHECK(inq_world_change_level(w, "muc1", true, 385, 285, 800u, 600u));
+    CHECK(strcmp(w->level_name, "muc1") == 0);
+    w->gold = 9999;
+    CHECK(inq_world_save_restore(w, &hill_save, 800u, 600u));
+    CHECK(patrol_idx < w->npc_count);
+    const struct inq_world_npc *patrol = &w->npcs[patrol_idx];
+    CHECK(patrol->x == saved_patrol.x && patrol->y == saved_patrol.y &&
+          patrol->x_q16 == saved_patrol.x_q16 && patrol->y_q16 == saved_patrol.y_q16 &&
+          patrol->dir == saved_patrol.dir && patrol->moving == saved_patrol.moving &&
+          patrol->wp_index == saved_patrol.wp_index &&
+          patrol->wait_ticks == saved_patrol.wait_ticks && patrol->chr_index >= 0);
+    CHECK(strcmp(w->level_name, "hillbrandt") == 0);
+    CHECK(w->gold == gold_before_travel && w->inventory_count == inventory_before_travel);
+    CHECK(door_idx < w->object_count && w->objects[door_idx].opened);
+    CHECK(item_idx < w->ground_item_count && w->ground_items[item_idx].collected);
     result = 0;
 cleanup:
+    inq_world_save_free(&hill_save);
+    inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static int test_world_save_and_dialogue_close(void)
+{
+    int result = 1;
+    struct inq_world_save save = {0};
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    strcpy(w->level_name, "testarea");
+    w->player_x = 120;
+    w->player_y = 240;
+    w->player_x_q16 = 120 * INT64_C(65536);
+    w->player_y_q16 = 240 * INT64_C(65536);
+    w->player_dir = 3u;
+    w->hp = 77;
+    w->max_hp = 100;
+    w->stamina = 65;
+    w->max_stamina = 100;
+    w->mana = 42;
+    w->max_mana = 100;
+    w->gold = 44;
+    w->exp = 150;
+    w->reputation = 12;
+    w->journal_tab = 1u;
+    w->hotbar_slot = 4u;
+    w->tick = 99u;
+
+    CHECK(inq_world_add_inventory(w, "Relic01", "Ancient Relic", 2u));
+    inq_world_push_log(w, "Saved entry");
+    w->pending_ui_action = INQ_WORLD_UI_DIALOGUE;
+    inq_world_dialogue_close(w);
+    CHECK(w->pending_ui_action == INQ_WORLD_UI_NONE);
+
+    w->script_flags = calloc(1u, sizeof *w->script_flags);
+    w->quests = calloc(1u, sizeof *w->quests);
+    w->notes = calloc(1u, sizeof *w->notes);
+    w->level_deltas = calloc(1u, sizeof *w->level_deltas);
+    CHECK(w->script_flags && w->quests && w->notes && w->level_deltas);
+    w->script_flag_count = w->script_flag_cap = 1u;
+    w->quest_count = w->quest_cap = 1u;
+    w->note_count = w->note_cap = 1u;
+    w->level_delta_count = w->level_delta_cap = 1u;
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .id = "guard", .x = 310, .y = 420,
+        .x_q16 = 310 * INT64_C(65536), .y_q16 = 420 * INT64_C(65536),
+        .dir = 5u, .moving = true, .wp_index = 2u, .wait_ticks = 7u, .anim_tick = 11u,
+    };
+    strcpy(w->quests[0].id, "Q1");
+    w->player_moving = true;
+    w->has_target = true;
+    w->target_x = 400;
+    w->target_y = 500;
+    w->path_count = 2u;
+    w->path_index = 1u;
+    w->path[0] = (struct inq_world_point){200, 300};
+    w->path[1] = (struct inq_world_point){400, 500};
+    w->move_dir_x = 1;
+    w->move_dir_y = -1;
+    w->pending_kind = INQ_INTERACT_NPC;
+    w->pending_index = 0;
+    w->journal_detail_scroll = 3;
+    w->active_npc_index = 0;
+    CHECK(inq_world_save_capture(w, &save));
+    w->gold = 88;
+    CHECK(inq_world_save_capture(w, &save));
+
+    w->dlg.active = true;
+    CHECK(!inq_world_save_capture(w, &save));
+    w->dlg.active = false;
+
+    w->npcs[0].x = 0;
+    w->npcs[0].wp_index = 0u;
+    w->npcs[0].moving = false;
+    w->player_x = 999;
+    w->gold = 0;
+    w->exp = 0;
+    w->reputation = -50;
+    w->hp = 1;
+    w->inventory_count = 0;
+    w->quest_count = 0;
+    w->note_count = 0;
+    w->script_flag_count = 0;
+    w->level_delta_count = 0;
+    w->dlg.active = true;
+    w->pending_ui_action = INQ_WORLD_UI_JOURNAL;
+    w->player_moving = false;
+    w->has_target = false;
+    w->target_x = 0;
+    w->target_y = 0;
+    w->path_count = 0u;
+    w->path_index = 0u;
+    w->path[0] = (struct inq_world_point){0, 0};
+    w->path[1] = (struct inq_world_point){0, 0};
+    w->move_dir_x = 0;
+    w->move_dir_y = 0;
+    w->pending_kind = INQ_INTERACT_NONE;
+    w->pending_index = -1;
+    w->journal_detail_scroll = 0;
+    w->active_npc_index = -1;
+
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    CHECK(w->active_npc_index == 0);
+    CHECK(w->pending_kind == INQ_INTERACT_NPC && w->pending_index == 0);
+    const int32_t restored_gold = w->gold;
+    struct inq_world_save bad = save;
+    bad.script_flag_count = 1u;
+    bad.script_flags = NULL;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->gold == restored_gold);
+
+    bad = save;
+    bad.level_delta_count = SIZE_MAX;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+
+    bad = save;
+    bad.npc_count = INQ_WORLD_MAX_NPCS + 1u;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+
+    bad = save;
+    memset(bad.level_name, 'x', sizeof bad.level_name);
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+
+    bad = save;
+    bad.path_count = INQ_WORLD_PATH_MAX + 1u;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->path_count == 2u);
+
+    bad = save;
+    bad.pending_kind = INQ_INTERACT_NPC;
+    bad.pending_index = -1;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->pending_kind == INQ_INTERACT_NPC && w->pending_index == 0);
+
+    bad = save;
+    bad.pending_kind = INQ_INTERACT_NPC;
+    bad.pending_index = 5;
+    bad.player_x = 999;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->pending_kind == INQ_INTERACT_NPC && w->pending_index == 0);
+    CHECK(w->player_x == save.player_x);
+
+    const uint64_t restored_digest = inq_world_digest(w);
+    bad = save;
+    memset(bad.npcs[0].id, 'n', sizeof bad.npcs[0].id);
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->npc_count == 1u && memcmp(w->npcs[0].id, "guard", sizeof "guard") == 0);
+    CHECK(w->quest_count == 1u && memcmp(w->quests[0].id, "Q1", sizeof "Q1") == 0);
+    CHECK(w->gold == restored_gold && inq_world_digest(w) == restored_digest);
+
+    struct inq_world_quest bad_quest = save.quests[0];
+    bad = save;
+    bad.quests = &bad_quest;
+    memset(bad.quests[0].id, 'q', sizeof bad.quests[0].id);
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->npc_count == 1u && memcmp(w->npcs[0].id, "guard", sizeof "guard") == 0);
+    CHECK(w->quest_count == 1u && memcmp(w->quests[0].id, "Q1", sizeof "Q1") == 0);
+    CHECK(w->gold == restored_gold && inq_world_digest(w) == restored_digest);
+
+    bad = save;
+    bad.active_npc_index = 5;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->active_npc_index == 0 && inq_world_digest(w) == restored_digest);
+
+    bad = save;
+    bad.active_npc_index = -2;
+    CHECK(!inq_world_save_restore(w, &bad, 800u, 600u));
+    CHECK(w->active_npc_index == 0 && inq_world_digest(w) == restored_digest);
+
+    CHECK(w->npc_count == 1u && w->npcs[0].x == 310 && w->npcs[0].y == 420 &&
+          w->npcs[0].dir == 5u && w->npcs[0].moving && w->npcs[0].wp_index == 2u &&
+          w->npcs[0].wait_ticks == 7u && w->npcs[0].anim_tick == 11u);
+    CHECK(strcmp(w->level_name, "testarea") == 0);
+    CHECK(w->player_x == 120 && w->player_y == 240 && w->player_dir == 3u);
+    CHECK(w->player_x_q16 == 120 * INT64_C(65536));
+    CHECK(w->player_y_q16 == 240 * INT64_C(65536));
+    CHECK(w->player_moving && w->has_target && w->target_x == 400 && w->target_y == 500);
+    CHECK(w->path_count == 2u && w->path_index == 1u);
+    CHECK(w->path[0].x == 200 && w->path[0].y == 300);
+    CHECK(w->path[1].x == 400 && w->path[1].y == 500);
+    CHECK(w->move_dir_x == 1 && w->move_dir_y == -1);
+    CHECK(w->hp == 77 && w->max_hp == 100);
+    CHECK(w->stamina == 65 && w->max_stamina == 100);
+    CHECK(w->mana == 42 && w->max_mana == 100);
+    CHECK(w->gold == 88 && w->exp == 150 && w->reputation == 12);
+    CHECK(w->journal_tab == 1u && w->hotbar_slot == 4u && w->tick == 99u);
+    CHECK(w->journal_detail_scroll == 3);
+    CHECK(w->inventory_count == 1u);
+    CHECK(w->log_count == 1u && strcmp(w->log_lines[0], "Saved entry") == 0);
+    CHECK(w->script_flag_count == 1u && w->quest_count == 1u);
+    CHECK(w->note_count == 1u && w->level_delta_count == 1u);
+    CHECK(!w->dlg.active && w->pending_ui_action == INQ_WORLD_UI_NONE);
+    result = 0;
+cleanup:
+    inq_world_save_free(&save);
     inq_world_destroy(w);
     free(w);
     return result;
