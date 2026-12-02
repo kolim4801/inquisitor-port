@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,8 @@
 #include "core/core.h"
 #include "fmt/fmt_img.h"
 #include "render/render.h"
+#include "sim/world.h"
+#include "ui/world_render.h"
 #include "vfs/vfs.h"
 
 #define CHECK(cond)                                             \
@@ -59,7 +62,7 @@ static bool write_synth_drpk(const char *path)
     memset(bmp + 54u + 3u * 12u, 128, 12u);
 
     static const char dirs[] = "tex";
-    static const char names[] = "hero.tga\0mask.bmp";
+    static const char names[] = "hero.tga\0mask.bmp\0loiter.tga";
     const struct {
         const uint8_t *raw;
         uint32_t len;
@@ -67,12 +70,13 @@ static bool write_synth_drpk(const char *path)
     } files[] = {
         { tga, sizeof tga, 0u },
         { bmp, sizeof bmp, sizeof "hero.tga" },
+        { tga, sizeof tga, sizeof "hero.tga" + sizeof "mask.bmp" },
     };
-    enum { file_count = sizeof files / sizeof files[0] };
-    uint8_t archive[6u + sizeof tga + sizeof bmp + file_count * (5u + 24u)
+    enum { file_count = sizeof files / sizeof files[0], payload_size = 2u * sizeof tga + sizeof bmp };
+    uint8_t archive[6u + payload_size + file_count * (5u + 24u)
                     + sizeof dirs + sizeof names + 16u] = { 'D', 'R', 'P', 'K' };
     uint32_t offset = 6u;
-    uint32_t records = offset + sizeof tga + sizeof bmp + file_count * 5u;
+    uint32_t records = offset + payload_size + file_count * 5u;
     uint32_t max_raw = 0u;
     for (size_t i = 0; i < file_count; ++i) {
         uint32_t len = files[i].len;
@@ -552,7 +556,15 @@ static int test_blend_modes(void)
         { INQ_BLEND_ADDITIVE, { 100u, 150u, 200u, 255u },
           { 200u, 200u, 200u, 0u }, { 100u, 150u, 200u, 255u }, 255u },
         { INQ_BLEND_ADD_ONE, { 100u, 150u, 200u, 255u },
-          { 80u, 120u, 100u, 0u }, { 180u, 255u, 255u, 255u }, 255u }
+          { 80u, 120u, 100u, 0u }, { 180u, 255u, 255u, 255u }, 255u },
+        { INQ_BLEND_LIGHT_MUL, { 100u, 100u, 100u, 255u },
+          { 0u, 0u, 0u, 255u }, { 100u, 100u, 100u, 255u }, 255u },
+        { INQ_BLEND_LIGHT_MUL, { 100u, 100u, 100u, 255u },
+          { 255u, 165u, 8u, 255u }, { 200u, 165u, 103u, 255u }, 255u },
+        { INQ_BLEND_ADD_SRCCOLOR, { 100u, 100u, 100u, 255u },
+          { 0u, 0u, 0u, 255u }, { 100u, 100u, 100u, 255u }, 255u },
+        { INQ_BLEND_ADD_SRCCOLOR, { 100u, 100u, 100u, 255u },
+          { 255u, 128u, 64u, 255u }, { 255u, 164u, 116u, 255u }, 255u }
     };
     const int32_t quad[] = { 2, 0, 3, 0, 2, 1, 3, 1 };
     int result = 1;
@@ -587,6 +599,218 @@ static int test_blend_modes(void)
 cleanup:
     inq_sw_fb_destroy(&fb);
     free(scene);
+    return result;
+}
+
+static int test_world_render_npc_and_panels(void)
+{
+    static const struct {
+        const char *name;
+        int32_t box[4];
+        int32_t tab;
+    } tab_defs[] = {
+        { "inv_btn",     { 225, 596, 26, 15 }, 1 },
+        { "journal_btn", { 251, 595, 25, 16 }, 2 },
+        { "ssbook_btn",  { 276, 595, 27, 17 }, 5 },
+        { "stats_btn",   { 303, 596, 26, 16 }, 4 },
+        { "automap_btr", { 329, 596, 25, 16 }, 3 },
+    };
+    enum { TAB_COUNT = sizeof tab_defs / sizeof tab_defs[0] };
+    struct inq_lgfx_widget widgets[TAB_COUNT] = { 0 };
+    struct inq_ani anims[TAB_COUNT] = { 0 };
+    uint32_t anim_indices[TAB_COUNT];
+    struct inq_lgfx_node tabs = {
+        .name = "framebtns_uic",
+        .widgets = widgets, .widget_count = TAB_COUNT,
+        .anims = anims, .anim_count = TAB_COUNT,
+    };
+    struct inq_ani_frame idle = { .path = "tex/hero.tga" };
+    struct inq_ani_frame walk = { .path = "tex/mask.bmp" };
+    struct inq_ani door_anims[2] = {
+        { .enabled = true, .box = { 400, 200, 8, 8 }, .frames = &idle, .frame_count = 1u },
+        { .enabled = true, .box = { 400, 200, 8, 8 }, .frames = &walk, .frame_count = 1u },
+    };
+    struct inq_ani bg_anim = {
+        .enabled = true, .box = { 500, 200, 8, 8 }, .frames = &idle, .frame_count = 1u
+    };
+    struct inq_lgfx_node bg_child = { .name = "bg", .anims = &bg_anim, .anim_count = 1u };
+    uint32_t door_indices[5] = { 0u, 1u, 0u, 0u, 1u };
+    struct inq_lgfx_widget door_widget = {
+        .name = "TestDoor", .primary_anim_idx = 0,
+        .anim_indices = door_indices, .anim_index_count = 5u
+    };
+    struct inq_ani_frame loiter_frames[] = {
+        { .path = "tex/loiter.tga" },
+        { .path = "" },
+    };
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_scene *scene = NULL;
+    struct inq_sw_fb fb = { 0 };
+    char *root = NULL;
+    char dir[4000];
+    char archive[sizeof dir + sizeof "/01_data.dat"];
+    bool dir_created = false;
+    bool archive_attempted = false;
+
+    CHECK_PIPELINE(w != NULL);
+    CHECK_PIPELINE(ppm_tmp_root(getenv("TMPDIR"), &root) ||
+                   ppm_tmp_root("/srv/storage/tmp", &root) || ppm_tmp_root(".", &root));
+    int len = snprintf(dir, sizeof dir, "%s/inq_world_render_XXXXXX", root);
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof dir);
+    CHECK_PIPELINE(mkdtemp(dir) != NULL);
+    dir_created = true;
+    len = snprintf(archive, sizeof archive, "%s/01_data.dat", dir);
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof archive);
+    archive_attempted = true;
+    CHECK_PIPELINE(write_synth_drpk(archive));
+    w->vfs = inq_vfs_create();
+    CHECK_PIPELINE(w->vfs != NULL);
+    CHECK_PIPELINE(inq_vfs_mount_gamedata(w->vfs, dir, NULL) == 0);
+    w->img_cache = inq_img_cache_create(65536u, 16u);
+    CHECK_PIPELINE(w->img_cache != NULL);
+    w->world_max_x = 800;
+    w->world_max_y = 600;
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+
+    w->ground_items = calloc(1u, sizeof *w->ground_items);
+    CHECK_PIPELINE(w->ground_items != NULL);
+    w->ground_item_cap = 1u;
+    w->ground_item_count = 1u;
+    w->ground_items[0] = (struct inq_world_item){ .kind = 0u, .x = 120, .y = 120 };
+    w->objects = calloc(2u, sizeof *w->objects);
+    CHECK_PIPELINE(w->objects != NULL);
+    w->object_cap = 2u;
+    w->object_count = 2u;
+    w->objects[0] = (struct inq_world_object){ .kind = INQ_OBJ_PORTAL, .x = 200, .y = 200 };
+    w->objects[1] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .x = 400, .y = 200,
+        .interact_x = 400, .interact_y = 200,
+        .name = "TestDoor", .opened = false, .map_index = 1u
+    };
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .chr_index = 0, .x = 300, .y = 300, .dir = 6u, .moving = false,
+    };
+    w->chr_count = 1u;
+    struct inq_chr *chr = &w->chrs[0].chr;
+    chr->slot_count = 24u;
+    chr->slots = calloc(chr->slot_count, sizeof *chr->slots);
+    CHECK_PIPELINE(chr->slots != NULL);
+    chr->slots[6] = (struct inq_chr_slot){
+        .present = true, .ani = { .frames = &idle, .frame_count = 1u },
+    };
+    chr->slots[14] = (struct inq_chr_slot){
+        .present = true, .ani = { .frames = &walk, .frame_count = 1u },
+    };
+
+    w->ui_gfx.children = &tabs;
+    w->ui_gfx.child_count = 1u;
+    for (size_t i = 0; i < TAB_COUNT; ++i) {
+        const int32_t *box = tab_defs[i].box;
+        strcpy(widgets[i].name, tab_defs[i].name);
+        memcpy(anims[i].box, box, sizeof anims[i].box);
+        anim_indices[i] = (uint32_t)i;
+        widgets[i].anim_indices = &anim_indices[i];
+        widgets[i].anim_index_count = 1u;
+    }
+    for (size_t i = 0; i < TAB_COUNT; ++i) {
+        const int32_t *box = tab_defs[i].box;
+        int32_t sx = (box[0] + box[2] / 2) * 800 / 1024;
+        int32_t sy = (box[1] + box[3] / 2) * 600 / 768;
+        CHECK_PIPELINE(inq_world_panel_tab_at(w, 800u, 600u, sx, sy) == tab_defs[i].tab);
+    }
+    CHECK_PIPELINE(inq_world_panel_tab_at(w, 800u, 600u, 10, 10) == 0);
+
+    scene = malloc(sizeof *scene);
+    CHECK_PIPELINE(scene != NULL);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 800u, 600u));
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    /* The translucent gold center is composited over the darker item marker. */
+    CHECK_PIPELINE(pixel_is(&fb, 120u, 120u, (struct inq_rgba8){ 229u, 189u, 68u, 255u }));
+    CHECK_PIPELINE(!pixel_is(&fb, 200u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    uint64_t d_idle = inq_sw_fb_digest(&fb);
+    w->npcs[0].moving = true;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t d_walk = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_idle != d_walk);
+
+    chr->slots[6].ani.frames = loiter_frames;
+    chr->slots[6].ani.frame_count = 2u;
+    w->npcs[0].moving = false;
+    w->tick = 8u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(!pixel_is(&fb, 300u, 305u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+
+    for (int32_t screen = 1; screen <= TAB_COUNT; ++screen) {
+        uint64_t digest = 0u;
+        for (size_t pass = 0; pass < 2u; ++pass) {
+            inq_world_render_scene(scene, w, 800u, 600u, 100, 100, screen, false, 0, NULL, NULL);
+            CHECK_PIPELINE(scene->overflow_count == 0u);
+            CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+            uint64_t rendered = inq_sw_fb_digest(&fb);
+            CHECK_PIPELINE(rendered != 0u && (pass == 0u || rendered == digest));
+            digest = rendered;
+        }
+    }
+    w->has_level_gfx = true;
+    w->level_gfx.anims = door_anims;
+    w->level_gfx.anim_count = 2u;
+    w->level_gfx.widgets = &door_widget;
+    w->level_gfx.widget_count = 1u;
+    w->objects[1].opened = false;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(!pixel_is(&fb, 404u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    uint64_t d_closed = inq_sw_fb_digest(&fb);
+    w->objects[1].opened = true;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(!pixel_is(&fb, 404u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    uint64_t d_open = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_closed != d_open);
+
+    w->level_gfx.children = &bg_child;
+    w->level_gfx.child_count = 1u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(!pixel_is(&fb, 504u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    result = 0;
+
+cleanup:
+    if (w) {
+        w->level_gfx = (struct inq_lgfx){ 0 };
+        w->has_level_gfx = false;
+    }
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    if (w) {
+        free(w->ground_items);
+        free(w->objects);
+        free(w->chrs[0].chr.slots);
+        if (w->img_cache) inq_img_cache_destroy(w->img_cache);
+        if (w->vfs) inq_vfs_destroy(w->vfs);
+        free(w);
+    }
+    if (archive_attempted && unlink(archive) != 0 && errno != ENOENT) {
+        perror("unlink synthetic world archive");
+        result = 1;
+    }
+    if (dir_created && rmdir(dir) != 0) {
+        perror("rmdir synthetic world directory");
+        result = 1;
+    }
+    free(root);
     return result;
 }
 
@@ -708,6 +932,7 @@ int main(void)
     CHECK(test_ppm_and_bfi_text() == 0);
     CHECK(test_clipped_glyph_and_degenerate_quad() == 0);
     CHECK(test_blend_modes() == 0);
+    CHECK(test_world_render_npc_and_panels() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

@@ -205,9 +205,9 @@ static bool parse_objects(struct map_reader *r, struct inq_map *map)
         obj->f0 = map_u32le(p);
         obj->f4 = map_u32le(p + 4);
         obj->f8 = map_u32le(p + 8);
-        copy_cstr_field(p + 12, 40u, obj->name, sizeof obj->name);
-        copy_cstr_field(p + 52, 40u, obj->tag, sizeof obj->tag);
-        copy_cstr_field(p + 92, 40u, obj->extra, sizeof obj->extra);
+        copy_cstr_field(p + 12, 45u, obj->name, sizeof obj->name);
+        copy_cstr_field(p + 57, 30u, obj->tag, sizeof obj->tag);
+        copy_cstr_field(p + 87, 45u, obj->extra, sizeof obj->extra);
         uint32_t count = map_u32le(p + 132);
         if (count > INQ_FMT_MAP_MAX_RECORDS) {
             r->err = INQ_FMT_ERR_OVERFLOW;

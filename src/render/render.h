@@ -54,7 +54,9 @@ enum inq_blend_mode {
     INQ_BLEND_SHADOW_MUL = 1,
     INQ_BLEND_PREMUL = 2,
     INQ_BLEND_ADDITIVE = 3,
-    INQ_BLEND_ADD_ONE = 4
+    INQ_BLEND_ADD_ONE = 4,
+    INQ_BLEND_LIGHT_MUL = 5,
+    INQ_BLEND_ADD_SRCCOLOR = 6
 };
 
 struct inq_draw_cmd {

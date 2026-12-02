@@ -355,6 +355,13 @@ static int test_world_speed_isotropy(void)
     return 0;
 }
 
+static int test_world_npc_patrol_and_interact(void);
+static int test_world_objects_items_and_scripts(void);
+static int test_world_wall_blocks_interaction(void);
+static int test_world_door_blocking_and_npc_pursuit(void);
+static int test_world_hud_ui_actions_and_recursive_lookup(void);
+static int test_world_gamedata_hillbrandt_and_transition(void);
+
 int main(void)
 {
     struct inq_tick_clock clk;
@@ -816,5 +823,716 @@ int main(void)
     CHECK(test_world_concave_portal_path() == 0);
     CHECK(test_world_clamped_target_digest() == 0);
     CHECK(test_world_speed_isotropy() == 0);
+    CHECK(test_world_npc_patrol_and_interact() == 0);
+    CHECK(test_world_objects_items_and_scripts() == 0);
+    CHECK(test_world_wall_blocks_interaction() == 0);
+    CHECK(test_world_door_blocking_and_npc_pursuit() == 0);
+    CHECK(test_world_hud_ui_actions_and_recursive_lookup() == 0);
+    CHECK(test_world_gamedata_hillbrandt_and_transition() == 0);
     return 0;
+}
+
+#undef CHECK
+#define CHECK(cond)                                             \
+    do {                                                        \
+        if (!(cond)) {                                          \
+            fprintf(stderr, "%s:%d: check failed: %s\n",        \
+                    __FILE__, __LINE__, #cond);                 \
+            goto cleanup;                                       \
+        }                                                       \
+    } while (0)
+
+static bool click_at(struct inq_world *w, int32_t x, int32_t y)
+{
+    const struct inq_input_cmd cmd = {
+        .kind = INQ_CMD_PRIMARY_ACTION, .param = 1u, .x = x, .y = y
+    };
+    return inq_world_apply_cmd(w, &cmd, 800u, 600u);
+}
+
+static bool click_world_and_step(struct inq_world *w, int32_t x, int32_t y)
+{
+    if (!click_at(w, x - w->cam_x, y - w->cam_y))
+        return false;
+    for (unsigned int i = 0u; i < 40u && w->pending_kind != INQ_INTERACT_NONE; ++i)
+        inq_world_step(w, 800u, 600u);
+    return w->pending_kind == INQ_INTERACT_NONE;
+}
+
+static int test_world_npc_patrol_and_interact(void)
+{
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    w->world_max_x = 8000;
+    w->world_max_y = 8000;
+    w->has_level_map = true;
+    w->level_map.npc_count = 2u;
+    w->level_map.npcs = calloc(2u, sizeof *w->level_map.npcs);
+    CHECK(w->level_map.npcs != NULL);
+    for (size_t i = 0u; i < 2u; ++i) {
+        const int32_t start = i == 0u ? 100 : 4000;
+        struct inq_map_npc *npc = &w->level_map.npcs[i];
+        npc->x = start;
+        npc->y = start;
+        npc->waypoints = calloc(2u, sizeof *npc->waypoints);
+        CHECK(npc->waypoints != NULL);
+        npc->waypoint_count = 2u;
+        npc->waypoints[0] = (struct inq_map_point){ start, start };
+        npc->waypoints[1] = (struct inq_map_point){ start + 40, start };
+        w->npcs[i] = (struct inq_world_npc){
+            .x = start, .y = start,
+            .x_q16 = start * INT64_C(65536), .y_q16 = start * INT64_C(65536),
+            .map_index = i, .wp_index = 1u
+        };
+    }
+    strcpy(w->npcs[0].vis_name, "Merchant Test");
+    w->npc_count = 2u;
+    uint64_t vis0 = inq_world_visible_npc_hash(w, 800u, 600u);
+    w->npcs[1].x += 5;
+    CHECK(inq_world_visible_npc_hash(w, 800u, 600u) == vis0);
+    w->npcs[1].x -= 5;
+
+    w->player_x = 60;
+    w->player_y = 100;
+    w->player_x_q16 = 60 * INT64_C(65536);
+    w->player_y_q16 = 100 * INT64_C(65536);
+    for (unsigned int i = 0u; i < 25u && w->npcs[0].wait_ticks == 0u; ++i) {
+        inq_world_step(w, 800u, 600u);
+        CHECK(w->npcs[1].x - 4000 == w->npcs[0].x - 100);
+        CHECK(w->npcs[1].y == 4000);
+    }
+    CHECK(w->npcs[0].x == 140 && w->npcs[0].y == 100);
+    CHECK(w->npcs[0].wait_ticks > 0u && !w->npcs[0].moving);
+    CHECK(w->npcs[1].x == 4040);
+    CHECK(inq_world_visible_npc_hash(w, 800u, 600u) != vis0);
+    CHECK(click_world_and_step(w, w->npcs[0].x, w->npcs[0].y));
+    CHECK(w->active_npc_index == 0);
+    CHECK(w->player_dir == 6u && w->npcs[0].dir == 0u);
+    CHECK(w->log_count > 0u &&
+          strcmp(w->log_lines[w->log_count - 1u], "Merchant Test") == 0);
+    const int32_t paused_x = w->npcs[0].x;
+    CHECK(click_at(w, 300 - w->cam_x, 100 - w->cam_y));
+    for (unsigned int i = 0u; i < 80u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->active_npc_index == -1 && w->npcs[0].x < paused_x);
+    result = 0;
+cleanup:
+    if (w != NULL)
+        inq_map_free(&w->level_map);
+    free(w);
+    return result;
+}
+
+static int test_world_objects_items_and_scripts(void)
+{
+#define CHECK_OBJECTS(cond)                                            \
+    do {                                                               \
+        if (!(cond)) {                                                 \
+            fprintf(stderr, "%s:%d: check failed: %s\n",                \
+                    __FILE__, __LINE__, #cond);                         \
+            goto cleanup;                                              \
+        }                                                              \
+    } while (0)
+    static const struct {
+        const char *name;
+        const char *text;
+    } scripts[] = {
+        { "KasnaA", "if (_KasnaA == 0) then (givemoney 50;)" },
+        { "BadScript", "if (_Unset == 1) then (givemoney 99;) else (notgivemoney 77;)" },
+        { "IntVarScript",
+          "_IntVar = 2; if (_IntVar == 1) then (givemoney 99;) "
+          "else (if (_IntVar == 2) then (givemoney 15;);); "
+          "_IntVar = 0; if (_IntVar == 0) then (givemoney 5;);" },
+        { "LevelScoped", "givemoney 11;" },
+        { "MalformedScript", "givemoney 50; if (broken" },
+        { "GarbageScript", "givemoney 50 trailing_junk;" }
+    };
+    static const char many_vars_tail[] = "if (v79 == 80) then (givemoney 7;);";
+    const size_t script_count = sizeof scripts / sizeof scripts[0];
+    const size_t many_vars_capacity = 80u * (sizeof "v79 = 80; " - 1u) + sizeof many_vars_tail;
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK_OBJECTS(w != NULL);
+    strcpy(w->level_name, "levelA");
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    w->world_max_x = 1000;
+    w->world_max_y = 1000;
+    w->player_x = 100;
+    w->player_y = 100;
+    w->player_x_q16 = 100 * INT64_C(65536);
+    w->player_y_q16 = 100 * INT64_C(65536);
+    w->ground_items = calloc(6u, sizeof *w->ground_items);
+    CHECK_OBJECTS(w->ground_items != NULL);
+    w->ground_item_cap = 6u;
+    w->ground_item_count = 6u;
+    w->ground_items[0] = (struct inq_world_item){
+        .x = 120, .y = 100, .kind = 0u, .count = 1u, .item_id = "Dyka", .vis_name = "Dagger"
+    };
+    w->ground_items[1] = (struct inq_world_item){
+        .x = 140, .y = 100, .kind = 0u, .count = 2u, .item_id = "Zlato", .vis_name = "Gold"
+    };
+    w->ground_items[2] = (struct inq_world_item){
+        .x = 180, .y = 110, .kind = 1u, .count = 1u,
+        .item_id = "LektvarZivota", .vis_name = "Health Potion"
+    };
+    w->ground_items[4] = (struct inq_world_item){
+        .x = 205, .y = 165, .kind = 1u, .count = 1u,
+        .item_id = "ManaPotion", .vis_name = "Mana Potion"
+    };
+    w->ground_items[5] = (struct inq_world_item){
+        .x = 740, .y = 100, .kind = 0u, .count = 1u, .item_id = "Dyka", .vis_name = "Dagger"
+    };
+    for (size_t i = 0u; i < w->ground_item_count; ++i)
+        w->ground_items[i].map_index = i;
+    w->objects = calloc(13u, sizeof *w->objects);
+    CHECK_OBJECTS(w->objects != NULL);
+    w->object_cap = 13u;
+    w->object_count = 13u;
+    w->objects[0] = (struct inq_world_object){
+        .kind = INQ_OBJ_CONTAINER, .x = 170, .y = 100,
+        .interact_x = 170, .interact_y = 100, .name = "Chest1"
+    };
+    w->objects[1] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .x = 180, .y = 340,
+        .interact_x = 171, .interact_y = 340, .name = "Door1", .locked = false
+    };
+    w->objects[2] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .x = 300, .y = 240,
+        .interact_x = 291, .interact_y = 240, .name = "Door2", .locked = true
+    };
+    w->objects[3] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = 300, .y = 100,
+        .interact_x = 300, .interact_y = 100, .name = "KasnaA"
+    };
+    w->objects[4] = (struct inq_world_object){
+        .kind = INQ_OBJ_WORLDMAP, .x = 340, .y = 100,
+        .interact_x = 340, .interact_y = 100, .map_index = 4u
+    };
+    w->objects[5] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = 400, .y = 100,
+        .interact_x = 400, .interact_y = 100, .name = "BadScript", .map_index = 5u
+    };
+    w->objects[6] = (struct inq_world_object){
+        .kind = INQ_OBJ_CONTAINER, .x = 200, .y = 160,
+        .interact_x = 200, .interact_y = 160, .name = "Chest2", .map_index = 6u
+    };
+    w->objects[7] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = 460, .y = 100,
+        .interact_x = 460, .interact_y = 100, .name = "IntVarScript", .map_index = 7u
+    };
+    w->objects[8] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = 520, .y = 100,
+        .interact_x = 520, .interact_y = 100, .name = "LevelScoped", .map_index = 8u
+    };
+    w->objects[9] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = 580, .y = 100,
+        .interact_x = 580, .interact_y = 100, .name = "ManyVars", .map_index = 9u
+    };
+    w->objects[10] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = 640, .y = 100,
+        .interact_x = 640, .interact_y = 100, .name = "MalformedScript", .map_index = 10u
+    };
+    w->objects[11] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = 700, .y = 100,
+        .interact_x = 700, .interact_y = 100, .name = "GarbageScript", .map_index = 11u
+    };
+    w->objects[12] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .x = 755, .y = 100,
+        .interact_x = 755, .interact_y = 100,
+        .name = "NearItemDoor", .opened = false, .map_index = 12u
+    };
+    w->has_level_map = true;
+    w->level_map.script_count = script_count + 1u;
+    w->level_map.scripts = calloc(w->level_map.script_count, sizeof *w->level_map.scripts);
+    CHECK_OBJECTS(w->level_map.scripts != NULL);
+    for (size_t i = 0u; i < script_count; ++i) {
+        struct inq_map_script *script = &w->level_map.scripts[i];
+        strcpy(script->name, scripts[i].name);
+        script->utf8_len = strlen(scripts[i].text);
+        script->utf8 = malloc(script->utf8_len + 1u);
+        CHECK_OBJECTS(script->utf8 != NULL);
+        memcpy(script->utf8, scripts[i].text, script->utf8_len + 1u);
+    }
+    struct inq_map_script *script = &w->level_map.scripts[script_count];
+    strcpy(script->name, "ManyVars");
+    script->utf8 = malloc(many_vars_capacity);
+    CHECK_OBJECTS(script->utf8 != NULL);
+    size_t used = 0u;
+    for (unsigned int i = 0u; i < 80u; ++i) {
+        const size_t remaining = many_vars_capacity - used;
+        const int written = snprintf(script->utf8 + used, remaining, "v%u = %u; ", i, i + 1u);
+        CHECK_OBJECTS(written >= 0 && (size_t)written < remaining);
+        used += (size_t)written;
+    }
+    CHECK_OBJECTS(sizeof many_vars_tail <= many_vars_capacity - used);
+    memcpy(script->utf8 + used, many_vars_tail, sizeof many_vars_tail);
+    script->utf8_len = used + sizeof many_vars_tail - 1u;
+
+    uint64_t digest = inq_world_digest(w);
+    uint64_t object_hash = inq_world_object_state_hash(w);
+    CHECK_OBJECTS(click_world_and_step(w, 120, 100));
+    CHECK_OBJECTS(w->ground_items[0].collected && w->inventory_count == 1u);
+    CHECK_OBJECTS(w->inventory[0].count == 1u);
+    CHECK_OBJECTS(inq_world_add_inventory(w, "Dyka", "Dagger", 2u));
+    CHECK_OBJECTS(w->inventory_count == 1u && w->inventory[0].count == 3u);
+    CHECK_OBJECTS(click_world_and_step(w, 140, 100));
+    CHECK_OBJECTS(w->ground_items[1].collected && w->gold == 20);
+    CHECK_OBJECTS(click_world_and_step(w, 170, 100));
+    CHECK_OBJECTS(w->objects[0].looted && w->ground_items[2].collected && w->inventory_count == 2u);
+    CHECK_OBJECTS(!w->ground_items[4].collected && !w->objects[6].looted);
+    CHECK_OBJECTS(click_world_and_step(w, 200, 160));
+    CHECK_OBJECTS(w->ground_items[4].collected && w->objects[6].looted && w->inventory_count == 3u);
+
+    /* Click each door at its interaction point. */
+    CHECK_OBJECTS(click_world_and_step(w, 171, 340));
+    CHECK_OBJECTS(w->objects[1].opened);
+    CHECK_OBJECTS(click_world_and_step(w, 171, 340));
+    CHECK_OBJECTS(!w->objects[1].opened);
+    CHECK_OBJECTS(click_world_and_step(w, 291, 240));
+    CHECK_OBJECTS(!w->objects[2].opened && w->log_count > 0u &&
+                  strcmp(w->log_lines[w->log_count - 1u], "Locked") == 0);
+
+    const size_t deltas_before_doors = w->level_delta_count;
+    for (size_t k = 0u; k < 540u; ++k) {
+        const bool was_open = w->objects[1].opened;
+        w->objects[1].map_index = 1000u + k;
+        CHECK_OBJECTS(click_world_and_step(w, 171, 340));
+        CHECK_OBJECTS(w->objects[1].opened != was_open);
+    }
+    CHECK_OBJECTS(w->level_delta_count == deltas_before_doors + 540u);
+
+    const size_t deltas_before_kasna = w->level_delta_count;
+    CHECK_OBJECTS(click_world_and_step(w, 300, 100));
+    CHECK_OBJECTS(w->objects[3].triggered && w->gold == 70);
+    CHECK_OBJECTS(w->level_delta_count == deltas_before_kasna + 1u);
+    CHECK_OBJECTS(click_world_and_step(w, 300, 100));
+    CHECK_OBJECTS(w->gold == 70 && w->level_delta_count == deltas_before_kasna + 1u);
+    CHECK_OBJECTS(click_world_and_step(w, 340, 100));
+    CHECK_OBJECTS(inq_world_take_ui_action(w) == INQ_WORLD_UI_MAP);
+
+    const size_t saved_inventory_count = w->inventory_count;
+    for (size_t i = saved_inventory_count; i < INQ_WORLD_MAX_INVENTORY; ++i) {
+        char item_id[sizeof w->inventory[0].item_id];
+        snprintf(item_id, sizeof item_id, "Filler%zu", i);
+        CHECK_OBJECTS(inq_world_add_inventory(w, item_id, item_id, 1u));
+    }
+    /* Spawn this after the world-map click, which is within its pickup radius. */
+    w->ground_items[3] = (struct inq_world_item){
+        .x = 360, .y = 100, .kind = 0u, .count = 1u,
+        .item_id = "PotionFull", .vis_name = "PotionFull", .map_index = 3u
+    };
+    CHECK_OBJECTS(click_world_and_step(w, 360, 100));
+    CHECK_OBJECTS(!w->ground_items[3].collected);
+    CHECK_OBJECTS(w->log_count > 0u &&
+                  strcmp(w->log_lines[w->log_count - 1u], "Inventory full") == 0);
+    w->inventory_count = saved_inventory_count;
+
+    const int32_t gold_before_bad_script = w->gold;
+    CHECK_OBJECTS(click_world_and_step(w, 400, 100));
+    CHECK_OBJECTS(w->objects[5].triggered && w->gold == gold_before_bad_script);
+
+    CHECK_OBJECTS(click_world_and_step(w, 460, 100));
+    CHECK_OBJECTS(w->objects[7].triggered && w->gold == gold_before_bad_script + 20);
+
+    const int32_t gold_before_level_script = w->gold;
+    CHECK_OBJECTS(click_world_and_step(w, 520, 100));
+    CHECK_OBJECTS(w->objects[8].triggered && w->gold == gold_before_level_script + 11);
+    CHECK_OBJECTS(click_world_and_step(w, 520, 100));
+    CHECK_OBJECTS(w->gold == gold_before_level_script + 11);
+    const size_t deltas_before_level_b = w->level_delta_count;
+    strcpy(w->level_name, "levelB");
+    w->objects[8].triggered = false;
+    CHECK_OBJECTS(click_world_and_step(w, 520, 100));
+    CHECK_OBJECTS(w->objects[8].triggered && w->gold == gold_before_level_script + 22);
+    CHECK_OBJECTS(w->level_delta_count == deltas_before_level_b + 1u);
+
+    const int32_t gold_before_many_vars = w->gold;
+    const size_t flags_before_many_vars = w->script_flag_count;
+    CHECK_OBJECTS(click_world_and_step(w, 580, 100));
+    CHECK_OBJECTS(w->objects[9].triggered && w->gold == gold_before_many_vars + 7);
+    CHECK_OBJECTS(w->script_flag_count >= flags_before_many_vars + 80u);
+
+    const int32_t gold_before_malformed = w->gold;
+    CHECK_OBJECTS(click_world_and_step(w, 640, 100));
+    CHECK_OBJECTS(!w->objects[10].triggered && w->gold == gold_before_malformed);
+
+    const int32_t gold_before_garbage = w->gold;
+    CHECK_OBJECTS(click_world_and_step(w, 700, 100));
+    CHECK_OBJECTS(!w->objects[11].triggered && w->gold == gold_before_garbage);
+
+    CHECK_OBJECTS(click_world_and_step(w, 755, 100));
+    CHECK_OBJECTS(w->objects[12].opened && !w->ground_items[5].collected);
+
+    CHECK_OBJECTS(inq_world_digest(w) != digest);
+    CHECK_OBJECTS(inq_world_object_state_hash(w) != object_hash);
+    result = 0;
+cleanup:
+    inq_world_destroy(w);
+    free(w);
+#undef CHECK_OBJECTS
+    return result;
+}
+
+static int test_world_wall_blocks_interaction(void)
+{
+    const struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 100, 0, 0u }, { 100, 100, 0u }, { 0, 100, 0u },
+        { 110, 0, 0u }, { 210, 0, 0u }, { 210, 100, 0u }, { 110, 100, 0u },
+    };
+    const struct inq_mps_poly polys[] = {
+        { .vert_start = 0u, .vert_count = 4u,
+          .min_x = 0, .min_y = 0, .max_x = 100, .max_y = 100 },
+        { .vert_start = 4u, .vert_count = 4u,
+          .min_x = 110, .min_y = 0, .max_x = 210, .max_y = 100 },
+    };
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->level_mps.verts = malloc(sizeof verts);
+    w->level_mps.polys = malloc(sizeof polys);
+    CHECK(w->level_mps.verts != NULL && w->level_mps.polys != NULL);
+    memcpy(w->level_mps.verts, verts, sizeof verts);
+    memcpy(w->level_mps.polys, polys, sizeof polys);
+    w->level_mps.vert_count = sizeof verts / sizeof verts[0];
+    w->level_mps.poly_count = sizeof polys / sizeof polys[0];
+    w->has_level_mps = true;
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    w->world_max_x = 400;
+    w->world_max_y = 400;
+    w->player_x = 90;
+    w->player_y = 50;
+    w->player_x_q16 = 90 * INT64_C(65536);
+    w->player_y_q16 = 50 * INT64_C(65536);
+    w->ground_items = calloc(1u, sizeof *w->ground_items);
+    CHECK(w->ground_items != NULL);
+    w->ground_item_cap = 1u;
+    w->ground_item_count = 1u;
+    w->ground_items[0] = (struct inq_world_item){
+        .x = 130, .y = 50, .kind = 0u, .count = 1u,
+        .item_id = "Dyka", .vis_name = "Dagger", .map_index = 0u
+    };
+
+    CHECK(click_at(w, 130 - w->cam_x, 50 - w->cam_y));
+    for (unsigned int i = 0u; i < 20u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(!w->ground_items[0].collected);
+    result = 0;
+cleanup:
+    inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static int test_world_door_blocking_and_npc_pursuit(void)
+{
+    const struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 100, 0, 0u }, { 100, 100, 0u }, { 0, 100, 0u },
+        { 102, 0, 0u }, { 200, 0, 0u }, { 200, 100, 0u }, { 102, 100, 0u },
+    };
+    const struct inq_mps_poly polys[] = {
+        { .vert_start = 0u, .vert_count = 4u,
+          .min_x = 0, .min_y = 0, .max_x = 100, .max_y = 100 },
+        { .vert_start = 4u, .vert_count = 4u,
+          .min_x = 102, .min_y = 0, .max_x = 200, .max_y = 100 },
+    };
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    w->world_max_x = 1000;
+    w->world_max_y = 1000;
+    w->player_x = 100;
+    w->player_y = 100;
+    w->player_x_q16 = 100 * INT64_C(65536);
+    w->player_y_q16 = 100 * INT64_C(65536);
+    w->objects = calloc(1u, sizeof *w->objects);
+    CHECK(w->objects != NULL);
+    w->object_cap = 1u;
+    w->object_count = 1u;
+    w->objects[0] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .x = 160, .y = 100,
+        .interact_x = 115, .interact_y = 100,
+        .name = "TestDoor", .opened = false, .map_index = 0u
+    };
+
+    CHECK(click_at(w, 240 - w->cam_x, 100 - w->cam_y));
+    for (unsigned int i = 0u; i < 40u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x < 160);
+    CHECK(click_world_and_step(w, 115, 100));
+    CHECK(w->objects[0].opened);
+    CHECK(click_at(w, 240 - w->cam_x, 100 - w->cam_y));
+    for (unsigned int i = 0u; i < 40u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x >= 230);
+    inq_world_destroy(w);
+    free(w);
+    w = NULL;
+
+    w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    w->world_max_x = 1000;
+    w->world_max_y = 1000;
+    w->player_x = 40;
+    w->player_y = 100;
+    w->player_x_q16 = 40 * INT64_C(65536);
+    w->player_y_q16 = 100 * INT64_C(65536);
+    w->has_level_map = true;
+    w->level_map.npcs = calloc(1u, sizeof *w->level_map.npcs);
+    CHECK(w->level_map.npcs != NULL);
+    w->level_map.npc_count = 1u;
+    struct inq_map_npc *npc = &w->level_map.npcs[0];
+    npc->waypoints = calloc(2u, sizeof *npc->waypoints);
+    CHECK(npc->waypoints != NULL);
+    npc->waypoint_count = 2u;
+    npc->waypoints[0] = (struct inq_map_point){ 140, 100 };
+    npc->waypoints[1] = (struct inq_map_point){ 320, 100 };
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .x = 140, .y = 100,
+        .x_q16 = 140 * INT64_C(65536), .y_q16 = 100 * INT64_C(65536),
+        .map_index = 0u, .wp_index = 1u
+    };
+
+    CHECK(click_at(w, 140 - w->cam_x, 100 - w->cam_y));
+    for (unsigned int i = 0u; i < 80u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->active_npc_index == 0);
+    inq_world_destroy(w);
+    free(w);
+    w = NULL;
+
+    w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    w->world_max_x = 300;
+    w->world_max_y = 300;
+    w->has_level_mps = true;
+    w->level_mps.verts = malloc(sizeof verts);
+    w->level_mps.polys = malloc(sizeof polys);
+    CHECK(w->level_mps.verts != NULL && w->level_mps.polys != NULL);
+    memcpy(w->level_mps.verts, verts, sizeof verts);
+    memcpy(w->level_mps.polys, polys, sizeof polys);
+    w->level_mps.vert_count = sizeof verts / sizeof verts[0];
+    w->level_mps.poly_count = sizeof polys / sizeof polys[0];
+    w->has_level_map = true;
+    w->level_map.npcs = calloc(1u, sizeof *w->level_map.npcs);
+    CHECK(w->level_map.npcs != NULL);
+    w->level_map.npc_count = 1u;
+    npc = &w->level_map.npcs[0];
+    npc->waypoints = calloc(2u, sizeof *npc->waypoints);
+    CHECK(npc->waypoints != NULL);
+    npc->waypoint_count = 2u;
+    npc->waypoints[0] = (struct inq_map_point){ 100, 50 };
+    npc->waypoints[1] = (struct inq_map_point){ 103, 50 };
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .x = 100, .y = 50,
+        .x_q16 = 100 * INT64_C(65536), .y_q16 = 50 * INT64_C(65536),
+        .map_index = 0u, .wp_index = 1u, .wait_ticks = 0u
+    };
+
+    for (unsigned int i = 0u; i < 5u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->npcs[0].x <= 100);
+    inq_world_destroy(w);
+    free(w);
+    w = NULL;
+
+    const struct inq_mps_vert detour_verts[] = {
+        { 0, 0, 0u }, { 81, 0, 0u }, { 81, 200, 0u }, { 0, 200, 0u },
+        { 79, 0, 0u }, { 161, 0, 0u }, { 161, 60, 0u }, { 79, 60, 0u },
+        { 79, 140, 0u }, { 161, 140, 0u }, { 161, 200, 0u }, { 79, 200, 0u },
+        { 159, 0, 0u }, { 240, 0, 0u }, { 240, 200, 0u }, { 159, 200, 0u },
+    };
+    const struct inq_mps_poly detour_polys[] = {
+        { .vert_start = 0u, .vert_count = 4u,
+          .min_x = 0, .min_y = 0, .max_x = 81, .max_y = 200 },
+        { .vert_start = 4u, .vert_count = 4u,
+          .min_x = 79, .min_y = 0, .max_x = 161, .max_y = 60 },
+        { .vert_start = 8u, .vert_count = 4u,
+          .min_x = 79, .min_y = 140, .max_x = 161, .max_y = 200 },
+        { .vert_start = 12u, .vert_count = 4u,
+          .min_x = 159, .min_y = 0, .max_x = 240, .max_y = 200 },
+    };
+    w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    w->world_max_x = 300;
+    w->world_max_y = 300;
+    w->player_x = 40;
+    w->player_y = 30;
+    w->player_x_q16 = 40 * INT64_C(65536);
+    w->player_y_q16 = 30 * INT64_C(65536);
+    w->has_level_mps = true;
+    w->mps_has_portals = false;
+    w->level_mps.verts = malloc(sizeof detour_verts);
+    w->level_mps.polys = malloc(sizeof detour_polys);
+    CHECK(w->level_mps.verts != NULL && w->level_mps.polys != NULL);
+    memcpy(w->level_mps.verts, detour_verts, sizeof detour_verts);
+    memcpy(w->level_mps.polys, detour_polys, sizeof detour_polys);
+    w->level_mps.vert_count = sizeof detour_verts / sizeof detour_verts[0];
+    w->level_mps.poly_count = sizeof detour_polys / sizeof detour_polys[0];
+    w->objects = calloc(1u, sizeof *w->objects);
+    CHECK(w->objects != NULL);
+    w->object_cap = 1u;
+    w->object_count = 1u;
+    w->objects[0] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .x = 120, .y = 30,
+        .interact_x = 120, .interact_y = 30, .name = "TopCorridorDoor", .opened = false
+    };
+
+    bool crossed_bottom_corridor = false;
+    CHECK(click_at(w, 200 - w->cam_x, 30 - w->cam_y));
+    for (unsigned int i = 0u; i < 120u; ++i) {
+        inq_world_step(w, 800u, 600u);
+        if (w->player_x > 81 && w->player_x < 159 && w->player_y >= 140)
+            crossed_bottom_corridor = true;
+    }
+    CHECK(crossed_bottom_corridor && w->player_x >= 180);
+    result = 0;
+cleanup:
+    inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static int test_world_hud_ui_actions_and_recursive_lookup(void)
+{
+    struct inq_ani anims[] = {
+        { .enabled = true, .box = { 1, 7, 76, 92 } },
+        { .enabled = true, .box = { 200, 200, 20, 20 } },
+        { .enabled = true, .box = { 200, 230, 20, 20 } },
+        { .enabled = true, .box = { 200, 260, 30, 30 } }
+    };
+    uint32_t anim_indices[] = { 0u, 1u, 2u, 3u };
+    struct inq_lgfx_widget widgets[] = {
+        { .name = "portrait_lct", .anim_indices = &anim_indices[0], .anim_index_count = 1u },
+        { .name = "maintop_bt2", .anim_indices = &anim_indices[1], .anim_index_count = 1u },
+        { .name = "mainbottom_bt2", .anim_indices = &anim_indices[2], .anim_index_count = 1u },
+        { .name = "unislot3_ia", .anim_indices = &anim_indices[3], .anim_index_count = 1u }
+    };
+    struct inq_lgfx_node journal_uic = { .name = "journal_uic" };
+    struct inq_lgfx_node frame_uic = {
+        .name = "frame_uic", .children = &journal_uic, .child_count = 1u
+    };
+    struct inq_lgfx_node main_uic = {
+        .name = "main_uic", .children = &frame_uic, .child_count = 1u,
+        .anims = anims, .anim_count = 4u, .widgets = widgets, .widget_count = 4u
+    };
+    struct inq_lgfx_node unislots_uic = {
+        .name = "unislots_uic", .children = &main_uic, .child_count = 1u
+    };
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->has_ui_gfx = true;
+    w->ui_gfx.children = &unislots_uic;
+    w->ui_gfx.child_count = 1u;
+    CHECK(inq_world_find_ui_child(w->ui_gfx.children, w->ui_gfx.child_count,
+                                 "journal_uic") == &journal_uic);
+    CHECK(click_at(w, 20, 20));
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_CHARACTER);
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_NONE);
+    CHECK(click_at(w, 210, 210));
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_JOURNAL);
+    CHECK(click_at(w, 210, 240));
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_INVENTORY);
+    CHECK(click_at(w, 210, 270));
+    CHECK(w->hotbar_slot == 2u);
+    result = 0;
+cleanup:
+    free(w);
+    return result;
+}
+
+static bool has_portal_to(const struct inq_world *w, const char *level, int32_t x, int32_t y)
+{
+    for (size_t i = 0u; i < w->object_count; ++i) {
+        const struct inq_world_object *obj = &w->objects[i];
+        if (obj->kind == INQ_OBJ_PORTAL && strcmp(obj->dst_level, level) == 0 &&
+            obj->dst_x == x && obj->dst_y == y)
+            return true;
+    }
+    return false;
+}
+
+static int test_world_gamedata_hillbrandt_and_transition(void)
+{
+    FILE *fp = fopen("/srv/storage/games/inquisitor-port/installed/app/GameData/01_levels.dat", "rb");
+    if (!fp)
+        return 0;
+    fclose(fp);
+
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    CHECK(inq_world_init(w, "/srv/storage/games/inquisitor-port/installed/app/GameData",
+                         "hillbrandt", false, 0, 0, 800u, 600u));
+    CHECK(w->npc_count == 102u && w->chr_count >= 25u);
+    CHECK(w->has_automap_gfx && w->npcs[0].vis_name[0] != '\0');
+    CHECK(has_portal_to(w, "muc1", 385, 285));
+
+    w->gold = 77;
+    CHECK(inq_world_add_inventory(w, "TestRelic", "Test Relic", 1u));
+
+    size_t door_idx = 0u;
+    for (; door_idx < w->object_count; ++door_idx) {
+        const struct inq_world_object *door = &w->objects[door_idx];
+        if (door->kind == INQ_OBJ_DOOR && !door->locked && !door->opened)
+            break;
+    }
+    CHECK(door_idx < w->object_count);
+    size_t item_idx = 0u;
+    for (; item_idx < w->ground_item_count; ++item_idx) {
+        const struct inq_world_item *item = &w->ground_items[item_idx];
+        if (item->kind == 0u && !item->collected)
+            break;
+    }
+    CHECK(item_idx < w->ground_item_count);
+
+    /* Queue the interactions in reach to isolate persistence from hit testing. */
+    w->player_x = w->objects[door_idx].interact_x;
+    w->player_y = w->objects[door_idx].interact_y;
+    w->pending_kind = INQ_INTERACT_OBJECT;
+    w->pending_index = (int32_t)door_idx;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->objects[door_idx].opened);
+
+    w->player_x = w->ground_items[item_idx].x;
+    w->player_y = w->ground_items[item_idx].y;
+    w->pending_kind = INQ_INTERACT_ITEM;
+    w->pending_index = (int32_t)item_idx;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->ground_items[item_idx].collected);
+
+    const int32_t gold_before_travel = w->gold;
+    const size_t inventory_before_travel = w->inventory_count;
+    CHECK(!inq_world_change_level(w, "nonexistent_level_xyz", true, 10, 10, 800u, 600u));
+    CHECK(strcmp(w->level_name, "hillbrandt") == 0);
+    CHECK(inq_world_change_level(w, "muc1", true, 385, 285, 800u, 600u));
+    CHECK(w->world_min_x == 0 && w->world_min_y == 0 && w->world_max_x == 1222 && w->world_max_y == 810);
+    CHECK(strcmp(w->level_name, "muc1") == 0 && w->level_gen == 1u);
+    CHECK(w->gold == gold_before_travel && w->inventory_count == inventory_before_travel);
+    CHECK(has_portal_to(w, "hillbrandt", 6440, 4300));
+    CHECK(inq_world_change_level(w, "Hillbrandt", true, 6440, 4300, 800u, 600u));
+    CHECK(strcmp(w->level_name, "hillbrandt") == 0 && w->level_gen == 2u);
+    CHECK(w->gold == gold_before_travel && w->inventory_count == inventory_before_travel);
+    CHECK(door_idx < w->object_count && w->objects[door_idx].opened);
+    CHECK(item_idx < w->ground_item_count && w->ground_items[item_idx].collected);
+    result = 0;
+cleanup:
+    inq_world_destroy(w);
+    free(w);
+    return result;
 }

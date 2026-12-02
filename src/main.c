@@ -115,6 +115,12 @@ struct visual_snapshot {
     int32_t world_cam_y;
     uint32_t world_log_seq;
     int32_t world_log_scroll;
+    uint32_t world_level_gen;
+    uint64_t world_vis_npc_hash;
+    uint64_t world_obj_hash;
+    int32_t world_gold;
+    uint32_t world_inv_count;
+    uint32_t world_hotbar_slot;
 };
 
 struct interactive_ctx {
@@ -275,6 +281,12 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_cam_y = ctx->world->cam_y;
         v.world_log_seq = ctx->world->log_seq;
         v.world_log_scroll = ctx->world->log_scroll;
+        v.world_level_gen = ctx->world->level_gen;
+        v.world_vis_npc_hash = inq_world_visible_npc_hash(ctx->world, ctx->cfg->width, ctx->cfg->height);
+        v.world_obj_hash = inq_world_object_state_hash(ctx->world);
+        v.world_gold = ctx->world->gold;
+        v.world_inv_count = (uint32_t)ctx->world->inventory_count;
+        v.world_hotbar_slot = ctx->world->hotbar_slot;
     }
     return v;
 }
@@ -289,7 +301,13 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_level_phase != b->world_level_phase ||
           a->world_npc_phase != b->world_npc_phase ||
           a->world_cam_x != b->world_cam_x || a->world_cam_y != b->world_cam_y ||
-          a->world_log_seq != b->world_log_seq || a->world_log_scroll != b->world_log_scroll))) {
+          a->world_log_seq != b->world_log_seq || a->world_log_scroll != b->world_log_scroll ||
+          a->world_level_gen != b->world_level_gen ||
+          a->world_vis_npc_hash != b->world_vis_npc_hash ||
+          a->world_obj_hash != b->world_obj_hash ||
+          a->world_gold != b->world_gold ||
+          a->world_inv_count != b->world_inv_count ||
+          a->world_hotbar_slot != b->world_hotbar_slot))) {
         return false;
     }
     for (uint32_t i = 0u; i < INQ_SIM_ACTOR_COUNT; ++i) {
@@ -611,6 +629,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_PRIMARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+            if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
+                int32_t tab = inq_world_panel_tab_at(ctx->world, ctx->cfg->width,
+                                                     ctx->cfg->height, cmd->x, cmd->y);
+                if (tab >= 1 && tab <= 5) ctx->ui_screen = tab;
+                break;
+            }
             struct menu_layout ml;
             compute_menu_layout((int32_t)ctx->cfg->width, (int32_t)ctx->cfg->height, &ml);
             bool hit = false;
@@ -638,6 +662,11 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_SECONDARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+            if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
+                ctx->ui_screen = 0;
+                ctx->ui_confirm_count++;
+                break;
+            }
             struct menu_layout ml;
             compute_menu_layout((int32_t)ctx->cfg->width, (int32_t)ctx->cfg->height, &ml);
             if (cmd->x >= ml.px && cmd->x < ml.px + ml.pw &&
@@ -651,6 +680,26 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     default:
         break;
     }
+}
+
+static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_ns)
+{
+    if (!ctx || !ctx->world) return false;
+    enum inq_world_ui_action act = inq_world_take_ui_action(ctx->world);
+    if (act == INQ_WORLD_UI_NONE) return false;
+    int32_t screen_id = 0;
+    switch (act) {
+    case INQ_WORLD_UI_INVENTORY: screen_id = 1; break;
+    case INQ_WORLD_UI_JOURNAL:   screen_id = 2; break;
+    case INQ_WORLD_UI_MAP:       screen_id = 3; break;
+    case INQ_WORLD_UI_CHARACTER: screen_id = 4; break;
+    case INQ_WORLD_UI_SPELLS:    screen_id = 5; break;
+    case INQ_WORLD_UI_NONE:      break;
+    }
+    if (screen_id == 0) return false;
+    toggle_screen(ctx, screen_id);
+    sync_overlay_state(ctx, at_time_ns);
+    return true;
 }
 
 static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
@@ -710,6 +759,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
             if (ctx->world) {
                 bool consumed = inq_world_apply_cmd(ctx->world, &cmd,
                                                     ctx->cfg->width, ctx->cfg->height);
+                (void)apply_world_ui_action(ctx, at_time_ns);
                 if (!consumed && cmd.kind != INQ_CMD_NONE) {
                     consumed = inq_sim_apply_cmd(&ctx->sim, &cmd,
                                                  ctx->cfg->width, ctx->cfg->height);
@@ -772,7 +822,10 @@ static void advance_clock_to(struct interactive_ctx *ctx, uint64_t target_ns)
         if (ctx->last_event_ns < tick_time_ns) ctx->last_event_ns = tick_time_ns;
         if (stepped > 0u) {
             inq_sim_step(&ctx->sim);
-            if (ctx->world) inq_world_step(ctx->world, ctx->cfg->width, ctx->cfg->height);
+            if (ctx->world) {
+                inq_world_step(ctx->world, ctx->cfg->width, ctx->cfg->height);
+                (void)apply_world_ui_action(ctx, tick_time_ns);
+            }
             ctx->ticks_executed++;
             steps_done++;
         }
@@ -976,7 +1029,7 @@ struct world_overlay_ctx {
 static void render_world_overlay_cb(struct inq_scene *scene, void *opaque)
 {
     const struct world_overlay_ctx *ov = (const struct world_overlay_ctx *)opaque;
-    if (ov->vis->paused || ov->vis->ui_screen != 0)
+    if (ov->vis->paused && ov->vis->ui_screen == 0)
         render_overlay_menu(scene, ov->vw, ov->vh, ov->vis, 3u, 40);
     if (ov->vis->drag_active) {
         int32_t dx = clamp_i32_local(ov->vis->drag_x - 8, 0,

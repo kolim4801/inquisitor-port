@@ -41,7 +41,7 @@ struct inq_map_object {
     uint32_t f0, f4, f8, tail_u0, tail_u1;
     int32_t tail_i2;
     uint16_t tail_u3;
-    char name[41], tag[41], extra[41];
+    char name[46], tag[31], extra[46];
     struct inq_map_point pos;
     struct inq_map_point *sub_points;
     size_t sub_count;

@@ -14,8 +14,9 @@
 
 #define INQ_WORLD_LOG_MAX 16u
 #define INQ_WORLD_LOG_LINE_MAX 160u
-#define INQ_WORLD_MAX_NPCS 128u
-#define INQ_WORLD_MAX_CHRS 32u
+#define INQ_WORLD_MAX_NPCS 256u
+#define INQ_WORLD_MAX_CHRS 96u
+#define INQ_WORLD_MAX_INVENTORY 64u
 #define INQ_WORLD_MAX_LP2_LAYERS 4u
 #define INQ_WORLD_DIM_CACHE_SIZE 256u
 #define INQ_WORLD_PATH_MAX 256u
@@ -25,6 +26,31 @@ struct inq_vfs;
 
 enum { INQ_WORLD_MAX_HUD_OFFSETS = 128 };
 struct inq_world_hud_offset { int32_t x, y; };
+
+enum inq_world_obj_kind {
+    INQ_OBJ_OTHER = 0,
+    INQ_OBJ_PORTAL,
+    INQ_OBJ_WORLDMAP,
+    INQ_OBJ_DOOR,
+    INQ_OBJ_CONTAINER,
+    INQ_OBJ_SCRIPT
+};
+
+enum inq_world_interact_kind {
+    INQ_INTERACT_NONE = 0,
+    INQ_INTERACT_NPC,
+    INQ_INTERACT_OBJECT,
+    INQ_INTERACT_ITEM
+};
+
+enum inq_world_ui_action {
+    INQ_WORLD_UI_NONE = 0,
+    INQ_WORLD_UI_INVENTORY,
+    INQ_WORLD_UI_JOURNAL,
+    INQ_WORLD_UI_MAP,
+    INQ_WORLD_UI_CHARACTER,
+    INQ_WORLD_UI_SPELLS
+};
 
 struct inq_world_lp2_layer {
     uint8_t *raw;
@@ -46,6 +72,54 @@ struct inq_world_npc {
     uint32_t anim_tick;
     char id[41];
     int32_t chr_index;
+    int64_t x_q16, y_q16;
+    bool moving;
+    size_t wp_index;
+    uint32_t wait_ticks;
+    size_t map_index;
+    char vis_name[64];
+    char dialogue[41];
+    uint32_t ai_flags;
+    int32_t level;
+};
+
+struct inq_world_object {
+    enum inq_world_obj_kind kind;
+    int32_t x, y, interact_x, interact_y;
+    char name[46];
+    char dst_level[46];
+    int32_t dst_x, dst_y;
+    bool opened, locked, looted, triggered;
+    size_t map_index;
+};
+
+struct inq_world_item {
+    int32_t x, y;
+    uint32_t kind;
+    uint8_t count;
+    bool collected;
+    char item_id[51];
+    char vis_name[64];
+    size_t map_index;
+};
+
+struct inq_world_level_delta {
+    char level_name[64];
+    uint8_t kind; /* 0=item, 1=door, 2=container, 3=script_obj */
+    size_t map_index;
+    uint8_t val;
+};
+
+struct inq_world_script_var {
+    char scope[48];
+    char name[48];
+    int32_t value;
+};
+
+struct inq_world_inv_item {
+    char item_id[51];
+    char vis_name[64];
+    uint32_t count;
 };
 
 struct inq_world_dim_entry {
@@ -68,6 +142,7 @@ struct inq_world {
     struct inq_map level_map;
     struct inq_mps level_mps;
     struct inq_lgfx ui_gfx;
+    struct inq_lgfx automap_gfx;
     struct inq_bfi_font font_main;
     struct inq_bfi_font font_small;
     bool has_level_gfx;
@@ -76,6 +151,7 @@ struct inq_world {
     bool has_level_mps;
     bool mps_has_portals;
     bool has_ui_gfx;
+    bool has_automap_gfx;
     bool has_portrait;
     bool has_font_main;
     bool has_font_small;
@@ -105,6 +181,9 @@ struct inq_world {
     int32_t max_stamina;
     int32_t mana;
     int32_t max_mana;
+    int32_t gold;
+    uint32_t hotbar_slot;
+    uint32_t level_gen;
     int32_t cam_x;
     int32_t cam_y;
     struct inq_world_lp2_layer lp2_layers[INQ_WORLD_MAX_LP2_LAYERS];
@@ -122,6 +201,24 @@ struct inq_world {
     size_t chr_count;
     struct inq_world_npc npcs[INQ_WORLD_MAX_NPCS];
     size_t npc_count;
+    struct inq_world_object *objects;
+    size_t object_count;
+    size_t object_cap;
+    struct inq_world_item *ground_items;
+    size_t ground_item_count;
+    size_t ground_item_cap;
+    struct inq_world_inv_item inventory[INQ_WORLD_MAX_INVENTORY];
+    size_t inventory_count;
+    struct inq_world_script_var *script_flags;
+    size_t script_flag_count;
+    size_t script_flag_cap;
+    struct inq_world_level_delta *level_deltas;
+    size_t level_delta_count;
+    size_t level_delta_cap;
+    enum inq_world_interact_kind pending_kind;
+    int32_t pending_index;
+    int32_t active_npc_index;
+    enum inq_world_ui_action pending_ui_action;
     char log_lines[INQ_WORLD_LOG_MAX][INQ_WORLD_LOG_LINE_MAX];
     size_t log_count;
     uint32_t log_seq;
@@ -133,6 +230,9 @@ struct inq_world {
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
                     const char *level_name, bool has_spawn_override,
                     int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh);
+bool inq_world_change_level(struct inq_world *w, const char *level_name,
+                            bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
+                            uint32_t vw, uint32_t vh);
 void inq_world_destroy(struct inq_world *w);
 const struct inq_lgfx_node *inq_world_find_ui_child(const struct inq_lgfx_node *children,
                                                     size_t count, const char *name);
@@ -145,6 +245,11 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh);
 void inq_world_update_camera(struct inq_world *w, uint32_t vw, uint32_t vh);
 bool inq_world_ensure_player_sprite(struct inq_world *w);
 void inq_world_push_log(struct inq_world *w, const char *utf8_line);
+enum inq_world_ui_action inq_world_take_ui_action(struct inq_world *w);
+uint64_t inq_world_visible_npc_hash(const struct inq_world *w, uint32_t vw, uint32_t vh);
+uint64_t inq_world_object_state_hash(const struct inq_world *w);
+bool inq_world_add_inventory(struct inq_world *w, const char *item_id,
+                             const char *vis_name, uint32_t count);
 uint64_t inq_world_digest(const struct inq_world *w);
 
 #endif

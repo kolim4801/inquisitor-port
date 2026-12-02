@@ -95,9 +95,9 @@ static void make_fixture(struct fixture *f)
     u32(f, 11);
     u32(f, 22);
     u32(f, 33);
-    field(f, "crate", 40);
-    field(f, "obj_tag", 40);
-    field(f, "obj_extra", 40);
+    field(f, "crate", 45);
+    field(f, "obj_tag", 30);
+    field(f, "dum_mestansky_dum_interier_patro", 45);
     u32(f, 1);
     u32(f, 300);
     u32(f, 400);
@@ -188,7 +188,7 @@ static int verify_map(const struct inq_map *map)
     CHECK(obj->f0 == 11 && obj->f4 == 22 && obj->f8 == 33);
     CHECK(strcmp(obj->name, "crate") == 0);
     CHECK(strcmp(obj->tag, "obj_tag") == 0);
-    CHECK(strcmp(obj->extra, "obj_extra") == 0);
+    CHECK(strcmp(obj->extra, "dum_mestansky_dum_interier_patro") == 0);
     CHECK(obj->pos.x == 300 && obj->pos.y == 400);
     CHECK(obj->sub_count == 1 && obj->sub_points != NULL);
     CHECK(obj->sub_points[0].x == 310 && obj->sub_points[0].y == 410);

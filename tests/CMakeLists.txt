@@ -19,7 +19,7 @@ target_link_libraries(test_input PRIVATE inq_input inq_core inq_sdl2 m)
 
 add_executable(test_render test_render.c)
 target_include_directories(test_render PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_render PRIVATE inq_render inq_core inq_sdl2 m)
+target_link_libraries(test_render PRIVATE inq_ui inq_render inq_core inq_sdl2 m)
 
 option(INQ_ENFORCE_PERF_TESTS "Register wall-clock and process RSS budget gate in CTest" OFF)
 

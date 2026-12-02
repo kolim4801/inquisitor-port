@@ -418,6 +418,18 @@ static void blend_pixel_mode(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb,
             dst[c] = (uint8_t)(value > 255u ? 255u : value);
         }
         break;
+    case INQ_BLEND_LIGHT_MUL:
+        for (unsigned c = 0u; c < 3u; ++c) {
+            uint32_t value = (uint32_t)dst[c] + ((uint32_t)src[c] * dst[c] + 127u) / 255u;
+            dst[c] = (uint8_t)(value > 255u ? 255u : value);
+        }
+        break;
+    case INQ_BLEND_ADD_SRCCOLOR:
+        for (unsigned c = 0u; c < 3u; ++c) {
+            uint32_t value = (uint32_t)dst[c] + ((uint32_t)src[c] * src[c] + 127u) / 255u;
+            dst[c] = (uint8_t)(value > 255u ? 255u : value);
+        }
+        break;
     default:
         blend_pixel(dst, sr, sg, sb, sa);
         break;
