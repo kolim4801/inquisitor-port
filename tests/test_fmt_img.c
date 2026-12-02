@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdlib.h>
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%d: %s\n", __LINE__, #cond); return 1; } } while (0)
 #define ERR(call, expected) do { enum inq_fmt_err e = (call); CHECK(e == (expected)); inq_hash64_u32_le(h, (uint32_t)e); } while (0)
 #define PIX(expected) do { CHECK(memcmp(dst, expected, sizeof(expected)) == 0); inq_hash64_bytes(h, dst, sizeof(expected)); } while (0)
@@ -173,6 +174,7 @@ static int test_ani(struct inq_hash64 *h)
                        [78] = 4, [88] = 1, [109] = 1, [126] = 8};
     memcpy(v0 + 130, "test.pdc", 8);
     struct inq_ani ani = {0};
+    uint64_t pdc_hash0 = 0u;
     for (size_t trailer = 6; trailer <= 14; trailer += 8) {
         enum inq_fmt_err status = inq_ani_parse(v0, 138 + trailer, &ani);
         int ok = status == INQ_FMT_OK && ani.kind == INQ_ANI_KIND_ANIM && ani.version == 0 &&
@@ -180,8 +182,17 @@ static int test_ani(struct inq_hash64 *h)
                  !ani.frames[0].path[0] && ani.frames[0].dx == 2 && ani.frames[0].dy == 3 &&
                  ani.frames[0].delay_ms == 4;
         if (ok) inq_hash64_u32_le(h, ani.pdc_count);
+        if (trailer == 6u)
+            pdc_hash0 = ani.footer_hash;
         inq_ani_free(&ani); CHECK(ok);
     }
+    v0[130] = 'b';
+    enum inq_fmt_err mutated_status = inq_ani_parse(v0, 138u + 6u, &ani);
+    int mutated_ok = mutated_status == INQ_FMT_OK && ani.footer_hash != pdc_hash0;
+    inq_hash64_u64_le(h, pdc_hash0);
+    inq_ani_free(&ani);
+    v0[130] = 't';
+    CHECK(mutated_ok);
     for (uint8_t quad = 0; quad <= 1; ++quad) {
         uint8_t v1[160] = {'A', 'N', 'I', 'M', [4] = 1, [38] = 1,
                            [43] = 9, [47] = 10, [51] = 11};
@@ -262,14 +273,40 @@ static int test_ani(struct inq_hash64 *h)
     return 0;
 }
 
+static void lgfx_put_u32(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)v; dst[1] = (uint8_t)(v >> 8);
+    dst[2] = (uint8_t)(v >> 16); dst[3] = (uint8_t)(v >> 24);
+}
+
+static void build_nested_lgfx(uint8_t *buf, size_t cap, size_t depth,
+                              size_t *out_len)
+{
+    size_t p = 84u;
+
+    memset(buf, 0, cap);
+    memcpy(buf, "LGFX", 4u);
+    lgfx_put_u32(buf + 4u, 1u);
+    lgfx_put_u32(buf + 30u, 4u);
+    memcpy(buf + 34u, "root", 4u);
+    lgfx_put_u32(buf + 80u, depth > 0u ? 1u : 0u);
+    for (size_t i = 0; i < depth; ++i) {
+        lgfx_put_u32(buf + p, (uint32_t)(i + 1u));
+        lgfx_put_u32(buf + p + 5u, 1u);
+        buf[p + 9u] = 'a';
+        lgfx_put_u32(buf + p + 52u, i + 1u < depth ? 1u : 0u);
+        p += 56u;
+    }
+    *out_len = p + 8u;
+}
+
 static int test_lgfx(struct inq_hash64 *h)
 {
     enum { FIRST = 64, SECOND = FIRST + 49 + 24 + 6 + 1, TAIL = SECOND + 49 + 24 + 14 };
     /* pdc_ver == 0 selects a 6-byte trailer; pdc_ver == 1 selects 14 bytes. */
-    uint8_t data[TAIL + 79] = {'L', 'G', 'F', 'X', [4] = 1, [8] = 1, [17] = 32, [18] = 3,
+    uint8_t data[TAIL + 29] = {'L', 'G', 'F', 'X', [4] = 1, [8] = 1, [17] = 32, [18] = 3,
                                [21] = 88, [22] = 2, [25] = 7, [29] = 1, [30] = 4,
-                               [59] = 2, [FIRST - 1] = 1, [SECOND - 1] = 1, [TAIL - 8] = 2,
-                               [TAIL + 5] = 2};
+                               [59] = 2, [FIRST - 1] = 1, [SECOND - 1] = 1, [TAIL - 8] = 2};
     memcpy(data + 34, "root", 4);
     memcpy(data + FIRST, "ANIM", 4); memcpy(data + SECOND, "ANIM", 4);
     data[FIRST + 4] = data[SECOND + 4] = 1;
@@ -280,12 +317,23 @@ static int test_lgfx(struct inq_hash64 *h)
     int ok = status == INQ_FMT_OK && lgfx.version == 1 && lgfx.root_tag == 1 &&
              lgfx.root_rect[2] == 800 && lgfx.root_rect[3] == 600 && lgfx.root_id == 7 &&
              lgfx.root_flag == 1 && !strcmp(lgfx.root_name, "root") && lgfx.anim_count == 2 &&
+             lgfx.anims[0].enabled == 1u && lgfx.anims[1].enabled == 1u &&
              lgfx.anims[0].has_pdc && lgfx.anims[1].has_pdc && lgfx.tail_offset == TAIL &&
-             lgfx.tail_bytes == 79 && lgfx.has_tail_counts &&
-             lgfx.root_grp_count == 0 && lgfx.root_widget_count == 2;
-    if (ok) inq_hash64_u32_le(h, lgfx.root_grp_count * 16u + lgfx.root_widget_count);
+             lgfx.tail_bytes == 29 && lgfx.has_tail_counts &&
+             lgfx.root_grp_count == 0 && lgfx.root_widget_count == 0 &&
+             lgfx.total_nodes == 1 && lgfx.total_anims == 2;
+    if (ok) inq_hash64_u32_le(h, (uint32_t)(lgfx.total_nodes * 16u + lgfx.total_anims));
     inq_lgfx_free(&lgfx); CHECK(ok);
-    REJECT(inq_lgfx_parse(data, TAIL + 78, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+
+    data[FIRST - 1] = 0u;
+    status = inq_lgfx_parse(data, sizeof(data), &lgfx);
+    ok = status == INQ_FMT_OK && lgfx.anim_count == 2u &&
+         lgfx.anims[0].enabled == 0u && lgfx.anims[1].enabled == 1u;
+    if (ok) inq_hash64_u32_le(h, lgfx.anims[0].enabled);
+    inq_lgfx_free(&lgfx);
+    data[FIRST - 1] = 1u;
+    CHECK(ok);
+    REJECT(inq_lgfx_parse(data, TAIL + 28, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
     REJECT(inq_lgfx_parse(data, TAIL + 10, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
     data[TAIL] = 1;
     REJECT(inq_lgfx_parse(data, TAIL + 10, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
@@ -303,56 +351,212 @@ static int test_lgfx(struct inq_hash64 *h)
     data[FIRST + 4] = 2;
     REJECT(inq_lgfx_parse(data, sizeof(data), &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
 
-    uint8_t rz[63 + 29 + 8 + 28 + 25] = {
-        'L', 'G', 'F', 'X', [4] = 1, [30] = 4,
-        [63] = 1, [63 + 13] = 2, [63 + 17] = 2,
-        [63 + 21] = 28, [63 + 25] = 20, [104] = 1
-    };
-    memcpy(rz + 34, "root", 4);
-    CHECK(inq_lgfx_parse(rz, sizeof(rz), &lgfx) == INQ_FMT_OK);
-    ok = lgfx.has_zgrid == 1 && lgfx.zgrid_mw == 2 && lgfx.zgrid_mh == 2 &&
-         lgfx.zgrid_cw == 28 && lgfx.zgrid_ch == 20 && lgfx.has_tail_counts &&
-         lgfx.root_grp_count == 0 && lgfx.root_widget_count == 1;
+    /* Full recursive LGFX tree: root zgrid + widget (01 01 + chain15) + group + child node + zone */
+    uint8_t tree[640] = {0};
+    size_t p = 0;
+    memcpy(tree, "LGFX", 4);
+    lgfx_put_u32(tree + 4, 1); lgfx_put_u32(tree + 30, 4); memcpy(tree + 34, "root", 4);
+    lgfx_put_u32(tree + 59, 2);
+    p = 63;
+    for (size_t a = 0; a < 2u; ++a) {
+        tree[p++] = 1u;
+        memcpy(tree + p, "ANIM", 4u);
+        lgfx_put_u32(tree + p + 4u, 1u);
+        p += 42u + 7u;
+    }
+    tree[p] = 1;
+    tree[p + 1] = 0x5au;
+    lgfx_put_u32(tree + p + 13, 2); lgfx_put_u32(tree + p + 17, 2);
+    lgfx_put_u32(tree + p + 21, 28); lgfx_put_u32(tree + p + 25, 20);
+    p += 29 + 8; /* 2x2 i16 cells at 200 */
+    p += 4; /* List 0 = 0 */
+    lgfx_put_u32(tree + p, 1); p += 4; /* List 1 = 1 widget */
+    size_t w0_pad_off = p + 12u;
+    lgfx_put_u32(tree + p, 10); lgfx_put_u32(tree + p + 5, 2); memcpy(tree + p + 9, "w0", 2);
+    lgfx_put_u32(tree + p + 22, 1); p += 26; /* sub_cnt = 1 */
+    tree[p] = 1; tree[p + 1] = 1; p += 2;
+    lgfx_put_u32(tree + p, 0u); p += 4; tree[p++] = 1; p += 10; tree[p++] = 0; /* anim_idx=0, has10=1, more=0 */
+    lgfx_put_u32(tree + p + 4, 1); p += 8; /* 4B + has_tail=1 */
+    lgfx_put_u32(tree + p, 1); p += 4;
+    size_t w0_idx2_off = p;
+    lgfx_put_u32(tree + p, 1u); p += 15; tree[p++] = 0; p += 8; /* chain15 hc=1, next=0 */
+    p += 4; /* List 2 = 0 */
+    lgfx_put_u32(tree + p, 1); p += 4; /* List 3 = 1 group */
+    lgfx_put_u32(tree + p, 1); tree[p + 4] = 1u; lgfx_put_u32(tree + p + 5, 2); memcpy(tree + p + 9, "g0", 2);
+    lgfx_put_u32(tree + p + 11, 21); lgfx_put_u32(tree + p + 15, 2); p += 19;
+    lgfx_put_u32(tree + p, 11); lgfx_put_u32(tree + p + 4, 12); p += 8;
+    lgfx_put_u32(tree + p, 1); p += 4; /* List 4 = 1 child */
+    lgfx_put_u32(tree + p, 2); lgfx_put_u32(tree + p + 5, 2); memcpy(tree + p + 9, "c0", 2);
+    tree[p + 11] = 3; lgfx_put_u32(tree + p + 12, 10); lgfx_put_u32(tree + p + 16, 20);
+    lgfx_put_u32(tree + p + 20, 30); lgfx_put_u32(tree + p + 24, 40);
+    size_t c0_vis_off = p + 28u;
+    lgfx_put_u32(tree + p + 28, 1); lgfx_put_u32(tree + p + 32, 1); p += 36; /* 1 child anim */
+    tree[p++] = 1; memcpy(tree + p, "ANIM", 4); lgfx_put_u32(tree + p + 4, 1); lgfx_put_u32(tree + p + 38, 1); p += 42;
+    p += 13; lgfx_put_u32(tree + p, 1); tree[p + 4] = 'a'; p += 5 + 8; /* 1 frame len=1 "a" */
+    p += 1 + 4 + 1 + 1; /* child anim footer */
+    tree[p++] = 0; /* child zgrid = 0 */
+    p += 20; /* child List 0..4 = 0 */
+    p += 4; /* List 5 = 0 */
+    lgfx_put_u32(tree + p, 1); p += 4; /* List 6 = 1 zone */
+    lgfx_put_u32(tree + p + 20, 1); lgfx_put_u32(tree + p + 25, 1); p += 29;
+    lgfx_put_u32(tree + p, 0); p += 4;
+    lgfx_put_u32(tree + p, 1); lgfx_put_u32(tree + p + 4, 17); p += 8;
+    CHECK(inq_lgfx_parse(tree, p, &lgfx) == INQ_FMT_OK);
+    ok = lgfx.has_zgrid == 1 && lgfx.zgrid_cells != NULL && lgfx.zgrid_mw == 2 && lgfx.zgrid_mh == 2 &&
+         lgfx.zgrid_hdr[0] == 0x5au &&
+         lgfx.anim_count == 2 && lgfx.widget_count == 1 && !strcmp(lgfx.widgets[0].name, "w0") &&
+         lgfx.widgets[0].primary_anim_idx == 0 && lgfx.widgets[0].anim_index_count == 2u &&
+         lgfx.widgets[0].anim_indices[0] == 0u && lgfx.widgets[0].anim_indices[1] == 1u &&
+         lgfx.widgets[0].subs != NULL && lgfx.widgets[0].subs[0].kind == 1u &&
+         lgfx.widgets[0].subs[0].anim_start == 0u && lgfx.widgets[0].subs[0].anim_count == 2u &&
+         lgfx.group_count == 1 && !strcmp(lgfx.groups[0].name, "g0") && lgfx.groups[0].id_count == 2 && lgfx.groups[0].ids[1] == 12 &&
+         lgfx.groups[0].id == 1u && lgfx.groups[0].flag == 1u &&
+         lgfx.child_count == 1 && !strcmp(lgfx.children[0].name, "c0") && lgfx.children[0].anim_count == 1 &&
+         lgfx.zone_count == 1 && lgfx.zones[0].layer_id_count == 1 && lgfx.zones[0].extra_ids[0] == 17 &&
+         lgfx.total_nodes == 2 && lgfx.total_anims == 3;
+    uint64_t w0_hash = 0u;
     if (ok) {
+        inq_hash64_u32_le(h, lgfx.zgrid_hdr[0]);
         inq_hash64_u32_le(h, lgfx.zgrid_mw);
         inq_hash64_u32_le(h, lgfx.zgrid_mh);
-        inq_hash64_u32_le(h, lgfx.zgrid_cw);
-        inq_hash64_u32_le(h, lgfx.zgrid_ch);
-        inq_hash64_u32_le(h, lgfx.root_grp_count * 16u + lgfx.root_widget_count);
+        inq_hash64_u32_le(h, (uint32_t)lgfx.total_nodes);
+        inq_hash64_u32_le(h, (uint32_t)lgfx.total_anims);
+        inq_hash64_u32_le(h, lgfx.widgets[0].anim_indices[1]);
+        inq_hash64_u32_le(h, lgfx.groups[0].flag);
+        inq_hash64_u32_le(h, (uint32_t)lgfx.widgets[0].subs[0].anim_count);
+        w0_hash = lgfx.widgets[0].payload_hash;
+        inq_hash64_u64_le(h, w0_hash);
     }
     inq_lgfx_free(&lgfx); CHECK(ok);
-    REJECT(inq_lgfx_parse(rz, 99u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
-    REJECT(inq_lgfx_parse(rz, 127u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
-    REJECT(inq_lgfx_parse(rz, sizeof(rz) - 1u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    tree[w0_pad_off] ^= 1u;
+    ok = inq_lgfx_parse(tree, p, &lgfx) == INQ_FMT_OK &&
+         lgfx.widgets[0].payload_hash != w0_hash;
+    inq_lgfx_free(&lgfx);
+    tree[w0_pad_off] ^= 1u;
+    CHECK(ok);
+    REJECT(inq_lgfx_parse(tree, 199u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    REJECT(inq_lgfx_parse(tree, p - 1u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+    REJECT(inq_lgfx_parse(tree, p + 1u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
+    lgfx_put_u32(tree + c0_vis_off, 2u);
+    REJECT(inq_lgfx_parse(tree, p, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
+    lgfx_put_u32(tree + c0_vis_off, 1u);
+    lgfx_put_u32(tree + w0_idx2_off, 2u);
+    REJECT(inq_lgfx_parse(tree, p, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
+    lgfx_put_u32(tree + w0_idx2_off, 1u);
 
-    uint8_t r2[63 + 1 + 28 + 56 + 1] = {'L', 'G', 'F', 'X', [4] = 1, [30] = 4};
-    memcpy(r2 + 34, "root", 4);
-    enum { T2 = 64 };
-    CHECK(inq_lgfx_parse(r2, T2 + 28u, &lgfx) == INQ_FMT_OK);
+    uint8_t nest[2048];
+    size_t nlen;
+    build_nested_lgfx(nest, sizeof(nest), INQ_FMT_LGFX_MAX_DEPTH, &nlen);
+    ok = inq_lgfx_parse(nest, nlen, &lgfx) == INQ_FMT_OK &&
+         lgfx.total_nodes == INQ_FMT_LGFX_MAX_DEPTH + 1u;
+    if (ok)
+        inq_hash64_u32_le(h, (uint32_t)lgfx.total_nodes);
     inq_lgfx_free(&lgfx);
-    REJECT(inq_lgfx_parse(r2, T2 + 27u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
-    REJECT(inq_lgfx_parse(r2, T2 + 29u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
-    r2[T2 + 8] = 1;
-    REJECT(inq_lgfx_parse(r2, T2 + 28u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
-    r2[T2 + 8] = 0;
-    r2[T2 + 12] = 1;
-    REJECT(inq_lgfx_parse(r2, T2 + 28u + 17u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
-    CHECK(inq_lgfx_parse(r2, T2 + 28u + 18u, &lgfx) == INQ_FMT_OK);
+    CHECK(ok);
+    build_nested_lgfx(nest, sizeof(nest), INQ_FMT_LGFX_MAX_DEPTH + 1u, &nlen);
+    REJECT(inq_lgfx_parse(nest, nlen, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_OVERFLOW);
+
+    size_t wcap = 500000u;
+    uint8_t *wbuf = calloc(1u, wcap);
+    CHECK(wbuf != NULL);
+    build_nested_lgfx(wbuf, wcap, 0u, &p);
+    lgfx_put_u32(wbuf + p - 12u, 5u);
+    p -= 8u;
+    for (uint32_t c = 0; c < 5u; ++c) {
+        uint32_t wcnt = c < 4u ? INQ_FMT_LGFX_MAX_LIST_ITEMS : 1u;
+        lgfx_put_u32(wbuf + p, c + 1u);
+        lgfx_put_u32(wbuf + p + 5u, 1u);
+        wbuf[p + 9u] = 'a';
+        lgfx_put_u32(wbuf + p + 40u, wcnt);
+        p += 44u;
+        for (uint32_t k = 0; k < wcnt; ++k) {
+            lgfx_put_u32(wbuf + p, k);
+            lgfx_put_u32(wbuf + p + 5u, 1u);
+            wbuf[p + 9u] = 'w';
+            p += 25u;
+        }
+        p += 12u;
+    }
+    p += 8u;
+    enum inq_fmt_err err = inq_lgfx_parse(wbuf, p, &lgfx);
     inq_lgfx_free(&lgfx);
-    r2[T2 + 12] = 0;
-    r2[T2 + 16] = 1;
-    REJECT(inq_lgfx_parse(r2, T2 + 28u + 55u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
-    CHECK(inq_lgfx_parse(r2, T2 + 28u + 56u, &lgfx) == INQ_FMT_OK);
+    free(wbuf);
+    CHECK(err == INQ_FMT_ERR_OVERFLOW);
+
+    uint8_t tiny[80] = {'L', 'G', 'F', 'X', [4] = 1, [30] = 4};
+    memcpy(tiny + 34u, "root", 4u);
+    lgfx_put_u32(tiny + 59u, 1000u);
+    REJECT(inq_lgfx_parse(tiny, sizeof(tiny), &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
+
+    size_t fcap = 1800000u;
+    uint8_t *fbuf = calloc(1u, fcap);
+    CHECK(fbuf != NULL);
+    memcpy(fbuf, "LGFX", 4u);
+    lgfx_put_u32(fbuf + 4u, 1u);
+    lgfx_put_u32(fbuf + 30u, 4u);
+    memcpy(fbuf + 34u, "root", 4u);
+    lgfx_put_u32(fbuf + 59u, 17u);
+    p = 63u;
+    for (size_t a = 0; a < 17u; ++a) {
+        fbuf[p++] = 1u;
+        memcpy(fbuf + p, "ANIM", 4u);
+        lgfx_put_u32(fbuf + p + 4u, 1u);
+        uint32_t fcnt = a < 16u ? INQ_FMT_ANI_MAX_FRAMES : 1u;
+        lgfx_put_u32(fbuf + p + 38u, fcnt);
+        p += 42u + (size_t)fcnt * 25u + 7u;
+    }
+    p += 29u;
+    int frame_err = inq_lgfx_parse(fbuf, p, &lgfx);
     inq_lgfx_free(&lgfx);
-    r2[T2 + 16] = 0;
-    r2[T2 + 20] = 1;
-    REJECT(inq_lgfx_parse(r2, T2 + 28u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_UNSUPPORTED);
-    r2[T2 + 20] = 0;
-    r2[T2 + 24] = 1;
-    REJECT(inq_lgfx_parse(r2, T2 + 28u + 36u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_TRUNCATED);
-    CHECK(inq_lgfx_parse(r2, T2 + 28u + 37u, &lgfx) == INQ_FMT_OK);
+    free(fbuf);
+    CHECK(frame_err == INQ_FMT_ERR_OVERFLOW);
+    uint8_t tail_buf[256] = {0};
+    size_t tp = 0u;
+    memcpy(tail_buf, "LGFX", 4u);
+    lgfx_put_u32(tail_buf + 4u, 1u);
+    lgfx_put_u32(tail_buf + 30u, 4u);
+    memcpy(tail_buf + 34u, "root", 4u);
+    lgfx_put_u32(tail_buf + 59u, 1u);
+    tp = 63u;
+    tail_buf[tp++] = 1u;
+    memcpy(tail_buf + tp, "ANIM", 4u);
+    lgfx_put_u32(tail_buf + tp + 4u, 1u);
+    tp += 42u + 7u;
+    tp += 1u + 4u; /* zgrid=0 + List 0=0 */
+    lgfx_put_u32(tail_buf + tp, 1u);
+    tp += 4u; /* List 1=1 */
+    lgfx_put_u32(tail_buf + tp, 1u);
+    lgfx_put_u32(tail_buf + tp + 5u, 1u);
+    tail_buf[tp + 9u] = 'w';
+    lgfx_put_u32(tail_buf + tp + 21u, 1u);
+    tp += 25u;
+    tail_buf[tp] = 1u;
+    tail_buf[tp + 1u] = 1u;
+    lgfx_put_u32(tail_buf + tp + 2u, 0u);
+    tp += 16u;
+    size_t tail_off = tp;
+    tp += 24u;
+    CHECK(inq_lgfx_parse(tail_buf, tp, &lgfx) == INQ_FMT_OK &&
+          lgfx.widgets[0].anim_index_count == 1u &&
+          lgfx.widgets[0].anim_indices[0] == 0u);
+    inq_hash64_u32_le(h, lgfx.widgets[0].anim_indices[0]);
     inq_lgfx_free(&lgfx);
-    REJECT(inq_lgfx_parse(r2, T2 + 28u + 38u, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
+    lgfx_put_u32(tail_buf + tail_off, 1u);
+    REJECT(inq_lgfx_parse(tail_buf, tp, &lgfx), inq_lgfx_free(&lgfx), INQ_FMT_ERR_BAD_DATA);
+
+    uint8_t empty_buf[160] = {0};
+    memcpy(empty_buf, "LGFX", 4u);
+    lgfx_put_u32(empty_buf + 4u, 1u);
+    size_t ep = 59u + 1u + 16u;
+    lgfx_put_u32(empty_buf + ep, 1u);
+    ep += 4u;
+    lgfx_put_u32(empty_buf + ep, 9u);
+    ep += 55u + 8u;
+    CHECK(inq_lgfx_parse(empty_buf, ep, &lgfx) == INQ_FMT_OK &&
+          lgfx.root_name[0] == '\0' && lgfx.child_count == 1u &&
+          lgfx.children[0].name[0] == '\0');
+    inq_hash64_u32_le(h, lgfx.children[0].id);
+    inq_lgfx_free(&lgfx);
     return 0;
 }
 

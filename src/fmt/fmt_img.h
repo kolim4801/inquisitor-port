@@ -18,6 +18,19 @@
 #define INQ_FMT_FPF_MAX_POINTS 65536u
 #define INQ_FMT_FPF_MAX_RECS 4096u
 #define INQ_FMT_LGFX_MAX_ANIMS 16384u
+#define INQ_FMT_LGFX_MAX_DEPTH 32u
+#define INQ_FMT_LGFX_MAX_NODES 1024u
+#define INQ_FMT_LGFX_MAX_TOTAL_ANIMS 32768u
+#define INQ_FMT_LGFX_MAX_TOTAL_FRAMES 65536u
+#define INQ_FMT_LGFX_MAX_LIST_ITEMS 4096u
+#define INQ_FMT_LGFX_MAX_SUB 64u
+#define INQ_FMT_LGFX_MAX_CHAIN 1024u
+#define INQ_FMT_LGFX_MAX_IDS 16384u
+#define INQ_FMT_LGFX_MAX_TOTAL_WIDGETS 16384u
+#define INQ_FMT_LGFX_MAX_TOTAL_SUBS 32768u
+#define INQ_FMT_LGFX_MAX_TOTAL_GROUPS 16384u
+#define INQ_FMT_LGFX_MAX_TOTAL_IDS 131072u
+#define INQ_FMT_LGFX_MAX_TOTAL_ZGRID_CELLS (4u * 1024u * 1024u)
 #define INQ_FMT_ZGRID_MAX_DIM 1024u
 #define INQ_FMT_FX_MAX_KEYFRAMES 1024u
 #define INQ_FMT_PATH_MAX 256u
@@ -131,17 +144,77 @@ struct inq_ani {
     enum inq_ani_kind kind;
     uint32_t version;
     int32_t box[4];
-    uint8_t has_fx, has_pdc;
+    uint8_t enabled, has_fx, has_pdc;
     uint8_t has_zgrid;
     uint32_t zgrid_mw, zgrid_mh, zgrid_cw, zgrid_ch;
     uint32_t fx_kind, fx_keyframe_count;
     uint32_t pdc_count;
+    uint64_t footer_hash;
     struct inq_ani_frame *frames;
     size_t frame_count;
 };
 
 enum inq_fmt_err inq_ani_parse(const uint8_t *buf, size_t len, struct inq_ani *out);
 void inq_ani_free(struct inq_ani *ani);
+
+struct inq_lgfx_widget_sub {
+    uint8_t kind;
+    size_t anim_start;
+    size_t anim_count;
+};
+
+struct inq_lgfx_widget {
+    char name[INQ_FMT_PATH_MAX];
+    uint32_t id;
+    uint8_t flag;
+    uint32_t sub_count;
+    int32_t primary_anim_idx;
+    struct inq_lgfx_widget_sub *subs;
+    uint32_t *anim_indices;
+    size_t anim_index_count;
+    uint64_t payload_hash;
+};
+
+struct inq_lgfx_group {
+    char name[INQ_FMT_PATH_MAX];
+    uint32_t id;
+    uint8_t flag;
+    uint32_t tag;
+    uint32_t *ids;
+    size_t id_count;
+};
+
+struct inq_lgfx_zone {
+    uint32_t flags;
+    int32_t rect[4];
+    uint32_t tag;
+    uint8_t sub_flag;
+    uint32_t *layer_ids;
+    size_t layer_id_count;
+    uint32_t *extra_ids;
+    size_t extra_id_count;
+};
+
+struct inq_lgfx_node {
+    char name[INQ_FMT_PATH_MAX];
+    uint32_t id;
+    uint8_t flag;
+    uint8_t node_type;
+    int32_t rect[4];
+    uint32_t visible_anim_count;
+    struct inq_ani *anims;
+    size_t anim_count;
+    uint8_t has_zgrid;
+    uint8_t zgrid_hdr[12];
+    uint32_t zgrid_mw, zgrid_mh, zgrid_cw, zgrid_ch;
+    int16_t *zgrid_cells;
+    struct inq_lgfx_widget *widgets;
+    size_t widget_count;
+    struct inq_lgfx_group *groups;
+    size_t group_count;
+    struct inq_lgfx_node *children;
+    size_t child_count;
+};
 
 struct inq_lgfx {
     uint32_t version;
@@ -150,13 +223,26 @@ struct inq_lgfx {
     uint32_t root_id;
     uint8_t root_flag;
     char root_name[INQ_FMT_PATH_MAX];
+    uint8_t root_layout[21];
     struct inq_ani *anims;
     size_t anim_count;
     size_t tail_offset, tail_bytes;
     uint8_t has_zgrid;
+    uint8_t zgrid_hdr[12];
     uint32_t zgrid_mw, zgrid_mh, zgrid_cw, zgrid_ch;
     uint8_t has_tail_counts;
     uint32_t root_grp_count, root_widget_count;
+    int16_t *zgrid_cells;
+    struct inq_lgfx_widget *widgets;
+    size_t widget_count;
+    struct inq_lgfx_group *groups;
+    size_t group_count;
+    struct inq_lgfx_node *children;
+    size_t child_count;
+    struct inq_lgfx_zone *zones;
+    size_t zone_count;
+    size_t total_nodes;
+    size_t total_anims;
 };
 
 enum inq_fmt_err inq_lgfx_parse(const uint8_t *buf, size_t len,

@@ -69,6 +69,13 @@ static enum format identify(const char *path, const uint8_t *buf, size_t len)
     return ext == FORMAT_COUNT ? TGA : ext;
 }
 
+static void hash_str(struct inq_hash64 *hash, const char *s)
+{
+    size_t n = strlen(s);
+    inq_hash64_u64_le(hash, n);
+    inq_hash64_bytes(hash, s, n);
+}
+
 static void hash_box(struct inq_hash64 *hash, const int32_t box[4])
 {
     for (size_t i = 0; i < 4; ++i) inq_hash64_i64_le(hash, box[i]);
@@ -78,8 +85,19 @@ static void hash_ani(struct inq_hash64 *hash, const struct inq_ani *ani)
 {
     inq_hash64_u32_le(hash, ani->kind);
     inq_hash64_u32_le(hash, ani->version);
+    inq_hash64_u32_le(hash, ani->enabled);
     hash_box(hash, ani->box);
+    inq_hash64_u32_le(hash, ani->has_fx);
+    inq_hash64_u32_le(hash, ani->has_pdc);
+    inq_hash64_u32_le(hash, ani->has_zgrid);
+    inq_hash64_u32_le(hash, ani->zgrid_mw);
+    inq_hash64_u32_le(hash, ani->zgrid_mh);
+    inq_hash64_u32_le(hash, ani->zgrid_cw);
+    inq_hash64_u32_le(hash, ani->zgrid_ch);
+    inq_hash64_u32_le(hash, ani->fx_kind);
+    inq_hash64_u32_le(hash, ani->fx_keyframe_count);
     inq_hash64_u32_le(hash, ani->pdc_count);
+    inq_hash64_u64_le(hash, ani->footer_hash);
     inq_hash64_u64_le(hash, ani->frame_count);
     for (size_t i = 0; i < ani->frame_count; ++i) {
         const struct inq_ani_frame *f = &ani->frames[i];
@@ -92,10 +110,88 @@ static void hash_ani(struct inq_hash64 *hash, const struct inq_ani *ani)
             for (size_t q = 0; q < 8; ++q)
                 inq_hash64_i64_le(hash, f->quad[q]);
         }
-        size_t n = strnlen(f->path, sizeof f->path);
+        const char *end = memchr(f->path, '\0', sizeof f->path);
+        size_t n = end ? (size_t)(end - f->path) : sizeof f->path;
         inq_hash64_u64_le(hash, n);
         inq_hash64_bytes(hash, f->path, n);
     }
+}
+
+static void hash_zgrid(struct inq_hash64 *hash, unsigned present,
+                       const uint8_t hdr[12],
+                       uint32_t mw, uint32_t mh, uint32_t cw, uint32_t ch,
+                       const int16_t *cells)
+{
+    inq_hash64_u32_le(hash, present);
+    if (!present) return;
+    inq_hash64_bytes(hash, hdr, 12u);
+    inq_hash64_u32_le(hash, mw);
+    inq_hash64_u32_le(hash, mh);
+    inq_hash64_u32_le(hash, cw);
+    inq_hash64_u32_le(hash, ch);
+    if (cells) {
+        size_t count = (size_t)mw * mh;
+        for (size_t i = 0; i < count; ++i)
+            inq_hash64_i64_le(hash, cells[i]);
+    }
+}
+
+static void hash_widgets(struct inq_hash64 *hash,
+                         const struct inq_lgfx_widget *widgets, size_t count)
+{
+    inq_hash64_u64_le(hash, count);
+    for (size_t i = 0; i < count; ++i) {
+        const struct inq_lgfx_widget *widget = &widgets[i];
+        hash_str(hash, widget->name);
+        inq_hash64_u32_le(hash, widget->id);
+        inq_hash64_u32_le(hash, widget->flag);
+        inq_hash64_u32_le(hash, widget->sub_count);
+        for (size_t s = 0; s < widget->sub_count; ++s) {
+            inq_hash64_u32_le(hash, widget->subs[s].kind);
+            inq_hash64_u64_le(hash, widget->subs[s].anim_start);
+            inq_hash64_u64_le(hash, widget->subs[s].anim_count);
+        }
+        inq_hash64_i64_le(hash, widget->primary_anim_idx);
+        inq_hash64_u64_le(hash, widget->anim_index_count);
+        for (size_t j = 0; j < widget->anim_index_count; ++j)
+            inq_hash64_u32_le(hash, widget->anim_indices[j]);
+        inq_hash64_u64_le(hash, widget->payload_hash);
+    }
+}
+
+static void hash_groups(struct inq_hash64 *hash,
+                        const struct inq_lgfx_group *groups, size_t count)
+{
+    inq_hash64_u64_le(hash, count);
+    for (size_t i = 0; i < count; ++i) {
+        const struct inq_lgfx_group *group = &groups[i];
+        hash_str(hash, group->name);
+        inq_hash64_u32_le(hash, group->id);
+        inq_hash64_u32_le(hash, group->flag);
+        inq_hash64_u32_le(hash, group->tag);
+        inq_hash64_u64_le(hash, group->id_count);
+        for (size_t j = 0; j < group->id_count; ++j)
+            inq_hash64_u32_le(hash, group->ids[j]);
+    }
+}
+
+static void hash_lgfx_node(struct inq_hash64 *hash, const struct inq_lgfx_node *node)
+{
+    hash_str(hash, node->name);
+    inq_hash64_u32_le(hash, node->id);
+    inq_hash64_u32_le(hash, node->flag);
+    inq_hash64_u32_le(hash, node->node_type);
+    hash_box(hash, node->rect);
+    inq_hash64_u64_le(hash, node->visible_anim_count);
+    inq_hash64_u64_le(hash, node->anim_count);
+    for (size_t i = 0; i < node->anim_count; ++i) hash_ani(hash, &node->anims[i]);
+    hash_zgrid(hash, node->has_zgrid, node->zgrid_hdr, node->zgrid_mw, node->zgrid_mh,
+               node->zgrid_cw, node->zgrid_ch, node->zgrid_cells);
+    hash_widgets(hash, node->widgets, node->widget_count);
+    hash_groups(hash, node->groups, node->group_count);
+    inq_hash64_u64_le(hash, node->child_count);
+    for (size_t i = 0; i < node->child_count; ++i)
+        hash_lgfx_node(hash, &node->children[i]);
 }
 
 static enum inq_fmt_err image(struct scan *s, enum format type, const uint8_t *buf,
@@ -188,11 +284,43 @@ static enum inq_fmt_err inspect(struct scan *s, enum format *type, const uint8_t
         struct inq_lgfx gfx = {0};
         err = inq_lgfx_parse(buf, len, &gfx);
         if (err == INQ_FMT_OK) {
+            inq_hash64_u32_le(&s->hash, gfx.version);
+            inq_hash64_u32_le(&s->hash, gfx.root_tag);
             hash_box(&s->hash, gfx.root_rect);
+            inq_hash64_u32_le(&s->hash, gfx.root_id);
+            inq_hash64_u32_le(&s->hash, gfx.root_flag);
+            hash_str(&s->hash, gfx.root_name);
+            inq_hash64_bytes(&s->hash, gfx.root_layout, sizeof gfx.root_layout);
+            inq_hash64_u32_le(&s->hash, gfx.has_tail_counts);
+            inq_hash64_u32_le(&s->hash, gfx.root_grp_count);
+            inq_hash64_u32_le(&s->hash, gfx.root_widget_count);
+            inq_hash64_u64_le(&s->hash, gfx.total_nodes);
+            inq_hash64_u64_le(&s->hash, gfx.total_anims);
             inq_hash64_u64_le(&s->hash, gfx.anim_count);
             for (size_t i = 0; i < gfx.anim_count; ++i) hash_ani(&s->hash, &gfx.anims[i]);
-            if (info) printf("format=lgfx version=%u animations=%zu tail_bytes=%zu",
-                             gfx.version, gfx.anim_count, gfx.tail_bytes);
+            hash_zgrid(&s->hash, gfx.has_zgrid, gfx.zgrid_hdr, gfx.zgrid_mw,
+                       gfx.zgrid_mh, gfx.zgrid_cw, gfx.zgrid_ch, gfx.zgrid_cells);
+            hash_widgets(&s->hash, gfx.widgets, gfx.widget_count);
+            hash_groups(&s->hash, gfx.groups, gfx.group_count);
+            inq_hash64_u64_le(&s->hash, gfx.child_count);
+            for (size_t i = 0; i < gfx.child_count; ++i)
+                hash_lgfx_node(&s->hash, &gfx.children[i]);
+            inq_hash64_u64_le(&s->hash, gfx.zone_count);
+            for (size_t i = 0; i < gfx.zone_count; ++i) {
+                const struct inq_lgfx_zone *zone = &gfx.zones[i];
+                inq_hash64_u32_le(&s->hash, zone->flags);
+                hash_box(&s->hash, zone->rect);
+                inq_hash64_u32_le(&s->hash, zone->tag);
+                inq_hash64_u32_le(&s->hash, zone->sub_flag);
+                inq_hash64_u64_le(&s->hash, zone->layer_id_count);
+                for (size_t j = 0; j < zone->layer_id_count; ++j)
+                    inq_hash64_u32_le(&s->hash, zone->layer_ids[j]);
+                inq_hash64_u64_le(&s->hash, zone->extra_id_count);
+                for (size_t j = 0; j < zone->extra_id_count; ++j)
+                    inq_hash64_u32_le(&s->hash, zone->extra_ids[j]);
+            }
+            if (info) printf("format=lgfx version=%u animations=%zu tail_bytes=%zu nodes=%zu total_anims=%zu",
+                             gfx.version, gfx.anim_count, gfx.tail_bytes, gfx.total_nodes, gfx.total_anims);
         }
         inq_lgfx_free(&gfx);
         return err;

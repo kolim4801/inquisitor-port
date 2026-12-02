@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "fmt/fmt_img_internal.h"
+#include "core/core.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -93,13 +94,9 @@ static enum inq_fmt_err parse_pdc(const uint8_t *buf, size_t len, size_t *pos,
         }
         return INQ_FMT_ERR_BAD_DATA;
     }
-    if (len - p <= tail)
+    if (len - p < tail)
         return INQ_FMT_ERR_TRUNCATED;
-    size_t end = p + tail;
-    enum inq_fmt_err tail_err = inq_lgfx_validate_root_tail(buf, len, end, NULL);
-    if (tail_err != INQ_FMT_OK)
-        return tail_err;
-    *pos = end;
+    *pos = p + tail;
     return INQ_FMT_OK;
 }
 
@@ -163,7 +160,7 @@ static enum inq_fmt_err parse_frame(const uint8_t *buf, size_t len, size_t *pos,
 
 static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
                                     enum pdc_mode mode, bool has_more_siblings,
-                                    struct inq_ani *out)
+                                    size_t max_frames, struct inq_ani *out)
 {
     size_t p = *pos;
     if (len - p < 42)
@@ -171,7 +168,13 @@ static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
     out->version = inq_u32le(buf + p + 4);
     if (out->version > 1)
         return INQ_FMT_ERR_UNSUPPORTED;
-    enum inq_fmt_err status = alloc_frames(out, inq_u32le(buf + p + 38));
+    uint32_t fcnt = inq_u32le(buf + p + 38);
+    if (fcnt > INQ_FMT_ANI_MAX_FRAMES || (size_t)fcnt > max_frames)
+        return INQ_FMT_ERR_OVERFLOW;
+    size_t min_frame = out->version ? 25u : 40u;
+    if (len - p < 49u || (size_t)fcnt > (len - p - 49u) / min_frame)
+        return INQ_FMT_ERR_TRUNCATED;
+    enum inq_fmt_err status = alloc_frames(out, fcnt);
     if (status != INQ_FMT_OK)
         return status;
     for (size_t i = 0; i < 4; ++i)
@@ -182,6 +185,7 @@ static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
         if (status != INQ_FMT_OK)
             return status;
     }
+    size_t footer_start = p;
     if (p >= len)
         return INQ_FMT_ERR_TRUNCATED;
     if (buf[p] > 1u)
@@ -246,6 +250,10 @@ static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
         if (status != INQ_FMT_OK)
             return status;
     }
+    struct inq_hash64 fh;
+    inq_hash64_init(&fh);
+    inq_hash64_bytes(&fh, buf + footer_start, p - footer_start);
+    out->footer_hash = inq_hash64_finish(&fh);
     *pos = p;
     return INQ_FMT_OK;
 }
@@ -307,7 +315,7 @@ static enum inq_fmt_err parse_ax(const uint8_t *buf, size_t len, size_t *pos,
 
 static enum inq_fmt_err parse_cursor_mode(const uint8_t *buf, size_t len, size_t *pos,
                                           enum pdc_mode mode, bool has_more_siblings,
-                                          struct inq_ani *out)
+                                          size_t max_frames, struct inq_ani *out)
 {
     if (!out)
         return INQ_FMT_ERR_INVALID_ARG;
@@ -318,7 +326,7 @@ static enum inq_fmt_err parse_cursor_mode(const uint8_t *buf, size_t len, size_t
         return INQ_FMT_ERR_TRUNCATED;
     enum inq_fmt_err status = INQ_FMT_ERR_BAD_MAGIC;
     if (!memcmp(buf + *pos, "ANIM", 4))
-        status = parse_anim(buf, len, pos, mode, has_more_siblings, out);
+        status = parse_anim(buf, len, pos, mode, has_more_siblings, max_frames, out);
     else if (mode == PDC_STANDALONE)
         status = parse_ax(buf, len, pos, out);
     if (status != INQ_FMT_OK)
@@ -331,13 +339,14 @@ enum inq_fmt_err inq_ani_parse_cursor(const uint8_t *buf, size_t len, size_t *po
                                      struct inq_ani *out)
 {
     return parse_cursor_mode(buf, len, pos, embedded ? PDC_CONTAINER : PDC_STANDALONE,
-                             has_more_siblings, out);
+                             has_more_siblings, INQ_FMT_ANI_MAX_FRAMES, out);
 }
 
 enum inq_fmt_err inq_ani_parse_lgfx_cursor(const uint8_t *buf, size_t len, size_t *pos,
-                                          bool has_more_siblings, struct inq_ani *out)
+                                          bool has_more_siblings, size_t max_frames,
+                                          struct inq_ani *out)
 {
-    return parse_cursor_mode(buf, len, pos, PDC_LGFX, has_more_siblings, out);
+    return parse_cursor_mode(buf, len, pos, PDC_LGFX, has_more_siblings, max_frames, out);
 }
 
 enum inq_fmt_err inq_ani_parse(const uint8_t *buf, size_t len, struct inq_ani *out)
@@ -346,8 +355,10 @@ enum inq_fmt_err inq_ani_parse(const uint8_t *buf, size_t len, struct inq_ani *o
     enum inq_fmt_err status = inq_ani_parse_cursor(buf, len, &pos, false, false, out);
     if (status != INQ_FMT_OK)
         return status;
-    if (pos == len)
+    if (pos == len) {
+        out->enabled = 1u;
         return INQ_FMT_OK;
+    }
     inq_ani_free(out);
     return INQ_FMT_ERR_BAD_DATA;
 }

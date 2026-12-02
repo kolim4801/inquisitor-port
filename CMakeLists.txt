@@ -80,6 +80,7 @@ target_sources(inq_fmt PRIVATE
     src/fmt/fmt_fpf.c
     src/fmt/fmt_ani.c
     src/fmt/fmt_lgfx.c
+    src/fmt/fmt_map.c
     src/fmt/fmt_mps.c
     src/fmt/fmt_textxml.c
     src/fmt/fmt_lp2.c
@@ -129,6 +130,13 @@ target_include_directories(fmt6dump PRIVATE src)
 target_link_libraries(fmt6dump PRIVATE inq_fmt inq_vfs inq_core m)
 if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(fmt6dump PRIVATE -static)
+endif()
+
+add_executable(fmt5dump tools/fmt5dump.c)
+target_include_directories(fmt5dump PRIVATE src)
+target_link_libraries(fmt5dump PRIVATE inq_fmt inq_vfs inq_core m)
+if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(fmt5dump PRIVATE -static)
 endif()
 
 if(NOT CMAKE_CROSSCOMPILING)

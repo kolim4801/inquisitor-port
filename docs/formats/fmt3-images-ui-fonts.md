@@ -153,18 +153,26 @@ verified corpus, `pdc_ver == 0` always carries a 6-byte trailer
 (101/101 standalone `.ani` and 3,006/3,006 `.gfx` `.pdc` streams,
 0 exceptions). In LGFX, trailer length is deterministic from `pdc_ver`
 with no fallback (`pdc_ver == 0` -> 6 bytes, `pdc_ver == 1` -> 14 bytes).
-Every valid LGFX root requires `u8 has_zgrid` (with a valid z-grid payload
-when set), followed sequentially by seven `[u32 count][items]` sections
-(`List 0..List 6`, 28 bytes total when all seven are empty). Unobserved
-nonzero `List 0` (`root_grp_cnt`), `List 2`, and `List 5` counts are rejected
-as unsupported; the first nonzero deferred list requires minimum per-record
-bytes beyond the 28 empty-count baseline (`List 1` / `root_widget_cnt`: 25 B,
-`List 3`: 18 B, `List 4`: 56 B, `List 6`: exact 37 B per record), and
-empty roots require exact EOF after 28 bytes.
+Every LGFX node (root and child) terminates its embedded animation array with
+`u8 has_zgrid` (with optional `28 + mw * mh * 2` z-grid payload), followed by
+sequential `[u32 count][items]` lists: `List 0..4` on child nodes and `List 0..6`
+on the root node (to exact EOF). Observed `List 0`, `List 2`, and `List 5` counts
+are always `0`:
 
-Observed widget tails depend on the control subtype. The `_btn` and
-`_btr` tails span 35 bytes, `_vpb` tails span 45 bytes, and automap
-tails span 45 bytes. Some controls contain multiple tail records. Nested
-`*_uic` sub-panels form a recursive LGFX child tree. Full subtype
-dispatch, tail field semantics, multi-record control layouts, embedded
-.pdc layouts, and child-tree traversal are deferred to L3.
+- `List 1`: interactive widgets or level triggers (`u32 id`, `u8 flag`,
+  `u32 nlen`, `name[nlen]`, `11` bytes, `u32 sub_cnt`), each sub-entry beginning
+  with `01 00` (a `chain15` sequence) or `01 01`. In `01 01`, each entry contains
+  `u32 anim_idx`, `u8 has10` (with `10 B` present if `has10 == 1`), and `u8 more`.
+  If `more == 1`, another entry follows. If `more == 0`, `4 B` and `u32 tail_sel`
+  follow. A `tail_sel` of `0` requires a following `u32` equal to `0`, and a
+  `tail_sel` of `1` introduces a `chain15` tail. All `anim_idx` values in
+  `chain15` and `01 01` must be less than the enclosing node's `anim_cnt`.
+- `List 3`: named ID groups (`u32`, `u8`, `u32 nlen`, `name[nlen]`, `u32 tag`,
+  `u32 id_cnt`, `id_cnt * u32`).
+- `List 4`: recursive child layers (`u32 id`, `u8 flag`, `u32 nlen`,
+  `name[nlen]`, `u8 node_type`, `i32 rect[4]`, `u32 vis_anim_cnt`, `u32 anim_cnt`,
+  embedded ANIM entries, z-grid, and child `List 0..4`). `vis_anim_cnt <= anim_cnt`.
+- `List 6` (root only): occlusion zones (`u32 flags`, `i32 rect[4]`, `u32 tag`,
+  `u8 sub_flag`, `u32 id_cnt`, `id_cnt * u32`, `u32 extra_cnt`, `extra_cnt * u32`).
+  The minimum zone size is `33 B` when both counts are `0`, as verified on 48
+  shipped zones with empty ID lists.
