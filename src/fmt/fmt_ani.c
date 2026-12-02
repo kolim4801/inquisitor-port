@@ -27,6 +27,7 @@ void inq_ani_free(struct inq_ani *ani)
 {
     if (ani) {
         free(ani->frames);
+        free(ani->fx_keyframes);
         *ani = (struct inq_ani){0};
     }
 }
@@ -210,6 +211,7 @@ static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
     }
     if (len - p < 5u)
         return INQ_FMT_ERR_TRUNCATED;
+    out->blend_mode = buf[p];
     p += 4u;
     if (buf[p] > 1u)
         return INQ_FMT_ERR_BAD_DATA;
@@ -229,6 +231,26 @@ static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
                 return INQ_FMT_ERR_TRUNCATED;
             out->fx_kind = 1u;
             out->fx_keyframe_count = kf_cnt;
+            if (kf_cnt > 0u) {
+                out->fx_keyframes = calloc(kf_cnt, sizeof(*out->fx_keyframes));
+                if (!out->fx_keyframes)
+                    return INQ_FMT_ERR_OOM;
+                for (size_t k = 0u; k < kf_cnt; ++k) {
+                    const uint8_t *rec = buf + p + 21u + k * 20u;
+                    struct inq_ani_fx_keyframe *keyframe = &out->fx_keyframes[k];
+                    for (size_t c = 0u; c < 4u; ++c) {
+                        const uint8_t *bgra = rec + c * 4u;
+                        keyframe->corner_rgba[c][0] = bgra[2];
+                        keyframe->corner_rgba[c][1] = bgra[1];
+                        keyframe->corner_rgba[c][2] = bgra[0];
+                        keyframe->corner_rgba[c][3] = bgra[3];
+                    }
+                    keyframe->delay_ms = inq_u32le(rec + 16u);
+                }
+                memcpy(out->fx_corner_rgba, out->fx_keyframes[0].corner_rgba,
+                       sizeof(out->fx_corner_rgba));
+                out->has_fx_color = 1u;
+            }
             p += fx_size;
         } else if (kind == 2u) {
             if (len - p < 23u)

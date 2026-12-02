@@ -15,7 +15,8 @@ struct inq_arena_blk {
     uint64_t key;
     size_t payload_len;
     uint32_t meta;
-    uint32_t live;
+    uint16_t live;
+    uint16_t pin_epoch;
     struct inq_arena_blk *hash_next;
     struct inq_arena_blk *prev;
     struct inq_arena_blk *next;
@@ -30,8 +31,10 @@ struct inq_lru_cache {
     uint64_t hits;
     uint64_t misses;
     uint64_t evictions;
-    uint32_t busy;
-    uint32_t destroy_pending;
+    uint16_t busy;
+    uint16_t destroy_pending;
+    uint16_t pin_epoch;
+    uint16_t pinning;
     size_t bucket_count;
     size_t arena_cap;
     struct inq_arena_blk **buckets;
@@ -80,6 +83,11 @@ static bool calc_blk_size(size_t payload_len, size_t *out)
 static uint8_t *blk_payload(struct inq_arena_blk *b)
 {
     return (uint8_t *)b + blk_hdr_size();
+}
+
+static const uint8_t *blk_payload_const(const struct inq_arena_blk *b)
+{
+    return (const uint8_t *)b + blk_hdr_size();
 }
 
 static void write_footer(struct inq_arena_blk *b)
@@ -147,6 +155,8 @@ static void arena_reset(struct inq_lru_cache *c)
     c->lru_head = NULL;
     c->lru_tail = NULL;
     c->entry_count = 0u;
+    c->pinning = 0u;
+    c->pin_epoch = 0u;
     c->used_bytes = c->base_bytes;
 }
 
@@ -186,6 +196,28 @@ static struct inq_arena_blk *arena_find_free(struct inq_lru_cache *c, size_t nee
         if (b->blk_size >= need_blk) return b;
     }
     return NULL;
+}
+
+static bool arena_can_evict_for(const struct inq_lru_cache *c, size_t need_blk)
+{
+    if (!c->pinning) return need_blk <= c->arena_cap;
+    const uint8_t *p = c->arena;
+    const uint8_t *end = c->arena + c->arena_cap;
+    size_t run = 0u;
+    while (p < end) {
+        const struct inq_arena_blk *blk =
+            (const struct inq_arena_blk *)(const void *)p;
+        if (blk->blk_size == 0u || blk->blk_size > (size_t)(end - p))
+            return false;
+        if (blk->live && blk->pin_epoch == c->pin_epoch) {
+            run = 0u;
+        } else {
+            run += blk->blk_size;
+            if (run >= need_blk) return true;
+        }
+        p += blk->blk_size;
+    }
+    return false;
 }
 
 static struct inq_arena_blk *arena_carve(struct inq_lru_cache *c,
@@ -295,6 +327,25 @@ void inq_lru_destroy(struct inq_lru_cache *c)
     free(c);
 }
 
+void inq_lru_begin_pin(struct inq_lru_cache *c)
+{
+    if (!c || c->busy) return;
+    c->pin_epoch++;
+    if (c->pin_epoch == 0u) {
+        for (struct inq_arena_blk *n = c->lru_head; n; n = n->next) {
+            n->pin_epoch = 0u;
+        }
+        c->pin_epoch = 1u;
+    }
+    c->pinning = 1u;
+}
+
+void inq_lru_end_pin(struct inq_lru_cache *c)
+{
+    if (!c || c->busy) return;
+    c->pinning = 0u;
+}
+
 bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
                       uint32_t meta, inq_lru_fill_fn fill, void *ctx)
 {
@@ -307,6 +358,7 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
     size_t b = 0u;
     struct inq_arena_blk *existing = find_node(c, key, &b);
     if (existing) {
+        if (c->pinning && existing->pin_epoch == c->pin_epoch) return false;
         if (existing->blk_size >= need_blk) {
             size_t rem_sz = existing->blk_size - need_blk;
             if (rem_sz >= blk_min_size()) {
@@ -327,6 +379,7 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
                 list_push_front(&c->lru_head, &c->lru_tail, existing);
             }
             if (c->used_bytes > c->peak_bytes) c->peak_bytes = c->used_bytes;
+            existing->pin_epoch = c->pinning ? c->pin_epoch : 0u;
             if (fill) {
                 c->busy = 1u;
                 fill(blk_payload(existing), len, ctx);
@@ -338,19 +391,27 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
             }
             return true;
         }
+        if (!arena_can_evict_for(c, need_blk)) return false;
         destroy_live(c, existing, false);
     }
 
-    struct inq_arena_blk *slot = NULL;
-    while ((slot = arena_find_free(c, need_blk)) == NULL) {
-        if (!c->lru_tail) return false;
-        destroy_live(c, c->lru_tail, true);
+    struct inq_arena_blk *slot = arena_find_free(c, need_blk);
+    if (!slot && !arena_can_evict_for(c, need_blk)) return false;
+    while (!slot) {
+        struct inq_arena_blk *victim = c->lru_tail;
+        while (victim && c->pinning && victim->pin_epoch == c->pin_epoch) {
+            victim = victim->prev;
+        }
+        if (!victim) return false;
+        destroy_live(c, victim, true);
+        slot = arena_find_free(c, need_blk);
     }
 
     slot = arena_carve(c, slot, need_blk);
     slot->key = key;
     slot->payload_len = len;
     slot->meta = meta;
+    slot->pin_epoch = c->pinning ? c->pin_epoch : 0u;
     slot->hash_next = c->buckets[b];
     c->buckets[b] = slot;
     c->entry_count++;
@@ -399,6 +460,7 @@ const void *inq_lru_get(struct inq_lru_cache *c, uint64_t key,
         c->misses++;
         return NULL;
     }
+    if (c->pinning) n->pin_epoch = c->pin_epoch;
     if (c->lru_head != n) {
         list_unlink(&c->lru_head, &c->lru_tail, n);
         list_push_front(&c->lru_head, &c->lru_tail, n);
@@ -407,6 +469,20 @@ const void *inq_lru_get(struct inq_lru_cache *c, uint64_t key,
     if (out_len) *out_len = n->payload_len;
     if (out_meta) *out_meta = n->meta;
     return (n->payload_len > 0u) ? (const void *)blk_payload(n)
+                                 : (const void *)&g_empty_byte;
+}
+
+const void *inq_lru_peek(const struct inq_lru_cache *c, uint64_t key,
+                         size_t *out_len, uint32_t *out_meta)
+{
+    if (out_len) *out_len = 0u;
+    if (out_meta) *out_meta = 0u;
+    if (!c || c->busy) return NULL;
+    const struct inq_arena_blk *n = find_node(c, key, NULL);
+    if (!n) return NULL;
+    if (out_len) *out_len = n->payload_len;
+    if (out_meta) *out_meta = n->meta;
+    return (n->payload_len > 0u) ? (const void *)blk_payload_const(n)
                                  : (const void *)&g_empty_byte;
 }
 

@@ -121,6 +121,16 @@ void inq_img_cache_clear(struct inq_img_cache *c)
     if (c) inq_lru_clear(c->lru);
 }
 
+void inq_img_cache_begin_frame(struct inq_img_cache *c)
+{
+    if (c) inq_lru_begin_pin(c->lru);
+}
+
+void inq_img_cache_end_frame(struct inq_img_cache *c)
+{
+    if (c) inq_lru_end_pin(c->lru);
+}
+
 void inq_img_cache_stats(const struct inq_img_cache *c, struct inq_lru_stats *out)
 {
     inq_lru_get_stats(c ? c->lru : NULL, out);
@@ -189,4 +199,15 @@ const uint8_t *inq_img_cache_get(struct inq_img_cache *c, uint64_t key,
     if (!ptr || len < sizeof(struct inq_img_slot)) return NULL;
     if (info) memcpy(info, ptr, sizeof *info);
     return ptr + sizeof(struct inq_img_slot);
+}
+
+bool inq_img_cache_peek_info(const struct inq_img_cache *c, uint64_t key,
+                             struct inq_img_info *info)
+{
+    size_t len = 0u;
+    if (!c || !info) return false;
+    const uint8_t *ptr = inq_lru_peek(c->lru, key, &len, NULL);
+    if (!ptr || len < sizeof(struct inq_img_slot)) return false;
+    memcpy(info, ptr, sizeof *info);
+    return true;
 }

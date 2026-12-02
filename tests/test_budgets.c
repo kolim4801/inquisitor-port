@@ -330,6 +330,93 @@ int main(int argc, char **argv)
     CHECK(zstats.evictions > 0u && zstats.entry_count < 64u);
     inq_lru_destroy(zcache);
 
+    /* Two 88-byte payloads fill the arena after metadata and block overhead. */
+    struct inq_lru_cache *p = inq_lru_create(512u, 8u);
+    CHECK(p != NULL);
+    const uint8_t pin_data1[88] = { 0x11u };
+    const uint8_t pin_data2[88] = { 0x22u };
+    struct inq_lru_stats pin_stats;
+    inq_lru_begin_pin(p);
+    CHECK(inq_lru_put(p, 1u, pin_data1, sizeof pin_data1, 0u));
+    CHECK(inq_lru_put(p, 2u, pin_data2, sizeof pin_data2, 0u));
+    const void *p1 = inq_lru_get(p, 1u, NULL, NULL);
+    const void *p2 = inq_lru_get(p, 2u, NULL, NULL);
+    CHECK(p1 != NULL && p2 != NULL);
+    CHECK(!inq_lru_put(p, 1u, pin_data2, sizeof pin_data2, 0u));
+    CHECK(!inq_lru_put(p, 3u, pin_data1, sizeof pin_data1, 0u));
+    inq_lru_get_stats(p, &pin_stats);
+    CHECK(pin_stats.evictions == 0u);
+    CHECK(memcmp(p1, pin_data1, sizeof pin_data1) == 0);
+    CHECK(memcmp(p2, pin_data2, sizeof pin_data2) == 0);
+
+    inq_lru_end_pin(p);
+    CHECK(inq_lru_put(p, 3u, pin_data1, sizeof pin_data1, 0u));
+    CHECK(inq_lru_get(p, 1u, NULL, NULL) == NULL);
+
+    inq_lru_begin_pin(p);
+    CHECK(inq_lru_get(p, 3u, NULL, NULL) != NULL);
+    CHECK(inq_lru_put(p, 4u, pin_data2, sizeof pin_data2, 0u));
+    CHECK(inq_lru_get(p, 2u, NULL, NULL) == NULL);
+    CHECK(inq_lru_get(p, 3u, NULL, NULL) != NULL);
+    inq_lru_get_stats(p, &pin_stats);
+    CHECK(pin_stats.evictions == 2u);
+    inq_lru_destroy(p);
+
+    struct inq_lru_cache *frag = inq_lru_create(1024u, 8u);
+    CHECK(frag != NULL);
+    uint8_t frag_a[200];
+    uint8_t frag_p[200];
+    uint8_t frag_b[200];
+    uint8_t frag_big[420];
+    memset(frag_a, 0xA1u, sizeof frag_a);
+    memset(frag_p, 0xB2u, sizeof frag_p);
+    memset(frag_b, 0xC3u, sizeof frag_b);
+    memset(frag_big, 0xD4u, sizeof frag_big);
+    CHECK(inq_lru_put(frag, 1u, frag_a, sizeof frag_a, 0u));
+    CHECK(inq_lru_put(frag, 2u, frag_p, sizeof frag_p, 0u));
+    CHECK(inq_lru_put(frag, 3u, frag_b, sizeof frag_b, 0u));
+
+    inq_lru_begin_pin(frag);
+    CHECK(inq_lru_get(frag, 2u, NULL, NULL) != NULL);
+    CHECK(!inq_lru_put(frag, 4u, frag_big, sizeof frag_big, 0u));
+    inq_lru_get_stats(frag, &pin_stats);
+    CHECK(pin_stats.evictions == 0u && pin_stats.entry_count == 3u);
+    CHECK(!inq_lru_put(frag, 1u, frag_big, sizeof frag_big, 0u));
+    inq_lru_get_stats(frag, &pin_stats);
+    CHECK(pin_stats.evictions == 0u && pin_stats.entry_count == 3u);
+    inq_lru_end_pin(frag);
+
+    got = inq_lru_get(frag, 1u, &out_len, NULL);
+    CHECK(got != NULL && out_len == sizeof frag_a && memcmp(got, frag_a, sizeof frag_a) == 0);
+    got = inq_lru_get(frag, 2u, &out_len, NULL);
+    CHECK(got != NULL && out_len == sizeof frag_p && memcmp(got, frag_p, sizeof frag_p) == 0);
+    got = inq_lru_get(frag, 3u, &out_len, NULL);
+    CHECK(got != NULL && out_len == sizeof frag_b && memcmp(got, frag_b, sizeof frag_b) == 0);
+    CHECK(inq_lru_put(frag, 4u, frag_big, sizeof frag_big, 0u));
+    got = inq_lru_get(frag, 4u, &out_len, NULL);
+    CHECK(got != NULL && out_len == sizeof frag_big && memcmp(got, frag_big, sizeof frag_big) == 0);
+    inq_lru_destroy(frag);
+
+    struct inq_lru_cache *pk = inq_lru_create(512u, 8u);
+    CHECK(pk != NULL);
+    CHECK(inq_lru_put(pk, 1u, pin_data1, sizeof pin_data1, 0u));
+    CHECK(inq_lru_put(pk, 2u, pin_data2, sizeof pin_data2, 0u));
+    struct inq_lru_stats before;
+    inq_lru_begin_pin(pk);
+    CHECK(inq_lru_get(pk, 2u, NULL, NULL) != NULL);
+    inq_lru_get_stats(pk, &before);
+    const void *pk1 = inq_lru_peek(pk, 1u, &out_len, &out_meta);
+    CHECK(pk1 != NULL && out_len == sizeof pin_data1 &&
+          memcmp(pk1, pin_data1, sizeof pin_data1) == 0);
+    CHECK(inq_lru_peek(pk, 999u, &out_len, &out_meta) == NULL);
+    inq_lru_get_stats(pk, &pin_stats);
+    CHECK(pin_stats.hits == before.hits && pin_stats.misses == before.misses);
+    CHECK(inq_lru_put(pk, 3u, pin_data1, sizeof pin_data1, 0u));
+    CHECK(inq_lru_peek(pk, 1u, NULL, NULL) == NULL);
+    CHECK(inq_lru_peek(pk, 2u, NULL, NULL) != NULL);
+    inq_lru_end_pin(pk);
+    inq_lru_destroy(pk);
+
     /* Ensure text cache clamps requested limit to 8 MiB */
     struct inq_text_cache *tc = inq_text_cache_create(32u * 1024u * 1024u);
     CHECK(tc != NULL);

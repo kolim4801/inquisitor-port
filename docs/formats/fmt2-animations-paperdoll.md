@@ -46,7 +46,7 @@ Each record starts with `u32 payload_bytes`.
   frame payload in 4,236 files. Both sentinel values require the last frame.
 - A nonempty payload begins with `i32 x1, y1, x2, y2` and
   `u32 color_len` (20 bytes total). The following `color_len` bytes
-  hold RGB565 RLE in two-byte units. The rest holds Z RLE in one-byte units.
+  hold A1R5G5B5 RLE in two-byte units. The rest holds Z RLE in one-byte units.
   Every nonempty frame requires a nonempty Z stream.
 
 Compute dimensions from endpoint differences in a widened signed type.

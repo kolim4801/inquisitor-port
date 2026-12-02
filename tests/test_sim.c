@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include "input/input.h"
 #include "sim/sim.h"
+#include "sim/world.h"
 
 #define CHECK(cond)                                             \
     do {                                                        \
@@ -12,6 +16,344 @@
             return 1;                                           \
         }                                                       \
     } while (0)
+
+static int test_world_portal_path(void)
+{
+    static const struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 100, 0, 0u },
+        { 100, 100, UINT32_C(0x80000001) }, { 0, 100, 0u },
+        { 0, 100, UINT32_C(0x80000000) }, { 100, 100, 0u },
+        { 200, 100, UINT32_C(0x80000002) }, { 300, 100, 0u },
+        { 300, 200, 0u }, { 0, 200, 0u },
+        { 200, 0, 0u }, { 300, 0, 0u },
+        { 300, 100, UINT32_C(0x80000001) }, { 200, 100, 0u },
+    };
+    static const struct inq_mps_poly polys[] = {
+        { .vert_start = 0u, .vert_count = 4u,
+          .min_x = 0, .min_y = 0, .max_x = 100, .max_y = 100 },
+        { .vert_start = 4u, .vert_count = 6u,
+          .min_x = 0, .min_y = 100, .max_x = 300, .max_y = 200 },
+        { .vert_start = 10u, .vert_count = 4u,
+          .min_x = 200, .min_y = 0, .max_x = 300, .max_y = 100 },
+    };
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    struct inq_mps *mps = &w->level_mps;
+    mps->poly_count = sizeof polys / sizeof polys[0];
+    mps->vert_count = sizeof verts / sizeof verts[0];
+    mps->polys = calloc(mps->poly_count, sizeof *mps->polys);
+    mps->verts = calloc(mps->vert_count, sizeof *mps->verts);
+    CHECK(mps->polys != NULL && mps->verts != NULL);
+    memcpy(mps->polys, polys, sizeof polys);
+    memcpy(mps->verts, verts, sizeof verts);
+
+    w->has_level_mps = true;
+    w->mps_has_portals = true;
+    w->player_x = 50;
+    w->player_y = 50;
+    w->player_x_q16 = 50 * INT64_C(65536);
+    w->player_y_q16 = 50 * INT64_C(65536);
+    w->world_max_x = 400;
+    w->world_max_y = 300;
+    const struct inq_input_cmd move = { .kind = INQ_CMD_MOVE_TO, .x = 250, .y = 50 };
+    CHECK(inq_world_apply_cmd(w, &move, 800u, 600u));
+    CHECK(w->has_target && w->path_count >= 2u);
+    for (unsigned tick = 0u; tick < 200u && w->has_target; ++tick) {
+        inq_world_step(w, 800u, 600u);
+        CHECK(inq_mps_point_walkable(mps, w->player_x, w->player_y, NULL));
+    }
+    CHECK(!w->has_target);
+    CHECK(abs(w->player_x - 250) <= 6 && abs(w->player_y - 50) <= 6);
+    inq_mps_free(mps);
+    free(w);
+    return 0;
+}
+
+static int check_world_mps_path(struct inq_mps mps,
+                                int32_t sx, int32_t sy, int32_t gx, int32_t gy,
+                                size_t min_waypoints, unsigned max_ticks, bool has_portals)
+{
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->level_mps = mps;
+    w->has_level_mps = true;
+    w->mps_has_portals = has_portals;
+    w->player_x = sx;
+    w->player_y = sy;
+    w->player_x_q16 = (int64_t)sx * INT64_C(65536);
+    w->player_y_q16 = (int64_t)sy * INT64_C(65536);
+    w->world_max_x = 600;
+    w->world_max_y = 600;
+    const struct inq_input_cmd move = { .kind = INQ_CMD_MOVE_TO, .x = gx, .y = gy };
+    CHECK(inq_world_apply_cmd(w, &move, 800u, 600u));
+    CHECK(w->has_target && w->path_count >= min_waypoints);
+    for (unsigned tick = 0u; tick < max_ticks && w->has_target; ++tick) {
+        inq_world_step(w, 800u, 600u);
+        CHECK(inq_mps_point_walkable(&mps, w->player_x, w->player_y, NULL));
+    }
+    CHECK(!w->has_target);
+    CHECK(abs(w->player_x - gx) <= 6 && abs(w->player_y - gy) <= 6);
+    free(w);
+    return 0;
+}
+
+static int test_world_sloped_portal_path(void)
+{
+    struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 10, 0, UINT32_C(0x80000001) },
+        { 13, 1, 0u }, { 0, 10, 0u },
+        { 10, 0, 0u }, { 20, 0, 0u }, { 20, 10, 0u },
+        { 13, 1, UINT32_C(0x80000000) },
+    };
+    struct inq_mps_poly polys[] = {
+        { .vert_start = 0u, .vert_count = 4u,
+          .min_x = 0, .min_y = 0, .max_x = 13, .max_y = 10 },
+        { .vert_start = 4u, .vert_count = 4u,
+          .min_x = 10, .min_y = 0, .max_x = 20, .max_y = 10 },
+    };
+    struct inq_mps mps = {
+        .verts = verts, .vert_count = sizeof verts / sizeof verts[0],
+        .polys = polys, .poly_count = sizeof polys / sizeof polys[0],
+    };
+    return check_world_mps_path(mps, 5, 5, 17, 5, 1u, 40u, true);
+}
+
+static int test_world_large_concave_poly_path(void)
+{
+    static const struct inq_mps_vert corners[] = {
+        { 0, 0, 0u }, { 100, 0, 0u }, { 100, 100, 0u },
+        { 200, 100, 0u }, { 200, 200, 0u }, { 0, 200, 0u },
+    };
+    enum { EDGE_STEPS = 100, VERT_COUNT = 600 };
+    struct inq_mps_vert *verts = malloc(VERT_COUNT * sizeof *verts);
+    CHECK(verts != NULL);
+    for (size_t i = 0u; i < sizeof corners / sizeof corners[0]; ++i) {
+        const struct inq_mps_vert *a = &corners[i];
+        const struct inq_mps_vert *b = &corners[(i + 1u) % (sizeof corners / sizeof corners[0])];
+        for (int j = 0; j < EDGE_STEPS; ++j) {
+            verts[i * EDGE_STEPS + (size_t)j] = (struct inq_mps_vert){
+                a->x + (b->x - a->x) * j / EDGE_STEPS,
+                a->y + (b->y - a->y) * j / EDGE_STEPS,
+                0u,
+            };
+        }
+    }
+    struct inq_mps_poly poly = {
+        .vert_start = 0u, .vert_count = VERT_COUNT,
+        .min_x = 0, .min_y = 0, .max_x = 200, .max_y = 200,
+    };
+    struct inq_mps mps = {
+        .verts = verts, .vert_count = VERT_COUNT,
+        .polys = &poly, .poly_count = 1u,
+    };
+    int result = check_world_mps_path(mps, 50, 40, 150, 150, 2u, 200u, false);
+    free(verts);
+    return result;
+}
+
+static int test_world_concave_poly_path(void)
+{
+    struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 100, 0, 0u }, { 100, 100, 0u },
+        { 200, 100, 0u }, { 200, 200, 0u }, { 0, 200, 0u },
+    };
+    struct inq_mps_poly poly = {
+        .vert_start = 0u, .vert_count = 6u,
+        .min_x = 0, .min_y = 0, .max_x = 200, .max_y = 200,
+    };
+    struct inq_mps mps = {
+        .verts = verts, .vert_count = sizeof verts / sizeof verts[0],
+        .polys = &poly, .poly_count = 1u,
+    };
+    /* The (50, 50) diagonal is walkable through the corner at (100, 100). */
+    CHECK(check_world_mps_path(mps, 50, 50, 150, 150, 1u, 200u, false) == 0);
+    return check_world_mps_path(mps, 50, 40, 150, 150, 2u, 200u, false);
+}
+
+static int test_world_crossing_overlap_path(void)
+{
+    struct inq_mps_vert verts[] = {
+        { 100, 0, 0u }, { 200, 0, 0u }, { 200, 600, 0u }, { 100, 600, 0u },
+        { 0, 100, 0u }, { 600, 100, 0u }, { 600, 200, 0u }, { 0, 200, 0u },
+    };
+    struct inq_mps_poly polys[] = {
+        { .vert_start = 0u, .vert_count = 4u,
+          .min_x = 100, .min_y = 0, .max_x = 200, .max_y = 600 },
+        { .vert_start = 4u, .vert_count = 4u,
+          .min_x = 0, .min_y = 100, .max_x = 600, .max_y = 200 },
+    };
+    struct inq_mps mps = {
+        .verts = verts, .vert_count = sizeof verts / sizeof verts[0],
+        .polys = polys, .poly_count = sizeof polys / sizeof polys[0],
+    };
+    return check_world_mps_path(mps, 150, 500, 500, 150, 2u, 300u, false);
+}
+
+static int test_world_narrow_gap_path(void)
+{
+    struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 10000, 0, 0u }, { 10000, 100, 0u }, { 0, 100, 0u },
+        { 10001, 0, 0u }, { 20000, 0, 0u }, { 20000, 100, 0u }, { 10001, 100, 0u },
+        { 9000, 100, 0u }, { 11000, 100, 0u }, { 11000, 200, 0u }, { 9000, 200, 0u },
+    };
+    struct inq_mps_poly polys[] = {
+        { .vert_start = 0u, .vert_count = 4u,
+          .min_x = 0, .min_y = 0, .max_x = 10000, .max_y = 100 },
+        { .vert_start = 4u, .vert_count = 4u,
+          .min_x = 10001, .min_y = 0, .max_x = 20000, .max_y = 100 },
+        { .vert_start = 8u, .vert_count = 4u,
+          .min_x = 9000, .min_y = 100, .max_x = 11000, .max_y = 200 },
+    };
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->level_mps = (struct inq_mps){
+        .verts = verts, .vert_count = sizeof verts / sizeof verts[0],
+        .polys = polys, .poly_count = sizeof polys / sizeof polys[0],
+    };
+    w->has_level_mps = true;
+    w->mps_has_portals = false;
+    w->player_x = 50;
+    w->player_y = 50;
+    w->world_max_x = 20000;
+    w->world_max_y = 200;
+    const struct inq_input_cmd move = { .kind = INQ_CMD_MOVE_TO, .x = 19950, .y = 50 };
+    CHECK(inq_world_apply_cmd(w, &move, 800u, 600u));
+    CHECK(w->has_target && w->path_count >= 2u && w->path[0].y >= 100);
+    free(w);
+    return 0;
+}
+
+static int test_world_shorter_step(void)
+{
+    struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 1, 0, 0u }, { 11, 7, 0u }, { 10, 7, 0u },
+    };
+    struct inq_mps_poly poly = {
+        .vert_start = 0u, .vert_count = 4u,
+        .min_x = 0, .min_y = 0, .max_x = 11, .max_y = 7,
+    };
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->level_mps = (struct inq_mps){
+        .verts = verts, .vert_count = sizeof verts / sizeof verts[0],
+        .polys = &poly, .poly_count = 1u,
+    };
+    w->has_level_mps = true;
+    w->world_max_x = 11;
+    w->world_max_y = 7;
+
+    CHECK(!inq_mps_point_walkable(&w->level_mps, 4, 3, NULL));
+    CHECK(!inq_mps_point_walkable(&w->level_mps, 4, 0, NULL));
+    CHECK(!inq_mps_point_walkable(&w->level_mps, 0, 3, NULL));
+    const struct inq_input_cmd move = { .kind = INQ_CMD_MOVE_TO, .x = 11, .y = 7 };
+    CHECK(inq_world_apply_cmd(w, &move, 800u, 600u));
+    CHECK(w->has_target && w->path_count == 1u);
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 3 && w->player_y == 2 && w->has_target);
+    for (unsigned tick = 0u; tick < 4u && w->has_target; ++tick) {
+        inq_world_step(w, 800u, 600u);
+        CHECK(inq_mps_point_walkable(&w->level_mps, w->player_x, w->player_y, NULL));
+    }
+    int32_t dx = move.x - w->player_x, dy = move.y - w->player_y;
+    CHECK(!w->has_target && dx * dx + dy * dy <= 36);
+    free(w);
+    return 0;
+}
+
+static int test_world_closest_edge_snap(void)
+{
+    struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 1000, 0, 0u }, { 1000, 1000, 0u }, { 0, 1000, 0u },
+    };
+    struct inq_mps_poly poly = {
+        .vert_start = 0u, .vert_count = 4u,
+        .min_x = 0, .min_y = 0, .max_x = 1000, .max_y = 1000,
+    };
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->level_mps = (struct inq_mps){
+        .verts = verts, .vert_count = sizeof verts / sizeof verts[0],
+        .polys = &poly, .poly_count = 1u,
+    };
+    w->has_level_mps = true;
+    w->world_max_x = 1100;
+    w->world_max_y = 1000;
+    const struct inq_input_cmd move = { .kind = INQ_CMD_MOVE_TO, .x = 1005, .y = 200 };
+    CHECK(inq_world_apply_cmd(w, &move, 800u, 600u));
+    CHECK(w->has_target && w->target_x == 1000 && w->target_y == 200);
+    free(w);
+    return 0;
+}
+
+static int test_world_concave_portal_path(void)
+{
+    struct inq_mps_vert verts[] = {
+        { 0, 0, 0u }, { 100, 0, 0u }, { 100, 100, 0u },
+        { 200, 100, UINT32_C(0x80000001) }, { 200, 200, 0u }, { 0, 200, 0u },
+        { 200, 100, 0u }, { 300, 100, 0u }, { 300, 200, 0u },
+        { 200, 200, UINT32_C(0x80000000) },
+    };
+    struct inq_mps_poly polys[] = {
+        { .vert_start = 0u, .vert_count = 6u,
+          .min_x = 0, .min_y = 0, .max_x = 200, .max_y = 200 },
+        { .vert_start = 6u, .vert_count = 4u,
+          .min_x = 200, .min_y = 100, .max_x = 300, .max_y = 200 },
+    };
+    struct inq_mps mps = {
+        .verts = verts, .vert_count = sizeof verts / sizeof verts[0],
+        .polys = polys, .poly_count = sizeof polys / sizeof polys[0],
+    };
+    return check_world_mps_path(mps, 50, 40, 250, 150, 2u, 200u, true);
+}
+
+static int test_world_clamped_target_digest(void)
+{
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->world_max_x = 100;
+    w->world_max_y = 100;
+    const struct inq_input_cmd move = { .kind = INQ_CMD_MOVE_TO, .x = 500, .y = 500 };
+    CHECK(inq_world_apply_cmd(w, &move, 800u, 600u));
+    CHECK(w->has_target && w->target_x == 100 && w->target_y == 100);
+    CHECK(w->path_count == 1u && w->path[0].x == 100 && w->path[0].y == 100);
+    uint64_t digest = inq_world_digest(w);
+    --w->path[0].x;
+    CHECK(inq_world_digest(w) != digest);
+    digest = inq_world_digest(w);
+    ++w->anim_elapsed_ms;
+    CHECK(inq_world_digest(w) != digest);
+    free(w);
+    return 0;
+}
+
+static int test_world_speed_isotropy(void)
+{
+    struct inq_world *iso = calloc(1u, sizeof *iso);
+    CHECK(iso != NULL);
+    iso->world_min_x = -1000;
+    iso->world_min_y = -1000;
+    iso->world_max_x = 1000;
+    iso->world_max_y = 1000;
+    struct inq_input_cmd move = { .kind = INQ_CMD_MOVE_DIR, .dx = 1, .dy = 0 };
+    CHECK(inq_world_apply_cmd(iso, &move, 800u, 600u));
+    for (unsigned tick = 0u; tick < 50u; ++tick)
+        inq_world_step(iso, 800u, 600u);
+    CHECK(iso->player_x == 250 && iso->player_y == 0);
+
+    iso->player_x = 0;
+    iso->player_y = 0;
+    iso->player_x_q16 = 0;
+    iso->player_y_q16 = 0;
+    move.dy = 1;
+    CHECK(inq_world_apply_cmd(iso, &move, 800u, 600u));
+    for (unsigned tick = 0u; tick < 50u; ++tick)
+        inq_world_step(iso, 800u, 600u);
+    int64_t dist_sq = (int64_t)iso->player_x * iso->player_x +
+                      (int64_t)iso->player_y * iso->player_y;
+    CHECK(dist_sq >= 248 * 248 && dist_sq <= 252 * 252);
+    free(iso);
+    return 0;
+}
 
 int main(void)
 {
@@ -463,5 +805,16 @@ int main(void)
     struct inq_input_cmd d_stop = { .kind = INQ_CMD_STOP_HOLD };
     CHECK(inq_sim_apply_cmd(&degen, &d_dir, 1u, 1u));
     CHECK(inq_sim_apply_cmd(&degen, &d_stop, 1u, 1u));
+    CHECK(test_world_portal_path() == 0);
+    CHECK(test_world_sloped_portal_path() == 0);
+    CHECK(test_world_large_concave_poly_path() == 0);
+    CHECK(test_world_concave_poly_path() == 0);
+    CHECK(test_world_crossing_overlap_path() == 0);
+    CHECK(test_world_narrow_gap_path() == 0);
+    CHECK(test_world_shorter_step() == 0);
+    CHECK(test_world_closest_edge_snap() == 0);
+    CHECK(test_world_concave_portal_path() == 0);
+    CHECK(test_world_clamped_target_digest() == 0);
+    CHECK(test_world_speed_isotropy() == 0);
     return 0;
 }

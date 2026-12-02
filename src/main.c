@@ -12,6 +12,8 @@
 #include "platform/platform.h"
 #include "render/render.h"
 #include "sim/sim.h"
+#include "sim/world.h"
+#include "ui/world_render.h"
 
 static bool parse_tick_count(const char *s, uint64_t *out)
 {
@@ -59,6 +61,29 @@ static bool parse_seed_u64(const char *s, uint64_t *out)
     return true;
 }
 
+static bool parse_spawn_xy(const char *s, int32_t *out_x, int32_t *out_y)
+{
+    int32_t coords[2];
+    for (size_t i = 0u; i < 2u; ++i) {
+        const char *digits = (*s == '+' || *s == '-') ? s + 1 : s;
+        const char *limit = digits;
+        while (*limit >= '0' && *limit <= '9') ++limit;
+        if (limit == digits || *limit != (i == 0u ? ',' : '\0')) return false;
+        char *end;
+        errno = 0;
+        intmax_t value = strtoimax(s, &end, 10);
+        if (errno == ERANGE || value < INT32_MIN || value > INT32_MAX ||
+            end != limit) {
+            return false;
+        }
+        coords[i] = (int32_t)value;
+        if (i == 0u) s = end + 1;
+    }
+    *out_x = coords[0];
+    *out_y = coords[1];
+    return true;
+}
+
 struct visual_snapshot {
     int32_t ax[INQ_SIM_ACTOR_COUNT];
     int32_t ay[INQ_SIM_ACTOR_COUNT];
@@ -78,12 +103,26 @@ struct visual_snapshot {
     bool static_menu_mode;
     bool paused;
     bool drag_active;
+    bool has_world;
+    int32_t world_px;
+    int32_t world_py;
+    uint8_t world_dir;
+    bool world_moving;
+    uint32_t world_anim_frame;
+    uint64_t world_level_phase;
+    uint64_t world_npc_phase;
+    int32_t world_cam_x;
+    int32_t world_cam_y;
+    uint32_t world_log_seq;
+    int32_t world_log_scroll;
 };
 
 struct interactive_ctx {
     const struct inq_settings *cfg;
     struct inq_input_router *router;
     struct inq_sim_state sim;
+    struct inq_world *world;
+    const char *dump_frame_path;
     struct inq_pacer pacer;
     struct inq_tick_clock clock;
     enum inq_pace_mode active_mode;
@@ -223,11 +262,36 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
     v.static_menu_mode = ctx->static_menu_mode;
     v.paused = ctx->static_menu_mode || ctx->manual_paused;
     v.drag_active = ctx->drag_active;
+    if (ctx->world) {
+        v.has_world = true;
+        v.world_px = ctx->world->player_x;
+        v.world_py = ctx->world->player_y;
+        v.world_dir = ctx->world->player_dir;
+        v.world_moving = ctx->world->player_moving;
+        v.world_anim_frame = ctx->world->anim_frame;
+        v.world_level_phase = ctx->world->has_multi_fx ? ctx->world->tick : (ctx->world->tick / 4u);
+        v.world_npc_phase = ctx->world->tick / 6u;
+        v.world_cam_x = ctx->world->cam_x;
+        v.world_cam_y = ctx->world->cam_y;
+        v.world_log_seq = ctx->world->log_seq;
+        v.world_log_scroll = ctx->world->log_scroll;
+    }
     return v;
 }
 
 static bool visual_equal(const struct visual_snapshot *a, const struct visual_snapshot *b)
 {
+    if (a->has_world != b->has_world ||
+        (a->has_world &&
+         (a->world_px != b->world_px || a->world_py != b->world_py ||
+          a->world_dir != b->world_dir || a->world_moving != b->world_moving ||
+          a->world_anim_frame != b->world_anim_frame ||
+          a->world_level_phase != b->world_level_phase ||
+          a->world_npc_phase != b->world_npc_phase ||
+          a->world_cam_x != b->world_cam_x || a->world_cam_y != b->world_cam_y ||
+          a->world_log_seq != b->world_log_seq || a->world_log_scroll != b->world_log_scroll))) {
+        return false;
+    }
     for (uint32_t i = 0u; i < INQ_SIM_ACTOR_COUNT; ++i) {
         if (a->ax[i] != b->ax[i] || a->ay[i] != b->ay[i] ||
             a->hp[i] != b->hp[i] || a->flags[i] != b->flags[i]) {
@@ -304,6 +368,11 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->resume_move.tick = ctx->sim.tick;
                 (void)inq_sim_apply_cmd(&ctx->sim, &ctx->resume_move,
                                         ctx->cfg->width, ctx->cfg->height);
+                if (ctx->world) {
+                    ctx->resume_move.tick = ctx->world->tick;
+                    (void)inq_world_apply_cmd(ctx->world, &ctx->resume_move,
+                                              ctx->cfg->width, ctx->cfg->height);
+                }
             } else if (ctx->stop_on_resume || ctx->reconcile_pad_on_resume) {
                 bool pad_active_held = (ctx->router->active_source == INQ_INPUT_CONTROLLER) &&
                                        ctx->router->has_active_pad &&
@@ -317,6 +386,11 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
                     };
                     (void)inq_sim_apply_cmd(&ctx->sim, &live_move,
                                             ctx->cfg->width, ctx->cfg->height);
+                    if (ctx->world) {
+                        live_move.tick = ctx->world->tick;
+                        (void)inq_world_apply_cmd(ctx->world, &live_move,
+                                                  ctx->cfg->width, ctx->cfg->height);
+                    }
                 } else if (ctx->stop_on_resume) {
                     struct inq_input_cmd stop_cmd = {
                         .tick = ctx->sim.tick,
@@ -324,6 +398,11 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
                     };
                     (void)inq_sim_apply_cmd(&ctx->sim, &stop_cmd,
                                             ctx->cfg->width, ctx->cfg->height);
+                    if (ctx->world) {
+                        stop_cmd.tick = ctx->world->tick;
+                        (void)inq_world_apply_cmd(ctx->world, &stop_cmd,
+                                                  ctx->cfg->width, ctx->cfg->height);
+                    }
                 }
             }
         }
@@ -331,7 +410,7 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
         ctx->stop_on_resume = false;
         ctx->reconcile_pad_on_resume = false;
     }
-    ctx->router->last_tick = ctx->sim.tick;
+    ctx->router->last_tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
     inq_input_set_ui_mode(ctx->router, want_overlay);
 }
 
@@ -492,7 +571,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             ctx->stop_on_resume = false;
             ctx->reconcile_pad_on_resume = false;
             ctx->has_resume_move = false;
-            ctx->router->last_tick = ctx->sim.tick;
+            ctx->router->last_tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
             if (!ctx->static_menu_mode) {
                 bool pad_active_held = (ctx->router->active_source == INQ_INPUT_CONTROLLER) &&
                                        ctx->router->has_active_pad &&
@@ -628,8 +707,19 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
             ctx->stop_on_resume = false;
             ctx->reconcile_pad_on_resume = false;
             ctx->has_resume_move = false;
-            if (!inq_sim_apply_cmd(&ctx->sim, &cmd, ctx->cfg->width, ctx->cfg->height) &&
-                cmd.kind != INQ_CMD_NONE) {
+            if (ctx->world) {
+                bool consumed = inq_world_apply_cmd(ctx->world, &cmd,
+                                                    ctx->cfg->width, ctx->cfg->height);
+                if (!consumed && cmd.kind != INQ_CMD_NONE) {
+                    consumed = inq_sim_apply_cmd(&ctx->sim, &cmd,
+                                                 ctx->cfg->width, ctx->cfg->height);
+                }
+                if (!consumed && cmd.kind != INQ_CMD_NONE) {
+                    apply_ui_view_cmd(ctx, &cmd);
+                    sync_overlay_state(ctx, at_time_ns);
+                }
+            } else if (!inq_sim_apply_cmd(&ctx->sim, &cmd, ctx->cfg->width, ctx->cfg->height) &&
+                       cmd.kind != INQ_CMD_NONE) {
                 apply_ui_view_cmd(ctx, &cmd);
                 sync_overlay_state(ctx, at_time_ns);
             }
@@ -647,7 +737,8 @@ static void flush_due_input_timers(struct interactive_ctx *ctx, uint64_t up_to_n
         if (t_ns == UINT64_MAX || t_ns > up_to_ns) break;
         uint64_t fire_ns = (up_to_ns - t_ns >= INQ_SIM_MAX_FRAME_NS) ? up_to_ns : t_ns;
         if (ctx->last_event_ns < fire_ns) ctx->last_event_ns = fire_ns;
-        inq_input_update_due(ctx->router, ctx->sim.tick, fire_ns / UINT64_C(1000000));
+        uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
+        inq_input_update_due(ctx->router, tick, fire_ns / UINT64_C(1000000));
         drain_input_cmds(ctx, fire_ns);
         if (tick_limit_reached(ctx)) break;
         uint64_t next_t = inq_input_next_timer_ns(ctx->router, up_to_ns);
@@ -681,6 +772,7 @@ static void advance_clock_to(struct interactive_ctx *ctx, uint64_t target_ns)
         if (ctx->last_event_ns < tick_time_ns) ctx->last_event_ns = tick_time_ns;
         if (stepped > 0u) {
             inq_sim_step(&ctx->sim);
+            if (ctx->world) inq_world_step(ctx->world, ctx->cfg->width, ctx->cfg->height);
             ctx->ticks_executed++;
             steps_done++;
         }
@@ -712,7 +804,8 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     if (tick_limit_reached(ctx)) return;
     flush_due_input_timers(ctx, pre_ev_ns);
     if (tick_limit_reached(ctx)) return;
-    (void)inq_input_feed_sdl_event(ctx->router, ev_ptr, ctx->sim.tick,
+    uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
+    (void)inq_input_feed_sdl_event(ctx->router, ev_ptr, tick,
                                    ev_ns / UINT64_C(1000000));
     drain_input_cmds(ctx, ev_ns);
 }
@@ -789,10 +882,125 @@ static void draw_ui_label(struct inq_scene *scene, uint8_t layer, int32_t y_sort
     }
 }
 
+static void render_overlay_menu(struct inq_scene *scene, int32_t vw, int32_t vh,
+                                const struct visual_snapshot *vis,
+                                uint8_t layer, int32_t base_sort)
+{
+    struct menu_layout ml;
+    compute_menu_layout(vw, vh, &ml);
+    (void)inq_scene_push_rect(scene, layer, base_sort + 0,
+                              (struct inq_rect_i32){ ml.px, ml.py, (uint32_t)ml.pw, (uint32_t)ml.ph },
+                              (struct inq_rgba8){ 22u, 20u, 30u, 230u });
+    static const char *const tab_labels[5] = { "INV", "JRN", "MAP", "CHR", "SPL" };
+    static const char *const screen_titles[6] = {
+        "PAUSED", "INVENTORY", "JOURNAL", "MAP", "CHARACTER", "SPELLS"
+    };
+    for (int32_t t = 0; t < 5; ++t) {
+        bool active_tab = ((t + 1) == vis->ui_screen);
+        struct inq_rgba8 tc = active_tab
+            ? (struct inq_rgba8){ 210u, 170u, 65u, 255u }
+            : (struct inq_rgba8){ 55u, 52u, 68u, 255u };
+        int32_t tx = ml.tab_x + t * ml.tab_step;
+        (void)inq_scene_push_rect(scene, layer, base_sort + 1,
+                                  (struct inq_rect_i32){ tx, ml.tab_y, (uint32_t)ml.tab_w, (uint32_t)ml.tab_h }, tc);
+        struct inq_rgba8 lcol = active_tab
+            ? (struct inq_rgba8){ 20u, 18u, 24u, 255u }
+            : (struct inq_rgba8){ 225u, 222u, 232u, 255u };
+        draw_ui_label(scene, layer, base_sort + 2, tx + (ml.tab_w - 22) / 2, ml.tab_y + 3, 2u,
+                      tab_labels[t], lcol);
+    }
+    const char *hdr = (vis->ui_screen >= 1 && vis->ui_screen <= 5)
+        ? screen_titles[vis->ui_screen]
+        : (vis->static_menu_mode ? "MENU" : screen_titles[0]);
+    draw_ui_label(scene, layer, base_sort + 2, ml.row_x, ml.tab_y + ml.tab_h + 3, 2u,
+                  hdr, (struct inq_rgba8){ 235u, 220u, 175u, 255u });
+    static const char *const screen_entries[5][8] = {
+        { "IRON SWORD", "OAK SHIELD", "CHAIN HAUBERK", "HEAL POTION",
+          "MANA VIAL", "WAX TORCH", "CRYPT KEY", "HOLY RELIC" },
+        { "HILLBRANDT", "HERESY TRIAL", "WITNESS NOTE", "ABBEY CRYPT",
+          "WATCH REPORT", "SEALED WRIT", "BLOOD OMEN", "INQUISITION" },
+        { "TOWN SQUARE", "CATHEDRAL", "TAVERN", "SOUTH GATE",
+          "GRAVEYARD", "CASTLE KEEP", "MILL ROAD", "DARK WOODS" },
+        { "PARTY ATTACK", "PARTY FOLLOW", "PARTY GUARD", "PARTY HOLD",
+          "PALADIN", "PRIEST", "THIEF", "BACK TO MENU" },
+        { "SMITE", "MEND WOUND", "SANCTUARY", "PURIFY",
+          "BLESSING", "LIGHTNING", "HOLY FIRE", "BANISH" }
+    };
+    const char *row_labels[4] = {
+        !vis->static_menu_mode ? "RESUME" : "INVENTORY",
+        "NEXT TAB",
+        "QUICKSAVE",
+        "QUIT"
+    };
+    if (vis->ui_screen >= 1 && vis->ui_screen <= 5) {
+        int32_t base = menu_scroll_row(vis->scroll_offset);
+        for (int32_t r = 0; r < 4; ++r) {
+            row_labels[r] = screen_entries[vis->ui_screen - 1][base + r];
+        }
+    }
+    for (int32_t r = 0; r < 4; ++r) {
+        bool selected = (r == vis->ui_menu_index);
+        struct inq_rgba8 rc = selected
+            ? ((vis->ui_confirm_count & 1u)
+                   ? (struct inq_rgba8){ 230u, 190u, 70u, 255u }
+                   : (struct inq_rgba8){ 185u, 130u, 50u, 255u })
+            : (struct inq_rgba8){ 52u, 48u, 64u, 255u };
+        int32_t ry = ml.row_top + r * ml.row_step;
+        (void)inq_scene_push_rect(scene, layer, base_sort + 2,
+                                  (struct inq_rect_i32){ ml.row_x, ry, (uint32_t)ml.row_w, (uint32_t)ml.row_h }, rc);
+        struct inq_rgba8 tcol = selected
+            ? (struct inq_rgba8){ 20u, 18u, 24u, 255u }
+            : (struct inq_rgba8){ 225u, 222u, 232u, 255u };
+        draw_ui_label(scene, layer, base_sort + 3, ml.row_x + 12, ry + (ml.row_h - 10) / 2, 2u,
+                      row_labels[r], tcol);
+    }
+    int32_t panel_bottom = ml.py + ml.ph;
+    int32_t mbar_top = (ml.row_top < panel_bottom) ? ml.row_top : ml.py;
+    int32_t mbar_avail = panel_bottom - mbar_top;
+    int32_t mbar_h = (mbar_avail >= 16) ? 16 : ((mbar_avail > 0) ? mbar_avail : 1);
+    int32_t mbar_span = (mbar_avail > mbar_h) ? (mbar_avail - mbar_h) : 0;
+    int32_t mbar_y = mbar_top + (mbar_span * (vis->scroll_offset + 120)) / 240;
+    int32_t mbar_w = (ml.pw >= 10) ? 6 : ((ml.pw > 0) ? ml.pw : 1);
+    int32_t mbar_x = (ml.pw >= 10) ? (ml.px + ml.pw - 10) : ml.px;
+    (void)inq_scene_push_rect(scene, layer, base_sort + 3,
+                              (struct inq_rect_i32){ mbar_x, mbar_y, (uint32_t)mbar_w, (uint32_t)mbar_h },
+                              (struct inq_rgba8){ 160u, 190u, 220u, 255u });
+}
+
+struct world_overlay_ctx {
+    int32_t vw;
+    int32_t vh;
+    const struct visual_snapshot *vis;
+};
+
+static void render_world_overlay_cb(struct inq_scene *scene, void *opaque)
+{
+    const struct world_overlay_ctx *ov = (const struct world_overlay_ctx *)opaque;
+    if (ov->vis->paused || ov->vis->ui_screen != 0)
+        render_overlay_menu(scene, ov->vw, ov->vh, ov->vis, 3u, 40);
+    if (ov->vis->drag_active) {
+        int32_t dx = clamp_i32_local(ov->vis->drag_x - 8, 0,
+                                    ov->vw > 16 ? ov->vw - 16 : 0);
+        int32_t dy = clamp_i32_local(ov->vis->drag_y - 8, 0,
+                                    ov->vh > 16 ? ov->vh - 16 : 0);
+        (void)inq_scene_push_rect(scene, 3u, 50,
+                                  (struct inq_rect_i32){ dx, dy, 16u, 16u },
+                                  (struct inq_rgba8){ 230u, 200u, 60u, 180u });
+    }
+}
+
 static void render_interactive_scene(struct inq_scene *scene, const struct inq_settings *cfg,
                                      const struct interactive_ctx *ctx,
                                      const struct visual_snapshot *vis)
 {
+    if (ctx->world) {
+        struct world_overlay_ctx ov = { (int32_t)cfg->width, (int32_t)cfg->height, vis };
+        inq_world_render_scene(scene, ctx->world, cfg->width, cfg->height,
+                               vis->cursor_x, vis->cursor_y,
+                               vis->ui_screen, vis->paused, vis->scroll_offset,
+                               render_world_overlay_cb, &ov);
+        return;
+    }
     int32_t vw = (int32_t)cfg->width;
     int32_t vh = (int32_t)cfg->height;
     inq_scene_init(scene, (struct inq_rgba8){ 16u, 14u, 20u, 255u });
@@ -871,87 +1079,8 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                               (struct inq_rect_i32){ track_x, thumb_y, track_w, (uint32_t)thumb_h },
                               (struct inq_rgba8){ 180u, 160u, 110u, 255u });
 
-    if (vis->paused || vis->ui_screen != 0) {
-        struct menu_layout ml;
-        compute_menu_layout(vw, vh, &ml);
-        (void)inq_scene_push_rect(scene, 2u, 0,
-                                  (struct inq_rect_i32){ ml.px, ml.py, (uint32_t)ml.pw, (uint32_t)ml.ph },
-                                  (struct inq_rgba8){ 22u, 20u, 30u, 230u });
-        static const char *const tab_labels[5] = { "INV", "JRN", "MAP", "CHR", "SPL" };
-        static const char *const screen_titles[6] = {
-            "PAUSED", "INVENTORY", "JOURNAL", "MAP", "CHARACTER", "SPELLS"
-        };
-        for (int32_t t = 0; t < 5; ++t) {
-            bool active_tab = ((t + 1) == vis->ui_screen);
-            struct inq_rgba8 tc = active_tab
-                ? (struct inq_rgba8){ 210u, 170u, 65u, 255u }
-                : (struct inq_rgba8){ 55u, 52u, 68u, 255u };
-            int32_t tx = ml.tab_x + t * ml.tab_step;
-            (void)inq_scene_push_rect(scene, 2u, 1,
-                                      (struct inq_rect_i32){ tx, ml.tab_y, (uint32_t)ml.tab_w, (uint32_t)ml.tab_h }, tc);
-            struct inq_rgba8 lcol = active_tab
-                ? (struct inq_rgba8){ 20u, 18u, 24u, 255u }
-                : (struct inq_rgba8){ 225u, 222u, 232u, 255u };
-            draw_ui_label(scene, 2u, 2, tx + (ml.tab_w - 22) / 2, ml.tab_y + 3, 2u,
-                          tab_labels[t], lcol);
-        }
-        const char *hdr = (vis->ui_screen >= 1 && vis->ui_screen <= 5)
-            ? screen_titles[vis->ui_screen]
-            : (vis->static_menu_mode ? "MENU" : screen_titles[0]);
-        draw_ui_label(scene, 2u, 2, ml.row_x, ml.tab_y + ml.tab_h + 3, 2u,
-                      hdr, (struct inq_rgba8){ 235u, 220u, 175u, 255u });
-        static const char *const screen_entries[5][8] = {
-            { "IRON SWORD", "OAK SHIELD", "CHAIN HAUBERK", "HEAL POTION",
-              "MANA VIAL", "WAX TORCH", "CRYPT KEY", "HOLY RELIC" },
-            { "HILLBRANDT", "HERESY TRIAL", "WITNESS NOTE", "ABBEY CRYPT",
-              "WATCH REPORT", "SEALED WRIT", "BLOOD OMEN", "INQUISITION" },
-            { "TOWN SQUARE", "CATHEDRAL", "TAVERN", "SOUTH GATE",
-              "GRAVEYARD", "CASTLE KEEP", "MILL ROAD", "DARK WOODS" },
-            { "PARTY ATTACK", "PARTY FOLLOW", "PARTY GUARD", "PARTY HOLD",
-              "PALADIN", "PRIEST", "THIEF", "BACK TO MENU" },
-            { "SMITE", "MEND WOUND", "SANCTUARY", "PURIFY",
-              "BLESSING", "LIGHTNING", "HOLY FIRE", "BANISH" }
-        };
-        const char *row_labels[4] = {
-            !vis->static_menu_mode ? "RESUME" : "INVENTORY",
-            "NEXT TAB",
-            "QUICKSAVE",
-            "QUIT"
-        };
-        if (vis->ui_screen >= 1 && vis->ui_screen <= 5) {
-            int32_t base = menu_scroll_row(vis->scroll_offset);
-            for (int32_t r = 0; r < 4; ++r) {
-                row_labels[r] = screen_entries[vis->ui_screen - 1][base + r];
-            }
-        }
-        for (int32_t r = 0; r < 4; ++r) {
-            bool selected = (r == vis->ui_menu_index);
-            struct inq_rgba8 rc = selected
-                ? ((vis->ui_confirm_count & 1u)
-                       ? (struct inq_rgba8){ 230u, 190u, 70u, 255u }
-                       : (struct inq_rgba8){ 185u, 130u, 50u, 255u })
-                : (struct inq_rgba8){ 52u, 48u, 64u, 255u };
-            int32_t ry = ml.row_top + r * ml.row_step;
-            (void)inq_scene_push_rect(scene, 2u, 2,
-                                      (struct inq_rect_i32){ ml.row_x, ry, (uint32_t)ml.row_w, (uint32_t)ml.row_h }, rc);
-            struct inq_rgba8 tcol = selected
-                ? (struct inq_rgba8){ 20u, 18u, 24u, 255u }
-                : (struct inq_rgba8){ 225u, 222u, 232u, 255u };
-            draw_ui_label(scene, 2u, 3, ml.row_x + 12, ry + (ml.row_h - 10) / 2, 2u,
-                          row_labels[r], tcol);
-        }
-        int32_t panel_bottom = ml.py + ml.ph;
-        int32_t mbar_top = (ml.row_top < panel_bottom) ? ml.row_top : ml.py;
-        int32_t mbar_avail = panel_bottom - mbar_top;
-        int32_t mbar_h = (mbar_avail >= 16) ? 16 : ((mbar_avail > 0) ? mbar_avail : 1);
-        int32_t mbar_span = (mbar_avail > mbar_h) ? (mbar_avail - mbar_h) : 0;
-        int32_t mbar_y = mbar_top + (mbar_span * (vis->scroll_offset + 120)) / 240;
-        int32_t mbar_w = (ml.pw >= 10) ? 6 : ((ml.pw > 0) ? ml.pw : 1);
-        int32_t mbar_x = (ml.pw >= 10) ? (ml.px + ml.pw - 10) : ml.px;
-        (void)inq_scene_push_rect(scene, 2u, 3,
-                                  (struct inq_rect_i32){ mbar_x, mbar_y, (uint32_t)mbar_w, (uint32_t)mbar_h },
-                                  (struct inq_rgba8){ 160u, 190u, 220u, 255u });
-    }
+    if (vis->paused || vis->ui_screen != 0)
+        render_overlay_menu(scene, vw, vh, vis, 2u, 0);
 
     if (vis->drag_active) {
         int32_t dx = clamp_i32_local(vis->drag_x - 8, 0, vw > 16 ? vw - 16 : 0);
@@ -967,9 +1096,19 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                               (struct inq_rgba8){ 240u, 240u, 250u, 255u });
 }
 
+struct interactive_opts {
+    const char *gamedata_dir;
+    const char *level_name;
+    bool has_spawn;
+    int32_t spawn_x;
+    int32_t spawn_y;
+    const char *dump_frame_path;
+};
+
 static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                            enum inq_pace_mode pace_mode,
-                           bool has_max_ticks, uint64_t max_ticks)
+                           bool has_max_ticks, uint64_t max_ticks,
+                           const struct interactive_opts *iopts)
 {
     if (!cfg || cfg->width < 640u || cfg->height < 480u ||
         cfg->width > 7680u || cfg->height > 4320u) {
@@ -1014,6 +1153,17 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     }
 
     ctx->cfg = cfg;
+    ctx->dump_frame_path = iopts ? iopts->dump_frame_path : NULL;
+    if (iopts && iopts->gamedata_dir) {
+        ctx->world = calloc(1u, sizeof *ctx->world);
+        if (!ctx->world ||
+            !inq_world_init(ctx->world, iopts->gamedata_dir, iopts->level_name,
+                            iopts->has_spawn, iopts->spawn_x, iopts->spawn_y,
+                            cfg->width, cfg->height)) {
+            fputs("inquisitorport: failed to load GameData or level\n", stderr);
+            goto cleanup;
+        }
+    }
     ctx->has_tick_limit = has_max_ticks;
     ctx->tick_limit = max_ticks;
     inq_sim_init(&ctx->sim, seed);
@@ -1032,7 +1182,10 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         if (inq_pacer_should_render(&ctx->pacer)) {
             struct visual_snapshot vis = compute_visual_snapshot(ctx);
             render_interactive_scene(scene, cfg, ctx, &vis);
-            if (!inq_renderer_present(ren, scene)) {
+            bool presented = inq_renderer_present(ren, scene);
+            if (ctx->world && ctx->world->img_cache)
+                inq_img_cache_end_frame(ctx->world->img_cache);
+            if (!presented) {
                 fputs("inquisitorport: renderer present failed\n", stderr);
                 goto cleanup;
             }
@@ -1085,26 +1238,30 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
 cleanup:
     if (ren) {
-        uint64_t rdigest = inq_renderer_last_digest(ren);
-        uint64_t sdigest = inq_sim_digest(&ctx->sim);
-        uint64_t sticks = ctx->ticks_executed;
-        inq_renderer_destroy(ren);
-        inq_window_destroy(win);
-        inq_platform_shutdown();
-        free(ctx->router);
-        free(ctx);
-        free(scene);
+        if (rc == 0 && ctx->dump_frame_path != NULL &&
+            !inq_renderer_dump_ppm(ren, ctx->dump_frame_path)) {
+            fputs("inquisitorport: frame dump failed\n", stderr);
+            rc = 1;
+        }
         if (rc == 0) {
+            uint64_t rdigest = inq_renderer_last_digest(ren);
+            uint64_t sdigest = ctx->world ? inq_world_digest(ctx->world)
+                                         : inq_sim_digest(&ctx->sim);
+            uint64_t sticks = ctx->ticks_executed;
             printf("RESULT mode=interactive ticks=%" PRIu64 " frames=%" PRIu64
                    " seed=0x%016" PRIx64 " digest=0x%016" PRIx64
                    " render_digest=0x%016" PRIx64 " res=%ux%u lang=%s\n",
                    sticks, frames, seed, sdigest, rdigest,
                    cfg->width, cfg->height, inq_lang_code(cfg->lang));
         }
-        return rc;
+        inq_renderer_destroy(ren);
     }
     inq_window_destroy(win);
     inq_platform_shutdown();
+    if (ctx->world) {
+        inq_world_destroy(ctx->world);
+        free(ctx->world);
+    }
     free(ctx->router);
     free(ctx);
     free(scene);
@@ -1131,7 +1288,8 @@ int main(int argc, char *argv[])
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
             puts("Usage: inquisitorport [--version|--help] "
                  "[--ticks <N>|--replay <N>|--interactive] [--seed <u64>] "
-                 "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>]\n"
+                 "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>] "
+                 "[--gamedata <dir>] [--level <name>] [--spawn <x,y>] [--dump-frame <path.ppm>]\n"
                  "  --pace event: static menu/UI session (0 sim ticks; Esc/Space exits root menu)");
             return 0;
         }
@@ -1142,6 +1300,7 @@ int main(int argc, char *argv[])
     uint64_t ticks = 0u, max_ticks = 0u, seed = 1u;
     enum inq_pace_mode pace_mode = INQ_PACE_ADAPTIVE;
     const char *settings_path = NULL;
+    struct interactive_opts iopts = {0};
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (strcmp(arg, "--ticks") == 0) {
@@ -1181,6 +1340,25 @@ int main(int argc, char *argv[])
                 return 2;
             }
             settings_path = argv[++i];
+        } else if (strcmp(arg, "--gamedata") == 0 ||
+                   strcmp(arg, "--level") == 0 ||
+                   strcmp(arg, "--dump-frame") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' ||
+                strncmp(argv[i + 1], "--", 2u) == 0) {
+                fprintf(stderr, "inquisitorport: missing %s value\n", arg);
+                return 2;
+            }
+            const char *value = argv[++i];
+            if (strcmp(arg, "--gamedata") == 0) iopts.gamedata_dir = value;
+            else if (strcmp(arg, "--level") == 0) iopts.level_name = value;
+            else iopts.dump_frame_path = value;
+        } else if (strcmp(arg, "--spawn") == 0) {
+            if (i + 1 >= argc ||
+                !parse_spawn_xy(argv[++i], &iopts.spawn_x, &iopts.spawn_y)) {
+                fputs("inquisitorport: invalid --spawn value\n", stderr);
+                return 2;
+            }
+            iopts.has_spawn = true;
         } else {
             fputs("inquisitorport: unknown argument\n", stderr);
             return 2;
@@ -1189,6 +1367,14 @@ int main(int argc, char *argv[])
 
     if ((have_ticks ? 1 : 0) + (have_replay ? 1 : 0) + (interactive ? 1 : 0) > 1) {
         fputs("inquisitorport: --ticks, --replay, and --interactive are mutually exclusive\n", stderr);
+        return 2;
+    }
+    if (!interactive && (iopts.gamedata_dir || iopts.dump_frame_path)) {
+        fputs("inquisitorport: --gamedata and --dump-frame require --interactive\n", stderr);
+        return 2;
+    }
+    if (!iopts.gamedata_dir && (iopts.level_name || iopts.has_spawn)) {
+        fputs("inquisitorport: --level and --spawn require --gamedata\n", stderr);
         return 2;
     }
     if (!have_ticks && !have_replay && !interactive) {
@@ -1217,7 +1403,7 @@ int main(int argc, char *argv[])
     }
 
     if (interactive) {
-        return run_interactive(&cfg, seed, pace_mode, have_max_ticks, max_ticks);
+        return run_interactive(&cfg, seed, pace_mode, have_max_ticks, max_ticks, &iopts);
     }
 
     if (!inq_platform_init(true)) {

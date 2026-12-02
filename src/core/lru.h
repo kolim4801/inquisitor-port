@@ -34,6 +34,12 @@ void inq_lru_destroy(struct inq_lru_cache *c);
 /** Remove all entries and reset used_bytes to fixed cache/bucket metadata overhead. */
 void inq_lru_clear(struct inq_lru_cache *c);
 
+/** Start a new pin epoch for successful lookups and inserts. */
+void inq_lru_begin_pin(struct inq_lru_cache *c);
+
+/** End the current pin epoch and allow normal eviction. */
+void inq_lru_end_pin(struct inq_lru_cache *c);
+
 /** Reserve an arena slot in-place and populate it via fill(dst, len, ctx).
  * Performs zero heap allocations during put; source data must not alias cache storage.
  * Callbacks must not re-enter c; reentrant mutating/lookup calls fail while busy, and
@@ -46,9 +52,14 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
 bool inq_lru_put(struct inq_lru_cache *c, uint64_t key, const void *data,
                  size_t len, uint32_t meta);
 
-/** Fetch key and move to MRU head; pointer remains valid until next mutation. */
+/** Fetch key and move to MRU head. During pinning, puts preserve the entry
+ * until the current epoch ends. Explicit removal, clear and destroy still invalidate it. */
 const void *inq_lru_get(struct inq_lru_cache *c, uint64_t key,
                         size_t *out_len, uint32_t *out_meta);
+
+/** Read-only lookup without updating LRU order, pin epoch, or hit/miss stats. */
+const void *inq_lru_peek(const struct inq_lru_cache *c, uint64_t key,
+                         size_t *out_len, uint32_t *out_meta);
 
 /** Explicitly remove a cached entry without counting an eviction. */
 bool inq_lru_remove(struct inq_lru_cache *c, uint64_t key);

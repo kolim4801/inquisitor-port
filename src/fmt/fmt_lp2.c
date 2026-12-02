@@ -43,10 +43,10 @@ static enum inq_fmt_err walk_rle(const uint8_t *buf, size_t len, size_t unit,
                 for (size_t i = 0; i < run; ++i) {
                     uint16_t px = inq_u16le(buf + pos + i * 2);
                     uint8_t *rgba = dst + (count + i) * 4;
-                    rgba[0] = (uint8_t)((((px >> 11) & 31u) * 255u + 15u) / 31u);
-                    rgba[1] = (uint8_t)((((px >> 5) & 63u) * 255u + 31u) / 63u);
+                    rgba[0] = (uint8_t)((((px >> 10) & 31u) * 255u + 15u) / 31u);
+                    rgba[1] = (uint8_t)((((px >> 5) & 31u) * 255u + 15u) / 31u);
                     rgba[2] = (uint8_t)(((px & 31u) * 255u + 15u) / 31u);
-                    rgba[3] = 255u;
+                    rgba[3] = (uint8_t)((px & 0x8000u) ? 255u : 0u);
                 }
             }
             pos += bytes;

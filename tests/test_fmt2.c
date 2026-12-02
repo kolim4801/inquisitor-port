@@ -41,7 +41,7 @@ static int test_lp2(struct inq_hash64 *h)
     put32(equip + FIRST, FRAME);
     uint8_t *frame = equip + FIRST + 4;
     frame[8] = 2; frame[12] = 1; frame[16] = 5;
-    memcpy(frame + 20, "\x01\x00\xf8\xe0\x07\x01\x11\x22", 8);
+    memcpy(frame + 20, "\x01\x00\xfc\xe0\x83\x01\x11\x22", 8);
     put32(equip + FINAL, UINT32_MAX);
     memcpy(equip + FINAL + 4, frame, FRAME);
     memcpy(equip + FINAL + 4 + FRAME, tail, sizeof(tail));
@@ -73,10 +73,15 @@ static int test_lp2(struct inq_hash64 *h)
     put32(sentinel + 1, FINAL + 4 - 5);
     put32(sentinel + FINAL, UINT32_MAX - 1);
     memcpy(sentinel + FINAL + 4, tail, sizeof(tail));
+    sentinel[FIRST + 4 + 22] = 0x7c;
     ERR(inq_lp2_parse(sentinel, sizeof(sentinel), false, &lp), INQ_FMT_OK);
     CHECK(lp.frames[3].empty && lp.frames[3].eof_sentinel);
     U32(lp.frames[3].eof_sentinel);
+    enum inq_fmt_err decode_err = inq_lp2_decode_frame_rgba(
+        sentinel, sizeof(sentinel), &lp, 0, rgba, sizeof(rgba), NULL, 0);
     inq_lp2_free(&lp);
+    CHECK(decode_err == INQ_FMT_OK);
+    CHECK(rgba[0] == 255 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 0);
     uint8_t corrupt_tail[sizeof(sentinel)];
     memcpy(corrupt_tail, sentinel, sizeof(sentinel));
     corrupt_tail[FINAL + 4 + 4] = 12;

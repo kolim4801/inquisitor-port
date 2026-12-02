@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -214,6 +215,381 @@ cleanup:
     return result;
 }
 
+static bool pixel_is(const struct inq_sw_fb *fb, size_t x, size_t y,
+                     struct inq_rgba8 color)
+{
+    const uint8_t expected[] = { color.r, color.g, color.b, color.a };
+    return memcmp(fb->rgba + (y * fb->w + x) * 4u, expected, sizeof expected) == 0;
+}
+
+static int test_quad_rasterizer(void)
+{
+    int result = 1;
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    uint8_t texels[4u * 4u * 4u];
+    memset(texels, 255, sizeof texels);
+    const struct inq_surface_view sprite = { texels, 4u, 4u, 16u };
+    const struct inq_surface_view bad_stride = { texels, 4u, 4u, 15u };
+    const struct inq_rgba8 black = { 0u, 0u, 0u, 255u };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    const struct inq_rgba8 translucent = { 255u, 255u, 255u, 128u };
+    const struct inq_rgba8 blended = { 128u, 128u, 128u, 255u };
+    const int32_t quad[] = { 2, 2, 11, 2, 2, 11, 11, 11 };
+    const struct inq_rgba8 translucent_corners[] = {
+        translucent, translucent, translucent, translucent
+    };
+
+    CHECK_PIPELINE(scene != NULL);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 16u, 16u));
+    inq_scene_init(scene, black);
+    CHECK_PIPELINE(!inq_scene_push_quad(NULL, 0u, 0, sprite, quad, translucent_corners));
+    CHECK_PIPELINE(!inq_scene_push_quad(scene, 0u, 0, bad_stride, quad, translucent_corners));
+    CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, sprite, quad, translucent_corners));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    /* Each pixel, including x == y on the shared diagonal, blends once. */
+    for (size_t y = 2u; y <= 11u; ++y) {
+        for (size_t x = 2u; x <= 11u; ++x) {
+            CHECK_PIPELINE(pixel_is(&fb, x, y, blended));
+        }
+    }
+    CHECK_PIPELINE(pixel_is(&fb, 1u, 1u, black));
+    CHECK_PIPELINE(pixel_is(&fb, 12u, 12u, black));
+
+    const int32_t flipped[] = { 11, 2, 2, 2, 11, 11, 2, 11 };
+    const struct inq_rgba8 colors[] = {
+        { 255u, 0u, 0u, 255u }, { 0u, 255u, 0u, 255u },
+        { 0u, 0u, 255u, 255u }, { 255u, 255u, 0u, 255u }
+    };
+    inq_scene_clear(scene, black);
+    CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, sprite, flipped, colors));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(pixel_is(&fb, 11u, 2u, colors[0]));
+    CHECK_PIPELINE(pixel_is(&fb, 2u, 2u, colors[1]));
+
+    const int32_t skewed[] = { 4, 2, 13, 2, 2, 11, 11, 11 };
+    const struct inq_rgba8 white_corners[] = { white, white, white, white };
+    inq_scene_clear(scene, black);
+    CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, sprite, skewed, white_corners));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(pixel_is(&fb, 4u, 2u, white));
+    CHECK_PIPELINE(pixel_is(&fb, 2u, 11u, white));
+    CHECK_PIPELINE(pixel_is(&fb, 2u, 2u, black));
+    CHECK_PIPELINE(pixel_is(&fb, 13u, 11u, black));
+    result = 0;
+
+cleanup:
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    return result;
+}
+
+static bool ppm_tmp_root(const char *candidate, char **root)
+{
+    static const char project[] = "/srv/storage/projects/inquisitor-port";
+    if (is_disallowed_tmp(candidate) || !is_writable_dir(candidate)) return false;
+    char *resolved = realpath(candidate, NULL);
+    size_t project_len = sizeof project - 1u;
+    if (is_disallowed_tmp(resolved) ||
+        (strncmp(resolved, project, project_len) == 0 &&
+         (resolved[project_len] == '\0' || resolved[project_len] == '/'))) {
+        free(resolved);
+        return false;
+    }
+    *root = resolved;
+    return true;
+}
+
+static int test_ppm_and_bfi_text(void)
+{
+    int result = 1;
+    struct inq_scene *scene = NULL;
+    struct inq_sw_fb fb = { 0 };
+    struct inq_bfi_font font = { 0 };
+    FILE *fp = NULL;
+    char *root = NULL;
+    char dir_path[4000];
+    char path[4096];
+    bool dir_created = false;
+    bool ppm_attempted = false;
+    const struct inq_rgba8 black = { 0u, 0u, 0u, 255u };
+    const struct inq_rgba8 gold = { 225u, 195u, 110u, 255u };
+
+    CHECK_PIPELINE(!inq_sw_fb_write_ppm(NULL, "x.ppm"));
+    CHECK_PIPELINE(!inq_renderer_dump_ppm(NULL, "x.ppm"));
+    scene = calloc(1u, sizeof *scene);
+    CHECK_PIPELINE(scene != NULL);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 16u, 16u));
+    inq_scene_init(scene, (struct inq_rgba8){ 12u, 34u, 56u, 255u });
+    CHECK_PIPELINE(inq_scene_push_rect(scene, 0u, 0, (struct inq_rect_i32){ 0, 0, 4u, 4u },
+                                      (struct inq_rgba8){ 200u, 100u, 50u, 255u }));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+
+    CHECK_PIPELINE(ppm_tmp_root(getenv("TMPDIR"), &root) ||
+                   ppm_tmp_root("/srv/storage/tmp", &root) || ppm_tmp_root(".", &root));
+    int len = snprintf(dir_path, sizeof dir_path, "%s/inq_render_XXXXXX", root);
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof dir_path);
+    CHECK_PIPELINE(mkdtemp(dir_path) != NULL);
+    dir_created = true;
+    len = snprintf(path, sizeof path, "%s/out.ppm", dir_path);
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof path);
+    ppm_attempted = true;
+    CHECK_PIPELINE(inq_sw_fb_write_ppm(&fb, path));
+    struct inq_sw_fb bad_fb = fb;
+    bad_fb.rgba = NULL;
+    CHECK_PIPELINE(!inq_sw_fb_write_ppm(&bad_fb, path));
+
+    static const char header[] = "P6\n16 16\n255\n";
+    enum { header_len = sizeof header - 1u };
+    uint8_t ppm[header_len + 16u * 16u * 3u];
+    const uint8_t rect_rgb[] = { 200u, 100u, 50u };
+    const uint8_t bg_rgb[] = { 12u, 34u, 56u };
+    for (unsigned pass = 0u; pass < 2u; ++pass) {
+        if (pass == 1u)
+            CHECK_PIPELINE(inq_sw_fb_write_ppm(&fb, path));
+        fp = fopen(path, "rb");
+        CHECK_PIPELINE(fp != NULL);
+        CHECK_PIPELINE(fread(ppm, 1u, sizeof ppm, fp) == sizeof ppm);
+        CHECK_PIPELINE(fgetc(fp) == EOF && feof(fp) && !ferror(fp));
+        CHECK_PIPELINE(memcmp(ppm, header, header_len) == 0);
+        for (size_t y = 0u; y < 16u; ++y) {
+            for (size_t x = 0u; x < 16u; ++x) {
+                const uint8_t *rgb = x < 4u && y < 4u ? rect_rgb : bg_rgb;
+                CHECK_PIPELINE(memcmp(ppm + header_len + (y * 16u + x) * 3u, rgb, 3u) == 0);
+            }
+        }
+        int close_result = fclose(fp);
+        fp = NULL;
+        CHECK_PIPELINE(close_result == 0);
+    }
+    CHECK_PIPELINE(unlink(path) == 0);
+    ppm_attempted = false;
+    CHECK_PIPELINE(rmdir(dir_path) == 0);
+    dir_created = false;
+    inq_sw_fb_destroy(&fb);
+
+#define BFI_GLYPH_FIELDS " u1=0.0 v1=0.0 u2=0.5 v2=0.5 WidthA=0 WidthB=4 WidthC=1" \
+                         " ScreenRectLeft=0 ScreenRectTop=0 ScreenRectRight=4 ScreenRectBottom=4\n"
+    static const char bfi_text[] =
+        "FileVersion=1.0\nFontSize=8\nLineGap=10\nDefaultChar='A'\n"
+        "Character='A'" BFI_GLYPH_FIELDS
+        "Character='B'" BFI_GLYPH_FIELDS
+        "Character=' ' u1=-1.0 v1=-1.0 u2=-1.0 v2=-1.0 WidthA=0 WidthB=4 WidthC=0"
+        " ScreenRectLeft=0 ScreenRectTop=0 ScreenRectRight=0 ScreenRectBottom=0\n"
+        "Character='?'" BFI_GLYPH_FIELDS;
+#undef BFI_GLYPH_FIELDS
+    uint8_t bfi[2u * sizeof bfi_text] = { 0xffu, 0xfeu };
+    for (size_t i = 0; i < sizeof bfi_text - 1u; ++i) {
+        put_u16_le(bfi + 2u + i * 2u, (uint8_t)bfi_text[i]);
+    }
+    CHECK_PIPELINE(inq_bfi_parse(bfi, sizeof bfi, &font) == INQ_FMT_OK);
+    CHECK_PIPELINE(inq_render_measure_bfi_height(&font, 8, "A B") == 20);
+    CHECK_PIPELINE(inq_render_measure_bfi_height(&font, 8, "AAA") == 30);
+    CHECK_PIPELINE(inq_render_measure_bfi_height(&font, 8, "") == 0);
+
+    uint8_t atlas_pixels[8u * 8u * 4u];
+    memset(atlas_pixels, 255, sizeof atlas_pixels);
+    const struct inq_surface_view atlas = { atlas_pixels, 8u, 8u, 32u };
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 32u, 32u));
+    inq_scene_clear(scene, black);
+    inq_render_draw_bfi_text(scene, 0u, 0, &font, atlas, 2, 2, 0, "A B\nA", gold);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 3u, gold));
+    CHECK_PIPELINE(pixel_is(&fb, 8u, 3u, black));
+    CHECK_PIPELINE(pixel_is(&fb, 12u, 3u, gold));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 13u, gold));
+
+    inq_scene_clear(scene, black);
+    int32_t next_y = inq_render_draw_bfi_text(scene, 0u, 0, &font, atlas, 2, 2, 8, "A B", gold);
+    CHECK_PIPELINE(next_y == 22);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 3u, gold));
+    for (size_t y = 2u; y <= 5u; ++y) {
+        for (size_t x = 0u; x < 4u; ++x) {
+            CHECK_PIPELINE(pixel_is(&fb, 2u + x, y + 10u, gold));
+            CHECK_PIPELINE(pixel_is(&fb, 11u + x, y, black));
+        }
+    }
+
+    inq_scene_clear(scene, black);
+    next_y = inq_render_draw_bfi_text(scene, 0u, 0, &font, atlas, 2, 2, 8, "AAA", gold);
+    CHECK_PIPELINE(next_y == 32);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 3u, gold));
+    CHECK_PIPELINE(pixel_is(&fb, 7u, 3u, black));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 13u, gold));
+    CHECK_PIPELINE(pixel_is(&fb, 7u, 13u, black));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 23u, gold));
+
+    inq_scene_clear(scene, black);
+    int32_t clip_y = inq_render_draw_bfi_text_clipped(
+        scene, 0u, 0, &font, atlas, 2, 2, 8, 14, "A B", gold);
+    CHECK_PIPELINE(clip_y == 12);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 3u, gold));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 13u, black));
+
+    inq_scene_clear(scene, black);
+    inq_render_draw_bfi_text(scene, 0u, 0, &font, atlas, 2, 2, 2, "A", gold);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(pixel_is(&fb, 2u, 3u, gold));
+    CHECK_PIPELINE(pixel_is(&fb, 3u, 3u, gold));
+    CHECK_PIPELINE(pixel_is(&fb, 4u, 3u, black));
+    CHECK_PIPELINE(pixel_is(&fb, 5u, 3u, black));
+
+    inq_scene_clear(scene, black);
+    inq_render_draw_bfi_text(scene, 0u, 0, &font, atlas, 2, 2, 0, "\xC2\xA0" "A", gold);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    for (size_t y = 2u; y < 6u; ++y) {
+        for (size_t x = 2u; x < 6u; ++x)
+            CHECK_PIPELINE(pixel_is(&fb, x, y, black));
+        for (size_t x = 6u; x < 10u; ++x)
+            CHECK_PIPELINE(pixel_is(&fb, x, y, gold));
+    }
+    result = 0;
+
+cleanup:
+    if (fp) fclose(fp);
+    if (ppm_attempted) unlink(path);
+    if (dir_created) rmdir(dir_path);
+    free(root);
+    inq_bfi_free(&font);
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    return result;
+}
+
+static int test_clipped_glyph_and_degenerate_quad(void)
+{
+    int result = 1;
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb_ref = { 0 };
+    struct inq_sw_fb fb_clip = { 0 };
+    static const uint8_t atlas_pixels[] = {
+        255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 0u, 255u,
+        255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 0u, 255u
+    };
+    const struct inq_surface_view atlas = { atlas_pixels, 4u, 2u, 16u };
+    struct inq_bfi_glyph glyph = {
+        .codepoint = 'A', .u1 = 0.0f, .v1 = 0.0f, .u2 = 1.0f, .v2 = 1.0f,
+        .width_a = -2, .width_b = 8, .width_c = 0,
+        .rect_left = 0, .rect_top = 0, .rect_right = 8, .rect_bottom = 2
+    };
+    const struct inq_bfi_font font = { .glyphs = &glyph, .glyph_count = 1u };
+    const struct inq_rgba8 black = { 0u, 0u, 0u, 255u };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    const int32_t quad[] = { 0, 0, 100, 100, 200, 200, 300, 300 };
+
+    CHECK_PIPELINE(scene != NULL);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb_ref, 12u, 6u));
+    CHECK_PIPELINE(inq_sw_fb_create(&fb_clip, 12u, 6u));
+    inq_scene_init(scene, black);
+    inq_render_draw_bfi_text_clipped(
+        scene, 0u, 0, &font, atlas, 4, 2, 0, INT32_MAX, "A", white);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_ref, scene));
+    CHECK_PIPELINE(pixel_is(&fb_ref, 4u, 2u, (struct inq_rgba8){0u, 255u, 0u, 255u}));
+    CHECK_PIPELINE(pixel_is(&fb_ref, 9u, 3u, (struct inq_rgba8){255u, 255u, 0u, 255u}));
+
+    inq_scene_clear(scene, black);
+    inq_render_draw_bfi_text_clipped(
+        scene, 0u, 0, &font, atlas, 4, 2, 5, INT32_MAX, "A", white);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_clip, scene));
+    for (size_t y = 0u; y < fb_clip.h; ++y) {
+        for (size_t x = 0u; x < fb_clip.w; ++x) {
+            if (x >= 4u && x < 9u && y >= 2u && y < 4u) {
+                size_t offset = (y * fb_clip.w + x) * 4u;
+                CHECK_PIPELINE(memcmp(fb_clip.rgba + offset, fb_ref.rgba + offset, 4u) == 0);
+            } else {
+                CHECK_PIPELINE(pixel_is(&fb_clip, x, y, black));
+            }
+        }
+    }
+
+    inq_scene_clear(scene, black);
+    CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, atlas, quad, NULL));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_clip, scene));
+    for (size_t y = 0u; y < fb_clip.h; ++y) {
+        for (size_t x = 0u; x < fb_clip.w; ++x) {
+            CHECK_PIPELINE(pixel_is(&fb_clip, x, y, black));
+        }
+    }
+    result = 0;
+
+cleanup:
+    inq_sw_fb_destroy(&fb_clip);
+    inq_sw_fb_destroy(&fb_ref);
+    free(scene);
+    return result;
+}
+
+static int test_blend_modes(void)
+{
+    static const struct {
+        enum inq_blend_mode mode;
+        struct inq_rgba8 background;
+        uint8_t texel[4];
+        struct inq_rgba8 expected;
+        uint8_t tint_alpha;
+    } cases[] = {
+        { INQ_BLEND_SHADOW_MUL, { 200u, 100u, 50u, 255u },
+          { 0u, 0u, 0u, 255u }, { 200u, 100u, 50u, 255u }, 255u },
+        { INQ_BLEND_SHADOW_MUL, { 200u, 100u, 50u, 255u },
+          { 255u, 255u, 255u, 255u }, { 0u, 0u, 0u, 255u }, 255u },
+        { INQ_BLEND_SHADOW_MUL, { 200u, 100u, 50u, 255u },
+          { 128u, 128u, 128u, 255u }, { 100u, 50u, 25u, 255u }, 255u },
+        { INQ_BLEND_SHADOW_MUL, { 200u, 100u, 50u, 255u },
+          { 255u, 255u, 255u, 0u }, { 200u, 100u, 50u, 255u }, 255u },
+        { INQ_BLEND_PREMUL, { 100u, 100u, 100u, 255u },
+          { 80u, 40u, 20u, 128u }, { 130u, 90u, 70u, 255u }, 255u },
+        { INQ_BLEND_PREMUL, { 100u, 100u, 100u, 255u },
+          { 240u, 240u, 240u, 128u }, { 255u, 255u, 255u, 255u }, 255u },
+        { INQ_BLEND_PREMUL, { 100u, 100u, 100u, 255u },
+          { 200u, 180u, 160u, 255u }, { 100u, 100u, 100u, 255u }, 0u },
+        { INQ_BLEND_PREMUL, { 100u, 100u, 100u, 255u },
+          { 200u, 100u, 50u, 255u }, { 150u, 100u, 75u, 255u }, 128u },
+        { INQ_BLEND_ADDITIVE, { 100u, 150u, 200u, 255u },
+          { 80u, 120u, 100u, 255u }, { 180u, 255u, 255u, 255u }, 255u },
+        { INQ_BLEND_ADDITIVE, { 100u, 150u, 200u, 255u },
+          { 200u, 200u, 200u, 0u }, { 100u, 150u, 200u, 255u }, 255u },
+        { INQ_BLEND_ADD_ONE, { 100u, 150u, 200u, 255u },
+          { 80u, 120u, 100u, 0u }, { 180u, 255u, 255u, 255u }, 255u }
+    };
+    const int32_t quad[] = { 2, 0, 3, 0, 2, 1, 3, 1 };
+    int result = 1;
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+
+    CHECK_PIPELINE(scene != NULL);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 4u, 2u));
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; ++i) {
+        const struct inq_surface_view sprite = { cases[i].texel, 1u, 1u, 4u };
+        const struct inq_rgba8 tint = { 255u, 255u, 255u, cases[i].tint_alpha };
+        const struct inq_rgba8 corners[] = { tint, tint, tint, tint };
+        inq_scene_clear(scene, cases[i].background);
+        CHECK_PIPELINE(inq_scene_push_sprite(scene, 0u, 0, sprite,
+                                            (struct inq_rect_i32){ 0, 0, 1u, 1u },
+                                            (struct inq_rect_i32){ 0, 0, 1u, 1u },
+                                            tint, false));
+        inq_scene_set_last_blend(scene, cases[i].mode);
+        CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, sprite, quad, corners));
+        inq_scene_set_last_blend(scene, cases[i].mode);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        CHECK_PIPELINE(pixel_is(&fb, 0u, 0u, cases[i].expected));
+        CHECK_PIPELINE(pixel_is(&fb, 1u, 0u, cases[i].background));
+        for (size_t y = 0u; y < 2u; ++y) {
+            for (size_t x = 2u; x < 4u; ++x) {
+                CHECK_PIPELINE(pixel_is(&fb, x, y, cases[i].expected));
+            }
+        }
+    }
+    result = 0;
+
+cleanup:
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    return result;
+}
+
 #undef CHECK_PIPELINE
 
 int main(void)
@@ -328,6 +704,10 @@ int main(void)
     free(s1);
     free(s2);
     CHECK(test_vfs_image_pipeline() == 0);
+    CHECK(test_quad_rasterizer() == 0);
+    CHECK(test_ppm_and_bfi_text() == 0);
+    CHECK(test_clipped_glyph_and_degenerate_quad() == 0);
+    CHECK(test_blend_modes() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

@@ -140,14 +140,23 @@ struct inq_ani_frame {
     char path[INQ_FMT_PATH_MAX];
 };
 
+struct inq_ani_fx_keyframe {
+    uint8_t corner_rgba[4][4];
+    uint32_t delay_ms;
+};
+
 struct inq_ani {
     enum inq_ani_kind kind;
     uint32_t version;
     int32_t box[4];
     uint8_t enabled, has_fx, has_pdc;
     uint8_t has_zgrid;
+    uint8_t blend_mode;
     uint32_t zgrid_mw, zgrid_mh, zgrid_cw, zgrid_ch;
     uint32_t fx_kind, fx_keyframe_count;
+    uint8_t has_fx_color;
+    uint8_t fx_corner_rgba[4][4];
+    struct inq_ani_fx_keyframe *fx_keyframes;
     uint32_t pdc_count;
     uint64_t footer_hash;
     struct inq_ani_frame *frames;
@@ -260,6 +269,9 @@ void inq_img_cache_destroy(struct inq_img_cache *cache);
 /** Remove all cached images. */
 void inq_img_cache_clear(struct inq_img_cache *cache);
 
+void inq_img_cache_begin_frame(struct inq_img_cache *c);
+void inq_img_cache_end_frame(struct inq_img_cache *c);
+
 /** Copy current LRU usage and counters to out. */
 void inq_img_cache_stats(const struct inq_img_cache *cache, struct inq_lru_stats *out);
 
@@ -275,5 +287,9 @@ enum inq_fmt_err inq_img_cache_put_bmp(struct inq_img_cache *cache, uint64_t key
 /** Return borrowed RGBA pixels until the next cache mutation, or NULL on a miss. */
 const uint8_t *inq_img_cache_get(struct inq_img_cache *cache, uint64_t key,
                                  struct inq_img_info *info);
+
+/** Read cached image metadata without mutating LRU order or pin epoch. */
+bool inq_img_cache_peek_info(const struct inq_img_cache *cache, uint64_t key,
+                             struct inq_img_info *info);
 
 #endif /* INQ_FMT_FMT_IMG_H */

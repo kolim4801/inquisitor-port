@@ -20,7 +20,7 @@ unsigned int inq_render_api_version(void);
 #define INQ_RENDER_DEFAULT_W 800u
 #define INQ_RENDER_DEFAULT_H 600u
 #define INQ_RENDER_MAX_DIM 4096u
-#define INQ_SCENE_MAX_CMDS 1024u
+#define INQ_SCENE_MAX_CMDS 4096u
 
 struct inq_rect_i32 {
     int32_t x;
@@ -45,19 +45,33 @@ struct inq_surface_view {
 
 enum inq_draw_kind {
     INQ_DRAW_RECT = 0,
-    INQ_DRAW_SPRITE = 1
+    INQ_DRAW_SPRITE = 1,
+    INQ_DRAW_QUAD = 2
+};
+
+enum inq_blend_mode {
+    INQ_BLEND_ALPHA = 0,
+    INQ_BLEND_SHADOW_MUL = 1,
+    INQ_BLEND_PREMUL = 2,
+    INQ_BLEND_ADDITIVE = 3,
+    INQ_BLEND_ADD_ONE = 4
 };
 
 struct inq_draw_cmd {
     enum inq_draw_kind kind;
+    enum inq_blend_mode blend;
     uint8_t layer;
     bool flip_x;
     int32_t y_sort_key;
     uint32_t submit_order;
     struct inq_rect_i32 dst;
     struct inq_rect_i32 src;
+    bool has_clip;
+    struct inq_rect_i32 clip;
     struct inq_rgba8 color;
     struct inq_surface_view sprite;
+    int32_t quad[8];
+    struct inq_rgba8 corner_color[4];
 };
 
 struct inq_scene {
@@ -84,6 +98,7 @@ bool inq_render_calc_aspect_fit(uint32_t logical_w, uint32_t logical_h,
 /** Initialize or reset a scene command list with clear_color. */
 void inq_scene_init(struct inq_scene *s, struct inq_rgba8 clear_color);
 void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color);
+void inq_scene_set_last_blend(struct inq_scene *s, enum inq_blend_mode blend);
 
 /** Push a filled/alpha-blended rectangle command into the scene. */
 bool inq_scene_push_rect(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,
@@ -116,11 +131,47 @@ enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer 
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene);
 uint64_t inq_renderer_last_digest(const struct inq_renderer *ren);
 
+/** Normalize a VFS path and compute the image-cache key used by inq_render_cache_load_vfs. */
+bool inq_render_cache_key(const char *vfs_path, bool luma_alpha,
+                          char norm_out[INQ_FMT_PATH_MAX], size_t *len_out,
+                          uint64_t *key_out);
+
 /** Load and decode a VFS TGA/BMP sprite into cache, populating a borrowed surface view. */
 enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
                                            struct inq_vfs *vfs,
                                            const char *vfs_path,
                                            bool luma_alpha,
                                            struct inq_surface_view *out_view);
+
+/** Push a 4-corner textured quad (TL, TR, BL, BR screen coords) with optional per-corner RGBA tint. */
+bool inq_scene_push_quad(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,
+                         struct inq_surface_view sprite, const int32_t quad_xy[8],
+                         const struct inq_rgba8 corner_colors[4]);
+
+/** Write RGBA8888 software framebuffer as binary P6 PPM RGB image. */
+bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path);
+
+/** Write renderer's last rendered framebuffer as binary P6 PPM RGB image. */
+bool inq_renderer_dump_ppm(const struct inq_renderer *ren, const char *path);
+
+struct inq_bfi_font;
+
+/** Draw UTF-8 text using a parsed BFI font and luma-alpha atlas into scene (max_w <= 0 disables wrap). */
+int32_t inq_render_draw_bfi_text(struct inq_scene *scene, uint8_t layer, int32_t y_sort_key,
+                              const struct inq_bfi_font *font,
+                              struct inq_surface_view atlas,
+                              int32_t x, int32_t y, int32_t max_w,
+                              const char *utf8_text, struct inq_rgba8 color);
+
+int32_t inq_render_draw_bfi_text_clipped(struct inq_scene *scene, uint8_t layer,
+                                        int32_t y_sort_key,
+                                        const struct inq_bfi_font *font,
+                                        struct inq_surface_view atlas,
+                                        int32_t x, int32_t y, int32_t max_w,
+                                        int32_t max_y, const char *utf8_text,
+                                        struct inq_rgba8 color);
+
+int32_t inq_render_measure_bfi_height(const struct inq_bfi_font *font,
+                                      int32_t max_w, const char *utf8_text);
 
 #endif /* INQ_RENDER_H */
