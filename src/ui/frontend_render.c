@@ -455,6 +455,217 @@ static void fe_render_main(struct inq_scene *scene, const struct inq_frontend *f
         "Inquisitor Port 0.1.0", cream, false, false);
 }
 
+static void fe_format_unix_time(int64_t sec, char *out, size_t cap)
+{
+    if (!cap)
+        return;
+    if (sec <= 0) {
+        out[0] = '\0';
+        return;
+    }
+
+    /* Count Gregorian years in 400-year cycles starting in March. */
+    int64_t days = sec / 86400 + 719468;
+    int64_t era = days / 146097;
+    int64_t day_of_era = days % 146097;
+    int64_t year_of_era = (day_of_era - day_of_era / 1460 +
+                          day_of_era / 36524 - day_of_era / 146096) / 365;
+    int64_t year = era * 400 + year_of_era;
+    int64_t day_of_year = day_of_era -
+                         (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    int64_t march_month = (5 * day_of_year + 2) / 153;
+    int day = (int)(day_of_year - (153 * march_month + 2) / 5 + 1);
+    int month = (int)(march_month < 10 ? march_month + 3 : march_month - 9);
+    year += month <= 2;
+    snprintf(out, cap, "%04" PRId64 "-%02d-%02d %02d:%02d", year, month, day,
+             (int)(sec / 3600 % 24), (int)(sec / 60 % 60));
+}
+
+static void fe_strip_escapes(const char *src, char *dst, size_t cap)
+{
+    if (!cap)
+        return;
+    while (*src && cap > 1u) {
+        if (src[0] == '\\' && (src[1] == '<' || src[1] == '>'))
+            ++src;
+        *dst++ = *src++;
+        --cap;
+    }
+    *dst = '\0';
+}
+
+static void fe_draw_centered_text(struct inq_scene *scene, const struct inq_frontend *fe,
+                                  uint8_t layer, int32_t sort, struct inq_rect_i32 rect,
+                                  const char *text, struct inq_rgba8 color, bool prefer_main)
+{
+    bool main = fe->has_font_main && (prefer_main || !fe->has_font_small);
+    const struct inq_bfi_font *font = main ? &fe->font_main : &fe->font_small;
+    struct inq_surface_view atlas;
+    if (!(main || fe->has_font_small) ||
+        !fe_load_sprite(fe, main ? "local/fnt/nosferatu.bmp" : "local/fnt/nosferatus.bmp",
+                        true, &atlas))
+        font = NULL;
+
+    int64_t width = font ? 0 : 2;
+    for (const char *p = text; *p && width < rect.w;) {
+        uint32_t cp = fe_utf8_next_cp(&p);
+        if (font) {
+            const struct inq_bfi_glyph *glyph = inq_bfi_find_glyph(font, cp);
+            int64_t advance = glyph ? (int64_t)glyph->width_a + glyph->width_b + glyph->width_c : 0;
+            width += advance > 0 ? advance : font->font_size ? font->font_size / 3u + 2u : 6u;
+        } else {
+            width += (rect.h >= 22u ? 8u : 4u) * fe_fallback_cp_glyphs(cp);
+        }
+    }
+    if (width < rect.w) {
+        int32_t inset = (int32_t)((rect.w - width) / 2);
+        rect.x = inq_fe_clamp_i32((int64_t)rect.x + inset, INT32_MIN, INT32_MAX);
+        rect.w -= (uint32_t)inset;
+    }
+    fe_draw_text_box(scene, fe, layer, sort, rect, text, color, prefer_main, false);
+}
+
+static void fe_render_load_save(struct inq_scene *scene, const struct inq_frontend *fe,
+                                struct inq_rect_i32 fit)
+{
+    fe_render_main(scene, fe, fit, false);
+    bool is_save = fe->screen == INQ_FE_SAVE_GAME;
+    const struct inq_lgfx *gfx = is_save ? (fe->has_gfx_save ? &fe->gfx_save : NULL) :
+                                         (fe->has_gfx_load ? &fe->gfx_load : NULL);
+    const char *const *controls = inq_fe_slot_ctrl_names[is_save ? 1 : 0];
+    const char *action = is_save ? "Save" : "Load";
+    const char *const labels[] = {
+        inq_fe_ui_text(fe, action, action), inq_fe_ui_text(fe, "Delete", "Delete"), "^", "v"
+    };
+    const struct inq_ani *ctrl_anims[4] = {0};
+    const struct inq_ani *gradients[2] = {0};
+    const struct inq_ani *rider = NULL;
+    const struct inq_ani *title_box = NULL;
+
+    if (gfx) {
+        gradients[0] = inq_fe_find_widget_anim(gfx, "save_gradient_top");
+        gradients[1] = inq_fe_find_widget_anim(gfx, "save_gradient_bottom");
+        rider = inq_fe_find_widget_anim(gfx, is_save ? "menu-savegame_rider_sb" :
+                                                       "menu-loadgame_rider_sb");
+        title_box = inq_fe_find_widget_anim(gfx, is_save ? "menu-savegame-title_dw" :
+                                                           "menu-loadgame-title_dw");
+        for (size_t i = 0; i < 4; ++i)
+            ctrl_anims[i] = inq_fe_find_widget_anim(gfx, controls[i]);
+        const struct fe_frame_override hidden[] = {
+            {.ani = gradients[0]}, {.ani = gradients[1]}, {.ani = rider},
+            {.ani = ctrl_anims[0]}, {.ani = ctrl_anims[1]},
+            {.ani = ctrl_anims[2]}, {.ani = ctrl_anims[3]}
+        };
+        fe_draw_lgfx_frames(scene, fe, gfx, 0, 0, fit, 0, 0, hidden,
+                            sizeof hidden / sizeof hidden[0]);
+    }
+
+    for (int32_t i = 0; i < 4; ++i) {
+        bool enabled = inq_fe_slot_ctrl_enabled(fe, i);
+        enum fe_button_state state = i < 2 && !enabled ? FE_BUTTON_UNUSE :
+            enabled && (fe->hover_index == i || (i < 2 && fe->focus_index == i))
+                ? FE_BUTTON_LOCK : FE_BUTTON_NORMAL;
+        const struct inq_ani *ani = ctrl_anims[i];
+        bool exact = false;
+        const struct inq_ani_frame *frame = ani && ani->enabled ?
+            inq_fe_pick_button_frame(ani, state, &exact) : NULL;
+        struct inq_rect_i32 rect = inq_fe_slot_ctrl_rect(fe, i, fit);
+        struct inq_surface_view sv;
+        if (frame && fe_load_sprite(fe, frame->path, false, &sv) && sv.w && sv.h) {
+            if (rect.w && rect.h && inq_scene_push_sprite(scene, 0, 1, sv,
+                    (struct inq_rect_i32){0, 0, sv.w, sv.h}, rect,
+                    state == FE_BUTTON_UNUSE && !exact ? dim_tint : white, false))
+                inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+        } else {
+            bool locked = state == FE_BUTTON_LOCK;
+            inq_scene_push_rect(scene, 0, 1, rect,
+                                !enabled ? (struct inq_rgba8){28, 22, 26, 200} :
+                                locked ? cream : dark);
+            fe_draw_centered_text(scene, fe, 0, 2, rect, labels[i],
+                                  !enabled ? dim_tint : locked ? dark : cream, false);
+        }
+    }
+
+    if (rider && rider->frame_count) {
+        int32_t max_scroll = inq_fe_slot_max_scroll(fe);
+        int32_t y = 154;
+        if (max_scroll > 0)
+            y += (int32_t)((int64_t)(587 - 154) * fe->slot_scroll / max_scroll);
+        fe_push_ani_frame(scene, fe, 0, 1, rider, rider->frames, fit, 0,
+            inq_fe_clamp_i32((int64_t)y - rider->box[1], INT32_MIN, INT32_MAX), NULL, false);
+    }
+
+    fe_draw_centered_text(scene, fe, 1, 3,
+        inq_fe_scale_rect(fit, title_box && title_box->box[2] > 0 && title_box->box[3] > 0 ?
+            title_box->box : (const int32_t[4]){605, 40, 187, 23}), labels[0], cream, true);
+
+    const struct inq_ani *slot_button = fe->has_gfx_slotbox ?
+        inq_fe_find_widget_anim(&fe->gfx_slotbox, "menu-fb-loadsave_bt2") : NULL;
+    int32_t rows = fe->slots ? inq_fe_slot_row_count(fe) : (int32_t)is_save;
+    for (int32_t vis = 0; vis < FE_SLOT_VISIBLE_ROWS; ++vis) {
+        int32_t row = fe->slot_scroll + vis;
+        if (row < 0 || row >= rows)
+            break;
+        int32_t off_x = 430, off_y = 98 + vis * 86;
+        bool is_selected = row == fe->slot_selected;
+        bool is_hovered = fe->hover_index == 100 + vis;
+        if (fe->has_gfx_slotbox) {
+            const struct fe_frame_override button = {
+                .ani = slot_button,
+                .frame = inq_fe_pick_button_frame(slot_button,
+                    is_selected || is_hovered ? FE_BUTTON_LOCK : FE_BUTTON_NORMAL, NULL)
+            };
+            fe_draw_lgfx_frames(scene, fe, &fe->gfx_slotbox, 1, 0, fit,
+                                off_x, off_y, &button, 1);
+        } else {
+            struct inq_rgba8 fill = is_selected ? (struct inq_rgba8){96u, 70u, 42u, 245u} :
+                is_hovered ? (struct inq_rgba8){64u, 48u, 38u, 240u} : dark;
+            inq_scene_push_rect(scene, 1, 0, inq_fe_slot_row_rect(fe, vis, fit), fill);
+            if (is_selected || is_hovered)
+                inq_scene_push_rect(scene, 1, 1,
+                    inq_fe_scale_rect(fit, (const int32_t[4]){off_x + 14, off_y + 20, 32, 42}),
+                    is_selected ? (struct inq_rgba8){225u, 185u, 110u, 255u} :
+                                  (struct inq_rgba8){150u, 120u, 85u, 255u});
+        }
+
+        char title_buf[256], comment_buf[256];
+        const char *title, *comment;
+        if (is_save && row == 0) {
+            fe_strip_escapes(inq_fe_ui_text(fe, "NewSaveId", "<New Save >"),
+                             title_buf, sizeof title_buf);
+            title = title_buf;
+            comment = "Create a new save slot";
+        } else {
+            const struct inq_save_slot_entry *s = &fe->slots[is_save ? row - 1 : row];
+            char date[32];
+            fe_format_unix_time(s->meta.saved_unix_sec, date, sizeof date);
+            title = s->meta.label[0] ? s->meta.label : s->filename;
+            snprintf(comment_buf, sizeof comment_buf, "%s Lv.%" PRId32 "%s%s%s%s",
+                inq_fe_class_label(fe, s->meta.player_class), s->meta.level,
+                s->meta.level_name[0] ? " | " : "", s->meta.level_name,
+                date[0] ? " | " : "", date);
+            comment = comment_buf;
+        }
+        fe_draw_text_box(scene, fe, 1, 2,
+            inq_fe_scale_rect(fit, (const int32_t[4]){off_x + 68, off_y + 14, 396, 25}),
+            title, cream, true, false);
+        fe_draw_text_box(scene, fe, 1, 2,
+            inq_fe_scale_rect(fit, (const int32_t[4]){off_x + 68, off_y + 42, 396, 25}),
+            comment, cream, false, false);
+    }
+
+    if (!is_save && rows == 0)
+        fe_draw_centered_text(scene, fe, 2, 0,
+            inq_fe_scale_rect(fit, (const int32_t[4]){440, 320, 516, 36}),
+            "No saved games", cream, true);
+
+    for (size_t i = 0; i < 2; ++i) {
+        const struct inq_ani *ani = gradients[i];
+        if (ani && ani->frame_count)
+            fe_push_ani_frame(scene, fe, 2, 1, ani, ani->frames, fit, 0, 0, NULL, false);
+    }
+}
+
 static void fe_render_options(struct inq_scene *scene, const struct inq_frontend *fe,
                               struct inq_rect_i32 fit)
 {
@@ -687,6 +898,8 @@ static void fe_render_confirm(struct inq_scene *scene, const struct inq_frontend
         prompt = "Load saved game? Unsaved progress will be lost.";
     else if (fe->confirm_kind == FE_CONFIRM_SAVE_GAME)
         prompt = "Overwrite existing saved game? Previous save will be replaced.";
+    else if (fe->confirm_kind == FE_CONFIRM_DELETE_SLOT)
+        prompt = inq_fe_ui_text(fe, "DeleteSave", "Do you really want to delete this saved game?");
     else
         prompt = inq_fe_ui_text(fe, "StartGame_EndGameQ", "Quit current game and start new?");
     char prompt_buf[256];
@@ -892,11 +1105,14 @@ static void fe_render_status(struct inq_scene *scene, const struct inq_frontend 
     static const int32_t box_default[4] = {390, 640, 600, 32};
     static const int32_t box_attrib[4]  = {112, 722, 800, 32};
     static const int32_t box_select[4]  = {212, 46, 600, 32};
+    static const int32_t box_slots[4]   = {430, 654, 538, 32};
     const int32_t *box = box_default;
     if (fe->screen == INQ_FE_ATTRIB)
         box = box_attrib;
     else if (fe->screen == INQ_FE_SELECT_PLAYER)
         box = box_select;
+    else if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME)
+        box = box_slots;
     struct inq_rect_i32 banner = inq_fe_scale_rect(fit, box);
     inq_scene_push_rect(scene, 3, 20, banner, dark);
     fe_draw_text_box(scene, fe, 3, 21, banner, fe->status_msg, cream, false, false);
@@ -920,6 +1136,8 @@ void inq_frontend_render(struct inq_frontend *fe, struct inq_scene *scene,
     case INQ_FE_CREDITS: fe_render_credits(scene, fe, fit); break;
     case INQ_FE_SELECT_PLAYER: fe_render_select_player(scene, fe, fit); break;
     case INQ_FE_ATTRIB: fe_render_attrib(scene, fe, fit); break;
+    case INQ_FE_LOAD_GAME:
+    case INQ_FE_SAVE_GAME: fe_render_load_save(scene, fe, fit); break;
     case INQ_FE_NONE: break;
     }
     fe_render_status(scene, fe, fit);

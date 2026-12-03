@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #if defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -16,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -1304,6 +1308,722 @@ static char *join_path(const char *dir, const char *name)
     return path;
 }
 
+static bool dir_supports_rename_noreplace(const char *dir)
+{
+#if defined(__linux__) && defined(SYS_renameat2)
+    /* Each test run owns a separate mkdtemp directory. */
+    const char a[] = ".rename-noreplace-probe-a";
+    const char b[] = ".rename-noreplace-probe-b";
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0)
+        return false;
+
+    bool supported = false;
+    if (mkdirat(dfd, a, 0700) == 0) {
+        if (mkdirat(dfd, b, 0700) == 0) {
+            long rc = syscall(SYS_renameat2, dfd, a, dfd, b, 1u);
+            supported = rc == -1 && errno == EEXIST;
+            (void)unlinkat(dfd, b, AT_REMOVEDIR);
+        }
+        (void)unlinkat(dfd, a, AT_REMOVEDIR);
+    }
+    (void)close(dfd);
+    return supported;
+#else
+    (void)dir;
+    return false;
+#endif
+}
+
+static int test_save_slots(const char *dir)
+{
+    enum {
+        OUTER, SLOTS, NON_PRIVATE, NO_STRAY, BAD, SYMLINK, LOCK, OLD, MIDDLE, NEW,
+        ETERNAL, OTHER, CORRUPT, BULK, BULK_LOCK, BULK_COUNT = 35
+    };
+    const char *names[] = {
+        "slot-parent", "slot-parent/slots", "non-private", "no_stray", "no_stray/../bad",
+        "slot-link",
+        "slot-parent/slots/.inqs.lock", "slot-parent/slots/a.inqs",
+        "slot-parent/slots/b.inqs", "slot-parent/slots/c.INQS",
+        "slot-parent/slots/eternal.inqs", "slot-parent/slots/other.dat",
+        "slot-parent/slots/corrupt.inqs", "bulk-slots", "bulk-slots/.inqs.lock"
+    };
+    char *paths[sizeof names / sizeof names[0]] = {0};
+    char *bulk_paths[BULK_COUNT + 1u] = {0};
+    enum {
+        NUMBERED_BAD, NUMBERED_ETERNAL, NUMBERED_PUBLIC, NUMBERED_MAX, NUMBERED_DOTS,
+        LONG_NAME, EXPLICIT, ANCESTOR, ANCESTOR_MID, CHILD, UNREADABLE_CHILD
+    };
+    const struct { const char *rel; bool is_dir; } extra_specs[] = {
+        {"save_0001.inqs", false},
+        {"save_0002.inqs", false},
+        {"SAVE_0003.INQS", false},
+        {"save_18446744073709551615.inqs", true},
+        {"act1..2.inqs", false},
+        {"long_save_name_0123456789_0123456789_0123456789_0123456789_012345.inqs", false},
+        {".inqs.dir.explicit.inqs", false},
+        {"anc0300", true},
+        {"anc0300/mid", true},
+        {"anc0300/mid/child", true},
+        {"anc0300/unreadable_child", true}
+    };
+    char *extra_paths[sizeof extra_specs / sizeof extra_specs[0]] = {0};
+    char *parity_paths[4] = {0};
+    char *hl_paths[4] = {0};
+    struct inq_world *source = calloc(1u, sizeof *source);
+    struct inq_world_save save = {0};
+    struct inq_world_save decoded = {0};
+    struct inq_save_meta meta = slot;
+    struct inq_save_meta decoded_meta = {0};
+    struct inq_save_slot_entry entries[3];
+    struct inq_save_slot_entry *allocated = NULL;
+    struct inq_save_dir_scan *scan = NULL;
+    struct inq_save_slot_entry *scan_entries = NULL;
+    struct inq_save_slot_entry *cached_entries = NULL;
+    struct inq_save_slot_entry *fresh_alloc = NULL;
+    struct inq_save_slot_cache *slot_cache = NULL, *next_cache = NULL;
+    struct inq_save_dir_watch *watch = NULL;
+    bool restore_child_perm = false;
+    uint8_t *encoded_buf = NULL;
+    size_t encoded_len = 0u;
+    int fd = -1;
+    char *bulk_extra[2] = {0};
+    struct inq_save_file_id invalid = {0};
+    struct inq_save_dir_cache dir_cache = {0};
+    struct stat st;
+    size_t count = 99u;
+    int result = 1;
+
+    for (size_t i = 0u; i < sizeof names / sizeof names[0]; ++i) {
+        paths[i] = join_path(dir, names[i]);
+        CHECK(paths[i]);
+    }
+
+    bool supports_rename_noreplace = dir_supports_rename_noreplace(dir);
+    mode_t previous_umask = umask(0777);
+    bool ensured = inq_world_save_ensure_dir(paths[SLOTS]);
+    (void)umask(previous_umask);
+    if (supports_rename_noreplace)
+        CHECK(ensured);
+    if (!ensured)
+        CHECK(inq_world_save_ensure_dir(paths[SLOTS]));
+    CHECK(stat(paths[OUTER], &st) == 0 && (st.st_mode & 0777) == 0700);
+    CHECK(stat(paths[SLOTS], &st) == 0 && (st.st_mode & 0777) == 0700);
+    CHECK(inq_world_save_ensure_dir(paths[SLOTS]));
+    uint64_t next_idx = 0u;
+    CHECK(inq_world_save_next_slot_index(paths[SLOTS], &next_idx) && next_idx == 1u);
+    scan = inq_world_save_scan_begin(paths[SLOTS], slot.mode, NULL, 0u);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+    CHECK(inq_world_save_scan_next_slot_index(scan, &next_idx) && next_idx == 1u);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    char unique_names[2][INQ_SAVE_SLOT_NAME_MAX];
+    for (size_t i = 0u; i < 2u; ++i) {
+        CHECK(inq_world_save_make_unique_slot_name(unique_names[i], sizeof unique_names[i]));
+        CHECK(strlen(unique_names[i]) == 27u);
+        CHECK(strncmp(unique_names[i], "save_u", 6u) == 0);
+        CHECK(strspn(unique_names[i] + 6u, "0123456789abcdef") == 16u);
+        CHECK(strcmp(unique_names[i] + 22u, ".inqs") == 0);
+    }
+    CHECK(strcmp(unique_names[0], unique_names[1]) != 0);
+    CHECK(!inq_world_save_ensure_dir(paths[BAD]));
+    CHECK(lstat(paths[NO_STRAY], &st) == -1 && errno == ENOENT);
+    CHECK(mkdir(paths[NON_PRIVATE], 0700) == 0);
+    CHECK(chmod(paths[NON_PRIVATE], 0755) == 0);
+    CHECK(!inq_world_save_ensure_dir(paths[NON_PRIVATE]));
+    CHECK(symlink(paths[SLOTS], paths[SYMLINK]) == 0);
+    CHECK(!inq_world_save_ensure_dir(paths[SYMLINK]));
+    CHECK(inq_world_save_list_dir(paths[SLOTS], slot.mode, entries, 3u, &count) && count == 0u);
+    CHECK(inq_world_save_list_dir_alloc(paths[SLOTS], slot.mode, &allocated, &count));
+    CHECK(allocated == NULL && count == 0u);
+
+    CHECK(source && populate_world(source) && inq_world_save_capture(source, &save));
+    /* Backdate the baseline so mutations register even with coarse timestamps. */
+    const struct timespec baseline_times[2] = {{0, UTIME_OMIT}, {1, 0}};
+    struct inq_save_dir_cache stat_cache = {0};
+    CHECK(utimensat(AT_FDCWD, paths[SLOTS], baseline_times, 0) == 0);
+    CHECK(inq_world_save_dir_stat_changed(paths[SLOTS], &stat_cache) && stat_cache.valid);
+    CHECK(!inq_world_save_dir_stat_changed(paths[SLOTS], &stat_cache));
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache) && dir_cache.valid);
+    CHECK(!inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(inq_world_save_write_file(paths[OLD], &save, &meta) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_dir_stat_changed(paths[SLOTS], &stat_cache));
+    CHECK(!inq_world_save_dir_stat_changed(paths[SLOTS], &stat_cache));
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(!inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    const struct inq_save_dir_cache before_stat_change = dir_cache;
+    CHECK(before_stat_change.entries_count == 1u);
+    CHECK(utimensat(AT_FDCWD, paths[SLOTS], baseline_times, 0) == 0);
+    CHECK(inq_world_save_dir_stat_changed(paths[SLOTS], &dir_cache));
+    CHECK(dir_cache.entries_count == before_stat_change.entries_count);
+    CHECK(dir_cache.entries_sum == before_stat_change.entries_sum);
+    CHECK(dir_cache.entries_xor == before_stat_change.entries_xor);
+    CHECK(!inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    ++meta.saved_unix_sec;
+    CHECK(inq_world_save_write_file(paths[MIDDLE], &save, &meta) == INQ_SAVE_WRITE_OK);
+    ++save.tick;
+    CHECK(inq_world_save_write_file(paths[NEW], &save, &meta) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_write_file(paths[OTHER], &save, &meta) == INQ_SAVE_WRITE_OK);
+    meta.mode = INQ_SAVE_MODE_ETERNAL;
+    CHECK(inq_world_save_write_file(paths[ETERNAL], &save, &meta) == INQ_SAVE_WRITE_OK);
+    fd = open(paths[CORRUPT], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    const uint8_t corrupt[512] = {0};
+    ssize_t written = write(fd, corrupt, sizeof corrupt);
+    int close_result = close(fd);
+    fd = -1;
+    CHECK(written == (ssize_t)sizeof corrupt && close_result == 0);
+
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(!inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(chmod(paths[OLD], 0644) == 0);
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(!inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(chmod(paths[OLD], 0600) == 0);
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    fd = open(paths[CORRUPT], O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    written = write(fd, corrupt, 1u);
+    close_result = close(fd);
+    fd = -1;
+    CHECK(written == 1 && close_result == 0);
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+
+    CHECK(inq_world_save_list_dir(paths[SLOTS], slot.mode, NULL, 0u, &count) && count == 3u);
+    CHECK(inq_world_save_list_dir(paths[SLOTS], slot.mode, entries, 3u, &count) && count == 3u);
+    CHECK(strcmp(entries[0].filename, "c.INQS") == 0);
+    CHECK(strcmp(entries[1].filename, "b.inqs") == 0);
+    CHECK(strcmp(entries[2].filename, "a.inqs") == 0);
+    CHECK(inq_world_save_list_dir(paths[SLOTS], slot.mode, entries, 2u, &count) && count == 2u);
+    CHECK(strcmp(entries[0].filename, "c.INQS") == 0);
+    CHECK(strcmp(entries[1].filename, "b.inqs") == 0);
+
+    CHECK(inq_world_save_delete_private_file(paths[NEW], slot.mode, &invalid)
+          == INQ_SAVE_DELETE_FAILED);
+    struct inq_save_file_id stale = entries[0].id;
+    CHECK(inq_world_save_read_private_file_id_status(paths[NEW], slot.mode, &invalid,
+                                                    &decoded, &decoded_meta)
+          == INQ_SAVE_READ_FAILED);
+    CHECK(inq_world_save_read_private_file_id_status(paths[NEW], slot.mode, &stale,
+                                                    &decoded, &decoded_meta)
+          == INQ_SAVE_READ_OK);
+    CHECK(decoded.tick == save.tick && decoded_meta.saved_unix_sec == meta.saved_unix_sec);
+    unsigned char saved_snapshot[sizeof decoded], saved_meta[sizeof decoded_meta];
+    memcpy(saved_snapshot, &decoded, sizeof saved_snapshot);
+    memcpy(saved_meta, &decoded_meta, sizeof saved_meta);
+    meta.mode = slot.mode;
+    ++meta.saved_unix_sec;
+    ++save.tick;
+    CHECK(inq_world_save_write_file_ex(paths[NEW], &save, &meta, true, &stale, NULL)
+          == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_private_file_id_status(paths[NEW], slot.mode, &stale,
+                                                    &decoded, &decoded_meta)
+          == INQ_SAVE_READ_CHANGED);
+    CHECK(memcmp(saved_snapshot, &decoded, sizeof saved_snapshot) == 0);
+    CHECK(memcmp(saved_meta, &decoded_meta, sizeof saved_meta) == 0);
+    CHECK(inq_world_save_delete_private_file(paths[NEW], slot.mode, &stale)
+          == INQ_SAVE_DELETE_FAILED);
+    CHECK(inq_world_save_list_dir(paths[SLOTS], INQ_SAVE_MODE_ETERNAL, entries, 1u, &count)
+          && count == 1u);
+    CHECK(inq_world_save_delete_private_file(paths[ETERNAL], slot.mode, &entries[0].id)
+          == INQ_SAVE_DELETE_FAILED);
+    CHECK(inq_world_save_list_dir(paths[SLOTS], slot.mode, entries, 1u, &count) && count == 1u);
+    CHECK(strcmp(entries[0].filename, "c.INQS") == 0);
+    CHECK(utimensat(AT_FDCWD, paths[SLOTS], baseline_times, 0) == 0);
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(inq_world_save_delete_private_file(paths[NEW], slot.mode, &entries[0].id)
+          == INQ_SAVE_DELETE_OK);
+    CHECK(inq_world_save_dir_changed(paths[SLOTS], &dir_cache));
+    CHECK(lstat(paths[NEW], &st) != 0 && errno == ENOENT);
+
+    CHECK(inq_world_save_ensure_dir(paths[BULK]));
+    for (unsigned i = 0u; i <= BULK_COUNT; ++i) {
+        char filename[INQ_SAVE_SLOT_NAME_MAX];
+        (void)snprintf(filename, sizeof filename, "slot-%02u.inqs", i);
+        bulk_paths[i] = join_path(paths[BULK], i == BULK_COUNT ? ".hidden.inqs" : filename);
+        CHECK(bulk_paths[i]);
+        meta.saved_unix_sec = slot.saved_unix_sec + i;
+        CHECK(inq_world_save_write_file(bulk_paths[i], &save, &meta) == INQ_SAVE_WRITE_OK);
+    }
+    CHECK(inq_world_save_list_dir(paths[BULK], slot.mode, NULL, 0u, &count) && count == BULK_COUNT);
+    CHECK(inq_world_save_list_dir_alloc(paths[BULK], slot.mode, &allocated, &count));
+    CHECK(allocated && count == BULK_COUNT);
+    for (unsigned i = 0u; i < BULK_COUNT; ++i) {
+        unsigned index = BULK_COUNT - 1u - i;
+        const char *filename = strrchr(bulk_paths[index], '/') + 1;
+        CHECK(strcmp(allocated[i].filename, filename) == 0 && allocated[i].id.valid);
+        CHECK(allocated[i].meta.saved_unix_sec == slot.saved_unix_sec + index);
+    }
+
+    scan = inq_world_save_scan_begin(paths[BULK], slot.mode, NULL, 0u);
+    CHECK(scan);
+    size_t pending_steps = 0u;
+    enum inq_save_scan_status scan_status;
+    while ((scan_status = inq_world_save_scan_step(scan, 5u, 0u)) == INQ_SAVE_SCAN_PENDING) {
+        ++pending_steps;
+        CHECK(pending_steps <= BULK_COUNT);
+    }
+    CHECK(scan_status == INQ_SAVE_SCAN_DONE && pending_steps >= 6u);
+    size_t scan_count = 0u;
+    CHECK(inq_world_save_scan_take(scan, &scan_entries, &scan_count));
+    CHECK(scan_entries && scan_count == BULK_COUNT);
+    inq_world_save_scan_destroy(scan);
+
+    scan = inq_world_save_scan_begin(paths[BULK], slot.mode, scan_entries, scan_count);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 1u, 0u) == INQ_SAVE_SCAN_DONE);
+    size_t cached_count = 0u;
+    CHECK(inq_world_save_scan_take(scan, &cached_entries, &cached_count));
+    CHECK(cached_entries && cached_count == BULK_COUNT);
+    for (size_t i = 0u; i < scan_count; ++i) {
+        CHECK(strcmp(scan_entries[i].filename, allocated[i].filename) == 0);
+        CHECK(scan_entries[i].meta.saved_unix_sec == allocated[i].meta.saved_unix_sec);
+        CHECK(scan_entries[i].id.valid &&
+              scan_entries[i].id.content_hash == allocated[i].id.content_hash);
+        CHECK(strcmp(cached_entries[i].filename, scan_entries[i].filename) == 0);
+        CHECK(cached_entries[i].meta.saved_unix_sec == scan_entries[i].meta.saved_unix_sec);
+        CHECK(cached_entries[i].id.valid &&
+              cached_entries[i].id.content_hash == scan_entries[i].id.content_hash);
+    }
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+    free(cached_entries);
+    cached_entries = NULL;
+    free(scan_entries);
+    scan_entries = NULL;
+    free(allocated);
+    allocated = NULL;
+    CHECK(inq_world_save_slot_cache_hash(NULL) == inq_world_save_slots_hash(NULL, 0u));
+    scan = inq_world_save_scan_begin_cached(paths[BULK], slot.mode, NULL);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+    CHECK(inq_world_save_scan_changed(scan));
+    slot_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(slot_cache);
+    next_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(next_cache == NULL);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    size_t ce_count, found;
+    const struct inq_save_slot_entry *ce = inq_world_save_slot_cache_entries(slot_cache, &ce_count);
+    CHECK(ce && ce_count == BULK_COUNT);
+    CHECK(inq_world_save_slot_cache_hash(slot_cache) == inq_world_save_slots_hash(ce, ce_count));
+    for (size_t i = 0u; i < ce_count; ++i)
+        CHECK(inq_world_save_slot_cache_find(slot_cache, ce[i].filename, &found) && found == i);
+    CHECK(!inq_world_save_slot_cache_find(slot_cache, "missing.inqs", &found));
+
+    scan = inq_world_save_scan_begin_cached(paths[BULK], slot.mode, slot_cache);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 1u, 0u) == INQ_SAVE_SCAN_DONE);
+    CHECK(!inq_world_save_scan_changed(scan));
+    next_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(next_cache == NULL);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    scan = inq_world_save_scan_begin_cached_ex(paths[BULK], slot.mode, slot_cache, true);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 1u, 0u) == INQ_SAVE_SCAN_PENDING);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+    CHECK(!inq_world_save_scan_changed(scan));
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    ++meta.saved_unix_sec;
+    CHECK(inq_world_save_write_file(bulk_paths[0], &save, &meta) == INQ_SAVE_WRITE_OK);
+    CHECK(unlink(bulk_paths[1]) == 0);
+    free(bulk_paths[1]);
+    bulk_paths[1] = NULL;
+    bulk_extra[0] = join_path(paths[BULK], "extra_a.inqs");
+    bulk_extra[1] = join_path(paths[BULK], "extra_b.inqs");
+    for (size_t i = 0u; i < 2u; ++i) {
+        CHECK(bulk_extra[i]);
+        ++meta.saved_unix_sec;
+        CHECK(inq_world_save_write_file(bulk_extra[i], &save, &meta) == INQ_SAVE_WRITE_OK);
+    }
+
+    scan = inq_world_save_scan_begin_cached(paths[BULK], slot.mode, slot_cache);
+    CHECK(scan);
+    pending_steps = 0u;
+    while ((scan_status = inq_world_save_scan_step(scan, 1u, 1u)) == INQ_SAVE_SCAN_PENDING) {
+        ++pending_steps;
+        CHECK(pending_steps < 8192u);
+    }
+    CHECK(scan_status == INQ_SAVE_SCAN_DONE && pending_steps > 0u);
+    CHECK(inq_world_save_scan_changed(scan));
+    next_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(next_cache);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    size_t fresh_count;
+    CHECK(inq_world_save_list_dir_alloc(paths[BULK], slot.mode, &fresh_alloc, &fresh_count));
+    ce = inq_world_save_slot_cache_entries(next_cache, &ce_count);
+    CHECK(ce && fresh_alloc && ce_count == fresh_count && ce_count == BULK_COUNT + 1u);
+    for (size_t i = 0u; i < ce_count; ++i) {
+        CHECK(strcmp(ce[i].filename, fresh_alloc[i].filename) == 0);
+        CHECK(ce[i].meta.saved_unix_sec == fresh_alloc[i].meta.saved_unix_sec);
+        CHECK(ce[i].id.valid && ce[i].id.content_hash == fresh_alloc[i].id.content_hash);
+    }
+    CHECK(inq_world_save_slot_cache_hash(next_cache) ==
+          inq_world_save_slots_hash(fresh_alloc, fresh_count));
+    free(fresh_alloc);
+    fresh_alloc = NULL;
+    inq_world_save_slot_cache_destroy(next_cache);
+    next_cache = NULL;
+    inq_world_save_slot_cache_destroy(slot_cache);
+    slot_cache = NULL;
+    for (size_t i = 0u; i < 2u; ++i) {
+        CHECK(unlink(bulk_extra[i]) == 0);
+        free(bulk_extra[i]);
+        bulk_extra[i] = NULL;
+    }
+    for (unsigned i = 0u; i <= BULK_COUNT; ++i) {
+        if (!bulk_paths[i])
+            continue;
+        CHECK(unlink(bulk_paths[i]) == 0);
+        free(bulk_paths[i]);
+        bulk_paths[i] = NULL;
+    }
+
+    for (size_t i = 0u; i < sizeof extra_specs / sizeof extra_specs[0]; ++i) {
+        extra_paths[i] = join_path(paths[SLOTS], extra_specs[i].rel);
+        CHECK(extra_paths[i]);
+    }
+    fd = open(extra_paths[NUMBERED_BAD], O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0);
+    written = write(fd, corrupt, sizeof corrupt);
+    close_result = close(fd);
+    fd = -1;
+    CHECK(written == (ssize_t)sizeof corrupt && close_result == 0);
+    CHECK(chmod(extra_paths[NUMBERED_BAD], 0600) == 0);
+    meta.mode = INQ_SAVE_MODE_ETERNAL;
+    CHECK(inq_world_save_write_file(extra_paths[NUMBERED_ETERNAL], &save, &meta)
+          == INQ_SAVE_WRITE_OK);
+    fd = open(extra_paths[NUMBERED_PUBLIC], O_WRONLY | O_CREAT | O_EXCL, 0644);
+    CHECK(fd >= 0);
+    written = write(fd, corrupt, 64u);
+    close_result = close(fd);
+    fd = -1;
+    CHECK(written == 64 && close_result == 0);
+    CHECK(chmod(extra_paths[NUMBERED_PUBLIC], 0644) == 0);
+    CHECK(inq_world_save_next_slot_index(paths[SLOTS], &next_idx) && next_idx == 4u);
+    CHECK(mkdir(extra_paths[NUMBERED_MAX], 0700) == 0);
+    CHECK(inq_world_save_next_slot_index(paths[SLOTS], &next_idx) && next_idx == 4u);
+    scan = inq_world_save_scan_begin(paths[SLOTS], slot.mode, NULL, 0u);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+    CHECK(inq_world_save_scan_next_slot_index(scan, &next_idx) && next_idx == 4u);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    meta.mode = slot.mode;
+    scan = inq_world_save_scan_begin_cached(paths[SLOTS], slot.mode, NULL);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE &&
+          inq_world_save_scan_changed(scan));
+    slot_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(slot_cache);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    scan = inq_world_save_scan_begin_cached(paths[SLOTS], slot.mode, slot_cache);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 1u, 0u) == INQ_SAVE_SCAN_DONE &&
+          !inq_world_save_scan_changed(scan));
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    scan = inq_world_save_scan_begin_cached_ex(paths[SLOTS], slot.mode, slot_cache, true);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE &&
+          !inq_world_save_scan_changed(scan));
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    scan = inq_world_save_scan_begin_cached(paths[SLOTS], INQ_SAVE_MODE_ETERNAL, slot_cache);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE &&
+          inq_world_save_scan_changed(scan));
+    next_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(next_cache);
+    CHECK(inq_world_save_slot_cache_find(next_cache, extra_specs[NUMBERED_ETERNAL].rel, NULL));
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+    inq_world_save_slot_cache_destroy(next_cache);
+    next_cache = NULL;
+
+    CHECK(inq_world_save_encode(&save, &meta, &encoded_buf, &encoded_len));
+    fd = open(extra_paths[NUMBERED_BAD], O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0);
+    for (size_t offset = 0u; offset < encoded_len;) {
+        written = write(fd, encoded_buf + offset, encoded_len - offset);
+        if (written < 0 && errno == EINTR)
+            continue;
+        CHECK(written > 0);
+        offset += (size_t)written;
+    }
+    close_result = close(fd);
+    fd = -1;
+    CHECK(close_result == 0);
+    CHECK(chmod(extra_paths[NUMBERED_BAD], 0600) == 0);
+    free(encoded_buf);
+    encoded_buf = NULL;
+
+    scan = inq_world_save_scan_begin_cached(paths[SLOTS], slot.mode, slot_cache);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE &&
+          inq_world_save_scan_changed(scan));
+    next_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(next_cache);
+    CHECK(inq_world_save_slot_cache_find(next_cache, extra_specs[NUMBERED_BAD].rel, NULL));
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+    inq_world_save_slot_cache_destroy(next_cache);
+    next_cache = NULL;
+    inq_world_save_slot_cache_destroy(slot_cache);
+    slot_cache = NULL;
+
+    watch = inq_world_save_dir_watch_create(paths[SLOTS]);
+    bool needs_scan = true;
+    if (watch != NULL)
+        CHECK(inq_world_save_dir_watch_poll(watch, paths[SLOTS], &needs_scan) && !needs_scan);
+
+    fd = open(extra_paths[NUMBERED_BAD], O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0);
+    written = write(fd, corrupt, sizeof corrupt);
+    close_result = close(fd);
+    fd = -1;
+    CHECK(written == (ssize_t)sizeof corrupt && close_result == 0);
+
+    if (watch != NULL) {
+        CHECK(inq_world_save_dir_watch_poll(watch, paths[SLOTS], &needs_scan) && needs_scan);
+        CHECK(inq_world_save_dir_watch_poll(watch, paths[SLOTS], &needs_scan) && !needs_scan);
+    }
+    CHECK(inq_world_save_write_file(extra_paths[EXPLICIT], &save, &meta) == INQ_SAVE_WRITE_OK);
+    if (watch != NULL) {
+        CHECK(inq_world_save_dir_watch_poll(watch, paths[SLOTS], &needs_scan) && needs_scan);
+        CHECK(inq_world_save_dir_watch_poll(watch, paths[SLOTS], &needs_scan) && !needs_scan);
+    } else {
+        needs_scan = false;
+        CHECK(!inq_world_save_dir_watch_poll(NULL, paths[SLOTS], &needs_scan) && needs_scan);
+    }
+    inq_world_save_dir_watch_destroy(watch);
+    watch = NULL;
+    CHECK(inq_world_save_read_private_file(extra_paths[EXPLICIT], slot.mode, &decoded,
+                                          &decoded_meta));
+    inq_world_save_free(&decoded);
+    for (size_t i = NUMBERED_DOTS; i <= LONG_NAME; ++i)
+        CHECK(inq_world_save_write_file(extra_paths[i], &save, &meta) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_list_dir_alloc(paths[SLOTS], slot.mode, &allocated, &count));
+    for (size_t i = NUMBERED_DOTS; i <= LONG_NAME; ++i) {
+        size_t index = 0u;
+        while (index < count && strcmp(allocated[index].filename, extra_specs[i].rel) != 0)
+            ++index;
+        CHECK(index < count && allocated[index].id.valid);
+        CHECK(inq_world_save_read_private_file_id_status(extra_paths[i], slot.mode,
+                                                        &allocated[index].id, &decoded,
+                                                        &decoded_meta) == INQ_SAVE_READ_OK);
+        inq_world_save_free(&decoded);
+        CHECK(inq_world_save_delete_private_file(extra_paths[i], slot.mode,
+                                                &allocated[index].id) == INQ_SAVE_DELETE_OK);
+    }
+
+    CHECK(mkdir(extra_paths[ANCESTOR], 0700) == 0);
+    CHECK(mkdir(extra_paths[ANCESTOR_MID], 0700) == 0);
+    CHECK(chmod(extra_paths[ANCESTOR], 0300) == 0);
+    CHECK(inq_world_save_ensure_dir(extra_paths[ANCESTOR_MID]));
+    CHECK(inq_world_save_ensure_dir(extra_paths[CHILD]));
+    CHECK(stat(extra_paths[CHILD], &st) == 0 && (st.st_mode & 0777) == 0700);
+    watch = inq_world_save_dir_watch_create(extra_paths[CHILD]);
+    if (watch != NULL) {
+        CHECK(inq_world_save_dir_watch_poll(watch, extra_paths[CHILD], &needs_scan) && !needs_scan);
+        CHECK(chmod(extra_paths[CHILD], 0755) == 0);
+        restore_child_perm = true;
+        CHECK(!inq_world_save_dir_watch_poll(watch, extra_paths[CHILD], &needs_scan) && needs_scan);
+        CHECK(chmod(extra_paths[CHILD], 0700) == 0);
+        restore_child_perm = false;
+        inq_world_save_dir_watch_destroy(watch);
+        watch = NULL;
+    } else {
+        needs_scan = false;
+        CHECK(!inq_world_save_dir_watch_poll(NULL, extra_paths[CHILD], &needs_scan) && needs_scan);
+    }
+
+    static const char *const parity_names[4] = {
+        "save_0001.inqs", "save_0003.inqs",
+        "save_18446744073709551615.inqs", "save_18446744073709551614.inqs"
+    };
+    for (size_t i = 0u; i < sizeof parity_paths / sizeof parity_paths[0]; ++i) {
+        parity_paths[i] = join_path(extra_paths[CHILD], parity_names[i]);
+        CHECK(parity_paths[i]);
+    }
+    for (size_t i = 0u; i < 3u; ++i) {
+        fd = open(parity_paths[i], O_WRONLY | O_CREAT | O_EXCL, 0600);
+        CHECK(fd >= 0);
+        close_result = close(fd);
+        fd = -1;
+        CHECK(close_result == 0);
+    }
+    CHECK(inq_world_save_next_slot_index(extra_paths[CHILD], &next_idx) && next_idx == 4u);
+    scan = inq_world_save_scan_begin(extra_paths[CHILD], slot.mode, NULL, 0u);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+    CHECK(inq_world_save_scan_next_slot_index(scan, &next_idx) && next_idx == 4u);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    fd = open(parity_paths[3], O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0);
+    close_result = close(fd);
+    fd = -1;
+    CHECK(close_result == 0);
+    CHECK(inq_world_save_next_slot_index(extra_paths[CHILD], &next_idx) && next_idx == 2u);
+    scan = inq_world_save_scan_begin(extra_paths[CHILD], slot.mode, NULL, 0u);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+    CHECK(inq_world_save_scan_next_slot_index(scan, &next_idx) && next_idx == 2u);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    scan = inq_world_save_scan_begin(extra_paths[CHILD], slot.mode, NULL, 0u);
+    CHECK(scan);
+    CHECK(chmod(extra_paths[CHILD], 0755) == 0);
+    restore_child_perm = true;
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_FAILED);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+    CHECK(chmod(extra_paths[CHILD], 0700) == 0);
+    restore_child_perm = false;
+
+    for (size_t i = 0u; i < sizeof parity_paths / sizeof parity_paths[0]; ++i) {
+        CHECK(unlink(parity_paths[i]) == 0);
+        free(parity_paths[i]);
+        parity_paths[i] = NULL;
+    }
+
+    static const char *const hl_names[4] = {
+        "save_hl.inqs", "alias.tmp", ".inqs.tmp", ".inqs.lock"
+    };
+    for (size_t i = 0u; i < sizeof hl_paths / sizeof hl_paths[0]; ++i) {
+        hl_paths[i] = join_path(extra_paths[CHILD], hl_names[i]);
+        CHECK(hl_paths[i]);
+    }
+    CHECK(inq_world_save_write_file(hl_paths[0], &save, &meta) == INQ_SAVE_WRITE_OK);
+    CHECK(link(hl_paths[0], hl_paths[1]) == 0);
+    scan = inq_world_save_scan_begin_cached(extra_paths[CHILD], slot.mode, NULL);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE &&
+          inq_world_save_scan_changed(scan));
+    slot_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(slot_cache);
+    CHECK(!inq_world_save_slot_cache_find(slot_cache, "save_hl.inqs", NULL));
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+
+    CHECK(rename(hl_paths[1], hl_paths[2]) == 0);
+    scan = inq_world_save_scan_begin_cached(extra_paths[CHILD], slot.mode, slot_cache);
+    CHECK(scan);
+    CHECK(inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE &&
+          inq_world_save_scan_changed(scan));
+    next_cache = inq_world_save_scan_take_cache(scan);
+    CHECK(next_cache);
+    CHECK(inq_world_save_slot_cache_find(next_cache, "save_hl.inqs", NULL));
+    size_t hl_idx = 0u;
+    CHECK(inq_world_save_slot_cache_find(next_cache, "save_hl.inqs", &hl_idx));
+    const struct inq_save_slot_entry *hl_entries =
+        inq_world_save_slot_cache_entries(next_cache, &ce_count);
+    CHECK(hl_entries && hl_idx < ce_count);
+    struct inq_save_file_id hl_id = hl_entries[hl_idx].id;
+    CHECK(inq_world_save_write_file_ex(hl_paths[0], &save, &meta, true, &hl_id, NULL) ==
+          INQ_SAVE_WRITE_OK);
+    inq_world_save_scan_destroy(scan);
+    scan = NULL;
+    inq_world_save_slot_cache_destroy(next_cache);
+    next_cache = NULL;
+    inq_world_save_slot_cache_destroy(slot_cache);
+    slot_cache = NULL;
+    CHECK(unlink(hl_paths[0]) == 0);
+    CHECK(lstat(hl_paths[2], &st) != 0 && errno == ENOENT);
+    CHECK(unlink(hl_paths[3]) == 0);
+    for (size_t i = 0u; i < sizeof hl_paths / sizeof hl_paths[0]; ++i) {
+        free(hl_paths[i]);
+        hl_paths[i] = NULL;
+    }
+
+    if (geteuid() != 0)
+        CHECK(!inq_world_save_ensure_dir(extra_paths[UNREADABLE_CHILD]));
+    result = 0;
+
+cleanup:
+    if (fd >= 0)
+        (void)close(fd);
+    free(encoded_buf);
+    inq_world_save_dir_watch_destroy(watch);
+    inq_world_save_scan_destroy(scan);
+    free(cached_entries);
+    free(scan_entries);
+    free(fresh_alloc);
+    inq_world_save_slot_cache_destroy(next_cache);
+    inq_world_save_slot_cache_destroy(slot_cache);
+    for (size_t i = 0u; i < 2u; ++i) {
+        if (bulk_extra[i]) {
+            (void)unlink(bulk_extra[i]);
+            free(bulk_extra[i]);
+        }
+    }
+    if (extra_paths[ANCESTOR])
+        (void)chmod(extra_paths[ANCESTOR], 0700);
+    if (restore_child_perm)
+        (void)chmod(extra_paths[CHILD], 0700);
+    for (size_t i = 0u; i < sizeof parity_paths / sizeof parity_paths[0]; ++i) {
+        if (parity_paths[i]) {
+            (void)unlink(parity_paths[i]);
+            free(parity_paths[i]);
+        }
+    }
+    for (size_t i = 0u; i < sizeof hl_paths / sizeof hl_paths[0]; ++i) {
+        if (hl_paths[i]) {
+            (void)unlink(hl_paths[i]);
+            free(hl_paths[i]);
+        }
+    }
+    for (size_t i = sizeof extra_specs / sizeof extra_specs[0]; i-- > 0u;) {
+        if (!extra_paths[i])
+            continue;
+        if (extra_specs[i].is_dir)
+            (void)rmdir(extra_paths[i]);
+        else
+            (void)unlink(extra_paths[i]);
+        free(extra_paths[i]);
+    }
+    free(allocated);
+    for (size_t i = 0u; i < sizeof bulk_paths / sizeof bulk_paths[0]; ++i) {
+        if (bulk_paths[i]) {
+            (void)unlink(bulk_paths[i]);
+            free(bulk_paths[i]);
+        }
+    }
+    for (size_t i = sizeof names / sizeof names[0]; i-- > 0u;) {
+        if (!paths[i])
+            continue;
+        if (i <= BAD || i == BULK)
+            (void)rmdir(paths[i]);
+        else
+            (void)unlink(paths[i]);
+        free(paths[i]);
+    }
+    inq_world_save_free(&decoded);
+    inq_world_save_free(&save);
+    inq_world_destroy(source);
+    free(source);
+    return result;
+}
+
 static int test_mounted(const char *path)
 {
     const char *dir = getenv("INQ_GAMEDATA");
@@ -1577,6 +2297,7 @@ static int run_disk_tests(bool skip_on_unsupported)
         goto cleanup;
     }
     CHECK(test_synthetic(dir, synthetic, sym) == 0);
+    CHECK(test_save_slots(dir) == 0);
     CHECK(test_mounted(mounted) == 0);
     result = 0;
 

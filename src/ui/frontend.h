@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "sim/world.h"
+#include "sim/world_save_io.h"
 
 struct inq_input_cmd;
 struct inq_scene;
@@ -18,7 +19,9 @@ enum inq_fe_screen {
     INQ_FE_SELECT_PLAYER,
     INQ_FE_ATTRIB,
     INQ_FE_CREDITS,
-    INQ_FE_OPTIONS
+    INQ_FE_OPTIONS,
+    INQ_FE_LOAD_GAME,
+    INQ_FE_SAVE_GAME
 };
 
 enum inq_fe_action_kind {
@@ -30,7 +33,12 @@ enum inq_fe_action_kind {
     INQ_FE_ACT_QUICKLOAD,
     INQ_FE_ACT_PROMPT_LOAD,
     INQ_FE_ACT_OPTIONS_CHANGED,
-    INQ_FE_ACT_PROMPT_SAVE
+    INQ_FE_ACT_PROMPT_SAVE,
+    INQ_FE_ACT_OPEN_LOAD,
+    INQ_FE_ACT_OPEN_SAVE,
+    INQ_FE_ACT_LOAD_SLOT,
+    INQ_FE_ACT_SAVE_SLOT,
+    INQ_FE_ACT_DELETE_SLOT
 };
 
 enum inq_fe_sfx {
@@ -53,10 +61,17 @@ struct inq_fe_options {
     uint32_t sfx_volume;
 };
 
+struct inq_fe_slot_action {
+    bool is_new_slot;
+    char filename[INQ_SAVE_SLOT_NAME_MAX];
+    struct inq_save_file_id id;
+};
+
 struct inq_fe_action {
     enum inq_fe_action_kind kind;
     struct inq_fe_new_game new_game;
     struct inq_fe_options options;
+    struct inq_fe_slot_action slot;
 };
 
 struct inq_frontend;
@@ -79,6 +94,15 @@ void inq_frontend_get_options(const struct inq_frontend *fe, uint32_t *out_maste
                               uint32_t *out_music, uint32_t *out_sfx);
 void inq_frontend_set_has_quicksave(struct inq_frontend *fe, bool has_quicksave);
 void inq_frontend_set_has_disk_save(struct inq_frontend *fe, bool has_disk_save);
+void inq_frontend_set_slot_mode(struct inq_frontend *fe, bool enabled);
+void inq_frontend_set_slot_actions_disabled(struct inq_frontend *fe, bool disabled);
+/* Returns false on invalid arguments or allocation failure, leaving the previous list untouched. */
+bool inq_frontend_set_save_slots(struct inq_frontend *fe,
+                                 const struct inq_save_slot_entry *slots, size_t count);
+/* A non-NULL cache must stay valid and immutable until the binding is replaced
+ * or the frontend is destroyed. */
+bool inq_frontend_bind_save_slots(struct inq_frontend *fe,
+                                  const struct inq_save_slot_cache *cache);
 bool inq_frontend_has_confirm(const struct inq_frontend *fe);
 bool inq_frontend_prompt_load(struct inq_frontend *fe);
 bool inq_frontend_prompt_save(struct inq_frontend *fe);

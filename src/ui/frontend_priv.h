@@ -14,7 +14,8 @@ enum fe_confirm_kind {
     FE_CONFIRM_AUTO_POINTS,
     FE_CONFIRM_QUIT_GAME,
     FE_CONFIRM_LOAD_GAME,
-    FE_CONFIRM_SAVE_GAME
+    FE_CONFIRM_SAVE_GAME,
+    FE_CONFIRM_DELETE_SLOT
 };
 
 enum fe_button_state {
@@ -25,6 +26,7 @@ enum fe_button_state {
 
 enum {
     FE_CREDITS_LINES = 52u,
+    FE_SLOT_VISIBLE_ROWS = 6,
     FE_ATTRIB_POINTS_INIT = 10
 };
 
@@ -39,10 +41,22 @@ struct inq_frontend {
     struct inq_lgfx gfx_main, gfx_table, gfx_diff, gfx_select, gfx_attrib, gfx_credits, gfx_qbox;
     bool has_gfx_main, has_gfx_table, has_gfx_diff, has_gfx_select;
     bool has_gfx_attrib, has_gfx_credits, has_gfx_qbox;
+    struct inq_lgfx gfx_load, gfx_save, gfx_slotbox;
+    bool has_gfx_load, has_gfx_save, has_gfx_slotbox;
     enum inq_fe_screen screen;
     bool has_active_world;
     bool has_in_memory_quicksave;
     bool has_disk_save;
+    bool legacy_has_disk_save;
+    bool slot_mode;
+    bool slot_actions_disabled;
+    const struct inq_save_slot_entry *slots;
+    struct inq_save_slot_entry *owned_slots;
+    size_t slot_count;
+    uint64_t slots_hash;
+    int32_t slot_selected, slot_scroll;
+    bool has_confirm_slot;
+    struct inq_fe_slot_action confirm_slot;
     int32_t focus_index, hover_index, credits_scroll;
     enum fe_confirm_kind confirm_kind;
     int32_t confirm_focus, confirm_hover;
@@ -82,6 +96,14 @@ const struct inq_ani_frame *inq_fe_pick_button_frame(const struct inq_ani *ani,
                                                     enum fe_button_state state, bool *out_exact);
 
 bool inq_fe_main_btn_enabled(const struct inq_frontend *fe, int32_t idx);
+extern const char *const inq_fe_slot_ctrl_names[2][4];
+struct inq_rect_i32 inq_fe_slot_ctrl_rect(const struct inq_frontend *fe, int32_t ctrl,
+                                         struct inq_rect_i32 fit);
+struct inq_rect_i32 inq_fe_slot_row_rect(const struct inq_frontend *fe, int32_t vis_row,
+                                        struct inq_rect_i32 fit);
+int32_t inq_fe_slot_row_count(const struct inq_frontend *fe);
+int32_t inq_fe_slot_max_scroll(const struct inq_frontend *fe);
+bool inq_fe_slot_ctrl_enabled(const struct inq_frontend *fe, int32_t ctrl);
 struct inq_rect_i32 inq_fe_options_ctrl_rect(const struct inq_frontend *fe,
                                             int32_t ctrl, struct inq_rect_i32 fit);
 struct inq_rect_i32 inq_fe_main_btn_rect(const struct inq_frontend *fe,

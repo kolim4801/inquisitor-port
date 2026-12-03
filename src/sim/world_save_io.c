@@ -15,10 +15,16 @@
 #include <string.h>
 
 #if defined(__linux__)
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -854,18 +860,20 @@ bool inq_world_save_encode(const struct inq_world_save *save, const struct inq_s
     return true;
 }
 
-static bool decode_payload(const uint8_t *buf, size_t len, bool check_mode,
-                           enum inq_save_mode expected_mode, struct inq_world_save *out_save,
-                           struct inq_save_meta *out_meta)
+static bool decode_payload_ex(const uint8_t *buf, size_t len, bool check_mode,
+                              enum inq_save_mode expected_mode, bool has_prehashed,
+                              uint64_t prehashed_checksum, struct inq_world_save *out_save,
+                              struct inq_save_meta *out_meta)
 {
     struct save_header header;
     if (!parse_header(buf, len, &header) || (check_mode && header.mode != expected_mode))
         return false;
 
-    const uint8_t *payload = buf + HEADER_BYTES;
-    if (save_hash(buf, header.payload_bytes) != header.checksum)
+    uint64_t checksum = has_prehashed ? prehashed_checksum : save_hash(buf, header.payload_bytes);
+    if (checksum != header.checksum)
         return false;
 
+    const uint8_t *payload = buf + HEADER_BYTES;
     struct inq_world_save tmp = {0};
     struct inq_save_meta meta = {.mode = header.mode};
     struct wire w = {.input = payload, .len = header.payload_bytes, .ok = true};
@@ -887,6 +895,13 @@ static bool decode_payload(const uint8_t *buf, size_t len, bool check_mode,
     return true;
 }
 
+static bool decode_payload(const uint8_t *buf, size_t len, bool check_mode,
+                           enum inq_save_mode expected_mode, struct inq_world_save *out_save,
+                           struct inq_save_meta *out_meta)
+{
+    return decode_payload_ex(buf, len, check_mode, expected_mode, false, 0u, out_save, out_meta);
+}
+
 bool inq_world_save_decode(const uint8_t *buf, size_t len, enum inq_save_mode expected_mode,
                            struct inq_world_save *out_save, struct inq_save_meta *out_meta)
 {
@@ -905,6 +920,44 @@ bool inq_world_save_read_private_file(const char *path, enum inq_save_mode expec
         == INQ_SAVE_READ_OK;
 }
 
+enum inq_save_read_status inq_world_save_read_private_file_status(
+    const char *path, enum inq_save_mode expected_mode,
+    struct inq_world_save *out_save, struct inq_save_meta *out_meta)
+{
+    return inq_world_save_read_private_file_id_status(path, expected_mode, NULL,
+                                                     out_save, out_meta);
+}
+
+static void hash_slot_string(struct inq_hash64 *hash, const char *value, size_t capacity)
+{
+    const char *end = memchr(value, '\0', capacity);
+    inq_hash64_bytes(hash, value, end ? (size_t)(end - value) + 1u : capacity);
+}
+
+void inq_world_save_slot_hash_entry(struct inq_hash64 *hash,
+                                    const struct inq_save_slot_entry *slot)
+{
+    hash_slot_string(hash, slot->filename, sizeof slot->filename);
+    inq_hash64_u64_le(hash, (uint64_t)slot->meta.saved_unix_sec);
+    inq_hash64_u64_le(hash, slot->meta.tick);
+    inq_hash64_u32_le(hash, (uint32_t)slot->meta.level);
+    inq_hash64_u32_le(hash, slot->meta.player_class);
+    hash_slot_string(hash, slot->meta.label, sizeof slot->meta.label);
+    hash_slot_string(hash, slot->meta.level_name, sizeof slot->meta.level_name);
+    inq_hash64_u64_le(hash, slot->id.ino);
+    inq_hash64_u64_le(hash, slot->id.content_hash);
+}
+
+uint64_t inq_world_save_slots_hash(const struct inq_save_slot_entry *slots, size_t count)
+{
+    struct inq_hash64 h;
+    inq_hash64_init(&h);
+    inq_hash64_u64_le(&h, (uint64_t)count);
+    for (size_t i = 0u; i < count; ++i)
+        inq_world_save_slot_hash_entry(&h, &slots[i]);
+    return inq_hash64_finish(&h);
+}
+
 #if defined(__linux__) && defined(O_PATH)
 static const char lock_name[] = ".inqs.lock";
 static const char staging_name[] = ".inqs.tmp";
@@ -915,24 +968,33 @@ static bool clear_nonblock(int fd)
     return flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0;
 }
 
+static bool staging_aliases_inode(int dir_fd, const struct stat *st)
+{
+    if (dir_fd == AT_FDCWD)
+        return false;
+    struct stat ent_st;
+    return fstatat(dir_fd, staging_name, &ent_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+           S_ISREG(ent_st.st_mode) && ent_st.st_dev == st->st_dev &&
+           ent_st.st_ino == st->st_ino;
+}
+
 static bool private_nlink_ok(int dir_fd, int pin_fd, const struct stat *st)
 {
-    if (st->st_nlink <= 1)
-        return true;
-    if (dir_fd == AT_FDCWD || st->st_nlink > 2)
-        return false;
-
-    struct stat ent_st;
-    if (fstatat(dir_fd, staging_name, &ent_st, AT_SYMLINK_NOFOLLOW) == 0 &&
-        S_ISREG(ent_st.st_mode) && ent_st.st_dev == st->st_dev && ent_st.st_ino == st->st_ino)
-        return true;
-
     struct stat cur_st;
-    if (fstat(pin_fd, &cur_st) != 0 || !S_ISREG(cur_st.st_mode) ||
-        cur_st.st_dev != st->st_dev || cur_st.st_ino != st->st_ino)
-        return false;
-    return cur_st.st_nlink <= 1;
+    return st->st_nlink <= 1 ||
+           (dir_fd != AT_FDCWD && st->st_nlink == 2 &&
+            (staging_aliases_inode(dir_fd, st) ||
+             (fstat(pin_fd, &cur_st) == 0 && S_ISREG(cur_st.st_mode) &&
+              cur_st.st_dev == st->st_dev && cur_st.st_ino == st->st_ino &&
+              cur_st.st_nlink <= 1)));
 }
+
+static bool is_fatal_scan_errno(int err)
+{
+    return err == EMFILE || err == ENFILE || err == ENOMEM || err == EIO || err == ESTALE;
+}
+
+static bool procfs_reopen_available(int dir_fd);
 
 /*
  * Pin the target with O_PATH | O_NOFOLLOW and verify S_ISREG before opening
@@ -940,69 +1002,130 @@ static bool private_nlink_ok(int dir_fd, int pin_fd, const struct stat *st)
  * closed when procfs is unavailable is intentional: re-traversing path after
  * fstat would allow a concurrent swap to open a device node.
  */
-static int open_pinned_reg_at(int dir_fd, const char *path, int access_flags,
-                              bool require_owner_0600, bool check_save_size,
-                              size_t *out_len, bool *out_missing)
+static int open_pinned_reg_at_ex(int dir_fd, const char *path, int access_flags,
+                                 bool require_owner_0600, bool check_save_size,
+                                 size_t *out_len, struct stat *out_st, bool *out_missing,
+                                 int *out_io_err,
+                                 struct stat *out_rejected_st, bool *out_has_rejected_st)
 {
+    if (out_io_err)
+        *out_io_err = 0;
     if (out_missing)
         *out_missing = false;
+    if (out_has_rejected_st)
+        *out_has_rejected_st = false;
 
     int pfd;
     do {
         pfd = openat(dir_fd, path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     } while (pfd < 0 && errno == EINTR);
     if (pfd < 0) {
-        if (errno == ENOENT && out_missing)
+        int err = errno;
+        if (out_io_err && err != ENOENT && err != ELOOP && err != ENAMETOOLONG)
+            *out_io_err = err ? err : EIO;
+        if (err == ENOENT && out_missing)
             *out_missing = true;
         return -1;
     }
 
     struct stat pre_st;
-    if (fstat(pfd, &pre_st) != 0 || !S_ISREG(pre_st.st_mode) ||
+    if (fstat(pfd, &pre_st) != 0) {
+        int err = errno;
+        if (out_io_err)
+            *out_io_err = err ? err : EIO;
+        (void)close(pfd);
+        return -1;
+    }
+    if (!S_ISREG(pre_st.st_mode) ||
         (require_owner_0600 &&
          (pre_st.st_uid != geteuid() || (pre_st.st_mode & 0777) != (S_IRUSR | S_IWUSR) ||
           !private_nlink_ok(dir_fd, pfd, &pre_st))) ||
         (check_save_size && (pre_st.st_size < HEADER_BYTES ||
                              (uintmax_t)pre_st.st_size > INQ_SAVE_MAX_FILE_BYTES))) {
+        if (out_rejected_st && out_has_rejected_st) {
+            *out_rejected_st = pre_st;
+            *out_has_rejected_st = true;
+        }
         (void)close(pfd);
         return -1;
     }
 
     char fd_path[32];
     int n = snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", pfd);
-    int fd = -1;
-    if (n > 0 && (size_t)n < sizeof fd_path) {
-        do {
-            fd = open(fd_path, access_flags | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-        } while (fd < 0 && errno == EINTR);
+    if (n <= 0 || (size_t)n >= sizeof fd_path) {
+        if (out_io_err)
+            *out_io_err = EIO;
+        (void)close(pfd);
+        return -1;
+    }
+    int fd;
+    do {
+        fd = open(fd_path, access_flags | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int open_err = errno;
+        (void)close(pfd);
+        if (out_io_err &&
+            (is_fatal_scan_errno(open_err) || open_err == ENOENT || open_err == ENOTDIR ||
+             (dir_fd >= 0 && !procfs_reopen_available(dir_fd))))
+            *out_io_err = open_err ? open_err : EIO;
+        return -1;
     }
     (void)close(pfd);
-    if (fd < 0)
-        return -1;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_dev != pre_st.st_dev || st.st_ino != pre_st.st_ino ||
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        if (out_io_err)
+            *out_io_err = err ? err : EIO;
+        (void)close(fd);
+        return -1;
+    }
+    if (st.st_dev != pre_st.st_dev || st.st_ino != pre_st.st_ino) {
+        (void)close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode) ||
         (require_owner_0600 &&
          (st.st_uid != geteuid() || (st.st_mode & 0777) != (S_IRUSR | S_IWUSR) ||
           !private_nlink_ok(dir_fd, fd, &st))) ||
         (check_save_size && (st.st_size < HEADER_BYTES ||
-                             (uintmax_t)st.st_size > INQ_SAVE_MAX_FILE_BYTES)) ||
-        !clear_nonblock(fd)) {
+                             (uintmax_t)st.st_size > INQ_SAVE_MAX_FILE_BYTES))) {
+        if (out_rejected_st && out_has_rejected_st) {
+            *out_rejected_st = st;
+            *out_has_rejected_st = true;
+        }
+        (void)close(fd);
+        return -1;
+    }
+    if (!clear_nonblock(fd)) {
+        int fc_err = errno;
+        if (out_io_err)
+            *out_io_err = fc_err ? fc_err : EIO;
         (void)close(fd);
         return -1;
     }
 
     if (out_len)
         *out_len = (size_t)st.st_size;
+    if (out_st)
+        *out_st = st;
     return fd;
+}
+
+static int open_pinned_reg_at(int dir_fd, const char *path, int access_flags,
+                              bool require_owner_0600, bool check_save_size,
+                              size_t *out_len, struct stat *out_st, bool *out_missing)
+{
+    return open_pinned_reg_at_ex(dir_fd, path, access_flags, require_owner_0600,
+                                 check_save_size, out_len, out_st, out_missing, NULL, NULL, NULL);
 }
 
 static int open_save(const char *path, size_t *len)
 {
     if (!path || !path[0])
         return -1;
-    return open_pinned_reg_at(AT_FDCWD, path, O_RDONLY, false, true, len, NULL);
+    return open_pinned_reg_at(AT_FDCWD, path, O_RDONLY, false, true, len, NULL, NULL);
 }
 
 static ssize_t read_retry(int fd, uint8_t *buf, size_t len)
@@ -1014,10 +1137,12 @@ static ssize_t read_retry(int fd, uint8_t *buf, size_t len)
     return got;
 }
 
-static bool read_exact(int fd, uint8_t *buf, size_t len)
+static bool read_exact(int fd, uint8_t *buf, size_t len, int *out_read_err)
 {
     while (len) {
         ssize_t got = read_retry(fd, buf, len);
+        if (got < 0)
+            *out_read_err = errno ? errno : EIO;
         if (got <= 0)
             return false;
         buf += (size_t)got;
@@ -1026,25 +1151,48 @@ static bool read_exact(int fd, uint8_t *buf, size_t len)
     return true;
 }
 
-static bool at_eof(int fd)
+static bool at_eof(int fd, int *out_read_err)
 {
     uint8_t extra;
-    return read_retry(fd, &extra, sizeof extra) == 0;
+    ssize_t got = read_retry(fd, &extra, sizeof extra);
+    if (got < 0)
+        *out_read_err = errno ? errno : EIO;
+    return got == 0;
 }
 
-static bool read_fd_bytes(int fd, size_t len, uint8_t **out_buf)
+static bool read_fd_bytes_ex(int fd, size_t len, uint8_t **out_buf, int *out_io_err)
 {
+    if (out_io_err)
+        *out_io_err = 0;
     uint8_t *buf = malloc(len);
-    bool ok = buf && read_exact(fd, buf, len) && at_eof(fd);
-    if (close(fd) != 0)
+    if (!buf) {
+        (void)close(fd);
+        errno = ENOMEM;
+        if (out_io_err)
+            *out_io_err = ENOMEM;
+        return false;
+    }
+    int io_err = 0;
+    bool ok = read_exact(fd, buf, len, &io_err) && at_eof(fd, &io_err);
+    if (close(fd) != 0) {
+        if (io_err == 0)
+            io_err = errno ? errno : EIO;
         ok = false;
+    }
     if (!ok) {
         free(buf);
+        if (out_io_err)
+            *out_io_err = io_err;
         return false;
     }
 
     *out_buf = buf;
     return true;
+}
+
+static bool read_fd_bytes(int fd, size_t len, uint8_t **out_buf)
+{
+    return read_fd_bytes_ex(fd, len, out_buf, NULL);
 }
 
 static bool read_file_bytes(const char *path, uint8_t **out_buf, size_t *out_len)
@@ -1351,15 +1499,10 @@ static bool verify_existing_save(int parent_fd, const char *base, enum inq_save_
     if (out_content_hash) *out_content_hash = 0u;
     size_t len;
     bool missing;
-    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &missing);
+    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, out_st, &missing);
     if (fd < 0) {
         if (missing && out_missing) *out_missing = true;
         return missing;
-    }
-
-    if (out_st && fstat(fd, out_st) != 0) {
-        (void)close(fd);
-        return false;
     }
 
     /* Fail-closed: only overwrite a valid same-mode INQS save; preserve unrelated or corrupt files. */
@@ -1408,6 +1551,47 @@ static bool save_file_id_equal(const struct inq_save_file_id *a,
            a->uid == b->uid && a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
            a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec &&
            a->content_hash == b->content_hash;
+}
+
+static bool entry_matches_file_id(int parent_fd, const struct stat *parent_st,
+                                  const char *name, uint64_t content_hash,
+                                  const struct inq_save_file_id *expected)
+{
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return false;
+    struct inq_save_file_id live_id = make_save_file_id(parent_st, &st, content_hash);
+    return save_file_id_equal(&live_id, expected);
+}
+
+static bool entry_matches_for_overwrite(int parent_fd, const char *name,
+                                        const struct stat *existing_st,
+                                        bool dropped_staging_alias)
+{
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return false;
+    if (st.st_dev != existing_st->st_dev || st.st_ino != existing_st->st_ino ||
+        st.st_size != existing_st->st_size || st.st_mode != existing_st->st_mode ||
+        st.st_uid != existing_st->st_uid ||
+        st.st_mtim.tv_sec != existing_st->st_mtim.tv_sec ||
+        st.st_mtim.tv_nsec != existing_st->st_mtim.tv_nsec)
+        return false;
+    if (dropped_staging_alias)
+        return st.st_nlink == 1;
+    return st.st_nlink == existing_st->st_nlink &&
+           st.st_ctim.tv_sec == existing_st->st_ctim.tv_sec &&
+           st.st_ctim.tv_nsec == existing_st->st_ctim.tv_nsec;
+}
+
+static bool save_meta_equal(const struct inq_save_meta *a, const struct inq_save_meta *b)
+{
+    return a->mode == b->mode && a->saved_unix_sec == b->saved_unix_sec &&
+           a->player_class == b->player_class && a->lang == b->lang &&
+           a->level == b->level && a->hp == b->hp && a->max_hp == b->max_hp &&
+           a->gold == b->gold && a->tick == b->tick &&
+           strncmp(a->label, b->label, sizeof a->label) == 0 &&
+           strncmp(a->level_name, b->level_name, sizeof a->level_name) == 0;
 }
 
 static bool probe_raced_existing_save(int parent_fd, const struct stat *parent_st,
@@ -1487,7 +1671,234 @@ static char *alloc_cwd(void)
     return NULL;
 }
 
-static bool walk_parent_components(int *cur_fd_io, uid_t euid, const char *path)
+static bool set_created_dir_mode(int fd, uid_t euid, struct stat *out_st)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != euid ||
+        (st.st_mode & 0077) != 0)
+        return false;
+
+    char fd_path[32];
+    int n = snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", fd);
+    if (n <= 0 || (size_t)n >= sizeof fd_path)
+        return false;
+    int rw_fd;
+    do {
+        rw_fd = open(fd_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (rw_fd < 0 && errno == EINTR);
+    if (rw_fd < 0 && errno == EACCES) {
+        /* An all-masking umask can prevent even the owner from reopening it.
+         * Restore access through the pinned path without changing the umask. */
+        struct stat proc_st;
+        if (stat(fd_path, &proc_st) != 0 || !S_ISDIR(proc_st.st_mode) ||
+            proc_st.st_dev != st.st_dev || proc_st.st_ino != st.st_ino ||
+            proc_st.st_uid != euid || (proc_st.st_mode & 0077) != 0)
+            return false;
+        if (chmod(fd_path, (mode_t)0700) != 0)
+            return false;
+        do {
+            rw_fd = open(fd_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (rw_fd < 0 && errno == EINTR);
+    }
+    if (rw_fd < 0)
+        return false;
+    struct stat rw_st;
+    bool ok = fstat(rw_fd, &rw_st) == 0 && S_ISDIR(rw_st.st_mode) &&
+              rw_st.st_dev == st.st_dev && rw_st.st_ino == st.st_ino &&
+              rw_st.st_uid == euid && fchmod(rw_fd, (mode_t)0700) == 0 &&
+              sync_fd(rw_fd) && fstat(rw_fd, &rw_st) == 0 &&
+              S_ISDIR(rw_st.st_mode) && (rw_st.st_mode & 0777) == S_IRWXU;
+    (void)close(rw_fd);
+    if (ok && out_st)
+        *out_st = rw_st;
+    return ok;
+}
+
+static bool random_u64(uint64_t *out)
+{
+    unsigned char bytes[sizeof *out];
+    size_t filled = 0u;
+    while (filled < sizeof bytes) {
+        ssize_t got = getrandom(bytes + filled, sizeof bytes - filled, 0u);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (got == 0)
+            return false;
+        filled += (size_t)got;
+    }
+    uint64_t val = 0u;
+    for (size_t i = 0u; i < sizeof bytes; ++i)
+        val = (val << 8) | (uint64_t)bytes[i];
+    *out = val;
+    return true;
+}
+
+bool inq_world_save_make_unique_slot_name(char *out_name, size_t out_cap)
+{
+    uint64_t salt;
+    if (!out_name || out_cap == 0u || !random_u64(&salt))
+        return false;
+    int n = snprintf(out_name, out_cap, "save_u%016" PRIx64 ".inqs", salt);
+    return n > 0 && (size_t)n < out_cap;
+}
+
+static bool make_unique_temp_name(const char *prefix, unsigned attempt, char *buf, size_t cap)
+{
+    uint64_t salt = 0u;
+    if (!random_u64(&salt))
+        return false;
+    int n = snprintf(buf, cap, "%s%jd.%016" PRIx64 ".%u",
+                     prefix, (intmax_t)getpid(), salt, attempt);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int open_pinned_dir_at(int dir_fd, const char *name)
+{
+    int fd;
+    do {
+        fd = openat(dir_fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static int renameat2_noreplace(int olddirfd, const char *oldpath,
+                              int newdirfd, const char *newpath)
+{
+#if defined(SYS_renameat2)
+    enum { INQ_RENAME_NOREPLACE = 1u };
+    return (int)syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath,
+                        (unsigned int)INQ_RENAME_NOREPLACE);
+#else
+    (void)olddirfd;
+    (void)oldpath;
+    (void)newdirfd;
+    (void)newpath;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static bool sync_parent_dir_path_fd(int cur_fd)
+{
+    char fd_path[32];
+    int n = snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", cur_fd);
+    if (n <= 0 || (size_t)n >= sizeof fd_path)
+        return false;
+    int sync_h;
+    do {
+        sync_h = open(fd_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (sync_h < 0 && errno == EINTR);
+    if (sync_h < 0)
+        return false;
+
+    bool synced = sync_fd(sync_h);
+    if (close(sync_h) != 0)
+        return false;
+    return synced;
+}
+
+static int create_private_dir_at(int cur_fd, const char *comp, uid_t euid)
+{
+    if (!procfs_reopen_available(cur_fd))
+        return -1;
+
+    int fd_a = fcntl(cur_fd, F_DUPFD_CLOEXEC, 0);
+    int fd_b = (fd_a >= 0) ? fcntl(cur_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (fd_b >= 0)
+        (void)close(fd_b);
+    if (fd_a >= 0)
+        (void)close(fd_a);
+    if (fd_a < 0 || fd_b < 0)
+        return -1;
+
+    for (unsigned attempt = 0u; attempt < 32u; ++attempt) {
+        char stage_name[64];
+        if (!make_unique_temp_name(".inqs.dir.", attempt, stage_name, sizeof stage_name))
+            return -1;
+        if (mkdirat(cur_fd, stage_name, (mode_t)0700) < 0) {
+            if (errno == EEXIST)
+                continue;
+            return -1;
+        }
+
+        int stage_fd = open_pinned_dir_at(cur_fd, stage_name);
+        if (stage_fd < 0) {
+            struct stat fail_st;
+            if (fstatat(cur_fd, stage_name, &fail_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISDIR(fail_st.st_mode) && fail_st.st_uid == euid &&
+                (fail_st.st_mode & 0077) == 0)
+                (void)unlinkat(cur_fd, stage_name, AT_REMOVEDIR);
+            return -1;
+        }
+        struct stat stage_st;
+        if (!set_created_dir_mode(stage_fd, euid, &stage_st) ||
+            !entry_matches(cur_fd, stage_name, &stage_st)) {
+            if (fstat(stage_fd, &stage_st) == 0 && entry_matches(cur_fd, stage_name, &stage_st))
+                (void)unlinkat(cur_fd, stage_name, AT_REMOVEDIR);
+            (void)close(stage_fd);
+            return -1;
+        }
+        /* 0700 directories with safe/sticky ancestors exclude other users.
+         * Linux/POSIX offers no atomic source-inode CAS for renameat2, so the
+         * save tree assumes cooperating same-UID processes. */
+        if (renameat2_noreplace(cur_fd, stage_name, cur_fd, comp) == 0) {
+            if (!entry_matches(cur_fd, comp, &stage_st) ||
+                !sync_parent_dir_path_fd(cur_fd)) {
+                if (entry_matches(cur_fd, comp, &stage_st))
+                    (void)unlinkat(cur_fd, comp, AT_REMOVEDIR);
+                (void)close(stage_fd);
+                return -1;
+            }
+            return stage_fd;
+        }
+
+        int rerr = errno;
+        if (entry_matches(cur_fd, stage_name, &stage_st))
+            (void)unlinkat(cur_fd, stage_name, AT_REMOVEDIR);
+        (void)close(stage_fd);
+        if (rerr == EEXIST)
+            return open_pinned_dir_at(cur_fd, comp);
+        if (rerr == EINVAL || rerr == ENOSYS || rerr == EOPNOTSUPP) {
+            bool created = mkdirat(cur_fd, comp, (mode_t)0700) == 0;
+            if (!created && errno != EEXIST)
+                return -1;
+            int next_fd = open_pinned_dir_at(cur_fd, comp);
+            if (next_fd >= 0 && created) {
+                struct stat created_st;
+                if (!set_created_dir_mode(next_fd, euid, &created_st) ||
+                    !sync_parent_dir_path_fd(cur_fd)) {
+                    if (fstat(next_fd, &created_st) == 0 && entry_matches(cur_fd, comp, &created_st))
+                        (void)unlinkat(cur_fd, comp, AT_REMOVEDIR);
+                    (void)close(next_fd);
+                    return -1;
+                }
+            }
+            return next_fd;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+static bool valid_dir_components(const char *path)
+{
+    if (!path || !*path)
+        return false;
+
+    while (*path) {
+        path += strspn(path, "/");
+        size_t len = strcspn(path, "/");
+        if (len >= 256u || (len == 2u && path[0] == '.' && path[1] == '.'))
+            return false;
+        path += len;
+    }
+    return true;
+}
+
+static bool walk_parent_components(int *cur_fd_io, uid_t euid, const char *path, bool create)
 {
     const char *p = path;
     for (;;) {
@@ -1503,29 +1914,28 @@ static bool walk_parent_components(int *cur_fd_io, uid_t euid, const char *path)
             continue;
         char comp[256];
         if ((len == 2u && start[0] == '.' && start[1] == '.') || len >= sizeof comp ||
-            !is_safe_ancestor(*cur_fd_io, euid)) {
-            (void)close(*cur_fd_io);
-            *cur_fd_io = -1;
-            return false;
-        }
+            !is_safe_ancestor(*cur_fd_io, euid))
+            goto failed;
         memcpy(comp, start, len);
         comp[len] = '\0';
 
-        int next_fd;
-        do {
-            next_fd = openat(*cur_fd_io, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        } while (next_fd < 0 && errno == EINTR);
+        int next_fd = open_pinned_dir_at(*cur_fd_io, comp);
+        if (create && next_fd < 0 && errno == ENOENT)
+            next_fd = create_private_dir_at(*cur_fd_io, comp, euid);
+        if (next_fd < 0)
+            goto failed;
         (void)close(*cur_fd_io);
-        if (next_fd < 0) {
-            *cur_fd_io = -1;
-            return false;
-        }
         *cur_fd_io = next_fd;
     }
     return true;
+
+failed:
+    (void)close(*cur_fd_io);
+    *cur_fd_io = -1;
+    return false;
 }
 
-static int open_private_parent(const char *parent_path, bool require_write)
+static int pin_parent_path(const char *parent_path, bool create)
 {
     if (!parent_path || !parent_path[0])
         return -1;
@@ -1558,7 +1968,7 @@ static int open_private_parent(const char *parent_path, bool require_write)
             (void)close(cur_fd);
             return -1;
         }
-        bool cwd_ok = walk_parent_components(&cur_fd, euid, cwd);
+        bool cwd_ok = walk_parent_components(&cur_fd, euid, cwd, false);
         free(cwd);
         if (!cwd_ok)
             return -1;
@@ -1570,9 +1980,17 @@ static int open_private_parent(const char *parent_path, bool require_write)
             return -1;
         }
     }
-    if (!walk_parent_components(&cur_fd, euid, parent_path))
+    if (!walk_parent_components(&cur_fd, euid, parent_path, create))
+        return -1;
+    return cur_fd;
+}
+
+static int open_private_parent_fd(int cur_fd, bool require_write)
+{
+    if (cur_fd < 0)
         return -1;
 
+    uid_t euid = geteuid();
     struct stat cur_st;
     if (fstat(cur_fd, &cur_st) != 0 || !S_ISDIR(cur_st.st_mode) ||
         cur_st.st_uid != euid || (cur_st.st_mode & 0777) != S_IRWXU) {
@@ -1600,11 +2018,17 @@ static int open_private_parent(const char *parent_path, bool require_write)
     return parent_fd;
 }
 
-enum inq_save_read_status inq_world_save_read_private_file_status(
+static int open_private_parent(const char *parent_path, bool require_write)
+{
+    return open_private_parent_fd(pin_parent_path(parent_path, false), require_write);
+}
+
+enum inq_save_read_status inq_world_save_read_private_file_id_status(
     const char *path, enum inq_save_mode expected_mode,
+    const struct inq_save_file_id *expected_existing,
     struct inq_world_save *out_save, struct inq_save_meta *out_meta)
 {
-    if (!valid_mode(expected_mode))
+    if (!valid_mode(expected_mode) || (expected_existing && !expected_existing->valid))
         return INQ_SAVE_READ_FAILED;
 
     const char *base;
@@ -1619,9 +2043,16 @@ enum inq_save_read_status inq_world_save_read_private_file_status(
     if (parent_fd < 0)
         return INQ_SAVE_READ_FAILED;
 
+    struct stat parent_st;
+    if (fstat(parent_fd, &parent_st) != 0) {
+        (void)close(parent_fd);
+        return INQ_SAVE_READ_FAILED;
+    }
+
     size_t len = 0u;
     bool missing = false;
-    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &missing);
+    struct stat st;
+    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &st, &missing);
     (void)close(parent_fd);
     if (fd < 0)
         return missing ? INQ_SAVE_READ_MISSING : INQ_SAVE_READ_FAILED;
@@ -1629,6 +2060,18 @@ enum inq_save_read_status inq_world_save_read_private_file_status(
     uint8_t *buf = NULL;
     if (!read_fd_bytes(fd, len, &buf))
         return INQ_SAVE_READ_FAILED;
+
+    if (expected_existing) {
+        struct inq_hash64 hash;
+        inq_hash64_init(&hash);
+        inq_hash64_bytes(&hash, buf, len);
+        struct inq_save_file_id live_id = make_save_file_id(&parent_st, &st,
+                                                           inq_hash64_finish(&hash));
+        if (!save_file_id_equal(&live_id, expected_existing)) {
+            free(buf);
+            return INQ_SAVE_READ_CHANGED;
+        }
+    }
 
     bool ok = decode_payload(buf, len, true, expected_mode, out_save, out_meta);
     free(buf);
@@ -1720,7 +2163,8 @@ enum inq_save_read_status inq_world_save_probe_private_file_cached(
 
     size_t len = 0u;
     bool missing = false;
-    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &missing);
+    struct stat pinned_st;
+    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &pinned_st, &missing);
     (void)close(parent_fd);
     if (fd < 0) {
         if (missing)
@@ -1728,18 +2172,15 @@ enum inq_save_read_status inq_world_save_probe_private_file_cached(
         goto failed;
     }
 
-    struct stat pinned_st;
-    if (fstat(fd, &pinned_st) < 0) {
-        (void)close(fd);
-        goto failed;
-    }
-
     uint8_t *buf = NULL;
     if (!read_fd_bytes(fd, len, &buf))
         goto failed;
 
+    errno = 0;
     bool ok = decode_payload(buf, len, true, expected_mode, NULL, NULL);
     free(buf);
+    if (!ok && errno == ENOMEM)
+        goto failed;
     enum inq_save_read_status status = ok ? INQ_SAVE_READ_OK : INQ_SAVE_READ_FAILED;
     fill_probe_cache(cache, expected_mode, status, &parent_st, &pinned_st);
     return status;
@@ -1754,7 +2195,7 @@ failed:
     return INQ_SAVE_READ_FAILED;
 }
 
-static bool procfs_reopen_available(int dir_fd)
+static bool procfs_dir_reopen_available(int dir_fd, int flags)
 {
     struct stat dir_st;
     if (fstat(dir_fd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode))
@@ -1767,7 +2208,7 @@ static bool procfs_reopen_available(int dir_fd)
 
     int probe;
     do {
-        probe = open(fd_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        probe = open(fd_path, flags | O_DIRECTORY | O_CLOEXEC);
     } while (probe < 0 && errno == EINTR);
     if (probe < 0)
         return false;
@@ -1777,6 +2218,11 @@ static bool procfs_reopen_available(int dir_fd)
               probe_st.st_dev == dir_st.st_dev && probe_st.st_ino == dir_st.st_ino;
     (void)close(probe);
     return ok;
+}
+
+static bool procfs_reopen_available(int dir_fd)
+{
+    return procfs_dir_reopen_available(dir_fd, O_RDONLY);
 }
 
 static bool try_procfs_probe_dir(const char *path)
@@ -1953,6 +2399,7 @@ enum inq_save_write_status inq_world_save_write_file_ex(const char *path,
     }
 #endif
 
+    bool aliased_staging = !target_missing && staging_aliases_inode(parent_fd, &existing_st);
     int tmp_fd = open_staging_file(parent_fd);
     if (tmp_fd < 0)
         goto failed;
@@ -1990,7 +2437,9 @@ enum inq_save_write_status inq_world_save_write_file_ex(const char *path,
             free(buf);
             return INQ_SAVE_WRITE_UNKNOWN;
         }
-    } else if (!entry_matches(parent_fd, base, &existing_st)) {
+    } else if (!(has_expected ? entry_matches_for_overwrite(parent_fd, base, &existing_st,
+                                                             aliased_staging)
+                              : entry_matches(parent_fd, base, &existing_st))) {
         if (entry_matches(parent_fd, staging_name, &tmp_st))
             (void)unlinkat(parent_fd, staging_name, 0);
         (void)close(tmp_fd);
@@ -2028,15 +2477,1863 @@ failed:
     free(buf);
     return INQ_SAVE_WRITE_FAILED;
 }
+bool inq_world_save_ensure_dir(const char *dir_path)
+{
+    if (!valid_dir_components(dir_path) || !inq_world_save_disk_supported())
+        return false;
+
+    int fd = open_private_parent_fd(pin_parent_path(dir_path, true), true);
+    if (fd < 0)
+        return false;
+    bool ok = procfs_reopen_available(fd) && sync_fd(fd);
+    (void)close(fd);
+    return ok;
+}
+
+static bool is_save_candidate(const char *name, size_t len)
+{
+    return name[0] != '.' && len >= 5u && len < INQ_SAVE_SLOT_NAME_MAX &&
+           ascii_ieq(name + len - 5u, ".inqs") && valid_save_basename(name);
+}
+
+static struct inq_save_dir_cache make_dir_cache_meta(const struct stat *st, uint64_t entries_count,
+                                                     uint64_t entries_sum, uint64_t entries_xor)
+{
+    return (struct inq_save_dir_cache){
+        .valid = true,
+        .dev = (uint64_t)st->st_dev,
+        .ino = (uint64_t)st->st_ino,
+        .nlink = (uint64_t)st->st_nlink,
+        .mtime_sec = (int64_t)st->st_mtim.tv_sec,
+        .mtime_nsec = (int64_t)st->st_mtim.tv_nsec,
+        .ctime_sec = (int64_t)st->st_ctim.tv_sec,
+        .ctime_nsec = (int64_t)st->st_ctim.tv_nsec,
+        .entries_count = entries_count,
+        .entries_sum = entries_sum,
+        .entries_xor = entries_xor
+    };
+}
+
+static bool dir_cache_parent_equal(const struct inq_save_dir_cache *a,
+                                   const struct inq_save_dir_cache *b)
+{
+    return a->valid && b->valid && a->dev == b->dev && a->ino == b->ino &&
+           a->nlink == b->nlink && a->mtime_sec == b->mtime_sec &&
+           a->mtime_nsec == b->mtime_nsec && a->ctime_sec == b->ctime_sec &&
+           a->ctime_nsec == b->ctime_nsec;
+}
+
+bool inq_world_save_dir_stat_changed(const char *dir_path, struct inq_save_dir_cache *cache)
+{
+    int dir_fd = open_private_parent(dir_path, false);
+    struct stat st;
+    bool ok = dir_fd >= 0 && procfs_reopen_available(dir_fd) && fstat(dir_fd, &st) == 0;
+    if (dir_fd >= 0)
+        (void)close(dir_fd);
+    if (!ok) {
+        if (cache)
+            cache->valid = false;
+        return true;
+    }
+    if (!cache)
+        return true;
+
+    const struct inq_save_dir_cache current =
+        make_dir_cache_meta(&st, cache->valid ? cache->entries_count : 0u,
+                            cache->valid ? cache->entries_sum : 0u,
+                            cache->valid ? cache->entries_xor : 0u);
+    if (dir_cache_parent_equal(cache, &current))
+        return false;
+
+    *cache = current;
+    return true;
+}
+
+struct inq_save_dir_watch {
+    int ifd;
+    int wd;
+    struct inq_save_dir_cache dir_meta;
+};
+
+struct inq_save_dir_watch *inq_world_save_dir_watch_create(const char *dir_path)
+{
+    if (!dir_path || !dir_path[0])
+        return NULL;
+
+    int dir_fd = open_private_parent(dir_path, false);
+    struct stat st;
+    if (dir_fd < 0 || !procfs_reopen_available(dir_fd) ||
+        fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (dir_fd >= 0)
+            (void)close(dir_fd);
+        return NULL;
+    }
+
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) {
+        (void)close(dir_fd);
+        return NULL;
+    }
+
+    char fd_path[32];
+    int n = snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", dir_fd);
+    int wd = -1;
+    if (n > 0 && (size_t)n < sizeof fd_path)
+        wd = inotify_add_watch(ifd, fd_path, IN_CREATE | IN_DELETE | IN_MOVED_FROM |
+                              IN_MOVED_TO | IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB |
+                              IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK);
+    (void)close(dir_fd);
+    if (wd < 0) {
+        (void)close(ifd);
+        return NULL;
+    }
+
+    struct inq_save_dir_watch *watch = calloc(1u, sizeof *watch);
+    if (!watch) {
+        (void)close(ifd);
+        return NULL;
+    }
+    watch->ifd = ifd;
+    watch->wd = wd;
+    watch->dir_meta = make_dir_cache_meta(&st, 0u, 0u, 0u);
+    return watch;
+}
+
+void inq_world_save_dir_watch_destroy(struct inq_save_dir_watch *watch)
+{
+    if (!watch)
+        return;
+    if (watch->ifd >= 0)
+        (void)close(watch->ifd);
+    free(watch);
+}
+
+bool inq_world_save_dir_watch_poll(struct inq_save_dir_watch *watch, const char *dir_path,
+                                   bool *out_needs_scan)
+{
+    if (out_needs_scan)
+        *out_needs_scan = true;
+    if (!watch || watch->ifd < 0 || !dir_path || !dir_path[0])
+        return false;
+
+    bool needs_scan = false;
+    bool watch_alive = true;
+    _Alignas(struct inotify_event) unsigned char buf[4096];
+    unsigned int reads;
+    for (reads = 0u; reads < 16u; ++reads) {
+        ssize_t got = read(watch->ifd, buf, sizeof buf);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            watch_alive = false;
+            needs_scan = true;
+            break;
+        }
+        if (got == 0) {
+            watch_alive = false;
+            needs_scan = true;
+            break;
+        }
+
+        size_t off = 0u, total = (size_t)got;
+        while (off < total) {
+            if (total - off < sizeof(struct inotify_event)) {
+                watch_alive = false;
+                needs_scan = true;
+                break;
+            }
+            struct inotify_event ev;
+            memcpy(&ev, buf + off, sizeof ev);
+            size_t name_bytes = (size_t)ev.len;
+            if (name_bytes > total - off - sizeof ev) {
+                watch_alive = false;
+                needs_scan = true;
+                break;
+            }
+            size_t step = sizeof ev + name_bytes;
+            needs_scan = true;
+            if ((ev.mask & (IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) != 0u)
+                watch_alive = false;
+            off += step;
+        }
+        if (!watch_alive)
+            break;
+    }
+    if (reads == 16u)
+        needs_scan = true;
+
+    int dir_fd = open_private_parent(dir_path, false);
+    struct stat st;
+    bool dir_ok = dir_fd >= 0 && procfs_reopen_available(dir_fd) &&
+                  fstat(dir_fd, &st) == 0 && S_ISDIR(st.st_mode);
+    if (dir_fd >= 0)
+        (void)close(dir_fd);
+    if (!dir_ok) {
+        watch_alive = false;
+        needs_scan = true;
+    } else {
+        struct inq_save_dir_cache cur = make_dir_cache_meta(&st, 0u, 0u, 0u);
+        if (!watch->dir_meta.valid || cur.dev != watch->dir_meta.dev ||
+            cur.ino != watch->dir_meta.ino) {
+            watch_alive = false;
+            needs_scan = true;
+        } else if (!dir_cache_parent_equal(&watch->dir_meta, &cur)) {
+            needs_scan = true;
+            watch->dir_meta = cur;
+        }
+    }
+    if (out_needs_scan)
+        *out_needs_scan = needs_scan || !watch_alive;
+    return watch_alive;
+}
+
+bool inq_world_save_dir_changed(const char *dir_path, struct inq_save_dir_cache *cache)
+{
+    int dir_fd = open_private_parent(dir_path, false);
+    struct stat st;
+    DIR *dp = NULL;
+    if (dir_fd >= 0 && procfs_reopen_available(dir_fd) && fstat(dir_fd, &st) == 0)
+        dp = fdopendir(dir_fd);
+    if (!dp) {
+        if (dir_fd >= 0)
+            (void)close(dir_fd);
+        if (cache)
+            cache->valid = false;
+        return true;
+    }
+
+    bool ok = false;
+    uint64_t entries_count = 0u, entries_sum = 0u, entries_xor = 0u;
+    for (;;) {
+        errno = 0;
+        const struct dirent *de = readdir(dp);
+        if (!de) {
+            ok = errno == 0;
+            break;
+        }
+        size_t name_len = strlen(de->d_name);
+        if (!is_save_candidate(de->d_name, name_len))
+            continue;
+
+        struct stat est;
+        int err = fstatat(dirfd(dp), de->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
+        if (err == ENOENT)
+            continue;
+        if (is_fatal_scan_errno(err))
+            break;
+
+        struct inq_hash64 eh;
+        inq_hash64_init(&eh);
+        inq_hash64_bytes(&eh, de->d_name, name_len);
+        inq_hash64_u64_le(&eh, (uint64_t)name_len);
+        const uint8_t has_stat = err == 0;
+        inq_hash64_bytes(&eh, &has_stat, sizeof has_stat);
+        if (err != 0) {
+            inq_hash64_u64_le(&eh, (uint64_t)err);
+        } else {
+            inq_hash64_u64_le(&eh, (uint64_t)est.st_dev);
+            inq_hash64_u64_le(&eh, (uint64_t)est.st_ino);
+            inq_hash64_u64_le(&eh, (uint64_t)est.st_nlink);
+            inq_hash64_u64_le(&eh, (uint64_t)est.st_size);
+            inq_hash64_u32_le(&eh, (uint32_t)est.st_mode);
+            inq_hash64_u32_le(&eh, (uint32_t)est.st_uid);
+            inq_hash64_i64_le(&eh, (int64_t)est.st_mtim.tv_sec);
+            inq_hash64_i64_le(&eh, (int64_t)est.st_mtim.tv_nsec);
+            inq_hash64_i64_le(&eh, (int64_t)est.st_ctim.tv_sec);
+            inq_hash64_i64_le(&eh, (int64_t)est.st_ctim.tv_nsec);
+        }
+        uint64_t h = inq_hash64_finish(&eh);
+        h ^= h >> 30;
+        h *= UINT64_C(0xbf58476d1ce4e5b9);
+        h ^= h >> 27;
+        h *= UINT64_C(0x94d049bb133111eb);
+        h ^= h >> 31;
+        entries_count += 1u;
+        entries_sum += h;
+        entries_xor ^= h;
+    }
+    if (closedir(dp) != 0)
+        ok = false;
+    if (!ok) {
+        if (cache)
+            cache->valid = false;
+        return true;
+    }
+    if (!cache)
+        return true;
+
+    const struct inq_save_dir_cache current =
+        make_dir_cache_meta(&st, entries_count, entries_sum, entries_xor);
+    if (dir_cache_parent_equal(cache, &current) && cache->entries_count == current.entries_count &&
+        cache->entries_sum == current.entries_sum && cache->entries_xor == current.entries_xor)
+        return false;
+
+    *cache = current;
+    return true;
+}
+
+static bool save_slot_precedes(const struct inq_save_slot_entry *a,
+                               const struct inq_save_slot_entry *b)
+{
+    if (a->meta.saved_unix_sec != b->meta.saved_unix_sec)
+        return a->meta.saved_unix_sec > b->meta.saved_unix_sec;
+    if (a->meta.tick != b->meta.tick)
+        return a->meta.tick > b->meta.tick;
+    return strcmp(a->filename, b->filename) < 0;
+}
+
+static bool scan_append_slot(struct inq_save_slot_entry **entries, size_t *count,
+                             size_t *cap, const struct inq_save_slot_entry *entry)
+{
+    if (*count == *cap) {
+        if (*cap > (SIZE_MAX / sizeof **entries) / 2u)
+            return false;
+        size_t next_cap = *cap ? *cap * 2u : 32u;
+        if (next_cap > SIZE_MAX / sizeof **entries)
+            return false;
+        struct inq_save_slot_entry *grown = realloc(*entries, next_cap * sizeof *grown);
+        if (!grown)
+            return false;
+        *entries = grown;
+        *cap = next_cap;
+    }
+    (*entries)[(*count)++] = *entry;
+    return true;
+}
+
+/* A NULL parent_st skips hashing for the count-only listing. */
+static bool read_slot_entry_at(int dir_fd, const struct stat *parent_st, const char *name,
+                               size_t name_len, enum inq_save_mode expected_mode,
+                               struct inq_save_slot_entry *out_entry, bool *out_valid,
+                               bool *out_fatal)
+{
+    *out_valid = false;
+    *out_fatal = false;
+
+    size_t len;
+    int io_err;
+    struct stat st;
+    int fd = open_pinned_reg_at_ex(dir_fd, name, O_RDONLY, true, true, &len, &st, NULL,
+                                   &io_err, NULL, NULL);
+    if (fd < 0) {
+        *out_fatal = io_err != 0;
+        return false;
+    }
+
+    uint8_t *buf;
+    if (!read_fd_bytes_ex(fd, len, &buf, &io_err)) {
+        *out_fatal = io_err != 0;
+        return false;
+    }
+
+    *out_entry = (struct inq_save_slot_entry){0};
+    errno = 0;
+    *out_valid = decode_payload(buf, len, true, expected_mode, NULL, &out_entry->meta);
+    *out_fatal = !*out_valid && errno == ENOMEM;
+    if (*out_valid) {
+        if (parent_st) {
+            struct inq_hash64 hash;
+            inq_hash64_init(&hash);
+            inq_hash64_bytes(&hash, buf, len);
+            out_entry->id = make_save_file_id(parent_st, &st, inq_hash64_finish(&hash));
+        }
+        memcpy(out_entry->filename, name, name_len + 1u);
+    }
+    free(buf);
+    return !*out_fatal;
+}
+
+static bool scan_save_dir(const char *dir_path, enum inq_save_mode expected_mode,
+                          struct inq_save_slot_entry *out_entries, size_t max_entries,
+                          size_t *out_count)
+{
+    if (out_count)
+        *out_count = 0u;
+    if (!dir_path || !valid_mode(expected_mode))
+        return false;
+
+    int parent_fd = open_private_parent(dir_path, false);
+    if (parent_fd < 0)
+        return false;
+    struct stat parent_st;
+    DIR *dp = NULL;
+    if (procfs_reopen_available(parent_fd) && fstat(parent_fd, &parent_st) == 0)
+        dp = fdopendir(parent_fd);
+    if (!dp) {
+        (void)close(parent_fd);
+        return false;
+    }
+
+    bool ok = false;
+    bool fatal_err = false;
+    size_t count = 0u;
+    for (;;) {
+        errno = 0;
+        const struct dirent *de = readdir(dp);
+        if (!de) {
+            ok = errno == 0;
+            break;
+        }
+        size_t name_len = strlen(de->d_name);
+        if (!is_save_candidate(de->d_name, name_len))
+            continue;
+
+        struct inq_save_slot_entry entry;
+        bool valid;
+        if (!read_slot_entry_at(dirfd(dp), out_entries && max_entries ? &parent_st : NULL,
+                                de->d_name, name_len, expected_mode, &entry, &valid,
+                                &fatal_err) && fatal_err)
+            break;
+        if (!valid)
+            continue;
+        if (!out_entries) {
+            ++count;
+            continue;
+        }
+        if (max_entries == 0u)
+            continue;
+
+        size_t pos = count;
+        while (pos > 0u && save_slot_precedes(&entry, &out_entries[pos - 1u]))
+            --pos;
+        if (pos == max_entries)
+            continue;
+        if (count < max_entries)
+            ++count;
+        memmove(&out_entries[pos + 1u], &out_entries[pos],
+                (count - pos - 1u) * sizeof entry);
+        out_entries[pos] = entry;
+    }
+    if (closedir(dp) != 0)
+        ok = false;
+    if (fatal_err)
+        ok = false;
+    if (ok && out_count)
+        *out_count = count;
+    return ok;
+}
+
+bool inq_world_save_list_dir(const char *dir_path, enum inq_save_mode expected_mode,
+                             struct inq_save_slot_entry *out_entries, size_t max_entries,
+                             size_t *out_count)
+{
+    return scan_save_dir(dir_path, expected_mode, out_entries, max_entries, out_count);
+}
+
+static bool parse_numbered_save_index(const char *name, uint64_t *out_val)
+{
+    if (!ascii_iprefix(name, "save_"))
+        return false;
+
+    const char *p = name + 5;
+    uint64_t val = 0u;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - digit) / 10u)
+            return false;
+        val = val * 10u + digit;
+        ++p;
+    }
+    if (val == 0u || !ascii_ieq(p, ".inqs"))
+        return false;
+    *out_val = val;
+    return true;
+}
+
+struct cached_invalid_slot {
+    char filename[INQ_SAVE_SLOT_NAME_MAX];
+    struct inq_save_file_id id;
+    bool staging_alias;
+};
+
+struct inq_save_slot_cache {
+    struct inq_save_slot_entry *entries;
+    size_t count;
+    size_t *buckets;
+    size_t bucket_cap;
+    uint64_t hash;
+    struct cached_invalid_slot *invalid_entries;
+    size_t invalid_count;
+    size_t *invalid_buckets;
+    size_t invalid_bucket_cap;
+    enum inq_save_mode expected_mode;
+};
+
+enum scan_phase {
+    SCAN_PHASE_PREP,
+    SCAN_PHASE_READDIR,
+    SCAN_PHASE_SORT_FRESH,
+    SCAN_PHASE_MERGE
+};
+
+struct slot_index_tracker {
+    uint64_t max_below_max;
+    bool saw_max;
+    uint64_t low_bits[16];
+};
+
+static void slot_tracker_note(struct slot_index_tracker *tracker, const char *name)
+{
+    uint64_t val;
+    if (!parse_numbered_save_index(name, &val))
+        return;
+    if (val == UINT64_MAX) {
+        tracker->saw_max = true;
+        return;
+    }
+    if (val > tracker->max_below_max)
+        tracker->max_below_max = val;
+    if (val <= 1024u) {
+        uint64_t bit = val - 1u;
+        tracker->low_bits[bit / 64u] |= UINT64_C(1) << (bit % 64u);
+    }
+}
+
+static bool slot_tracker_next(const struct slot_index_tracker *tracker, uint64_t *out_index)
+{
+    if (!out_index)
+        return false;
+    *out_index = 0u;
+    if (!tracker)
+        return false;
+    if (!tracker->saw_max || tracker->max_below_max < UINT64_MAX - 1u) {
+        *out_index = tracker->max_below_max + 1u;
+        return true;
+    }
+    for (uint64_t bit = 0u; bit < 1024u; ++bit) {
+        if ((tracker->low_bits[bit / 64u] & (UINT64_C(1) << (bit % 64u))) == 0u) {
+            *out_index = bit + 1u;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct inq_save_dir_scan {
+    DIR *dp;
+    char *dir_path;
+    struct stat parent_st;
+    int read_fd;
+    bool read_ready;
+    char read_name[INQ_SAVE_SLOT_NAME_MAX];
+    size_t read_name_len;
+    struct stat read_st;
+    uint8_t *read_buf;
+    size_t read_len;
+    size_t read_off;
+    struct inq_hash64 read_hash;
+    bool read_header_checked;
+    struct save_header read_header;
+    struct inq_hash64 read_payload_hash;
+    uid_t euid;
+    enum inq_save_mode expected_mode;
+    enum inq_save_scan_status status;
+    enum scan_phase phase;
+    bool has_prev_cache;
+    bool revalidate_contents;
+    bool prev_unsorted;
+    bool changed;
+    bool results_taken;
+    struct slot_index_tracker slot_tracker;
+    const struct inq_save_slot_entry *prev;
+    const size_t *prev_buckets;
+    struct inq_save_slot_entry *prev_owned;
+    size_t *prev_buckets_owned;
+    uint8_t *prev_seen;
+    size_t prev_count;
+    size_t prev_bucket_cap;
+    size_t prep_index;
+    size_t matched_prev_count;
+    struct inq_save_slot_entry *fresh;
+    size_t fresh_count;
+    size_t fresh_cap;
+    struct inq_save_slot_entry *sort_tmp;
+    size_t sort_width;
+    size_t sort_out, sort_left, sort_mid, sort_right, sort_end;
+    struct inq_save_slot_entry *entries;
+    size_t count;
+    size_t total_count;
+    size_t merge_prev, merge_fresh;
+    size_t *buckets;
+    size_t bucket_cap;
+    struct inq_hash64 slots_hash_state;
+    uint64_t slots_hash;
+    const struct cached_invalid_slot *prev_invalid;
+    const size_t *prev_invalid_buckets;
+    uint8_t *prev_invalid_seen;
+    size_t prev_invalid_count, prev_invalid_bucket_cap, matched_invalid_count;
+    struct cached_invalid_slot *fresh_invalid;
+    size_t fresh_invalid_count, fresh_invalid_cap;
+    struct cached_invalid_slot *invalid_entries;
+    size_t invalid_count, invalid_total, merge_invalid_prev, merge_invalid_fresh;
+    size_t *invalid_buckets;
+    size_t invalid_bucket_cap;
+    bool merge_initialized;
+};
+
+static uint64_t scan_monotonic_ns(void)
+{
+    struct timespec ts = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0)
+        return 0u;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static bool slot_bucket_capacity(size_t count, size_t *out_cap)
+{
+    if (count > SIZE_MAX / sizeof(size_t) / 2u)
+        return false;
+    size_t cap = count ? 16u : 0u;
+    while (cap / 2u < count) {
+        if (cap > SIZE_MAX / sizeof(size_t) / 2u)
+            return false;
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / sizeof(size_t))
+        return false;
+    *out_cap = cap;
+    return true;
+}
+
+/* Each bucket stores the entry index plus one. Zero marks an empty bucket. */
+static size_t slot_bucket(const struct inq_save_slot_entry *entries,
+                          const size_t *buckets, size_t cap, const char *name)
+{
+    size_t len = 0u;
+    while (len < INQ_SAVE_SLOT_NAME_MAX && name[len] != '\0')
+        ++len;
+    struct inq_hash64 h;
+    inq_hash64_init(&h);
+    inq_hash64_bytes(&h, name, len);
+    size_t bucket = (size_t)inq_hash64_finish(&h) & (cap - 1u);
+    while (buckets[bucket] &&
+           strncmp(entries[buckets[bucket] - 1u].filename, name, INQ_SAVE_SLOT_NAME_MAX) != 0)
+        bucket = (bucket + 1u) & (cap - 1u);
+    return bucket;
+}
+
+static size_t invalid_slot_bucket(const struct cached_invalid_slot *entries,
+                                  const size_t *buckets, size_t cap, const char *name)
+{
+    size_t len = 0u;
+    while (len < INQ_SAVE_SLOT_NAME_MAX && name[len] != '\0')
+        ++len;
+    struct inq_hash64 h;
+    inq_hash64_init(&h);
+    inq_hash64_bytes(&h, name, len);
+    size_t bucket = (size_t)inq_hash64_finish(&h) & (cap - 1u);
+    while (buckets[bucket] &&
+           strncmp(entries[buckets[bucket] - 1u].filename, name, INQ_SAVE_SLOT_NAME_MAX) != 0)
+        bucket = (bucket + 1u) & (cap - 1u);
+    return bucket;
+}
+
+void inq_world_save_slot_cache_destroy(struct inq_save_slot_cache *cache)
+{
+    if (!cache)
+        return;
+    free(cache->entries);
+    free(cache->buckets);
+    free(cache->invalid_entries);
+    free(cache->invalid_buckets);
+    free(cache);
+}
+
+const struct inq_save_slot_entry *inq_world_save_slot_cache_entries(
+    const struct inq_save_slot_cache *cache, size_t *out_count)
+{
+    if (out_count)
+        *out_count = cache ? cache->count : 0u;
+    return cache ? cache->entries : NULL;
+}
+
+uint64_t inq_world_save_slot_cache_hash(const struct inq_save_slot_cache *cache)
+{
+    return cache ? cache->hash : inq_world_save_slots_hash(NULL, 0u);
+}
+
+bool inq_world_save_slot_cache_find(const struct inq_save_slot_cache *cache,
+                                    const char *filename, size_t *out_index)
+{
+    if (!cache || !cache->bucket_cap || !filename)
+        return false;
+    size_t index = cache->buckets[slot_bucket(cache->entries, cache->buckets,
+                                              cache->bucket_cap, filename)];
+    if (!index)
+        return false;
+    if (out_index)
+        *out_index = index - 1u;
+    return true;
+}
+
+static struct inq_save_dir_scan *scan_begin(const char *dir_path,
+                                           enum inq_save_mode expected_mode)
+{
+    if (!dir_path || !valid_mode(expected_mode))
+        return NULL;
+
+    int parent_fd = open_private_parent(dir_path, false);
+    if (parent_fd < 0)
+        return NULL;
+    struct stat parent_st;
+    DIR *dp = NULL;
+    if (procfs_reopen_available(parent_fd) && fstat(parent_fd, &parent_st) == 0)
+        dp = fdopendir(parent_fd);
+    if (!dp) {
+        (void)close(parent_fd);
+        return NULL;
+    }
+
+    struct inq_save_dir_scan *scan = calloc(1u, sizeof *scan);
+    if (!scan) {
+        (void)closedir(dp);
+        return NULL;
+    }
+    size_t dlen = strlen(dir_path);
+    scan->dir_path = malloc(dlen + 1u);
+    if (!scan->dir_path) {
+        (void)closedir(dp);
+        free(scan);
+        return NULL;
+    }
+    memcpy(scan->dir_path, dir_path, dlen + 1u);
+    scan->read_fd = -1;
+    scan->dp = dp;
+    scan->parent_st = parent_st;
+    scan->euid = geteuid();
+    scan->expected_mode = expected_mode;
+    scan->status = INQ_SAVE_SCAN_PENDING;
+
+    return scan;
+}
+
+static bool scan_alloc_prev_seen(struct inq_save_dir_scan *scan)
+{
+    if (scan->prev_count == 0u)
+        return true;
+    scan->prev_seen = calloc((scan->prev_count + 7u) / 8u, sizeof *scan->prev_seen);
+    return scan->prev_seen != NULL;
+}
+
+struct inq_save_dir_scan *inq_world_save_scan_begin_cached(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_cache *cache)
+{
+    return inq_world_save_scan_begin_cached_ex(dir_path, expected_mode, cache, false);
+}
+
+struct inq_save_dir_scan *inq_world_save_scan_begin_cached_ex(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_cache *cache, bool revalidate_contents)
+{
+    struct inq_save_dir_scan *scan = scan_begin(dir_path, expected_mode);
+    if (!scan)
+        return NULL;
+    scan->phase = SCAN_PHASE_READDIR;
+    scan->revalidate_contents = revalidate_contents;
+    scan->has_prev_cache = cache && cache->expected_mode == expected_mode;
+    if (cache) {
+        scan->prev = cache->entries;
+        scan->prev_count = cache->count;
+        scan->prev_buckets = cache->buckets;
+        scan->prev_bucket_cap = cache->bucket_cap;
+        if (!scan_alloc_prev_seen(scan)) {
+            inq_world_save_scan_destroy(scan);
+            return NULL;
+        }
+        if (scan->has_prev_cache) {
+            scan->prev_invalid = cache->invalid_entries;
+            scan->prev_invalid_count = cache->invalid_count;
+            scan->prev_invalid_buckets = cache->invalid_buckets;
+            scan->prev_invalid_bucket_cap = cache->invalid_bucket_cap;
+            if (scan->prev_invalid_count > 0u) {
+                scan->prev_invalid_seen = calloc((scan->prev_invalid_count + 7u) / 8u,
+                                                 sizeof *scan->prev_invalid_seen);
+                if (!scan->prev_invalid_seen) {
+                    inq_world_save_scan_destroy(scan);
+                    return NULL;
+                }
+            }
+        }
+    }
+    return scan;
+}
+
+struct inq_save_dir_scan *inq_world_save_scan_begin(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_entry *prev_entries, size_t prev_count)
+{
+    struct inq_save_dir_scan *scan = scan_begin(dir_path, expected_mode);
+    if (!scan)
+        return NULL;
+    scan->phase = SCAN_PHASE_PREP;
+    if (!prev_entries || prev_count == 0u)
+        return scan;
+    if (prev_count > SIZE_MAX / sizeof *prev_entries ||
+        !slot_bucket_capacity(prev_count, &scan->prev_bucket_cap)) {
+        inq_world_save_scan_destroy(scan);
+        return NULL;
+    }
+    scan->prev_count = prev_count;
+    scan->prev_owned = malloc(prev_count * sizeof *prev_entries);
+    scan->prev_buckets_owned = calloc(scan->prev_bucket_cap, sizeof *scan->prev_buckets_owned);
+    if (!scan->prev_owned || !scan->prev_buckets_owned || !scan_alloc_prev_seen(scan)) {
+        inq_world_save_scan_destroy(scan);
+        return NULL;
+    }
+    memcpy(scan->prev_owned, prev_entries, prev_count * sizeof *prev_entries);
+    scan->prev = scan->prev_owned;
+    scan->prev_buckets = scan->prev_buckets_owned;
+    return scan;
+}
+
+static bool cached_slot_matches(const struct inq_save_dir_scan *scan, int dir_fd,
+                                const char *name, const struct inq_save_slot_entry *cached)
+{
+    if (!cached || !cached->id.valid || cached->meta.mode != scan->expected_mode ||
+        cached->id.parent_dev != (uint64_t)scan->parent_st.st_dev ||
+        cached->id.parent_ino != (uint64_t)scan->parent_st.st_ino)
+        return false;
+
+    struct stat st;
+    if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_uid != scan->euid ||
+        (st.st_mode & 0777) != (S_IRUSR | S_IWUSR) ||
+        !(st.st_nlink <= 1 || (st.st_nlink == 2 && staging_aliases_inode(dir_fd, &st))))
+        return false;
+
+    struct inq_save_file_id id = make_save_file_id(&scan->parent_st, &st,
+                                                   cached->id.content_hash);
+    return save_file_id_equal(&id, &cached->id);
+}
+
+static bool invalid_staging_alias(int dir_fd, const struct stat *st)
+{
+    return st->st_nlink == 2 && S_ISREG(st->st_mode) && staging_aliases_inode(dir_fd, st);
+}
+
+static bool cached_invalid_matches(const struct inq_save_dir_scan *scan, int dir_fd,
+                                   const char *name, const struct cached_invalid_slot *cached)
+{
+    struct stat st;
+    if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return false;
+    struct inq_save_file_id live_id = make_save_file_id(&scan->parent_st, &st, 0u);
+    return save_file_id_equal(&live_id, &cached->id) &&
+           invalid_staging_alias(dir_fd, &st) == cached->staging_alias;
+}
+
+static bool scan_append_invalid(struct cached_invalid_slot **entries, size_t *count,
+                                size_t *cap, const struct cached_invalid_slot *entry)
+{
+    if (*count == *cap) {
+        if (*cap > (SIZE_MAX / sizeof **entries) / 2u)
+            return false;
+        size_t next_cap = *cap ? *cap * 2u : 32u;
+        if (next_cap > SIZE_MAX / sizeof **entries)
+            return false;
+        struct cached_invalid_slot *grown = realloc(*entries, next_cap * sizeof *grown);
+        if (!grown)
+            return false;
+        *entries = grown;
+        *cap = next_cap;
+    }
+    (*entries)[(*count)++] = *entry;
+    return true;
+}
+
+static bool scan_record_invalid_stat(struct inq_save_dir_scan *scan, const char *name,
+                                     size_t name_len, const struct stat *st)
+{
+    struct cached_invalid_slot entry = {
+        .id = make_save_file_id(&scan->parent_st, st, 0u),
+        .staging_alias = scan->dp ? invalid_staging_alias(dirfd(scan->dp), st) : false
+    };
+    memcpy(entry.filename, name, name_len + 1u);
+    if (scan->revalidate_contents && scan->has_prev_cache && scan->prev_invalid_bucket_cap > 0u) {
+        size_t bucket = invalid_slot_bucket(scan->prev_invalid, scan->prev_invalid_buckets,
+                                            scan->prev_invalid_bucket_cap, name);
+        size_t index = scan->prev_invalid_buckets[bucket];
+        if (index != 0u) {
+            --index;
+            uint8_t mask = (uint8_t)(1u << (index & 7u));
+            if ((scan->prev_invalid_seen[index >> 3] & mask) != 0u)
+                return true;
+            if (save_file_id_equal(&entry.id, &scan->prev_invalid[index].id) &&
+                entry.staging_alias == scan->prev_invalid[index].staging_alias) {
+                scan->prev_invalid_seen[index >> 3] |= mask;
+                ++scan->matched_invalid_count;
+                return true;
+            }
+        }
+    }
+    return scan_append_invalid(&scan->fresh_invalid, &scan->fresh_invalid_count,
+                               &scan->fresh_invalid_cap, &entry);
+}
+
+static void scan_record_inflight_invalid(struct inq_save_dir_scan *scan, bool *out_fatal)
+{
+    struct cached_invalid_slot cached = {
+        .id = make_save_file_id(&scan->parent_st, &scan->read_st, 0u),
+        .staging_alias = scan->dp ? invalid_staging_alias(dirfd(scan->dp), &scan->read_st) : false
+    };
+    if (scan->dp && cached_invalid_matches(scan, dirfd(scan->dp), scan->read_name, &cached) &&
+        !scan_record_invalid_stat(scan, scan->read_name, scan->read_name_len, &scan->read_st))
+        *out_fatal = true;
+}
+
+static void scan_clear_inflight_file(struct inq_save_dir_scan *scan)
+{
+    if (scan->read_fd >= 0) {
+        (void)close(scan->read_fd);
+        scan->read_fd = -1;
+    }
+    free(scan->read_buf);
+    scan->read_buf = NULL;
+    scan->read_ready = false;
+    scan->read_header_checked = false;
+}
+
+static void scan_free_temps(struct inq_save_dir_scan *scan)
+{
+    scan_clear_inflight_file(scan);
+    free(scan->dir_path);
+    scan->dir_path = NULL;
+    free(scan->prev_owned);
+    free(scan->prev_buckets_owned);
+    free(scan->prev_seen);
+    free(scan->fresh);
+    free(scan->sort_tmp);
+    free(scan->prev_invalid_seen);
+    free(scan->fresh_invalid);
+    scan->prev = NULL;
+    scan->prev_buckets = NULL;
+    scan->prev_owned = NULL;
+    scan->prev_buckets_owned = NULL;
+    scan->prev_seen = NULL;
+    scan->fresh = NULL;
+    scan->sort_tmp = NULL;
+    scan->prev_invalid = NULL;
+    scan->prev_invalid_buckets = NULL;
+    scan->prev_invalid_seen = NULL;
+    scan->fresh_invalid = NULL;
+}
+
+static void scan_free_invalid_results(struct inq_save_dir_scan *scan)
+{
+    free(scan->invalid_entries);
+    free(scan->invalid_buckets);
+    scan->invalid_entries = NULL;
+    scan->invalid_buckets = NULL;
+    scan->invalid_count = 0u;
+    scan->invalid_bucket_cap = 0u;
+}
+
+static bool scan_dir_still_valid(const struct inq_save_dir_scan *scan)
+{
+    if (!scan || !scan->dir_path)
+        return false;
+    int check_fd = open_private_parent(scan->dir_path, false);
+    if (check_fd < 0)
+        return false;
+    struct stat cur_st;
+    bool ok = procfs_reopen_available(check_fd) && fstat(check_fd, &cur_st) == 0 &&
+              S_ISDIR(cur_st.st_mode) &&
+              (uint64_t)cur_st.st_dev == (uint64_t)scan->parent_st.st_dev &&
+              (uint64_t)cur_st.st_ino == (uint64_t)scan->parent_st.st_ino;
+    (void)close(check_fd);
+    return ok;
+}
+
+static void scan_finish(struct inq_save_dir_scan *scan, enum inq_save_scan_status status)
+{
+    if (status == INQ_SAVE_SCAN_DONE && !scan_dir_still_valid(scan))
+        status = INQ_SAVE_SCAN_FAILED;
+    scan_free_temps(scan);
+    if (status == INQ_SAVE_SCAN_FAILED) {
+        scan_free_invalid_results(scan);
+        free(scan->entries);
+        free(scan->buckets);
+        scan->entries = NULL;
+        scan->buckets = NULL;
+        scan->count = 0u;
+        scan->bucket_cap = 0u;
+    }
+    scan->status = status;
+}
+
+static bool scan_budget_expired(uint64_t start_ns, uint64_t budget_ns)
+{
+    return budget_ns > 0u && scan_monotonic_ns() - start_ns >= budget_ns;
+}
+
+static void scan_prep(struct inq_save_dir_scan *scan, uint64_t start_ns, uint64_t budget_ns)
+{
+    while (scan->prep_index < scan->prev_count) {
+        size_t index = scan->prep_index;
+        size_t bucket = slot_bucket(scan->prev, scan->prev_buckets_owned,
+                                    scan->prev_bucket_cap, scan->prev[index].filename);
+        if (!scan->prev_buckets_owned[bucket])
+            scan->prev_buckets_owned[bucket] = index + 1u;
+        if (!scan->prev_unsorted && index > 0u &&
+            save_slot_precedes(&scan->prev[index], &scan->prev[index - 1u]))
+            scan->prev_unsorted = true;
+        ++scan->prep_index;
+        if ((scan->prep_index & 63u) == 0u && scan_budget_expired(start_ns, budget_ns))
+            return;
+    }
+    scan->phase = SCAN_PHASE_READDIR;
+}
+
+static void scan_hash_payload_span(struct inq_hash64 *h, const uint8_t *chunk,
+                                   size_t prev_off, size_t new_off)
+{
+    const size_t checksum_off = HEADER_BYTES - 8u;
+    if (prev_off < checksum_off) {
+        size_t end = new_off < checksum_off ? new_off : checksum_off;
+        inq_hash64_bytes(h, chunk, end - prev_off);
+    }
+    if (new_off > HEADER_BYTES) {
+        size_t start = prev_off > HEADER_BYTES ? prev_off : HEADER_BYTES;
+        inq_hash64_bytes(h, chunk + (start - prev_off), new_off - start);
+    }
+}
+
+static bool scan_step_inflight_file(struct inq_save_dir_scan *scan, uint64_t start_ns,
+                                    uint64_t budget_ns, size_t *decodes,
+                                    bool *out_yielded, bool *out_fatal)
+{
+    enum { INQ_SCAN_READ_CHUNK = 16384u };
+    *out_yielded = false;
+    *out_fatal = false;
+
+    while (scan->read_fd >= 0) {
+        if (scan->read_off < scan->read_len) {
+            size_t nbytes = scan->read_len - scan->read_off;
+            if (nbytes > INQ_SCAN_READ_CHUNK)
+                nbytes = INQ_SCAN_READ_CHUNK;
+            ssize_t got = read_retry(scan->read_fd, scan->read_buf + scan->read_off, nbytes);
+            if (got < 0) {
+                scan_clear_inflight_file(scan);
+                *out_fatal = true;
+                return false;
+            }
+            if (got == 0) {
+                scan_clear_inflight_file(scan);
+                ++(*decodes);
+                return true;
+            }
+            inq_hash64_bytes(&scan->read_hash, scan->read_buf + scan->read_off, (size_t)got);
+            scan_hash_payload_span(&scan->read_payload_hash, scan->read_buf + scan->read_off,
+                                   scan->read_off, scan->read_off + (size_t)got);
+            scan->read_off += (size_t)got;
+            if (!scan->read_header_checked && scan->read_off >= HEADER_BYTES) {
+                if (!parse_header(scan->read_buf, scan->read_len, &scan->read_header) ||
+                    scan->read_header.mode != scan->expected_mode) {
+                    scan_record_inflight_invalid(scan, out_fatal);
+                    scan_clear_inflight_file(scan);
+                    ++(*decodes);
+                    return !*out_fatal;
+                }
+                scan->read_header_checked = true;
+            }
+            if (scan->read_off < scan->read_len) {
+                if (scan_budget_expired(start_ns, budget_ns)) {
+                    *out_yielded = true;
+                    return true;
+                }
+                continue;
+            }
+        }
+
+        int io_err = 0;
+        bool eof_ok = at_eof(scan->read_fd, &io_err);
+        if (close(scan->read_fd) != 0 && io_err == 0)
+            io_err = errno ? errno : EIO;
+        scan->read_fd = -1;
+        if (io_err != 0) {
+            scan_clear_inflight_file(scan);
+            *out_fatal = true;
+            return false;
+        }
+        if (!eof_ok) {
+            scan_clear_inflight_file(scan);
+            ++(*decodes);
+            return true;
+        }
+        scan->read_ready = true;
+        if (scan_budget_expired(start_ns, budget_ns)) {
+            *out_yielded = true;
+            return true;
+        }
+    }
+
+    if (scan->read_ready) {
+        if (!scan->read_header_checked ||
+            inq_hash64_finish(&scan->read_payload_hash) != scan->read_header.checksum) {
+            scan_record_inflight_invalid(scan, out_fatal);
+            scan_clear_inflight_file(scan);
+            ++(*decodes);
+            return !*out_fatal;
+        }
+        struct inq_save_slot_entry entry = {0};
+        errno = 0;
+        bool valid = decode_payload_ex(scan->read_buf, scan->read_len, true, scan->expected_mode,
+                                       true, scan->read_header.checksum, NULL, &entry.meta);
+        *out_fatal = !valid && errno == ENOMEM;
+        if (valid) {
+            entry.id = make_save_file_id(&scan->parent_st, &scan->read_st,
+                                         inq_hash64_finish(&scan->read_hash));
+            struct stat live_st;
+            if (!scan->dp) {
+                valid = false;
+            } else if (fstatat(dirfd(scan->dp), scan->read_name, &live_st, AT_SYMLINK_NOFOLLOW) != 0) {
+                *out_fatal = is_fatal_scan_errno(errno);
+                valid = false;
+            } else {
+                valid = S_ISREG(live_st.st_mode) && live_st.st_uid == scan->euid &&
+                        (live_st.st_mode & 0777) == (S_IRUSR | S_IWUSR) &&
+                        (live_st.st_nlink <= 1 ||
+                         (live_st.st_nlink == 2 && staging_aliases_inode(dirfd(scan->dp), &live_st)));
+            }
+            if (valid) {
+                struct inq_save_file_id live_id =
+                    make_save_file_id(&scan->parent_st, &live_st, entry.id.content_hash);
+                valid = save_file_id_equal(&live_id, &entry.id);
+            }
+        } else if (!*out_fatal) {
+            scan_record_inflight_invalid(scan, out_fatal);
+        }
+        if (valid) {
+            memcpy(entry.filename, scan->read_name, scan->read_name_len + 1u);
+            bool matched_prev = false;
+            if (scan->revalidate_contents && scan->has_prev_cache && !scan->prev_unsorted &&
+                scan->prev_bucket_cap > 0u) {
+                size_t bucket = scan->prev_buckets[slot_bucket(scan->prev, scan->prev_buckets,
+                                                              scan->prev_bucket_cap, entry.filename)];
+                if (bucket != 0u) {
+                    size_t index = bucket - 1u;
+                    uint8_t mask = (uint8_t)(1u << (index & 7u));
+                    if ((scan->prev_seen[index >> 3] & mask) != 0u) {
+                        matched_prev = true;
+                    } else if (save_file_id_equal(&entry.id, &scan->prev[index].id) &&
+                               save_meta_equal(&entry.meta, &scan->prev[index].meta)) {
+                        scan->prev_seen[index >> 3] |= mask;
+                        ++scan->matched_prev_count;
+                        matched_prev = true;
+                    }
+                }
+            }
+            if (!matched_prev)
+                *out_fatal = !scan_append_slot(&scan->fresh, &scan->fresh_count, &scan->fresh_cap,
+                                               &entry);
+        }
+        scan_clear_inflight_file(scan);
+        ++(*decodes);
+    }
+    return !*out_fatal;
+}
+
+static void scan_read_dir(struct inq_save_dir_scan *scan, size_t max_decodes,
+                          uint64_t start_ns, uint64_t budget_ns)
+{
+    size_t decodes = 0u;
+    size_t inspected = 0u;
+    int dir_fd = dirfd(scan->dp);
+    bool ok = false;
+    for (;;) {
+        if (scan->read_fd >= 0 || scan->read_ready) {
+            bool yielded;
+            bool fatal;
+            (void)scan_step_inflight_file(scan, start_ns, budget_ns, &decodes, &yielded, &fatal);
+            if (fatal) {
+                ok = false;
+                break;
+            }
+            if (yielded)
+                return;
+        }
+        if ((max_decodes > 0u && decodes >= max_decodes) ||
+            ((decodes > 0u || (inspected > 0u && (inspected & 15u) == 0u)) &&
+             scan_budget_expired(start_ns, budget_ns)))
+            return;
+
+        errno = 0;
+        const struct dirent *de = readdir(scan->dp);
+        if (!de) {
+            ok = errno == 0;
+            break;
+        }
+        ++inspected;
+        slot_tracker_note(&scan->slot_tracker, de->d_name);
+        size_t name_len = strlen(de->d_name);
+        if (!is_save_candidate(de->d_name, name_len))
+            continue;
+
+        if (!scan->revalidate_contents && scan->prev_bucket_cap > 0u) {
+            size_t bucket = scan->prev_buckets[slot_bucket(scan->prev, scan->prev_buckets,
+                                                          scan->prev_bucket_cap, de->d_name)];
+            if (bucket && cached_slot_matches(scan, dir_fd, de->d_name, &scan->prev[bucket - 1u])) {
+                size_t index = bucket - 1u;
+                uint8_t mask = (uint8_t)(1u << (index & 7u));
+                if ((scan->prev_seen[index >> 3] & mask) != 0u)
+                    continue;
+                scan->prev_seen[index >> 3] |= mask;
+                if (!scan->prev_unsorted) {
+                    ++scan->matched_prev_count;
+                } else if (!scan_append_slot(&scan->fresh, &scan->fresh_count, &scan->fresh_cap,
+                                             &scan->prev[index])) {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if (!scan->revalidate_contents && scan->prev_invalid_bucket_cap > 0u) {
+            size_t bucket = invalid_slot_bucket(scan->prev_invalid, scan->prev_invalid_buckets,
+                                                scan->prev_invalid_bucket_cap, de->d_name);
+            size_t index = scan->prev_invalid_buckets[bucket];
+            if (index && cached_invalid_matches(scan, dir_fd, de->d_name,
+                                                &scan->prev_invalid[index - 1u])) {
+                --index;
+                uint8_t mask = (uint8_t)(1u << (index & 7u));
+                if ((scan->prev_invalid_seen[index >> 3] & mask) == 0u) {
+                    scan->prev_invalid_seen[index >> 3] |= mask;
+                    ++scan->matched_invalid_count;
+                }
+                continue;
+            }
+        }
+
+        size_t len;
+        int io_err;
+        struct stat st;
+        struct stat rejected_st;
+        bool has_rejected_st;
+        int fd = open_pinned_reg_at_ex(dir_fd, de->d_name, O_RDONLY, true, true, &len, &st, NULL,
+                                       &io_err, &rejected_st, &has_rejected_st);
+        if (fd < 0) {
+            if (io_err != 0)
+                break;
+            if (has_rejected_st &&
+                !scan_record_invalid_stat(scan, de->d_name, name_len, &rejected_st))
+                break;
+            continue;
+        }
+        uint8_t *buf = malloc(len);
+        if (!buf) {
+            (void)close(fd);
+            break;
+        }
+        scan->read_fd = fd;
+        scan->read_ready = false;
+        scan->read_header_checked = false;
+        scan->read_st = st;
+        memcpy(scan->read_name, de->d_name, name_len + 1u);
+        scan->read_name_len = name_len;
+        scan->read_buf = buf;
+        scan->read_len = len;
+        scan->read_off = 0u;
+        inq_hash64_init(&scan->read_hash);
+        inq_hash64_init(&scan->read_payload_hash);
+        continue;
+    }
+
+    if (closedir(scan->dp) != 0)
+        ok = false;
+    scan->dp = NULL;
+    if (!ok) {
+        scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+        return;
+    }
+
+    scan->changed = !scan->has_prev_cache || scan->fresh_count > 0u ||
+                    scan->matched_prev_count != scan->prev_count || scan->fresh_invalid_count > 0u ||
+                    scan->matched_invalid_count != scan->prev_invalid_count;
+    if (!scan->changed) {
+        scan_finish(scan, INQ_SAVE_SCAN_DONE);
+        return;
+    }
+    if (scan->fresh_count > 1u) {
+        scan->sort_tmp = malloc(scan->fresh_count * sizeof *scan->sort_tmp);
+        if (!scan->sort_tmp) {
+            scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+            return;
+        }
+        scan->sort_width = 1u;
+        scan->sort_out = 0u;
+        scan->sort_left = 0u;
+        scan->sort_mid = 0u;
+        scan->sort_right = 0u;
+        scan->sort_end = 0u;
+        scan->phase = SCAN_PHASE_SORT_FRESH;
+    } else {
+        scan->phase = SCAN_PHASE_MERGE;
+    }
+}
+
+static void scan_sort_fresh(struct inq_save_dir_scan *scan, uint64_t start_ns, uint64_t budget_ns)
+{
+    size_t copies = 0u;
+    while (scan->sort_width < scan->fresh_count) {
+        if (scan->sort_out == scan->fresh_count) {
+            struct inq_save_slot_entry *sorted = scan->sort_tmp;
+            scan->sort_tmp = scan->fresh;
+            scan->fresh = sorted;
+            scan->sort_width *= 2u;
+            scan->sort_out = 0u;
+            scan->sort_end = 0u;
+            continue;
+        }
+        if (scan->sort_out == scan->sort_end) {
+            size_t base = scan->sort_end;
+            size_t left_count = scan->fresh_count - base;
+            if (left_count > scan->sort_width)
+                left_count = scan->sort_width;
+            scan->sort_left = base;
+            scan->sort_mid = base + left_count;
+            scan->sort_right = scan->sort_mid;
+            size_t right_count = scan->fresh_count - scan->sort_mid;
+            if (right_count > scan->sort_width)
+                right_count = scan->sort_width;
+            scan->sort_end = scan->sort_mid + right_count;
+        }
+        if (scan->sort_left < scan->sort_mid &&
+            (scan->sort_right == scan->sort_end ||
+             !save_slot_precedes(&scan->fresh[scan->sort_right], &scan->fresh[scan->sort_left])))
+            scan->sort_tmp[scan->sort_out++] = scan->fresh[scan->sort_left++];
+        else
+            scan->sort_tmp[scan->sort_out++] = scan->fresh[scan->sort_right++];
+        ++copies;
+        if ((copies & 63u) == 0u && scan_budget_expired(start_ns, budget_ns))
+            return;
+    }
+    free(scan->sort_tmp);
+    scan->sort_tmp = NULL;
+    scan->phase = SCAN_PHASE_MERGE;
+}
+
+static void scan_merge(struct inq_save_dir_scan *scan, uint64_t start_ns, uint64_t budget_ns)
+{
+    if (!scan->merge_initialized) {
+        size_t matched = scan->prev_unsorted ? 0u : scan->matched_prev_count;
+        if (matched > SIZE_MAX / sizeof *scan->entries - scan->fresh_count) {
+            scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+            return;
+        }
+        size_t total = matched + scan->fresh_count;
+        if (total > 0u) {
+            if (!slot_bucket_capacity(total, &scan->bucket_cap)) {
+                scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+                return;
+            }
+            scan->entries = malloc(total * sizeof *scan->entries);
+            scan->buckets = calloc(scan->bucket_cap, sizeof *scan->buckets);
+            if (!scan->entries || !scan->buckets) {
+                scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+                return;
+            }
+            inq_hash64_init(&scan->slots_hash_state);
+            inq_hash64_u64_le(&scan->slots_hash_state, (uint64_t)total);
+        } else {
+            scan->slots_hash = inq_world_save_slots_hash(NULL, 0u);
+        }
+        if (scan->matched_invalid_count >
+            SIZE_MAX / sizeof *scan->invalid_entries - scan->fresh_invalid_count) {
+            scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+            return;
+        }
+        scan->invalid_total = scan->matched_invalid_count + scan->fresh_invalid_count;
+        if (scan->invalid_total > 0u) {
+            if (!slot_bucket_capacity(scan->invalid_total, &scan->invalid_bucket_cap)) {
+                scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+                return;
+            }
+            scan->invalid_entries = malloc(scan->invalid_total * sizeof *scan->invalid_entries);
+            scan->invalid_buckets = calloc(scan->invalid_bucket_cap, sizeof *scan->invalid_buckets);
+            if (!scan->invalid_entries || !scan->invalid_buckets) {
+                scan_finish(scan, INQ_SAVE_SCAN_FAILED);
+                return;
+            }
+        }
+        scan->total_count = total;
+        scan->merge_prev = scan->prev_unsorted ? scan->prev_count : 0u;
+        scan->merge_initialized = true;
+    }
+
+    while (scan->count < scan->total_count) {
+        while (scan->merge_prev < scan->prev_count &&
+               (scan->prev_seen[scan->merge_prev >> 3] & (1u << (scan->merge_prev & 7u))) == 0u) {
+            ++scan->merge_prev;
+            if ((scan->merge_prev & 63u) == 0u && scan_budget_expired(start_ns, budget_ns))
+                return;
+        }
+
+        const struct inq_save_slot_entry *entry;
+        if (scan->merge_prev < scan->prev_count &&
+            (scan->merge_fresh == scan->fresh_count ||
+             !save_slot_precedes(&scan->fresh[scan->merge_fresh], &scan->prev[scan->merge_prev])))
+            entry = &scan->prev[scan->merge_prev++];
+        else
+            entry = &scan->fresh[scan->merge_fresh++];
+        scan->entries[scan->count] = *entry;
+        size_t bucket = slot_bucket(scan->entries, scan->buckets, scan->bucket_cap, entry->filename);
+        scan->buckets[bucket] = scan->count + 1u;
+        inq_world_save_slot_hash_entry(&scan->slots_hash_state, &scan->entries[scan->count]);
+        ++scan->count;
+        if ((scan->count & 63u) == 0u && scan_budget_expired(start_ns, budget_ns))
+            return;
+    }
+
+    if (scan->total_count > 0u)
+        scan->slots_hash = inq_hash64_finish(&scan->slots_hash_state);
+    scan->total_count = scan->count;
+
+    size_t inspected = 0u;
+    while (scan->merge_invalid_prev < scan->prev_invalid_count ||
+           scan->merge_invalid_fresh < scan->fresh_invalid_count) {
+        const struct cached_invalid_slot *entry = NULL;
+        if (scan->merge_invalid_prev < scan->prev_invalid_count) {
+            size_t index = scan->merge_invalid_prev++;
+            if ((scan->prev_invalid_seen[index >> 3] & (1u << (index & 7u))) != 0u)
+                entry = &scan->prev_invalid[index];
+        } else {
+            entry = &scan->fresh_invalid[scan->merge_invalid_fresh++];
+        }
+        if (entry) {
+            size_t bucket = invalid_slot_bucket(scan->invalid_entries, scan->invalid_buckets,
+                                                scan->invalid_bucket_cap, entry->filename);
+            if (!scan->invalid_buckets[bucket]) {
+                scan->invalid_entries[scan->invalid_count] = *entry;
+                scan->invalid_buckets[bucket] = ++scan->invalid_count;
+            }
+        }
+        ++inspected;
+        if ((inspected & 63u) == 0u && scan_budget_expired(start_ns, budget_ns))
+            return;
+    }
+
+    scan_finish(scan, INQ_SAVE_SCAN_DONE);
+}
+
+enum inq_save_scan_status inq_world_save_scan_step(
+    struct inq_save_dir_scan *scan, size_t max_decodes, uint64_t budget_ns)
+{
+    if (!scan)
+        return INQ_SAVE_SCAN_FAILED;
+
+    uint64_t start_ns = budget_ns ? scan_monotonic_ns() : 0u;
+    while (scan->status == INQ_SAVE_SCAN_PENDING) {
+        enum scan_phase phase = scan->phase;
+        switch (phase) {
+        case SCAN_PHASE_PREP:
+            scan_prep(scan, start_ns, budget_ns);
+            break;
+        case SCAN_PHASE_READDIR:
+            scan_read_dir(scan, max_decodes, start_ns, budget_ns);
+            break;
+        case SCAN_PHASE_SORT_FRESH:
+            scan_sort_fresh(scan, start_ns, budget_ns);
+            break;
+        case SCAN_PHASE_MERGE:
+            scan_merge(scan, start_ns, budget_ns);
+            break;
+        }
+        if (scan->phase == phase)
+            break;
+    }
+    return scan->status;
+}
+
+bool inq_world_save_scan_next_slot_index(const struct inq_save_dir_scan *scan, uint64_t *out_index)
+{
+    if (!out_index)
+        return false;
+    *out_index = 0u;
+    if (!scan || scan->status != INQ_SAVE_SCAN_DONE)
+        return false;
+    return slot_tracker_next(&scan->slot_tracker, out_index);
+}
+
+bool inq_world_save_scan_changed(const struct inq_save_dir_scan *scan)
+{
+    return scan && scan->status == INQ_SAVE_SCAN_DONE && scan->changed;
+}
+
+bool inq_world_save_scan_take(struct inq_save_dir_scan *scan,
+                              struct inq_save_slot_entry **out_entries, size_t *out_count)
+{
+    if (!inq_world_save_scan_changed(scan) || scan->results_taken || !out_entries || !out_count)
+        return false;
+
+    *out_entries = scan->entries;
+    *out_count = scan->count;
+    scan->results_taken = true;
+    free(scan->buckets);
+    scan_free_invalid_results(scan);
+    scan->buckets = NULL;
+    scan->entries = NULL;
+    scan->count = 0u;
+    scan->bucket_cap = 0u;
+    return true;
+}
+
+struct inq_save_slot_cache *inq_world_save_scan_take_cache(struct inq_save_dir_scan *scan)
+{
+    if (!inq_world_save_scan_changed(scan) || scan->results_taken)
+        return NULL;
+
+    struct inq_save_slot_cache *cache = malloc(sizeof *cache);
+    if (!cache)
+        return NULL;
+    *cache = (struct inq_save_slot_cache){
+        .entries = scan->entries,
+        .count = scan->count,
+        .buckets = scan->buckets,
+        .bucket_cap = scan->bucket_cap,
+        .hash = scan->slots_hash,
+        .invalid_entries = scan->invalid_entries,
+        .invalid_count = scan->invalid_count,
+        .invalid_buckets = scan->invalid_buckets,
+        .invalid_bucket_cap = scan->invalid_bucket_cap,
+        .expected_mode = scan->expected_mode
+    };
+    scan->results_taken = true;
+    scan->entries = NULL;
+    scan->count = 0u;
+    scan->buckets = NULL;
+    scan->bucket_cap = 0u;
+    scan->slots_hash = 0u;
+    scan->invalid_entries = NULL;
+    scan->invalid_count = 0u;
+    scan->invalid_buckets = NULL;
+    scan->invalid_bucket_cap = 0u;
+    return cache;
+}
+
+void inq_world_save_scan_destroy(struct inq_save_dir_scan *scan)
+{
+    if (!scan)
+        return;
+    if (scan->dp)
+        (void)closedir(scan->dp);
+    scan_free_temps(scan);
+    free(scan->entries);
+    free(scan->buckets);
+    scan_free_invalid_results(scan);
+    free(scan);
+}
+
+bool inq_world_save_list_dir_alloc(const char *dir_path, enum inq_save_mode expected_mode,
+                                   struct inq_save_slot_entry **out_entries, size_t *out_count)
+{
+    if (out_entries)
+        *out_entries = NULL;
+    if (out_count)
+        *out_count = 0u;
+    if (!out_entries || !out_count)
+        return false;
+
+    struct inq_save_dir_scan *scan = inq_world_save_scan_begin(dir_path, expected_mode, NULL, 0u);
+    if (!scan)
+        return false;
+    bool ok = inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE &&
+              inq_world_save_scan_take(scan, out_entries, out_count);
+    inq_world_save_scan_destroy(scan);
+    return ok;
+}
+
+enum inq_save_delete_status inq_world_save_delete_private_file(
+    const char *path, enum inq_save_mode expected_mode,
+    const struct inq_save_file_id *expected_existing)
+{
+    if (!valid_mode(expected_mode) || !expected_existing || !expected_existing->valid)
+        return INQ_SAVE_DELETE_FAILED;
+    const char *base;
+    char *parent_path = split_save_path(path, &base);
+    int parent_fd = -1;
+    if (parent_path && valid_save_basename(base))
+        parent_fd = open_private_parent(parent_path, true);
+    free(parent_path);
+    if (parent_fd < 0)
+        return INQ_SAVE_DELETE_FAILED;
+
+    int lock_fd = -1;
+    if (procfs_reopen_available(parent_fd))
+        lock_fd = open_and_lock_save_lock(parent_fd);
+    bool verified = false;
+    struct stat parent_st, existing_st;
+    bool missing;
+    uint64_t existing_hash;
+    if (lock_fd >= 0 && fstat(parent_fd, &parent_st) == 0 &&
+        verify_existing_save(parent_fd, base, expected_mode, false, 0u,
+                             &missing, &existing_st, &existing_hash) && !missing) {
+        struct inq_save_file_id live_id = make_save_file_id(&parent_st, &existing_st, existing_hash);
+        verified = save_file_id_equal(&live_id, expected_existing) &&
+                   entry_matches_file_id(parent_fd, &parent_st, base, existing_hash,
+                                         expected_existing);
+    }
+    /* 0700 excludes other users and .inqs.lock serializes cooperating writers.
+     * Linux/POSIX lacks atomic inode-CAS unlink against uncooperative same-UID
+     * writers, so callers keep the 0700 save directory dedicated to cooperating writers. */
+    if (!verified || unlinkat(parent_fd, base, 0) != 0) {
+        if (lock_fd >= 0)
+            (void)close(lock_fd);
+        (void)close(parent_fd);
+        return INQ_SAVE_DELETE_FAILED;
+    }
+    bool synced = sync_fd(parent_fd);
+    if (close(lock_fd) != 0)
+        synced = false;
+    if (close(parent_fd) != 0)
+        synced = false;
+    return synced ? INQ_SAVE_DELETE_OK : INQ_SAVE_DELETE_UNSYNCED;
+}
+
+bool inq_world_save_next_slot_index(const char *dir_path, uint64_t *out_index)
+{
+    if (out_index)
+        *out_index = 0u;
+    if (!dir_path || !out_index)
+        return false;
+
+    int parent_fd = open_private_parent(dir_path, false);
+    DIR *dp = NULL;
+    if (parent_fd >= 0 && procfs_reopen_available(parent_fd))
+        dp = fdopendir(parent_fd);
+    if (!dp) {
+        if (parent_fd >= 0)
+            (void)close(parent_fd);
+        return false;
+    }
+
+    bool ok = false;
+    struct slot_index_tracker tracker = {0};
+    for (;;) {
+        errno = 0;
+        const struct dirent *de = readdir(dp);
+        if (!de) {
+            ok = (errno == 0);
+            break;
+        }
+        slot_tracker_note(&tracker, de->d_name);
+    }
+    if (closedir(dp) != 0)
+        ok = false;
+    if (!ok)
+        return false;
+    return slot_tracker_next(&tracker, out_index);
+}
 #else
 bool inq_world_save_disk_supported(void) { return false; }
 
-enum inq_save_read_status inq_world_save_read_private_file_status(
+void inq_world_save_slot_cache_destroy(struct inq_save_slot_cache *cache)
+{
+    (void)cache;
+}
+
+const struct inq_save_slot_entry *inq_world_save_slot_cache_entries(
+    const struct inq_save_slot_cache *cache, size_t *out_count)
+{
+    (void)cache;
+    if (out_count)
+        *out_count = 0u;
+    return NULL;
+}
+
+uint64_t inq_world_save_slot_cache_hash(const struct inq_save_slot_cache *cache)
+{
+    (void)cache;
+    return inq_world_save_slots_hash(NULL, 0u);
+}
+
+bool inq_world_save_slot_cache_find(const struct inq_save_slot_cache *cache,
+                                    const char *filename, size_t *out_index)
+{
+    (void)cache;
+    (void)filename;
+    (void)out_index;
+    return false;
+}
+
+struct inq_save_dir_scan *inq_world_save_scan_begin_cached(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_cache *cache)
+{
+    (void)dir_path;
+    (void)expected_mode;
+    (void)cache;
+    return NULL;
+}
+
+struct inq_save_dir_scan *inq_world_save_scan_begin_cached_ex(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_cache *cache, bool revalidate_contents)
+{
+    (void)dir_path;
+    (void)expected_mode;
+    (void)cache;
+    (void)revalidate_contents;
+    return NULL;
+}
+
+bool inq_world_save_scan_changed(const struct inq_save_dir_scan *scan)
+{
+    (void)scan;
+    return false;
+}
+
+struct inq_save_slot_cache *inq_world_save_scan_take_cache(struct inq_save_dir_scan *scan)
+{
+    (void)scan;
+    return NULL;
+}
+
+bool inq_world_save_scan_next_slot_index(const struct inq_save_dir_scan *scan, uint64_t *out_index)
+{
+    (void)scan;
+    if (out_index)
+        *out_index = 0u;
+    return false;
+}
+
+bool inq_world_save_make_unique_slot_name(char *out_name, size_t out_cap)
+{
+    (void)out_name;
+    (void)out_cap;
+    return false;
+}
+
+bool inq_world_save_dir_stat_changed(const char *dir_path, struct inq_save_dir_cache *cache)
+{
+    (void)dir_path;
+    if (cache)
+        cache->valid = false;
+    return false;
+}
+
+struct inq_save_dir_watch *inq_world_save_dir_watch_create(const char *dir_path)
+{
+    (void)dir_path;
+    return NULL;
+}
+
+void inq_world_save_dir_watch_destroy(struct inq_save_dir_watch *watch)
+{
+    (void)watch;
+}
+
+bool inq_world_save_dir_watch_poll(struct inq_save_dir_watch *watch, const char *dir_path,
+                                   bool *out_needs_scan)
+{
+    (void)watch;
+    (void)dir_path;
+    if (out_needs_scan)
+        *out_needs_scan = true;
+    return false;
+}
+
+bool inq_world_save_dir_changed(const char *dir_path, struct inq_save_dir_cache *cache)
+{
+    (void)dir_path;
+    if (cache)
+        cache->valid = false;
+    return false;
+}
+
+bool inq_world_save_ensure_dir(const char *dir_path)
+{
+    (void)dir_path;
+    return false;
+}
+
+bool inq_world_save_list_dir(const char *dir_path, enum inq_save_mode expected_mode,
+                             struct inq_save_slot_entry *out_entries, size_t max_entries,
+                             size_t *out_count)
+{
+    (void)dir_path;
+    (void)expected_mode;
+    (void)out_entries;
+    (void)max_entries;
+    if (out_count)
+        *out_count = 0u;
+    return false;
+}
+
+bool inq_world_save_list_dir_alloc(const char *dir_path, enum inq_save_mode expected_mode,
+                                   struct inq_save_slot_entry **out_entries, size_t *out_count)
+{
+    (void)dir_path;
+    (void)expected_mode;
+    if (out_entries)
+        *out_entries = NULL;
+    if (out_count)
+        *out_count = 0u;
+    return false;
+}
+
+struct inq_save_dir_scan *inq_world_save_scan_begin(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_entry *prev_entries, size_t prev_count)
+{
+    (void)dir_path;
+    (void)expected_mode;
+    (void)prev_entries;
+    (void)prev_count;
+    return NULL;
+}
+
+enum inq_save_scan_status inq_world_save_scan_step(
+    struct inq_save_dir_scan *scan, size_t max_decodes, uint64_t budget_ns)
+{
+    (void)scan;
+    (void)max_decodes;
+    (void)budget_ns;
+    return INQ_SAVE_SCAN_FAILED;
+}
+
+bool inq_world_save_scan_take(struct inq_save_dir_scan *scan,
+                              struct inq_save_slot_entry **out_entries, size_t *out_count)
+{
+    (void)scan;
+    (void)out_entries;
+    (void)out_count;
+    return false;
+}
+
+void inq_world_save_scan_destroy(struct inq_save_dir_scan *scan)
+{
+    (void)scan;
+}
+
+enum inq_save_delete_status inq_world_save_delete_private_file(
     const char *path, enum inq_save_mode expected_mode,
+    const struct inq_save_file_id *expected_existing)
+{
+    (void)path;
+    (void)expected_mode;
+    (void)expected_existing;
+    return INQ_SAVE_DELETE_FAILED;
+}
+
+bool inq_world_save_next_slot_index(const char *dir_path, uint64_t *out_index)
+{
+    (void)dir_path;
+    if (out_index)
+        *out_index = 0u;
+    return false;
+}
+
+enum inq_save_read_status inq_world_save_read_private_file_id_status(
+    const char *path, enum inq_save_mode expected_mode,
+    const struct inq_save_file_id *expected_existing,
     struct inq_world_save *out_save, struct inq_save_meta *out_meta)
 {
     (void)path;
     (void)expected_mode;
+    (void)expected_existing;
     (void)out_save;
     (void)out_meta;
     return INQ_SAVE_READ_FAILED;

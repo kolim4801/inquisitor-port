@@ -180,6 +180,77 @@ static struct inq_rect_i32 widget_or_fallback_rect(const struct inq_lgfx *gfx,
     return inq_fe_scale_rect(fit, positioned);
 }
 
+const char *const inq_fe_slot_ctrl_names[2][4] = {
+    {"menu-loadgame-load_btr", "menu-loadgame-delete_btr",
+     "menu-loadgame_btnup_sb", "menu-loadgame_btndn_sb"},
+    {"menu-savegame-save_btr", "menu-savegame-delete_btr",
+     "menu-savegame_btnup_sb", "menu-savegame_btndn_sb"}
+};
+
+struct inq_rect_i32 inq_fe_slot_ctrl_rect(const struct inq_frontend *fe, int32_t ctrl,
+                                         struct inq_rect_i32 fit)
+{
+    static const int32_t boxes[4][4] = {
+        {528, 698, 167, 39}, {708, 698, 166, 39}, {977, 114, 40, 40}, {977, 608, 39, 39}
+    };
+    if (ctrl < 0 || ctrl >= 4)
+        return (struct inq_rect_i32){0};
+    bool save = fe->screen == INQ_FE_SAVE_GAME;
+    return widget_or_fallback_rect(save ? &fe->gfx_save : &fe->gfx_load,
+                                   save ? fe->has_gfx_save : fe->has_gfx_load,
+                                   inq_fe_slot_ctrl_names[save][ctrl], boxes[ctrl], 0, 0, fit);
+}
+
+struct inq_rect_i32 inq_fe_slot_row_rect(const struct inq_frontend *fe, int32_t vis_row,
+                                        struct inq_rect_i32 fit)
+{
+    (void)fe;
+    if (vis_row < 0 || vis_row >= FE_SLOT_VISIBLE_ROWS)
+        return (struct inq_rect_i32){0};
+    const int32_t box[4] = {430, 98 + vis_row * 86, 536, 82};
+    return inq_fe_scale_rect(fit, box);
+}
+
+int32_t inq_fe_slot_row_count(const struct inq_frontend *fe)
+{
+    return (int32_t)fe->slot_count + (fe->screen == INQ_FE_SAVE_GAME);
+}
+
+int32_t inq_fe_slot_max_scroll(const struct inq_frontend *fe)
+{
+    int32_t rows = inq_fe_slot_row_count(fe);
+    return rows > FE_SLOT_VISIBLE_ROWS ? rows - FE_SLOT_VISIBLE_ROWS : 0;
+}
+
+static bool slot_selected_visible(const struct inq_frontend *fe)
+{
+    return fe->slot_selected >= fe->slot_scroll &&
+           fe->slot_selected < fe->slot_scroll + FE_SLOT_VISIBLE_ROWS;
+}
+
+bool inq_fe_slot_ctrl_enabled(const struct inq_frontend *fe, int32_t ctrl)
+{
+    switch (ctrl) {
+    case 0:
+        if (fe->slot_actions_disabled)
+            return false;
+        return slot_selected_visible(fe) && fe->slot_selected >= 0 &&
+               fe->slot_selected < inq_fe_slot_row_count(fe);
+    case 1:
+        if (fe->slot_actions_disabled)
+            return false;
+        return slot_selected_visible(fe) &&
+               fe->slot_selected >= (fe->screen == INQ_FE_SAVE_GAME) &&
+               fe->slot_selected < inq_fe_slot_row_count(fe);
+    case 2:
+        return fe->slot_scroll > 0;
+    case 3:
+        return fe->slot_scroll < inq_fe_slot_max_scroll(fe);
+    default:
+        return false;
+    }
+}
+
 struct inq_rect_i32 inq_fe_main_btn_rect(const struct inq_frontend *fe, int32_t idx,
                                         struct inq_rect_i32 fit)
 {
@@ -442,6 +513,7 @@ struct inq_frontend *inq_frontend_create(const char *gamedata_dir)
     struct inq_frontend *fe = calloc(1, sizeof *fe);
     if (!fe)
         return NULL;
+    fe->slots_hash = inq_world_save_slots_hash(NULL, 0u);
     inq_frontend_close(fe);
     fe->draft.difficulty = 1;
     fe->opt_master_vol = 100u;
@@ -480,6 +552,10 @@ struct inq_frontend *inq_frontend_create(const char *gamedata_dir)
     fe->has_gfx_attrib = fe_load_lgfx(fe->vfs, "graphics/ui/menu/attrib.gfx", &fe->gfx_attrib);
     fe->has_gfx_credits = fe_load_lgfx(fe->vfs, "graphics/ui/menu/credits.gfx", &fe->gfx_credits);
     fe->has_gfx_qbox = fe_load_lgfx(fe->vfs, "graphics/ui/menu/question_box.gfx", &fe->gfx_qbox);
+    fe->has_gfx_load = fe_load_lgfx(fe->vfs, "graphics/ui/menu/load_game.gfx", &fe->gfx_load);
+    fe->has_gfx_save = fe_load_lgfx(fe->vfs, "graphics/ui/menu/save_game.gfx", &fe->gfx_save);
+    fe->has_gfx_slotbox =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/load_save_floatbox.gfx", &fe->gfx_slotbox);
     fe->has_assets = true;
     return fe;
 
@@ -499,11 +575,18 @@ void inq_frontend_destroy(struct inq_frontend *fe)
     inq_lgfx_free(&fe->gfx_attrib);
     inq_lgfx_free(&fe->gfx_credits);
     inq_lgfx_free(&fe->gfx_qbox);
+    inq_lgfx_free(&fe->gfx_load);
+    inq_lgfx_free(&fe->gfx_save);
+    inq_lgfx_free(&fe->gfx_slotbox);
     inq_bfi_free(&fe->font_main);
     inq_bfi_free(&fe->font_small);
     inq_ui_strings_free(&fe->ui_strings);
     inq_img_cache_destroy(fe->img_cache);
     inq_vfs_destroy(fe->vfs);
+    free(fe->owned_slots);
+    fe->owned_slots = NULL;
+    fe->slots = NULL;
+    fe->slot_count = 0u;
     free(fe);
 }
 
@@ -526,6 +609,10 @@ void inq_frontend_open(struct inq_frontend *fe, enum inq_fe_screen screen,
     fe->confirm_kind = FE_CONFIRM_NONE;
     fe->confirm_focus = 1;
     fe->confirm_hover = -1;
+    fe->has_confirm_slot = false;
+    fe->confirm_slot = (struct inq_fe_slot_action){0};
+    fe->slot_scroll = 0;
+    fe->slot_selected = screen == INQ_FE_LOAD_GAME && fe->slot_count == 0u ? -1 : 0;
     switch (screen) {
     case INQ_FE_MAIN:
         fe->focus_index = has_active_world ? 1 : 0;
@@ -597,6 +684,166 @@ static void fe_reconcile_main_focus(struct inq_frontend *fe)
         fe->focus_index = fe->has_active_world ? 1 : 0;
 }
 
+static void fe_reconcile_slot_focus(struct inq_frontend *fe)
+{
+    if ((fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME) &&
+        fe->focus_index == 1 && !inq_fe_slot_ctrl_enabled(fe, 1))
+        fe->focus_index = 0;
+}
+
+void inq_frontend_set_slot_mode(struct inq_frontend *fe, bool enabled)
+{
+    if (!fe)
+        return;
+    fe->slot_mode = enabled;
+    fe->has_disk_save = enabled ? (fe->slot_count > 0u) : fe->legacy_has_disk_save;
+    fe_reconcile_main_focus(fe);
+}
+
+void inq_frontend_set_slot_actions_disabled(struct inq_frontend *fe, bool disabled)
+{
+    if (!fe)
+        return;
+    fe->slot_actions_disabled = disabled;
+    fe_reconcile_main_focus(fe);
+    fe_reconcile_slot_focus(fe);
+}
+
+static bool fe_save_file_id_equal(const struct inq_save_file_id *a,
+                                  const struct inq_save_file_id *b)
+{
+    return a->valid == b->valid && a->parent_dev == b->parent_dev &&
+           a->parent_ino == b->parent_ino && a->dev == b->dev && a->ino == b->ino &&
+           a->nlink == b->nlink && a->size == b->size && a->file_mode == b->file_mode &&
+           a->uid == b->uid && a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
+           a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec &&
+           a->content_hash == b->content_hash;
+}
+
+static bool fe_slot_strings_terminated(const struct inq_save_slot_entry *slot)
+{
+    return memchr(slot->filename, '\0', sizeof slot->filename) != NULL &&
+           memchr(slot->meta.label, '\0', sizeof slot->meta.label) != NULL &&
+           memchr(slot->meta.level_name, '\0', sizeof slot->meta.level_name) != NULL;
+}
+
+static void apply_save_slots(struct inq_frontend *fe,
+                             const struct inq_save_slot_entry *next_slots,
+                             size_t count, uint64_t next_hash,
+                             struct inq_save_slot_entry *next_owned,
+                             const struct inq_save_slot_cache *lookup_cache)
+{
+    bool saving = fe->screen == INQ_FE_SAVE_GAME;
+    bool had_new_row = false, had_slot = false;
+    char prev_filename[INQ_SAVE_SLOT_NAME_MAX] = {0};
+    struct inq_save_file_id prev_id = {0};
+    if ((saving || fe->screen == INQ_FE_LOAD_GAME) && fe->slot_selected >= 0) {
+        int32_t prev_idx = fe->slot_selected - saving;
+        if (saving && fe->slot_selected == 0) {
+            had_new_row = true;
+        } else if (prev_idx >= 0 && prev_idx < (int32_t)fe->slot_count) {
+            had_slot = true;
+            memcpy(prev_filename, fe->slots[prev_idx].filename, sizeof prev_filename);
+            prev_id = fe->slots[prev_idx].id;
+        }
+    }
+
+    free(fe->owned_slots);
+    fe->owned_slots = next_owned;
+    fe->slots = next_slots;
+    fe->slot_count = count;
+    fe->slots_hash = next_hash;
+    if ((saving || fe->screen == INQ_FE_LOAD_GAME) && fe->hover_index >= 100)
+        fe->hover_index = -1;
+    if (fe->slot_mode)
+        fe->has_disk_save = fe->slot_count > 0u;
+    int32_t prev_selected = fe->slot_selected;
+    bool was_visible = prev_selected >= fe->slot_scroll &&
+                       prev_selected - fe->slot_scroll < FE_SLOT_VISIBLE_ROWS;
+    fe->slot_selected = had_new_row ? 0 : -1;
+    if (fe->screen == INQ_FE_LOAD_GAME && prev_selected < 0 && !had_slot &&
+        fe->slot_count > 0u)
+        fe->slot_selected = 0;
+    if (had_slot) {
+        if (lookup_cache) {
+            size_t k;
+            if (inq_world_save_slot_cache_find(lookup_cache, prev_filename, &k) &&
+                fe_save_file_id_equal(&fe->slots[k].id, &prev_id))
+                fe->slot_selected = (int32_t)k + saving;
+        } else {
+            for (size_t k = 0; k < count; ++k) {
+                const struct inq_save_slot_entry *s = &fe->slots[k];
+                if (strncmp(s->filename, prev_filename, sizeof prev_filename) == 0 &&
+                    fe_save_file_id_equal(&s->id, &prev_id)) {
+                    fe->slot_selected = (int32_t)k + saving;
+                    break;
+                }
+            }
+        }
+        if (fe->slot_selected >= 0 && was_visible && fe->slot_selected != prev_selected) {
+            if (fe->slot_selected < fe->slot_scroll)
+                fe->slot_scroll = fe->slot_selected;
+            else if (fe->slot_selected - fe->slot_scroll >= FE_SLOT_VISIBLE_ROWS)
+                fe->slot_scroll = fe->slot_selected - FE_SLOT_VISIBLE_ROWS + 1;
+        }
+    }
+    fe->slot_scroll = inq_fe_clamp_i32(fe->slot_scroll, 0, inq_fe_slot_max_scroll(fe));
+    if (fe->has_confirm_slot && fe->confirm_kind != FE_CONFIRM_NONE) {
+        int32_t sel_idx = fe->slot_selected - saving;
+        if (!(slot_selected_visible(fe) && sel_idx >= 0 &&
+              (size_t)sel_idx < fe->slot_count &&
+              strncmp(fe->slots[sel_idx].filename, fe->confirm_slot.filename,
+                      sizeof fe->confirm_slot.filename) == 0 &&
+              fe_save_file_id_equal(&fe->slots[sel_idx].id, &fe->confirm_slot.id))) {
+            fe->confirm_kind = FE_CONFIRM_NONE;
+            fe->has_confirm_slot = false;
+            fe->confirm_focus = 0;
+            fe->confirm_hover = -1;
+        }
+    }
+    fe_reconcile_main_focus(fe);
+    fe_reconcile_slot_focus(fe);
+}
+
+bool inq_frontend_set_save_slots(struct inq_frontend *fe,
+                                 const struct inq_save_slot_entry *slots, size_t count)
+{
+    if (!fe || (!slots && count > 0u) || count > SIZE_MAX / sizeof *slots ||
+        count > (size_t)INT32_MAX - 1u)
+        return false;
+    struct inq_save_slot_entry *next_owned = NULL;
+    if (!slots || count == 0u) {
+        count = 0u;
+    } else {
+        for (size_t i = 0u; i < count; ++i) {
+            if (!fe_slot_strings_terminated(&slots[i]))
+                return false;
+        }
+        next_owned = malloc(count * sizeof *slots);
+        if (!next_owned)
+            return false;
+        memcpy(next_owned, slots, count * sizeof *slots);
+    }
+
+    uint64_t hash = inq_world_save_slots_hash(next_owned, count);
+    apply_save_slots(fe, next_owned, count, hash, next_owned, NULL);
+    return true;
+}
+
+bool inq_frontend_bind_save_slots(struct inq_frontend *fe,
+                                  const struct inq_save_slot_cache *cache)
+{
+    if (!fe)
+        return false;
+    size_t count;
+    const struct inq_save_slot_entry *entries = inq_world_save_slot_cache_entries(cache, &count);
+    uint64_t hash = inq_world_save_slot_cache_hash(cache);
+    if (count > (size_t)INT32_MAX - 1u)
+        return false;
+    apply_save_slots(fe, entries, count, hash, NULL, cache);
+    return true;
+}
+
 void inq_frontend_set_has_quicksave(struct inq_frontend *fe, bool has_quicksave)
 {
     if (fe) {
@@ -608,7 +855,9 @@ void inq_frontend_set_has_quicksave(struct inq_frontend *fe, bool has_quicksave)
 void inq_frontend_set_has_disk_save(struct inq_frontend *fe, bool has_disk_save)
 {
     if (fe) {
-        fe->has_disk_save = has_disk_save;
+        fe->legacy_has_disk_save = has_disk_save;
+        if (!fe->slot_mode)
+            fe->has_disk_save = has_disk_save;
         fe_reconcile_main_focus(fe);
     }
 }
@@ -703,6 +952,7 @@ uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
     const struct inq_fe_new_game *d = &fe->draft;
     const uint32_t values[] = {
         fe->screen, fe->has_active_world, fe->has_in_memory_quicksave, fe->has_disk_save,
+        fe->slot_mode, fe->slot_actions_disabled,
         (uint32_t)fe->focus_index,
         (uint32_t)fe->hover_index, (uint32_t)fe->credits_scroll, fe->confirm_kind,
         (uint32_t)fe->confirm_focus, (uint32_t)fe->confirm_hover,
@@ -713,6 +963,12 @@ uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
     };
     for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i)
         inq_hash64_u32_le(&h, values[i]);
+    if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME) {
+        inq_hash64_u32_le(&h, (uint32_t)fe->slot_count);
+        inq_hash64_u32_le(&h, (uint32_t)fe->slot_selected);
+        inq_hash64_u32_le(&h, (uint32_t)fe->slot_scroll);
+        inq_hash64_u64_le(&h, fe->slots_hash);
+    }
     inq_hash64_bytes(&h, d->player_name, strlen(d->player_name) + 1);
     inq_hash64_bytes(&h, fe->name_edit, fe->name_edit_len + 1u);
     inq_hash64_bytes(&h, fe->ime_preedit, strlen(fe->ime_preedit) + 1);
@@ -722,9 +978,12 @@ uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
 
 bool inq_fe_main_btn_enabled(const struct inq_frontend *fe, int32_t idx)
 {
+    if (fe->slot_mode && fe->slot_actions_disabled && (idx == 2 || idx == 3))
+        return false;
     return idx == 0 || idx == 4 || idx == 5 || idx == 6 ||
            ((idx == 1 || idx == 2) && fe->has_active_world) ||
-           (idx == 3 && (fe->has_in_memory_quicksave || fe->has_disk_save));
+           (idx == 3 && (fe->slot_mode ? fe->has_disk_save :
+                        (fe->has_in_memory_quicksave || fe->has_disk_save)));
 }
 
 struct inq_rect_i32 inq_fe_options_ctrl_rect(const struct inq_frontend *fe,
@@ -840,12 +1099,21 @@ static bool apply_confirm_cmd(struct inq_frontend *fe, const struct inq_input_cm
             fe_distribute_points(&launch, &pts);
             start_new_game(fe, &launch, out_action);
         } else if (choice == 0 && kind == FE_CONFIRM_LOAD_GAME) {
-            out_action->kind = INQ_FE_ACT_QUICKLOAD;
+            out_action->kind = fe->has_confirm_slot ? INQ_FE_ACT_LOAD_SLOT : INQ_FE_ACT_QUICKLOAD;
+            if (fe->has_confirm_slot)
+                out_action->slot = fe->confirm_slot;
         } else if (choice == 0 && kind == FE_CONFIRM_SAVE_GAME) {
-            out_action->kind = INQ_FE_ACT_QUICKSAVE;
+            out_action->kind = fe->has_confirm_slot ? INQ_FE_ACT_SAVE_SLOT : INQ_FE_ACT_QUICKSAVE;
+            if (fe->has_confirm_slot)
+                out_action->slot = fe->confirm_slot;
+        } else if (choice == 0 && kind == FE_CONFIRM_DELETE_SLOT) {
+            out_action->kind = INQ_FE_ACT_DELETE_SLOT;
+            out_action->slot = fe->confirm_slot;
         } else if (choice == 0 && kind == FE_CONFIRM_QUIT_GAME) {
             out_action->kind = INQ_FE_ACT_QUIT;
         }
+        fe->has_confirm_slot = false;
+        fe->confirm_slot = (struct inq_fe_slot_action){0};
     }
     return true;
 }
@@ -916,6 +1184,11 @@ static void activate_main(struct inq_frontend *fe, int32_t idx, struct inq_fe_ac
         INQ_FE_ACT_NONE, INQ_FE_ACT_RESUME, INQ_FE_ACT_NONE, INQ_FE_ACT_QUICKLOAD,
         INQ_FE_ACT_NONE, INQ_FE_ACT_NONE, INQ_FE_ACT_QUIT
     };
+    if (fe->slot_mode && (idx == 2 || idx == 3)) {
+        fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+        out_action->kind = idx == 2 ? INQ_FE_ACT_OPEN_SAVE : INQ_FE_ACT_OPEN_LOAD;
+        return;
+    }
     if (idx == 2 && fe->has_active_world) {
         out_action->kind = INQ_FE_ACT_PROMPT_SAVE;
         return;
@@ -992,6 +1265,145 @@ scroll:
     return true;
 }
 
+static struct inq_fe_slot_action selected_slot_action(const struct inq_frontend *fe)
+{
+    int32_t idx = fe->slot_selected - (fe->screen == INQ_FE_SAVE_GAME);
+    const struct inq_save_slot_entry *slot = &fe->slots[idx];
+    struct inq_fe_slot_action action = {.id = slot->id};
+    memcpy(action.filename, slot->filename, sizeof action.filename);
+    return action;
+}
+
+static void prompt_slot_action(struct inq_frontend *fe, enum fe_confirm_kind kind,
+                                struct inq_fe_slot_action action)
+{
+    fe->confirm_kind = kind;
+    fe->confirm_slot = action;
+    fe->has_confirm_slot = true;
+    fe->confirm_focus = 1;
+    fe->confirm_hover = -1;
+    fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+}
+
+static void activate_slot(struct inq_frontend *fe, struct inq_fe_action *out_action)
+{
+    if (!inq_fe_slot_ctrl_enabled(fe, 0))
+        return;
+    if (fe->screen == INQ_FE_SAVE_GAME) {
+        if (fe->slot_selected > 0) {
+            prompt_slot_action(fe, FE_CONFIRM_SAVE_GAME, selected_slot_action(fe));
+            return;
+        }
+        out_action->kind = INQ_FE_ACT_SAVE_SLOT;
+        out_action->slot.is_new_slot = true;
+    } else {
+        struct inq_fe_slot_action action = selected_slot_action(fe);
+        if (fe->has_active_world) {
+            prompt_slot_action(fe, FE_CONFIRM_LOAD_GAME, action);
+            return;
+        }
+        out_action->kind = INQ_FE_ACT_LOAD_SLOT;
+        out_action->slot = action;
+    }
+    fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+}
+
+static bool apply_slot_screen_cmd(struct inq_frontend *fe, const struct inq_input_cmd *cmd,
+                                  struct inq_rect_i32 fit,
+                                  struct inq_fe_action *out_action)
+{
+    int32_t rows = inq_fe_slot_row_count(fe);
+    int32_t sidebar = fe->screen == INQ_FE_SAVE_GAME ? 2 : 3;
+    switch (cmd->kind) {
+    case INQ_CMD_CURSOR_MOVE:
+    case INQ_CMD_PRIMARY_ACTION: {
+        int32_t visible = inq_fe_clamp_i32(rows - fe->slot_scroll, 0, FE_SLOT_VISIBLE_ROWS);
+        int32_t row = hit_test(fe, cmd, fit, visible, inq_fe_slot_row_rect);
+        int32_t ctrl = hit_test(fe, cmd, fit, 4, inq_fe_slot_ctrl_rect);
+        if (cmd->kind == INQ_CMD_CURSOR_MOVE) {
+            fe->hover_index = ctrl >= 0 ? ctrl : (row >= 0 ? 100 + row : -1);
+            if ((ctrl == 0 || ctrl == 1) && inq_fe_slot_ctrl_enabled(fe, ctrl))
+                fe->focus_index = ctrl;
+        } else if (row >= 0) {
+            fe->slot_selected = fe->slot_scroll + row;
+            fe->focus_index = 0;
+            fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+        } else if (ctrl == 0) {
+            fe->focus_index = 0;
+            activate_slot(fe, out_action);
+        } else if (ctrl >= 0) {
+            if (inq_fe_slot_ctrl_enabled(fe, ctrl)) {
+                if (ctrl == 1) {
+                    fe->focus_index = 1;
+                    prompt_slot_action(fe, FE_CONFIRM_DELETE_SLOT, selected_slot_action(fe));
+                } else {
+                    fe->slot_scroll += ctrl == 2 ? -1 : 1;
+                    if (fe->hover_index >= 100)
+                        fe->hover_index = -1;
+                    fe_reconcile_slot_focus(fe);
+                    fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+                }
+            }
+        } else if (inq_fe_rect_contains(inq_fe_main_btn_rect(fe, sidebar, fit), cmd->x, cmd->y)) {
+            change_screen(fe, INQ_FE_MAIN, sidebar);
+        }
+        return true;
+    }
+    case INQ_CMD_SCROLL: {
+        int32_t next_scroll = inq_fe_clamp_i32((int64_t)fe->slot_scroll - cmd->dy, 0,
+                                             inq_fe_slot_max_scroll(fe));
+        if (next_scroll != fe->slot_scroll) {
+            fe->slot_scroll = next_scroll;
+            if (fe->hover_index >= 100)
+                fe->hover_index = -1;
+        }
+        fe_reconcile_slot_focus(fe);
+        return true;
+    }
+    case INQ_CMD_MENU_NAV:
+        if (cmd->dy != 0) {
+            if (rows > 0) {
+                fe->slot_selected = inq_fe_clamp_i32((int64_t)fe->slot_selected + cmd->dy,
+                                                    0, rows - 1);
+                if (fe->slot_selected < fe->slot_scroll)
+                    fe->slot_scroll = fe->slot_selected;
+                else if (fe->slot_selected >= fe->slot_scroll + FE_SLOT_VISIBLE_ROWS)
+                    fe->slot_scroll = fe->slot_selected - FE_SLOT_VISIBLE_ROWS + 1;
+            }
+            fe->focus_index = 0;
+            fe->hover_index = -1;
+            return true;
+        }
+        if (cmd->dx == 0)
+            return true;
+        break;
+    case INQ_CMD_SCREEN_NEXT_TAB:
+    case INQ_CMD_SCREEN_PREV_TAB:
+        break;
+    case INQ_CMD_MENU_CONFIRM:
+        if (fe->focus_index == 1 && inq_fe_slot_ctrl_enabled(fe, 1))
+            prompt_slot_action(fe, FE_CONFIRM_DELETE_SLOT, selected_slot_action(fe));
+        else
+            activate_slot(fe, out_action);
+        return true;
+    case INQ_CMD_MENU_CANCEL:
+    case INQ_CMD_PAUSE_TOGGLE:
+    case INQ_CMD_SECONDARY_ACTION:
+        change_screen(fe, INQ_FE_MAIN, sidebar);
+        return true;
+    default:
+        return false;
+    }
+
+    if (inq_fe_slot_ctrl_enabled(fe, 1)) {
+        fe->focus_index = fe->focus_index == 1 ? 0 : 1;
+        fe->hover_index = -1;
+    } else {
+        fe->focus_index = 0;
+    }
+    return true;
+}
+
 bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd *cmd,
                             uint32_t vw, uint32_t vh, struct inq_fe_action *out_action)
 {
@@ -1019,6 +1431,8 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         return apply_confirm_cmd(fe, cmd, fit, out_action);
 
     int32_t step = cmd->dy ? cmd->dy : cmd->dx;
+    if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME)
+        return apply_slot_screen_cmd(fe, cmd, fit, out_action);
     if (fe->screen == INQ_FE_CREDITS)
         return apply_credits_cmd(fe, cmd, fit, step);
     if ((size_t)fe->screen >= sizeof menus / sizeof menus[0])

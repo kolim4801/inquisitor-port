@@ -71,6 +71,177 @@ struct inq_save_file_id {
     uint64_t content_hash;
 };
 
+enum { INQ_SAVE_SLOT_NAME_MAX = 256u, INQ_SAVE_SLOT_LIST_MAX = 32u };
+
+struct inq_save_slot_entry {
+    char filename[INQ_SAVE_SLOT_NAME_MAX];
+    struct inq_save_meta meta;
+    struct inq_save_file_id id;
+};
+
+struct inq_hash64;
+struct inq_save_slot_cache;
+
+void inq_world_save_slot_hash_entry(struct inq_hash64 *hash,
+                                    const struct inq_save_slot_entry *slot);
+uint64_t inq_world_save_slots_hash(const struct inq_save_slot_entry *slots, size_t count);
+void inq_world_save_slot_cache_destroy(struct inq_save_slot_cache *cache);
+const struct inq_save_slot_entry *inq_world_save_slot_cache_entries(
+    const struct inq_save_slot_cache *cache, size_t *out_count);
+uint64_t inq_world_save_slot_cache_hash(const struct inq_save_slot_cache *cache);
+bool inq_world_save_slot_cache_find(const struct inq_save_slot_cache *cache,
+                                    const char *filename, size_t *out_index);
+
+/* Create missing directories with mode 0700 and verify the private save
+ * directory is writable. Reject symlinks, "..", and unsafe ancestors.
+ * Creating missing directories requires readable immediate parents for fsync
+ * durability. Existing intermediate ancestors need only search permission
+ * (opened with O_PATH).
+ * Creating missing directories under a restrictive umask that masks owner
+ * 0700 bits requires filesystem RENAME_NOREPLACE support. */
+bool inq_world_save_ensure_dir(const char *dir_path);
+
+struct inq_save_dir_cache {
+    bool valid;
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t nlink;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    int64_t ctime_sec;
+    int64_t ctime_nsec;
+    uint64_t entries_count;
+    uint64_t entries_sum;
+    uint64_t entries_xor;
+};
+
+/* Snapshot the private 0700 directory metadata and fstatat(..., AT_SYMLINK_NOFOLLOW)
+ * metadata of all non-hidden .inqs candidates. Detect in-place edits, truncations,
+ * chmod, additions, and deletions without opening or decoding save files.
+ * Update *cache when supplied. Return true if metadata changed, the cache was
+ * invalid or absent, or the directory is inaccessible. Unsupported builds
+ * return false and invalidate the cache. */
+bool inq_world_save_dir_changed(const char *dir_path, struct inq_save_dir_cache *cache);
+
+/* O(1) parent-directory metadata check (no directory walk or per-entry stat).
+ * Returns true if the directory's own dev/ino/nlink/mtime/ctime changed, the
+ * cache is invalid or absent, or the directory is inaccessible; updates the
+ * directory fields in *cache on success. Unsupported builds return false
+ * and invalidate *cache. */
+bool inq_world_save_dir_stat_changed(const char *dir_path, struct inq_save_dir_cache *cache);
+
+struct inq_save_dir_watch;
+
+/* Watch the private save directory for changes. Return NULL on failure or
+ * on unsupported builds. */
+struct inq_save_dir_watch *inq_world_save_dir_watch_create(const char *dir_path);
+
+/* Release the directory watch. Accepts NULL. */
+void inq_world_save_dir_watch_destroy(struct inq_save_dir_watch *watch);
+
+/* Poll for changes without walking the directory. Return true while the watch
+ * is usable. Set *out_needs_scan on changes or failure when supplied. */
+bool inq_world_save_dir_watch_poll(struct inq_save_dir_watch *watch, const char *dir_path,
+                                   bool *out_needs_scan);
+
+/* Scan all raw directory entries in the private save directory (regardless of
+ * file type, permissions, validity, or save mode) matching save_<digits>.inqs
+ * (ASCII case-insensitive) to choose the next index (1 if none). If both
+ * highest indices are occupied, try the lowest free index in 1..1024.
+ * On failure, set *out_index to zero if provided. */
+bool inq_world_save_next_slot_index(const char *dir_path, uint64_t *out_index);
+
+/* Generate a random save_u<16 hex digits>.inqs basename. */
+bool inq_world_save_make_unique_slot_name(char *out_name, size_t out_cap);
+
+/* List valid private, non-hidden .inqs saves of the expected mode, sorted by descending
+ * saved_unix_sec, descending tick, then ascending filename. With out_entries,
+ * write at most max_entries and report the number written in out_count.
+ * With NULL out_entries, report the total matching count. out_count may be NULL. */
+bool inq_world_save_list_dir(const char *dir_path, enum inq_save_mode expected_mode,
+                             struct inq_save_slot_entry *out_entries, size_t max_entries,
+                             size_t *out_count);
+
+/* List all valid private, non-hidden .inqs saves of the expected mode, newest-first
+ * with the same ordering as inq_world_save_list_dir. Both output pointers are
+ * required. The caller must free() the returned array. An empty list sets
+ * *out_entries = NULL and *out_count = 0. */
+bool inq_world_save_list_dir_alloc(const char *dir_path, enum inq_save_mode expected_mode,
+                                   struct inq_save_slot_entry **out_entries,
+                                   size_t *out_count);
+
+enum inq_save_scan_status {
+    INQ_SAVE_SCAN_PENDING = 0,
+    INQ_SAVE_SCAN_DONE = 1,
+    INQ_SAVE_SCAN_FAILED = 2
+};
+
+struct inq_save_dir_scan;
+
+/* Start an incremental scan of the private 0700 save directory for saves of
+ * expected_mode. When prev_entries is supplied, unchanged entries matching
+ * filename and fstatat metadata are reused without reopening or decoding.
+ * Returns NULL on immediate open/allocation failure. */
+struct inq_save_dir_scan *inq_world_save_scan_begin(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_entry *prev_entries, size_t prev_count);
+
+/* Keep cache alive until the scan completes or is destroyed. Pass NULL for
+ * an initial scan. */
+struct inq_save_dir_scan *inq_world_save_scan_begin_cached(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_cache *cache);
+
+/* Like inq_world_save_scan_begin_cached, except revalidate_contents == true
+ * re-reads and re-verifies every candidate file under the step budget instead of
+ * reusing entries on matching stat metadata alone. When all valid and invalid
+ * entries still match cache, inq_world_save_scan_changed(scan) remains false. */
+struct inq_save_dir_scan *inq_world_save_scan_begin_cached_ex(
+    const char *dir_path, enum inq_save_mode expected_mode,
+    const struct inq_save_slot_cache *cache, bool revalidate_contents);
+
+/* A completed unchanged scan leaves the original cache with the caller.
+ * A completed changed scan can transfer its results once. */
+bool inq_world_save_scan_changed(const struct inq_save_dir_scan *scan);
+struct inq_save_slot_cache *inq_world_save_scan_take_cache(struct inq_save_dir_scan *scan);
+
+/* Advance an active scan, decoding at most max_decodes new/changed files.
+ * budget_ns is a cooperative soft budget in monotonic nanoseconds (0 = unlimited),
+ * checked between directory entries, 16 KiB read/hash chunks, and decode/sort/merge
+ * steps. I/O is single-threaded and cooperative. Individual kernel calls and
+ * final record validation complete atomically within their step. */
+enum inq_save_scan_status inq_world_save_scan_step(
+    struct inq_save_dir_scan *scan, size_t max_decodes, uint64_t budget_ns);
+
+/* Use the raw directory names from a completed scan to choose the next index.
+ * If both highest indices are occupied, try the lowest free index in 1..1024.
+ * On failure, set *out_index to zero if provided. */
+bool inq_world_save_scan_next_slot_index(const struct inq_save_dir_scan *scan,
+                                        uint64_t *out_index);
+
+/* Transfer ownership of changed, newest-first results after INQ_SAVE_SCAN_DONE.
+ * Caller must free(*out_entries). Empty list sets *out_entries = NULL, *out_count = 0. */
+bool inq_world_save_scan_take(struct inq_save_dir_scan *scan,
+                              struct inq_save_slot_entry **out_entries,
+                              size_t *out_count);
+
+/* Release an active or completed scan and any untaken results. */
+void inq_world_save_scan_destroy(struct inq_save_dir_scan *scan);
+
+enum inq_save_delete_status {
+    INQ_SAVE_DELETE_OK = 0,       /* file verified, unlinked, and parent directory synced */
+    INQ_SAVE_DELETE_UNSYNCED = 1, /* file verified and unlinked, but parent sync/close failed */
+    INQ_SAVE_DELETE_FAILED = 2    /* failed without removing the target file */
+};
+
+/* Under the 0700 directory save lock (.inqs.lock), verify that path is a
+ * private save of expected_mode matching expected_existing, then unlink it
+ * and fsync the parent directory. Callers must exclude uncooperative external
+ * writers from the dedicated 0700 save directory. */
+enum inq_save_delete_status inq_world_save_delete_private_file(
+    const char *path, enum inq_save_mode expected_mode,
+    const struct inq_save_file_id *expected_existing);
+
 /* The legacy wrapper (true, NULL, NULL) also rejects different-class saves.
  * All forms return INQ_SAVE_WRITE_FAILED for non-private, unrelated or corrupt
  * targets and opposite-mode saves.
@@ -117,12 +288,22 @@ bool inq_world_save_read_private_file(const char *path, enum inq_save_mode expec
 enum inq_save_read_status {
     INQ_SAVE_READ_OK = 0,
     INQ_SAVE_READ_MISSING,
-    INQ_SAVE_READ_FAILED
+    INQ_SAVE_READ_FAILED,
+    INQ_SAVE_READ_CHANGED
 };
 /* Same private-file checks. Pass NULL for out_save to validate and optionally
  * read metadata without allocating or modifying a caller-owned snapshot. */
 enum inq_save_read_status inq_world_save_read_private_file_status(
     const char *path, enum inq_save_mode expected_mode,
+    struct inq_world_save *out_save, struct inq_save_meta *out_meta);
+
+/* With a non-NULL expected_existing, missing targets return INQ_SAVE_READ_MISSING.
+ * Non-private, symlink, unreadable, or invalid-size targets return INQ_SAVE_READ_FAILED.
+ * A readable private target whose live identity differs returns INQ_SAVE_READ_CHANGED
+ * without modifying out_save or out_meta. */
+enum inq_save_read_status inq_world_save_read_private_file_id_status(
+    const char *path, enum inq_save_mode expected_mode,
+    const struct inq_save_file_id *expected_existing,
     struct inq_world_save *out_save, struct inq_save_meta *out_meta);
 
 struct inq_save_probe_cache {

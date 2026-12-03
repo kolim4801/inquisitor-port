@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+#if defined(__linux__)
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "input/input.h"
 #include "ui/frontend_priv.h"
 
@@ -8,6 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__linux__)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -722,6 +736,432 @@ cleanup:
     return result;
 }
 
+enum { TEST_SLOT_COUNT = 8, MANY_TEST_SLOTS = 40 };
+
+static void fill_test_slots(struct inq_save_slot_entry *slots, int32_t count)
+{
+    for (int32_t i = 0; i < count; ++i) {
+        struct inq_save_slot_entry *slot = &slots[i];
+        *slot = (struct inq_save_slot_entry){0};
+        snprintf(slot->filename, sizeof slot->filename, "slot-%u.inqs", (unsigned)i);
+        snprintf(slot->meta.label, sizeof slot->meta.label, "Test Save %u", (unsigned)i);
+        slot->meta.saved_unix_sec = INT64_C(1700000000) - i;
+        slot->meta.level = 10 + i;
+        slot->meta.player_class = (uint8_t)(i % INQ_CLASS_COUNT);
+        slot->id.valid = true;
+        slot->id.ino = 100u + (uint64_t)i;
+        slot->id.content_hash = UINT64_C(0x123456789abcdef0) + (uint64_t)i;
+    }
+}
+
+static int test_unit_slot_refresh(void)
+{
+    struct inq_frontend *fe = inq_frontend_create(NULL);
+    struct inq_save_slot_entry browse_slots[TEST_SLOT_COUNT];
+    const enum inq_fe_screen screens[] = {INQ_FE_LOAD_GAME, INQ_FE_SAVE_GAME};
+    struct inq_rect_i32 fit = inq_fe_calc_menu_fit(WIDTH, HEIGHT);
+    int result = EXIT_FAILURE;
+
+    CHECK(fe);
+    inq_frontend_set_slot_mode(fe, true);
+    fill_test_slots(browse_slots, TEST_SLOT_COUNT);
+    CHECK(inq_frontend_set_save_slots(fe, browse_slots, 1u));
+    inq_frontend_open(fe, INQ_FE_MAIN, false);
+    CHECK(fe->has_disk_save);
+    inq_frontend_set_slot_mode(fe, false);
+    CHECK(!fe->has_disk_save && !inq_fe_main_btn_enabled(fe, 3));
+    inq_frontend_set_slot_mode(fe, true);
+    CHECK(fe->has_disk_save && inq_fe_main_btn_enabled(fe, 3));
+    uint64_t main_hash = inq_frontend_visual_hash(fe);
+    inq_frontend_set_slot_actions_disabled(fe, true);
+    CHECK(inq_frontend_visual_hash(fe) != main_hash);
+    inq_frontend_set_slot_actions_disabled(fe, false);
+    CHECK(inq_frontend_visual_hash(fe) == main_hash);
+    CHECK(inq_frontend_set_save_slots(fe, browse_slots, 2u));
+    CHECK(fe->has_disk_save && inq_frontend_visual_hash(fe) == main_hash);
+
+    for (size_t i = 0; i < sizeof screens / sizeof screens[0]; ++i) {
+        struct inq_save_slot_entry slots[4];
+        int32_t offset = screens[i] == INQ_FE_SAVE_GAME;
+
+        fill_test_slots(slots, 4);
+        if (screens[i] == INQ_FE_LOAD_GAME) {
+            CHECK(inq_frontend_set_save_slots(fe, slots, 4u));
+            inq_frontend_open(fe, INQ_FE_LOAD_GAME, true);
+            point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, 0, fit));
+            CHECK(fe->slot_selected == 0);
+            point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_ctrl_rect(fe, 1, fit));
+            CHECK(inq_frontend_has_confirm(fe));
+            CHECK(inq_frontend_set_save_slots(fe, slots + 1, 3u));
+            CHECK(!inq_frontend_has_confirm(fe));
+        }
+        /* Use slots[1..3] as A, B, C and slot[0] as X. */
+        CHECK(inq_frontend_set_save_slots(fe, slots + 1, 3u));
+        inq_frontend_open(fe, screens[i], true);
+        if (offset) {
+            CHECK(inq_frontend_set_save_slots(fe, slots, 4u));
+            CHECK(fe->slot_selected == 0);
+            CHECK(inq_frontend_set_save_slots(fe, slots + 1, 3u));
+            CHECK(fe->slot_selected == 0 && inq_fe_slot_ctrl_enabled(fe, 0));
+        }
+
+        point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, 1 + offset, fit));
+        CHECK(fe->slot_selected == 1 + offset);
+        CHECK(inq_frontend_set_save_slots(fe, slots, 4u));
+        CHECK(fe->slot_selected == 2 + offset);
+        CHECK(inq_fe_slot_ctrl_enabled(fe, 0) && inq_fe_slot_ctrl_enabled(fe, 1));
+
+        slots[2] = slots[3];
+        CHECK(inq_frontend_set_save_slots(fe, slots, 3u));
+        CHECK(fe->slot_selected == -1);
+        CHECK(!inq_fe_slot_ctrl_enabled(fe, 0) && !inq_fe_slot_ctrl_enabled(fe, 1));
+
+        point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, 1 + offset, fit));
+        CHECK(fe->slot_selected == 1 + offset);
+        ++slots[1].id.content_hash;
+        CHECK(inq_frontend_set_save_slots(fe, slots, 3u));
+        CHECK(fe->slot_selected == -1);
+        CHECK(!inq_fe_slot_ctrl_enabled(fe, 0) && !inq_fe_slot_ctrl_enabled(fe, 1));
+    }
+
+    CHECK(inq_frontend_set_save_slots(fe, browse_slots, TEST_SLOT_COUNT));
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, true);
+    CHECK(fe->slot_selected == 0 && fe->slot_scroll == 0);
+    point(fe, INQ_CMD_CURSOR_MOVE, inq_fe_slot_row_rect(fe, 1, fit));
+    CHECK(fe->hover_index == 101);
+    send(fe, INQ_CMD_SCROLL, -1, 0u);
+    CHECK(fe->slot_scroll == 1 && fe->hover_index == -1);
+
+    point(fe, INQ_CMD_CURSOR_MOVE, inq_fe_slot_row_rect(fe, 1, fit));
+    CHECK(fe->hover_index == 101);
+    CHECK(inq_frontend_set_save_slots(fe, browse_slots, TEST_SLOT_COUNT));
+    CHECK(fe->hover_index == -1);
+
+    point(fe, INQ_CMD_CURSOR_MOVE, inq_fe_slot_row_rect(fe, 1, fit));
+    CHECK(fe->hover_index == 101);
+    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_ctrl_rect(fe, 2, fit));
+    CHECK(fe->slot_scroll == 0 && fe->hover_index == -1);
+
+    send(fe, INQ_CMD_SCROLL, -2, 0u);
+    CHECK(fe->slot_scroll == 2);
+    CHECK(!inq_fe_slot_ctrl_enabled(fe, 0));
+    CHECK(inq_frontend_set_save_slots(fe, browse_slots, TEST_SLOT_COUNT));
+    CHECK(fe->slot_selected == 0 && fe->slot_scroll == 2);
+    CHECK(!inq_fe_slot_ctrl_enabled(fe, 0));
+    result = EXIT_SUCCESS;
+
+cleanup:
+    inq_frontend_destroy(fe);
+    return result;
+}
+
+static int test_unit_slot_render(void)
+{
+    struct inq_frontend *fe = inq_frontend_create(NULL);
+    struct inq_sw_fb fb = {0};
+    struct inq_save_slot_entry slots[2];
+    struct inq_rect_i32 fit = inq_fe_calc_menu_fit(WIDTH, HEIGHT);
+    uint64_t digests[3];
+    int result = EXIT_FAILURE;
+
+    CHECK(fe && !fe->has_gfx_slotbox && inq_sw_fb_create(&fb, WIDTH, HEIGHT));
+    fill_test_slots(slots, 2);
+    inq_frontend_set_slot_mode(fe, true);
+    CHECK(inq_frontend_set_save_slots(fe, slots, 2u));
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, false);
+    CHECK(fe->slot_selected == 0 && fe->hover_index == -1);
+    CHECK(frame(fe, &fb, 1u, digests, 0u));
+
+    struct inq_rect_i32 row_one = inq_fe_slot_row_rect(fe, 1, fit);
+    point(fe, INQ_CMD_CURSOR_MOVE, row_one);
+    CHECK(fe->slot_selected == 0 && fe->hover_index == 101);
+    CHECK(frame(fe, &fb, 1u, digests, 1u));
+
+    point(fe, INQ_CMD_PRIMARY_ACTION, row_one);
+    point(fe, INQ_CMD_CURSOR_MOVE, (struct inq_rect_i32){0, 0, 1, 1});
+    CHECK(fe->slot_selected == 1 && fe->hover_index == -1);
+    CHECK(frame(fe, &fb, 1u, digests, 2u));
+    result = EXIT_SUCCESS;
+
+cleanup:
+    inq_sw_fb_destroy(&fb);
+    inq_frontend_destroy(fe);
+    return result;
+}
+
+static bool slot_action_matches(const struct inq_fe_action *act, enum inq_fe_action_kind kind,
+                                const struct inq_save_slot_entry *slot)
+{
+    const struct inq_save_file_id *a = &act->slot.id;
+    const struct inq_save_file_id *b = &slot->id;
+    return act->kind == kind && !act->slot.is_new_slot &&
+           strcmp(act->slot.filename, slot->filename) == 0 &&
+           a->valid == b->valid && a->parent_dev == b->parent_dev &&
+           a->parent_ino == b->parent_ino && a->dev == b->dev && a->ino == b->ino &&
+           a->nlink == b->nlink && a->size == b->size && a->file_mode == b->file_mode &&
+           a->uid == b->uid && a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
+           a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec &&
+           a->content_hash == b->content_hash;
+}
+
+static void drain_sfx(struct inq_frontend *fe)
+{
+    while (inq_frontend_pop_sfx(fe) != INQ_FE_SFX_NONE)
+        ;
+}
+
+static int test_unit_slots(void)
+{
+    struct inq_frontend *fe = inq_frontend_create(NULL);
+    struct inq_sw_fb slot_fb = {0};
+    static struct inq_save_slot_entry slots[MANY_TEST_SLOTS];
+    const enum inq_fe_screen screens[] = {INQ_FE_LOAD_GAME, INQ_FE_SAVE_GAME};
+    struct inq_rect_i32 fit = inq_fe_calc_menu_fit(WIDTH, HEIGHT);
+    int result = EXIT_FAILURE;
+
+    CHECK(fe && inq_sw_fb_create(&slot_fb, WIDTH, HEIGHT));
+    fill_test_slots(slots, MANY_TEST_SLOTS);
+    inq_frontend_set_slot_mode(fe, true);
+    inq_frontend_open(fe, INQ_FE_MAIN, false);
+    struct inq_rect_i32 save_sidebar = inq_fe_main_btn_rect(fe, 2, fit);
+    struct inq_rect_i32 load_sidebar = inq_fe_main_btn_rect(fe, 3, fit);
+    CHECK(!inq_fe_main_btn_enabled(fe, 3));
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load_sidebar).kind == INQ_FE_ACT_NONE);
+
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, false);
+    CHECK(!inq_fe_slot_ctrl_enabled(fe, 0));
+    CHECK(!inq_fe_slot_ctrl_enabled(fe, 1));
+
+    inq_frontend_open(fe, INQ_FE_MAIN, false);
+    CHECK(inq_frontend_set_save_slots(fe, slots, 1u));
+    CHECK(!inq_frontend_set_save_slots(NULL, NULL, 0u));
+    CHECK(!inq_frontend_set_save_slots(fe, NULL, 1u));
+    CHECK(!inq_frontend_set_save_slots(fe, slots, (size_t)INT32_MAX));
+    struct inq_save_slot_entry bad_slot = slots[0];
+    memset(bad_slot.filename, 'a', sizeof bad_slot.filename);
+    CHECK(!inq_frontend_set_save_slots(fe, &bad_slot, 1u));
+    bad_slot = slots[0];
+    memset(bad_slot.meta.label, 'b', sizeof bad_slot.meta.label);
+    CHECK(!inq_frontend_set_save_slots(fe, &bad_slot, 1u));
+    bad_slot = slots[0];
+    memset(bad_slot.meta.level_name, 'c', sizeof bad_slot.meta.level_name);
+    CHECK(!inq_frontend_set_save_slots(fe, &bad_slot, 1u));
+    CHECK(fe->slot_count == 1u);
+    CHECK(inq_fe_main_btn_enabled(fe, 3));
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load_sidebar).kind == INQ_FE_ACT_OPEN_LOAD);
+    inq_frontend_open(fe, INQ_FE_MAIN, true);
+    CHECK(inq_fe_main_btn_enabled(fe, 2));
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, save_sidebar).kind == INQ_FE_ACT_OPEN_SAVE);
+
+    CHECK(inq_frontend_set_save_slots(fe, slots, TEST_SLOT_COUNT));
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, false);
+    struct inq_rect_i32 load = inq_fe_slot_ctrl_rect(fe, 0, fit);
+    struct inq_rect_i32 delete_load = inq_fe_slot_ctrl_rect(fe, 1, fit);
+    struct inq_rect_i32 up = inq_fe_slot_ctrl_rect(fe, 2, fit);
+    struct inq_rect_i32 down = inq_fe_slot_ctrl_rect(fe, 3, fit);
+    uint64_t top = inq_frontend_visual_hash(fe);
+    send(fe, INQ_CMD_SCROLL, -1, 0u);
+    uint64_t middle = inq_frontend_visual_hash(fe);
+    CHECK(fe->slot_scroll == 1 && middle != top);
+    point(fe, INQ_CMD_PRIMARY_ACTION, down);
+    uint64_t bottom = inq_frontend_visual_hash(fe);
+    CHECK(fe->slot_scroll == 2 && bottom != middle && bottom != top);
+    point(fe, INQ_CMD_PRIMARY_ACTION, up);
+    CHECK(fe->slot_scroll == 1 && inq_frontend_visual_hash(fe) == middle);
+    send(fe, INQ_CMD_MENU_NAV, 1, 0u);
+    CHECK(fe->slot_selected == 1 && fe->slot_scroll == 1);
+    CHECK(inq_frontend_visual_hash(fe) != middle);
+
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, 5, fit)).kind ==
+          INQ_FE_ACT_NONE);
+    CHECK(fe->slot_selected == 6);
+    struct inq_fe_action act = point(fe, INQ_CMD_PRIMARY_ACTION, load);
+    CHECK(slot_action_matches(&act, INQ_FE_ACT_LOAD_SLOT, &slots[6]));
+    CHECK(!inq_frontend_has_confirm(fe));
+
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, true);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, 2, fit)).kind ==
+          INQ_FE_ACT_NONE);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_LOAD_GAME);
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
+    CHECK(slot_action_matches(&act, INQ_FE_ACT_LOAD_SLOT, &slots[2]));
+    CHECK(!inq_frontend_has_confirm(fe));
+
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, delete_load).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_DELETE_SLOT);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 1, fit)).kind ==
+          INQ_FE_ACT_NONE);
+    CHECK(!inq_frontend_has_confirm(fe) && !fe->has_confirm_slot);
+    CHECK(inq_frontend_screen(fe) == INQ_FE_LOAD_GAME &&
+          fe->slot_count == TEST_SLOT_COUNT && fe->slot_selected == 2);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, delete_load).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_DELETE_SLOT);
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
+    CHECK(slot_action_matches(&act, INQ_FE_ACT_DELETE_SLOT, &slots[2]));
+    CHECK(!inq_frontend_has_confirm(fe));
+
+    drain_sfx(fe);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load_sidebar).kind == INQ_FE_ACT_NONE);
+    CHECK(inq_frontend_screen(fe) == INQ_FE_MAIN);
+    CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
+    CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_NONE);
+
+    inq_frontend_open(fe, INQ_FE_SAVE_GAME, true);
+    struct inq_rect_i32 save = inq_fe_slot_ctrl_rect(fe, 0, fit);
+    struct inq_rect_i32 delete_save = inq_fe_slot_ctrl_rect(fe, 1, fit);
+    CHECK(fe->slot_selected == 0);
+    CHECK(inq_fe_slot_ctrl_enabled(fe, 0));
+    CHECK(!inq_fe_slot_ctrl_enabled(fe, 1));
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, save);
+    CHECK(act.kind == INQ_FE_ACT_SAVE_SLOT && act.slot.is_new_slot);
+    CHECK(!inq_frontend_has_confirm(fe));
+
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, 1, fit)).kind ==
+          INQ_FE_ACT_NONE);
+    CHECK(fe->slot_selected == 1);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, save).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_SAVE_GAME);
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
+    CHECK(slot_action_matches(&act, INQ_FE_ACT_SAVE_SLOT, &slots[0]));
+    CHECK(!inq_frontend_has_confirm(fe));
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, delete_save).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_DELETE_SLOT);
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
+    CHECK(slot_action_matches(&act, INQ_FE_ACT_DELETE_SLOT, &slots[0]));
+    CHECK(!inq_frontend_has_confirm(fe));
+
+    drain_sfx(fe);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, save_sidebar).kind == INQ_FE_ACT_NONE);
+    CHECK(inq_frontend_screen(fe) == INQ_FE_MAIN);
+    CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
+    CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_NONE);
+
+    for (size_t i = 0; i < sizeof screens / sizeof screens[0]; ++i) {
+        bool saving = screens[i] == INQ_FE_SAVE_GAME;
+        inq_frontend_open(fe, screens[i], true);
+        CHECK(fe->slot_count == TEST_SLOT_COUNT);
+        struct inq_rect_i32 primary = inq_fe_slot_ctrl_rect(fe, 0, fit);
+        struct inq_rect_i32 delete_slot = inq_fe_slot_ctrl_rect(fe, 1, fit);
+        /* Save row 0 creates a new slot. Row 1 also exercises the Delete guard. */
+        for (int32_t row = 0; row <= saving; ++row) {
+            CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, row, fit)).kind ==
+                  INQ_FE_ACT_NONE);
+            CHECK(fe->slot_selected == row);
+            send(fe, INQ_CMD_SCROLL, -2, 0u);
+            CHECK(fe->slot_selected == row && fe->slot_scroll > fe->slot_selected);
+            CHECK(!inq_fe_slot_ctrl_enabled(fe, 0));
+            CHECK(!inq_fe_slot_ctrl_enabled(fe, 1));
+            CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, primary).kind == INQ_FE_ACT_NONE);
+            CHECK(fe->confirm_kind == FE_CONFIRM_NONE);
+            CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, delete_slot).kind == INQ_FE_ACT_NONE);
+            CHECK(fe->confirm_kind == FE_CONFIRM_NONE);
+            CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+            CHECK(fe->confirm_kind == FE_CONFIRM_NONE);
+            send(fe, INQ_CMD_SCROLL, 2, 0u);
+            CHECK(fe->slot_scroll == 0 && fe->slot_selected == row);
+            CHECK(inq_fe_slot_ctrl_enabled(fe, 0));
+            CHECK(inq_fe_slot_ctrl_enabled(fe, 1) == (!saving || row > 0));
+        }
+    }
+
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, false);
+    CHECK(fe->slot_count == TEST_SLOT_COUNT && fe->slot_selected == 0);
+    uint64_t slot_hash = inq_frontend_visual_hash(fe);
+    uint64_t slot_digests[2];
+    CHECK(frame(fe, &slot_fb, 1u, slot_digests, 0u));
+    apply(fe, (struct inq_input_cmd){.kind = INQ_CMD_MENU_NAV, .dx = 1});
+    CHECK(fe->focus_index == 1 && inq_frontend_visual_hash(fe) != slot_hash);
+    CHECK(frame(fe, &slot_fb, 1u, slot_digests, 1u));
+    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_DELETE_SLOT);
+    apply(fe, (struct inq_input_cmd){.kind = INQ_CMD_MENU_NAV, .dx = -1});
+    act = send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u);
+    CHECK(slot_action_matches(&act, INQ_FE_ACT_DELETE_SLOT, &slots[0]));
+    CHECK(fe->focus_index == 1);
+    send(fe, INQ_CMD_SCROLL, -2, 0u);
+    CHECK(!inq_fe_slot_ctrl_enabled(fe, 1) && fe->focus_index == 0);
+
+    inq_frontend_open(fe, INQ_FE_SAVE_GAME, true);
+    CHECK(fe->slot_selected == 0 && !inq_fe_slot_ctrl_enabled(fe, 1));
+    apply(fe, (struct inq_input_cmd){.kind = INQ_CMD_MENU_NAV, .dx = 1});
+    CHECK(fe->focus_index == 0);
+    act = send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u);
+    CHECK(act.kind == INQ_FE_ACT_SAVE_SLOT && act.slot.is_new_slot);
+    CHECK(!inq_frontend_has_confirm(fe));
+
+    send(fe, INQ_CMD_MENU_NAV, 1, 0u);
+    CHECK(fe->slot_selected == 1);
+    send(fe, INQ_CMD_SCREEN_NEXT_TAB, 0, 0u);
+    CHECK(fe->focus_index == 1);
+    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_DELETE_SLOT);
+    send(fe, INQ_CMD_MENU_CANCEL, 0, 0u);
+    CHECK(!inq_frontend_has_confirm(fe));
+    send(fe, INQ_CMD_MENU_NAV, -1, 0u);
+    CHECK(fe->slot_selected == 0 && fe->focus_index == 0);
+
+    CHECK(inq_frontend_set_save_slots(fe, slots, MANY_TEST_SLOTS));
+    CHECK(fe->slot_count == MANY_TEST_SLOTS);
+    const struct inq_save_slot_entry *oldest = &slots[MANY_TEST_SLOTS - 1];
+    for (size_t i = 0; i < sizeof screens / sizeof screens[0]; ++i) {
+        bool saving = screens[i] == INQ_FE_SAVE_GAME;
+        inq_frontend_open(fe, screens[i], true);
+        send(fe, INQ_CMD_SCROLL, -MANY_TEST_SLOTS, 0u);
+        CHECK(fe->slot_scroll == MANY_TEST_SLOTS + saving - FE_SLOT_VISIBLE_ROWS);
+        CHECK(point(fe, INQ_CMD_PRIMARY_ACTION,
+                    inq_fe_slot_row_rect(fe, FE_SLOT_VISIBLE_ROWS - 1, fit)).kind ==
+              INQ_FE_ACT_NONE);
+        CHECK(fe->slot_selected == MANY_TEST_SLOTS - 1 + saving);
+
+        struct inq_rect_i32 yes = inq_fe_confirm_btn_rect(fe, 0, fit);
+        CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_ctrl_rect(fe, 0, fit)).kind ==
+              INQ_FE_ACT_NONE);
+        CHECK(fe->confirm_kind == (saving ? FE_CONFIRM_SAVE_GAME : FE_CONFIRM_LOAD_GAME));
+        act = point(fe, INQ_CMD_PRIMARY_ACTION, yes);
+        CHECK(slot_action_matches(&act, saving ? INQ_FE_ACT_SAVE_SLOT : INQ_FE_ACT_LOAD_SLOT,
+                                  oldest));
+
+        CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_ctrl_rect(fe, 1, fit)).kind ==
+              INQ_FE_ACT_NONE);
+        CHECK(fe->confirm_kind == FE_CONFIRM_DELETE_SLOT);
+        act = point(fe, INQ_CMD_PRIMARY_ACTION, yes);
+        CHECK(slot_action_matches(&act, INQ_FE_ACT_DELETE_SLOT, oldest));
+    }
+
+    inq_frontend_set_slot_mode(fe, true);
+    CHECK(inq_frontend_set_save_slots(fe, slots, TEST_SLOT_COUNT));
+    inq_frontend_open(fe, INQ_FE_MAIN, true);
+    inq_frontend_set_slot_actions_disabled(fe, true);
+    CHECK(!inq_fe_main_btn_enabled(fe, 2) && !inq_fe_main_btn_enabled(fe, 3));
+
+    for (size_t i = 0; i < sizeof screens / sizeof screens[0]; ++i) {
+        inq_frontend_set_slot_actions_disabled(fe, true);
+        inq_frontend_open(fe, screens[i], true);
+        if (screens[i] == INQ_FE_SAVE_GAME)
+            send(fe, INQ_CMD_MENU_NAV, 1, 0u);
+        CHECK(!inq_fe_slot_ctrl_enabled(fe, 0) && !inq_fe_slot_ctrl_enabled(fe, 1));
+        CHECK(fe->focus_index == 0);
+
+        inq_frontend_set_slot_actions_disabled(fe, false);
+        CHECK(inq_fe_slot_ctrl_enabled(fe, 0) && inq_fe_slot_ctrl_enabled(fe, 1));
+        send(fe, INQ_CMD_SCREEN_NEXT_TAB, 0, 0u);
+        CHECK(fe->focus_index == 1);
+        inq_frontend_set_slot_actions_disabled(fe, true);
+        CHECK(fe->focus_index == 0);
+    }
+
+    inq_frontend_set_slot_actions_disabled(fe, false);
+    inq_frontend_open(fe, INQ_FE_MAIN, true);
+    CHECK(inq_fe_main_btn_enabled(fe, 2) && inq_fe_main_btn_enabled(fe, 3));
+    result = EXIT_SUCCESS;
+
+cleanup:
+    inq_sw_fb_destroy(&slot_fb);
+    inq_frontend_destroy(fe);
+    return result;
+}
+
 static int test_mounted_frontend(void)
 {
     const char *gd = getenv("INQ_GAMEDATA");
@@ -988,6 +1428,21 @@ static int test_mounted_frontend(void)
     CHECK(fe->draft.portrait_index == 1u);
     CHECK(frame(fe, &fb, 11u, portrait_digests, 1u));
     fe->has_gfx_attrib = true;
+
+    struct inq_save_slot_entry slots[TEST_SLOT_COUNT];
+    uint64_t slot_digests[2];
+    CHECK(fe->has_gfx_load && fe->has_gfx_save && fe->has_gfx_slotbox);
+    fill_test_slots(slots, TEST_SLOT_COUNT);
+    inq_frontend_set_slot_mode(fe, true);
+    CHECK(inq_frontend_set_save_slots(fe, slots, TEST_SLOT_COUNT));
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, true);
+    CHECK(frame(fe, &fb, 11u, slot_digests, 0u));
+    inq_frontend_open(fe, INQ_FE_SAVE_GAME, true);
+    CHECK(frame(fe, &fb, 11u, slot_digests, 1u));
+    CHECK(slot_digests[0] != 0u && slot_digests[1] != 0u);
+    CHECK(inq_frontend_set_save_slots(fe, NULL, 0u));
+    inq_frontend_set_slot_mode(fe, false);
+    inq_frontend_close(fe);
     result = EXIT_SUCCESS;
 
 cleanup:
@@ -995,6 +1450,152 @@ cleanup:
         inq_world_destroy(w);
     free(w);
     inq_sw_fb_destroy(&fb);
+    inq_frontend_destroy(fe);
+    return result;
+}
+
+#if defined(__linux__)
+static bool is_under_dir(const char *path, const char *base)
+{
+    size_t len = strlen(base);
+    return strcmp(path, base) == 0 || (strncmp(path, base, len) == 0 && path[len] == '/');
+}
+
+static char *canonical_writable_dir(const char *cand)
+{
+    if (!cand || !cand[0])
+        return NULL;
+    char *real = realpath(cand, NULL);
+    struct stat st;
+    if (real && stat(real, &st) == 0 && S_ISDIR(st.st_mode) && access(real, W_OK | X_OK) == 0)
+        return real;
+    free(real);
+    return NULL;
+}
+
+static char *resolve_temp_root(void)
+{
+    char *storage = canonical_writable_dir("/srv/storage/tmp");
+    if (!storage || strcmp(storage, "/srv/storage/tmp") != 0) {
+        free(storage);
+        return NULL;
+    }
+    char *env = canonical_writable_dir(getenv("TMPDIR"));
+    if (env && is_under_dir(env, storage)) {
+        free(storage);
+        return env;
+    }
+    free(env);
+    return storage;
+}
+#endif
+
+static int test_unit_slot_bind(void)
+{
+    struct inq_frontend *fe = inq_frontend_create(NULL);
+    int result = EXIT_FAILURE;
+#if defined(__linux__)
+    char *root = NULL;
+    char dir[512];
+    bool created = false;
+    const char *names[] = {"save_0001.inqs", "save_0002.inqs", "save_0003.inqs",
+                           ".inqs.lock", ".inqs.tmp"};
+    char paths[sizeof names / sizeof names[0]][600];
+    bool paths_ready = false;
+    struct inq_save_dir_scan *scan = NULL;
+    struct inq_save_slot_cache *cache1 = NULL, *cache2 = NULL;
+#endif
+
+    CHECK(fe);
+    inq_frontend_set_slot_mode(fe, true);
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, false);
+    CHECK(inq_frontend_set_save_slots(fe, NULL, 0u));
+    uint64_t empty_hash = inq_frontend_visual_hash(fe);
+    CHECK(inq_frontend_bind_save_slots(fe, NULL));
+    CHECK(fe->slots == NULL && fe->slot_count == 0u && fe->slot_selected == -1);
+    CHECK(inq_frontend_visual_hash(fe) == empty_hash);
+
+#if defined(__linux__)
+    if (inq_world_save_disk_supported()) {
+        root = resolve_temp_root();
+        if (!root) {
+            fputs("SKIP disk frontend slot_bind: /srv/storage/tmp unavailable\n", stderr);
+            result = EXIT_SUCCESS;
+            goto cleanup;
+        }
+        int dir_len = snprintf(dir, sizeof dir, "%s/inq-frontend-slots-XXXXXX", root);
+        CHECK(dir_len > 0 && (size_t)dir_len < sizeof dir);
+        CHECK(mkdtemp(dir) != NULL);
+        created = true;
+        CHECK(chmod(dir, 0700) == 0);
+        for (size_t i = 0u; i < sizeof names / sizeof names[0]; ++i) {
+            int len = snprintf(paths[i], sizeof paths[0], "%s/%s", dir, names[i]);
+            CHECK(len > 0 && (size_t)len < sizeof paths[0]);
+        }
+        paths_ready = true;
+
+        const struct inq_world_save save = {
+            .level_name = "hillbrandt", .active_npc_index = -1, .pending_index = -1, .level = 1
+        };
+        struct inq_save_meta meta = {
+            .mode = INQ_SAVE_MODE_CLASSIC, .level_name = "hillbrandt", .level = 1
+        };
+        for (size_t i = 0u; i < 2u; ++i) {
+            ++meta.saved_unix_sec;
+            CHECK(inq_world_save_write_file(paths[i], &save, &meta) == INQ_SAVE_WRITE_OK);
+        }
+        scan = inq_world_save_scan_begin_cached(dir, meta.mode, NULL);
+        CHECK(scan && inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+        cache1 = inq_world_save_scan_take_cache(scan);
+        CHECK(cache1);
+        inq_world_save_scan_destroy(scan);
+        scan = NULL;
+
+        size_t count1;
+        const struct inq_save_slot_entry *entries1 = inq_world_save_slot_cache_entries(cache1, &count1);
+        CHECK(entries1 && count1 == 2u);
+        CHECK(inq_frontend_set_save_slots(fe, entries1, count1));
+        uint64_t copied_hash = inq_frontend_visual_hash(fe);
+        CHECK(inq_frontend_bind_save_slots(fe, cache1));
+        CHECK(fe->slots == entries1 && fe->owned_slots == NULL);
+        CHECK(inq_frontend_visual_hash(fe) == copied_hash);
+
+        struct inq_rect_i32 fit = inq_fe_calc_menu_fit(WIDTH, HEIGHT);
+        point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_slot_row_rect(fe, 1, fit));
+        CHECK(fe->slot_selected == 1 && strcmp(fe->slots[1].filename, names[0]) == 0);
+        ++meta.saved_unix_sec;
+        CHECK(inq_world_save_write_file(paths[2], &save, &meta) == INQ_SAVE_WRITE_OK);
+        scan = inq_world_save_scan_begin_cached(dir, meta.mode, cache1);
+        CHECK(scan && inq_world_save_scan_step(scan, 0u, 0u) == INQ_SAVE_SCAN_DONE);
+        cache2 = inq_world_save_scan_take_cache(scan);
+        CHECK(cache2);
+        inq_world_save_scan_destroy(scan);
+        scan = NULL;
+
+        CHECK(inq_frontend_set_save_slots(fe, entries1, count1));
+        CHECK(fe->owned_slots && fe->slot_selected == 1);
+        CHECK(inq_frontend_bind_save_slots(fe, cache2));
+        CHECK(fe->owned_slots == NULL && fe->slot_count == 3u && fe->slot_selected == 2);
+        CHECK(strcmp(fe->slots[2].filename, names[0]) == 0);
+    }
+#endif
+    result = EXIT_SUCCESS;
+
+cleanup:
+    if (fe)
+        (void)inq_frontend_bind_save_slots(fe, NULL);
+#if defined(__linux__)
+    inq_world_save_scan_destroy(scan);
+    inq_world_save_slot_cache_destroy(cache2);
+    inq_world_save_slot_cache_destroy(cache1);
+    if (paths_ready) {
+        for (size_t i = 0u; i < sizeof names / sizeof names[0]; ++i)
+            (void)unlink(paths[i]);
+    }
+    if (created)
+        (void)rmdir(dir);
+    free(root);
+#endif
     inq_frontend_destroy(fe);
     return result;
 }
@@ -1008,6 +1609,14 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     int result = test_unit_frontend();
+    if (result == EXIT_SUCCESS)
+        result = test_unit_slots();
+    if (result == EXIT_SUCCESS)
+        result = test_unit_slot_refresh();
+    if (result == EXIT_SUCCESS)
+        result = test_unit_slot_render();
+    if (result == EXIT_SUCCESS)
+        result = test_unit_slot_bind();
     if (result == EXIT_SUCCESS && argc == 1)
         result = test_mounted_frontend();
     return result == 77 ? EXIT_SUCCESS : result;

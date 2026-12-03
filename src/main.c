@@ -171,7 +171,24 @@ struct interactive_ctx {
     uint32_t audio_swing_seq;
     const char *dump_frame_path;
     const char *save_file_path;
+    char save_dir[512];
+    bool has_save_dir;
+    char default_quicksave_path[800];
     struct inq_save_probe_cache disk_save_cache;
+    struct inq_save_dir_scan *slot_scan;
+    uint64_t next_slot_index;
+    bool has_next_slot_index;
+    bool slot_scan_quiet;
+    struct inq_save_slot_cache *slot_cache;
+    struct inq_save_dir_watch *save_dir_watch;
+    struct inq_save_dir_cache save_dir_stat_cache;
+    uint64_t last_save_dir_scan_ns;
+    uint64_t last_save_dir_revalidate_ns;
+    bool slot_scan_needs_retry;
+    bool slot_scan_revalidating;
+    bool slot_scan_status_transient;
+    /* Preserve an explicit Save/Load/Delete status until the screen changes. */
+    bool slot_action_status_sticky;
     bool has_pending_save_target;
     struct inq_save_file_id pending_save_target;
     uint64_t last_disk_probe_ns;
@@ -434,6 +451,214 @@ static void resync_clock_after_io(struct interactive_ctx *ctx, uint64_t io_start
     sync_pacer_next_tick(ctx, ctx->last_clock_ns);
 }
 
+static bool join_save_slot_path(const char *dir, const char *filename, char *out, size_t cap)
+{
+    if (!dir || !*dir || !filename || !out || cap == 0u ||
+        filename[0] == '.' || strchr(filename, '/'))
+        return false;
+    const char suffix[] = ".inqs";
+    size_t len = strlen(filename);
+    if (len < sizeof suffix - 1u)
+        return false;
+    const char *ext = filename + len - (sizeof suffix - 1u);
+    for (size_t i = 0u; i < sizeof suffix - 1u; ++i) {
+        char c = ext[i];
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c + ('a' - 'A'));
+        if (c != suffix[i])
+            return false;
+    }
+    int written = snprintf(out, cap, "%s/%s", dir, filename);
+    return written >= 0 && (size_t)written < cap;
+}
+
+static void set_frontend_scan_status(struct interactive_ctx *ctx, const char *msg)
+{
+    inq_frontend_set_status(ctx->frontend, msg);
+    ctx->slot_scan_status_transient = (msg != NULL && msg[0] != '\0');
+}
+
+static void set_frontend_action_status(struct interactive_ctx *ctx, const char *msg)
+{
+    inq_frontend_set_status(ctx->frontend, msg);
+    ctx->slot_scan_status_transient = false;
+    ctx->slot_action_status_sticky = (msg != NULL && msg[0] != '\0');
+}
+
+static void reset_frontend_scan_status(struct interactive_ctx *ctx)
+{
+    ctx->slot_scan_status_transient = false;
+    ctx->slot_action_status_sticky = false;
+}
+
+static void open_frontend_screen(struct interactive_ctx *ctx, enum inq_fe_screen screen,
+                                 bool has_world)
+{
+    inq_frontend_open(ctx->frontend, screen, has_world);
+    reset_frontend_scan_status(ctx);
+}
+
+static bool frontend_save_slots_open(const struct interactive_ctx *ctx)
+{
+    enum inq_fe_screen screen = inq_frontend_screen(ctx->frontend);
+    return screen == INQ_FE_LOAD_GAME || screen == INQ_FE_SAVE_GAME;
+}
+
+static bool frontend_should_poll_disk_saves(const struct interactive_ctx *ctx)
+{
+    if (ctx->static_menu_mode || ctx->save_file_path == NULL ||
+        !inq_world_save_disk_supported() || !ctx->frontend ||
+        inq_frontend_has_confirm(ctx->frontend))
+        return false;
+
+    return inq_frontend_screen(ctx->frontend) == INQ_FE_MAIN || frontend_save_slots_open(ctx);
+}
+
+static void clear_frontend_save_slots(struct interactive_ctx *ctx)
+{
+    if (!ctx)
+        return;
+    if (ctx->frontend)
+        (void)inq_frontend_bind_save_slots(ctx->frontend, NULL);
+    inq_world_save_slot_cache_destroy(ctx->slot_cache);
+    ctx->slot_cache = NULL;
+    inq_world_save_dir_watch_destroy(ctx->save_dir_watch);
+    ctx->save_dir_watch = NULL;
+    ctx->save_dir_stat_cache.valid = false;
+    ctx->last_save_dir_scan_ns = 0u;
+    ctx->last_save_dir_revalidate_ns = 0u;
+    ctx->slot_scan_needs_retry = false;
+    ctx->slot_scan_revalidating = false;
+    ctx->has_next_slot_index = false;
+    ctx->next_slot_index = 0u;
+}
+
+static bool frontend_shows_save_scan_error(const struct interactive_ctx *ctx)
+{
+    return frontend_save_slots_open(ctx) ||
+           inq_frontend_screen(ctx->frontend) == INQ_FE_MAIN;
+}
+
+static void pump_frontend_save_slot_scan(struct interactive_ctx *ctx, bool allow_pending_status,
+                                         uint64_t budget_ns)
+{
+    if (!ctx || !ctx->frontend || !ctx->slot_scan)
+        return;
+
+    uint64_t io_start_ns = inq_monotonic_ns();
+    enum inq_save_scan_status st = inq_world_save_scan_step(ctx->slot_scan, 8u, budget_ns);
+    bool sticky = ctx->slot_action_status_sticky;
+    if (st == INQ_SAVE_SCAN_PENDING) {
+        if (allow_pending_status && !sticky && !ctx->slot_scan_status_transient)
+            set_frontend_scan_status(ctx, "Scanning saved games...");
+    } else {
+        bool was_revalidating = ctx->slot_scan_revalidating;
+        ctx->slot_scan_revalidating = false;
+        const char *error = NULL;
+        if (st == INQ_SAVE_SCAN_DONE) {
+            uint64_t next_idx = 0u;
+            ctx->has_next_slot_index = inq_world_save_scan_next_slot_index(ctx->slot_scan, &next_idx);
+            ctx->next_slot_index = ctx->has_next_slot_index ? next_idx : 0u;
+            if (inq_world_save_scan_changed(ctx->slot_scan)) {
+                struct inq_save_slot_cache *next_cache = inq_world_save_scan_take_cache(ctx->slot_scan);
+                if (next_cache && inq_frontend_bind_save_slots(ctx->frontend, next_cache)) {
+                    inq_world_save_slot_cache_destroy(ctx->slot_cache);
+                    ctx->slot_cache = next_cache;
+                } else {
+                    inq_world_save_slot_cache_destroy(next_cache);
+                    error = "Failed to inspect saved games";
+                }
+            }
+        } else {
+            clear_frontend_save_slots(ctx);
+            error = "Failed to read save directory";
+        }
+
+        inq_world_save_scan_destroy(ctx->slot_scan);
+        ctx->slot_scan = NULL;
+        ctx->slot_scan_quiet = false;
+        uint64_t done_ns = inq_monotonic_ns();
+        ctx->last_disk_probe_ns = done_ns;
+        if (error == NULL) {
+            ctx->slot_scan_needs_retry = false;
+            ctx->last_save_dir_scan_ns = done_ns;
+            if (was_revalidating)
+                ctx->last_save_dir_revalidate_ns = done_ns;
+        } else {
+            ctx->slot_scan_needs_retry = true;
+        }
+        if (error == NULL) {
+            if (!sticky && ctx->slot_scan_status_transient)
+                set_frontend_scan_status(ctx, "");
+        } else if (!sticky && (allow_pending_status || frontend_shows_save_scan_error(ctx))) {
+            set_frontend_scan_status(ctx, error);
+        }
+    }
+    if (ctx->last_clock_ns != 0u)
+        resync_clock_after_io(ctx, io_start_ns);
+}
+
+static void arm_save_dir_watch(struct interactive_ctx *ctx)
+{
+    if (!ctx || !ctx->has_save_dir)
+        return;
+
+    if (ctx->save_dir_watch != NULL) {
+        bool ignored_needs_scan = false;
+        if (!inq_world_save_dir_watch_poll(ctx->save_dir_watch, ctx->save_dir, &ignored_needs_scan)) {
+            inq_world_save_dir_watch_destroy(ctx->save_dir_watch);
+            ctx->save_dir_watch = NULL;
+        }
+    }
+    if (ctx->save_dir_watch == NULL)
+        ctx->save_dir_watch = inq_world_save_dir_watch_create(ctx->save_dir);
+    if (ctx->save_dir_watch == NULL)
+        (void)inq_world_save_dir_stat_changed(ctx->save_dir, &ctx->save_dir_stat_cache);
+}
+
+static void start_frontend_save_slot_scan(struct interactive_ctx *ctx, bool allow_pending_status,
+                                          uint64_t budget_ns, bool revalidate_contents)
+{
+    if (!ctx || !ctx->frontend || !ctx->has_save_dir)
+        return;
+
+    inq_world_save_scan_destroy(ctx->slot_scan);
+    uint64_t io_start_ns = inq_monotonic_ns();
+    arm_save_dir_watch(ctx);
+    bool effective_revalidate = revalidate_contents || (ctx->slot_cache == NULL);
+    ctx->slot_scan = inq_world_save_scan_begin_cached_ex(ctx->save_dir, INQ_SAVE_MODE_CLASSIC,
+                                                        ctx->slot_cache, effective_revalidate);
+    ctx->slot_scan_revalidating = (ctx->slot_scan != NULL) && effective_revalidate;
+    ctx->slot_scan_quiet = ctx->slot_scan != NULL && !allow_pending_status;
+    if (!ctx->slot_scan) {
+        clear_frontend_save_slots(ctx);
+        ctx->last_disk_probe_ns = inq_monotonic_ns();
+        if (!ctx->slot_action_status_sticky &&
+            (allow_pending_status || frontend_shows_save_scan_error(ctx)))
+            set_frontend_scan_status(ctx, "Failed to read save directory");
+    }
+    if (ctx->last_clock_ns != 0u)
+        resync_clock_after_io(ctx, io_start_ns);
+    if (ctx->slot_scan)
+        pump_frontend_save_slot_scan(ctx, allow_pending_status, budget_ns);
+}
+
+static void refresh_frontend_save_slots(struct interactive_ctx *ctx)
+{
+    start_frontend_save_slot_scan(ctx, false, UINT64_C(6000000), false);
+}
+
+static void open_frontend_save_slots(struct interactive_ctx *ctx,
+                                     enum inq_fe_screen screen, bool has_world)
+{
+    open_frontend_screen(ctx, screen, has_world);
+    ctx->slot_scan_quiet = false;
+    if (ctx->slot_scan && ctx->slot_scan_revalidating)
+        pump_frontend_save_slot_scan(ctx, true, UINT64_C(6000000));
+    else
+        start_frontend_save_slot_scan(ctx, true, UINT64_C(6000000), true);
+}
+
 static enum inq_save_read_status probe_disk_save(struct interactive_ctx *ctx)
 {
     if (!inq_world_save_disk_supported() || ctx->save_file_path == NULL)
@@ -453,12 +678,54 @@ static enum inq_save_read_status refresh_frontend_disk_save(struct interactive_c
 {
     if (!ctx || !ctx->frontend)
         return INQ_SAVE_READ_MISSING;
-    if (ctx->save_file_path == NULL || !inq_world_save_disk_supported()) {
+    if ((ctx->save_file_path == NULL && !ctx->has_save_dir) ||
+        !inq_world_save_disk_supported()) {
         inq_frontend_set_has_disk_save(ctx->frontend, false);
         return INQ_SAVE_READ_MISSING;
     }
     if (throttle && ctx->last_disk_probe_ns != 0u && now_ns >= ctx->last_disk_probe_ns &&
         now_ns - ctx->last_disk_probe_ns < UINT64_C(500000000)) {
+        return ctx->disk_save_cache.valid ? ctx->disk_save_cache.status : INQ_SAVE_READ_MISSING;
+    }
+    if (ctx->has_save_dir) {
+        ctx->last_disk_probe_ns = now_ns ? now_ns : inq_monotonic_ns();
+        if (!ctx->slot_scan) {
+            bool needs_scan = (ctx->slot_cache == NULL) || ctx->slot_scan_needs_retry;
+            bool revalidate = ctx->slot_scan_needs_retry;
+            if (!needs_scan) {
+                static const uint64_t revalidate_interval_ns = UINT64_C(10000000000);
+                static const uint64_t fallback_scan_interval_ns = UINT64_C(5000000000);
+                uint64_t check_now = ctx->last_disk_probe_ns;
+                bool periodic_revalidate_due = ctx->last_save_dir_revalidate_ns == 0u ||
+                    check_now < ctx->last_save_dir_revalidate_ns ||
+                    check_now - ctx->last_save_dir_revalidate_ns >= revalidate_interval_ns;
+                uint64_t io_start_ns = inq_monotonic_ns();
+                if (ctx->save_dir_watch != NULL) {
+                    bool watch_needs_scan = true;
+                    if (!inq_world_save_dir_watch_poll(ctx->save_dir_watch, ctx->save_dir,
+                                                       &watch_needs_scan)) {
+                        inq_world_save_dir_watch_destroy(ctx->save_dir_watch);
+                        ctx->save_dir_watch = NULL;
+                        needs_scan = true;
+                    } else {
+                        needs_scan = watch_needs_scan || periodic_revalidate_due;
+                    }
+                } else {
+                    bool fallback_due = ctx->last_save_dir_scan_ns == 0u ||
+                        check_now < ctx->last_save_dir_scan_ns ||
+                        check_now - ctx->last_save_dir_scan_ns >= fallback_scan_interval_ns;
+                    needs_scan = !throttle ||
+                        inq_world_save_dir_stat_changed(ctx->save_dir, &ctx->save_dir_stat_cache) ||
+                        fallback_due || periodic_revalidate_due;
+                }
+                if (periodic_revalidate_due)
+                    revalidate = true;
+                if (ctx->last_clock_ns != 0u)
+                    resync_clock_after_io(ctx, io_start_ns);
+            }
+            if (needs_scan)
+                start_frontend_save_slot_scan(ctx, false, UINT64_C(2000000), revalidate);
+        }
         return ctx->disk_save_cache.valid ? ctx->disk_save_cache.status : INQ_SAVE_READ_MISSING;
     }
     enum inq_save_read_status st = probe_disk_save(ctx);
@@ -743,6 +1010,9 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
     if (ctx->frontend)
         inq_frontend_set_ime_preedit(ctx->frontend, inq_input_ime_preedit(ctx->router));
     inq_platform_set_text_input(want_text);
+    if (ctx->frontend != NULL)
+        inq_frontend_set_slot_actions_disabled(ctx->frontend,
+                                              ctx->static_menu_mode || tick_limit_reached(ctx));
 }
 
 static void reset_world_panel_scroll(struct interactive_ctx *ctx)
@@ -1099,75 +1369,83 @@ static void reconcile_input_after_quickload(struct interactive_ctx *ctx)
     }
 }
 
-enum quickload_result { QL_OK = 0, QL_NONE, QL_FAILED };
+enum quickload_result { QL_OK = 0, QL_NONE, QL_FAILED, QL_CHANGED };
+
+static enum quickload_result restore_world_from_save_file(
+    struct interactive_ctx *ctx, const char *path,
+    const struct inq_save_file_id *expected_existing)
+{
+    bool had_world = (ctx->world != NULL);
+    struct inq_world_save disk_snap = {0};
+    uint64_t io_start_ns = inq_monotonic_ns();
+    enum inq_save_read_status read_status = inq_world_save_read_private_file_id_status(
+        path, INQ_SAVE_MODE_CLASSIC, expected_existing, &disk_snap, NULL);
+    bool read_ok = (read_status == INQ_SAVE_READ_OK);
+    bool restored = false;
+    if (had_world) {
+        restored = read_ok && inq_world_save_restore(ctx->world, &disk_snap,
+                                                     ctx->cfg->width, ctx->cfg->height);
+    } else if (ctx->gamedata_dir && read_ok &&
+               inq_world_valid_level_name(disk_snap.level_name, sizeof disk_snap.level_name)) {
+        struct inq_world *next_world = calloc(1u, sizeof *next_world);
+        if (next_world && inq_world_init_from_save(next_world, ctx->gamedata_dir, &disk_snap,
+                                                   ctx->cfg->width, ctx->cfg->height)) {
+            ctx->world = next_world;
+            ctx->ui_screen = 0;
+            ctx->manual_paused = false;
+            ctx->scroll_offset = 0;
+            restored = true;
+        } else {
+            free(next_world);
+        }
+    }
+    inq_world_save_free(&disk_snap);
+    resync_clock_after_io(ctx, io_start_ns);
+    if (read_status == INQ_SAVE_READ_CHANGED)
+        return QL_CHANGED;
+    if (read_status == INQ_SAVE_READ_MISSING)
+        return QL_NONE;
+    if (!restored)
+        return QL_FAILED;
+    if (!had_world && ctx->audio) {
+        inq_audio_reset_session(ctx->audio);
+        ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
+        ctx->prev_audio_screen = 0;
+        ctx->prev_audio_paused = false;
+        ctx->prev_frontend_open = false;
+    }
+    ctx->ui_menu_index = 0;
+    /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
+    if (ctx->ui_screen == 6) ctx->ui_screen = 0;
+    int32_t min_s = (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
+        ? 0 : -120;
+    int32_t max_s = world_panel_max_scroll(ctx);
+    if (max_s < min_s) max_s = min_s;
+    ctx->scroll_offset = clamp_i32_local(ctx->scroll_offset, min_s, max_s);
+    int32_t detail_max = INT32_MAX;
+    if (ctx->ui_screen == 2) {
+        detail_max = inq_world_journal_detail_max_scroll(
+            ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+    }
+    ctx->world->journal_detail_scroll =
+        clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
+    ctx->stop_on_resume = false;
+    ctx->reconcile_pad_on_resume = false;
+    ctx->has_resume_move = false;
+    ctx->router->last_tick = ctx->world->tick;
+    reconcile_input_after_quickload(ctx);
+    ctx->quicksave_flash++;
+    return QL_OK;
+}
 
 static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
 {
     if (tick_limit_reached(ctx))
         return QL_FAILED;
     if (ctx->save_file_path != NULL &&
-        (ctx->world != NULL || ctx->gamedata_dir != NULL)) {
-        bool had_world = (ctx->world != NULL);
-        struct inq_world_save disk_snap = {0};
-        struct inq_save_meta disk_meta = {0};
-        uint64_t io_start_ns = inq_monotonic_ns();
-        enum inq_save_read_status read_status = inq_world_save_read_private_file_status(
-            ctx->save_file_path, INQ_SAVE_MODE_CLASSIC, &disk_snap, &disk_meta);
-        bool read_ok = (read_status == INQ_SAVE_READ_OK);
-        bool restored = false;
-        if (had_world) {
-            restored = read_ok && inq_world_save_restore(ctx->world, &disk_snap,
-                                                         ctx->cfg->width, ctx->cfg->height);
-        } else if (read_ok &&
-                   inq_world_valid_level_name(disk_snap.level_name, sizeof disk_snap.level_name)) {
-            struct inq_world *next_world = calloc(1u, sizeof *next_world);
-            if (next_world && inq_world_init_from_save(next_world, ctx->gamedata_dir, &disk_snap,
-                                                       ctx->cfg->width, ctx->cfg->height)) {
-                ctx->world = next_world;
-                ctx->ui_screen = 0;
-                ctx->manual_paused = false;
-                ctx->scroll_offset = 0;
-                restored = true;
-            } else {
-                free(next_world);
-            }
-        }
-        inq_world_save_free(&disk_snap);
-        resync_clock_after_io(ctx, io_start_ns);
-        if (read_status == INQ_SAVE_READ_MISSING)
-            return QL_NONE;
-        if (!restored)
-            return QL_FAILED;
-        if (!had_world && ctx->audio) {
-            inq_audio_reset_session(ctx->audio);
-            ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
-            ctx->prev_audio_screen = 0;
-            ctx->prev_audio_paused = false;
-            ctx->prev_frontend_open = false;
-        }
-        ctx->ui_menu_index = 0;
-        /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
-        if (ctx->ui_screen == 6) ctx->ui_screen = 0;
-        int32_t min_s = (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
-            ? 0 : -120;
-        int32_t max_s = world_panel_max_scroll(ctx);
-        if (max_s < min_s) max_s = min_s;
-        ctx->scroll_offset = clamp_i32_local(ctx->scroll_offset, min_s, max_s);
-        int32_t detail_max = INT32_MAX;
-        if (ctx->ui_screen == 2) {
-            detail_max = inq_world_journal_detail_max_scroll(
-                ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
-        }
-        ctx->world->journal_detail_scroll =
-            clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
-        ctx->stop_on_resume = false;
-        ctx->reconcile_pad_on_resume = false;
-        ctx->has_resume_move = false;
-        ctx->router->last_tick = ctx->world->tick;
-        reconcile_input_after_quickload(ctx);
-        ctx->quicksave_flash++;
-        return QL_OK;
-    } else if (ctx->has_quicksave && (!ctx->world || ctx->has_world_quicksave)) {
+        (ctx->world != NULL || ctx->gamedata_dir != NULL))
+        return restore_world_from_save_file(ctx, ctx->save_file_path, NULL);
+    if (ctx->has_quicksave && (!ctx->world || ctx->has_world_quicksave)) {
         if (ctx->world) {
             if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
                                         ctx->cfg->width, ctx->cfg->height)) return QL_FAILED;
@@ -1541,7 +1819,7 @@ static void report_frontend_quicksave(struct interactive_ctx *ctx, bool saved, c
     (void)refresh_frontend_disk_save(ctx, 0u, false);
     inq_frontend_set_has_quicksave(ctx->frontend,
         ctx->has_quicksave && ctx->has_world_quicksave && ctx->save_file_path == NULL);
-    inq_frontend_set_status(ctx->frontend,
+    set_frontend_action_status(ctx,
         status[0] ? status : (saved ? "Quicksaved" : "Quicksave failed"));
 }
 
@@ -1552,11 +1830,11 @@ static void handle_frontend_quicksave(struct interactive_ctx *ctx)
     if (inq_frontend_has_confirm(ctx->frontend))
         return;
     if (!ctx->world) {
-        inq_frontend_set_status(ctx->frontend, "Start a game before quicksaving");
+        set_frontend_action_status(ctx, "Start a game before quicksaving");
         return;
     }
     if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
-        inq_frontend_set_status(ctx->frontend, "Quicksave unavailable in static mode");
+        set_frontend_action_status(ctx, "Quicksave unavailable in static mode");
         return;
     }
 
@@ -1580,8 +1858,8 @@ static void handle_frontend_quicksave(struct interactive_ctx *ctx)
             if (fresh_id.valid && inq_frontend_prompt_save(ctx->frontend)) {
                 ctx->pending_save_target = fresh_id;
                 ctx->has_pending_save_target = true;
-                inq_frontend_set_status(ctx->frontend,
-                                        "Save slot changed on disk; confirm overwrite again");
+                set_frontend_action_status(ctx,
+                    "Save slot changed on disk; confirm overwrite again");
                 drain_frontend_sfx(ctx);
             } else {
                 report_frontend_quicksave(ctx, false, "Save slot changed on disk");
@@ -1601,15 +1879,15 @@ static void handle_frontend_prompt_save(struct interactive_ctx *ctx)
     if (inq_frontend_has_confirm(ctx->frontend))
         return;
     if (!ctx->world) {
-        inq_frontend_set_status(ctx->frontend, "Start a game before quicksaving");
+        set_frontend_action_status(ctx, "Start a game before quicksaving");
         return;
     }
     if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
-        inq_frontend_set_status(ctx->frontend, "Quicksave unavailable in static mode");
+        set_frontend_action_status(ctx, "Quicksave unavailable in static mode");
         return;
     }
     if (ctx->world->dlg.active || ctx->ui_screen == 6) {
-        inq_frontend_set_status(ctx->frontend, "Cannot save during dialogue");
+        set_frontend_action_status(ctx, "Cannot save during dialogue");
         return;
     }
 
@@ -1658,15 +1936,15 @@ static void handle_frontend_quickload(struct interactive_ctx *ctx)
     if (inq_frontend_has_confirm(ctx->frontend))
         return;
     if (!ctx->world && ctx->save_file_path == NULL) {
-        inq_frontend_set_status(ctx->frontend, inq_world_save_disk_supported()
-                                ? "Start a game first, or pass --save-file to quickload"
-                                : "Start a game first before quickloading");
+        set_frontend_action_status(ctx, inq_world_save_disk_supported()
+            ? "Start a game first, or pass --save-file to quickload"
+            : "Start a game first before quickloading");
     } else if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
-        inq_frontend_set_status(ctx->frontend, "Quickload unavailable in static mode");
+        set_frontend_action_status(ctx, "Quickload unavailable in static mode");
     } else {
         enum quickload_result ql = perform_quickload(ctx);
         if (ql == QL_OK) {
-            inq_frontend_close(ctx->frontend);
+            open_frontend_screen(ctx, INQ_FE_NONE, false);
             ctx->manual_paused = false;
             ctx->ui_screen = 0;
         } else {
@@ -1674,8 +1952,8 @@ static void handle_frontend_quickload(struct interactive_ctx *ctx)
                 ctx->disk_save_cache.valid = false;
                 (void)refresh_frontend_disk_save(ctx, 0u, false);
             }
-            inq_frontend_set_status(ctx->frontend,
-                                    ql == QL_NONE ? "No quicksave available" : "Quickload failed");
+            set_frontend_action_status(ctx,
+                ql == QL_NONE ? "No quicksave available" : "Quickload failed");
         }
     }
 }
@@ -1685,16 +1963,18 @@ static void handle_frontend_prompt_load(struct interactive_ctx *ctx)
     if (inq_frontend_has_confirm(ctx->frontend))
         return;
     if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
-        inq_frontend_set_status(ctx->frontend, "Quickload unavailable in static mode");
+        set_frontend_action_status(ctx, "Quickload unavailable in static mode");
         return;
     }
     bool mem_ok = ctx->has_quicksave && ctx->has_world_quicksave &&
                   ctx->save_file_path == NULL;
-    enum inq_save_read_status disk_st = refresh_frontend_disk_save(ctx, 0u, false);
+    enum inq_save_read_status disk_st = ctx->has_save_dir
+        ? probe_disk_save(ctx)
+        : refresh_frontend_disk_save(ctx, 0u, false);
     bool disk_ok = (disk_st == INQ_SAVE_READ_OK);
     inq_frontend_set_has_quicksave(ctx->frontend, mem_ok);
     if (!(mem_ok || disk_ok)) {
-        inq_frontend_set_status(ctx->frontend,
+        set_frontend_action_status(ctx,
             ctx->save_file_path != NULL && disk_st == INQ_SAVE_READ_FAILED
             ? "Quickload failed" : "No quicksave available");
     } else if (inq_frontend_prompt_load(ctx->frontend)) {
@@ -1716,6 +1996,103 @@ static void drain_frontend_sfx(struct interactive_ctx *ctx)
     }
 }
 
+static const char *frontend_save_block_reason(const struct interactive_ctx *ctx)
+{
+    if (!ctx->world)
+        return "Start a game before saving";
+    if (ctx->static_menu_mode || tick_limit_reached(ctx))
+        return "Save unavailable in static mode";
+    if (ctx->world->dlg.active || ctx->ui_screen == 6)
+        return "Cannot save during dialogue";
+    return NULL;
+}
+
+static void handle_frontend_save_slot(struct interactive_ctx *ctx,
+                                      const struct inq_fe_slot_action *slot)
+{
+    const char *blocked = frontend_save_block_reason(ctx);
+    if (blocked || !ctx->has_save_dir) {
+        set_frontend_action_status(ctx, blocked ? blocked : "Save directory unavailable");
+        return;
+    }
+
+    uint64_t io_start_ns = inq_monotonic_ns();
+    struct inq_world_save snap = {0};
+    enum inq_save_write_status result = INQ_SAVE_WRITE_FAILED;
+    char path[800];
+    if (inq_world_save_capture(ctx->world, &snap)) {
+        struct inq_save_meta meta = {
+            .mode = INQ_SAVE_MODE_CLASSIC,
+            .saved_unix_sec = (int64_t)time(NULL),
+            .player_class = snap.player_class,
+            .lang = (uint8_t)ctx->cfg->lang,
+            .level = snap.level,
+            .hp = snap.hp,
+            .max_hp = snap.max_hp,
+            .gold = snap.gold,
+            .tick = snap.tick
+        };
+        memcpy(meta.level_name, snap.level_name, sizeof meta.level_name);
+        const char *class_name = inq_player_class_name((enum inq_player_class)snap.player_class);
+        const char *player_name = snap.player_name[0] ? snap.player_name : class_name;
+        (void)snprintf(meta.label, sizeof meta.label, "%.31s - %.12s Lv.%" PRId32,
+                       player_name, class_name, meta.level);
+        if (slot->is_new_slot) {
+            char filename[INQ_SAVE_SLOT_NAME_MAX];
+            uint64_t index = ctx->next_slot_index;
+            if (ctx->has_next_slot_index) {
+                for (unsigned int attempt = 0u; attempt < 32u; ++attempt) {
+                    (void)snprintf(filename, sizeof filename, "save_%04" PRIu64 ".inqs", index);
+                    if (!join_save_slot_path(ctx->save_dir, filename, path, sizeof path))
+                        break;
+                    result = inq_world_save_write_file_ex(path, &snap, &meta, false, NULL, NULL);
+                    if (result != INQ_SAVE_WRITE_EXISTS || index == UINT64_MAX)
+                        break;
+                    ++index;
+                }
+            }
+            if (result == INQ_SAVE_WRITE_OK || result == INQ_SAVE_WRITE_UNSYNCED) {
+                ctx->next_slot_index = index < UINT64_MAX ? index + 1u : index;
+                ctx->has_next_slot_index = index < UINT64_MAX;
+            } else if (result != INQ_SAVE_WRITE_UNKNOWN) {
+                for (unsigned int attempt = 0u; attempt < 8u; ++attempt) {
+                    if (!inq_world_save_make_unique_slot_name(filename, sizeof filename) ||
+                        !join_save_slot_path(ctx->save_dir, filename, path, sizeof path))
+                        break;
+                    result = inq_world_save_write_file_ex(path, &snap, &meta, false, NULL, NULL);
+                    if (result != INQ_SAVE_WRITE_EXISTS)
+                        break;
+                }
+            }
+        } else if (join_save_slot_path(ctx->save_dir, slot->filename, path, sizeof path)) {
+            result = inq_world_save_write_file_ex(path, &snap, &meta, true, &slot->id, NULL);
+        }
+    }
+    inq_world_save_free(&snap);
+    resync_clock_after_io(ctx, io_start_ns);
+
+    const char *status = "Failed to save game";
+    switch (result) {
+    case INQ_SAVE_WRITE_OK:
+        status = "Save succesful";
+        break;
+    case INQ_SAVE_WRITE_UNSYNCED:
+        status = "Saved to disk (durability uncertain)";
+        break;
+    case INQ_SAVE_WRITE_EXISTS:
+        status = "Save slot changed on disk; select and confirm again";
+        break;
+    case INQ_SAVE_WRITE_UNKNOWN:
+        status = "Save failed (disk outcome unknown)";
+        break;
+    case INQ_SAVE_WRITE_FAILED:
+        break;
+    }
+    ctx->disk_save_cache.valid = false;
+    start_frontend_save_slot_scan(ctx, false, UINT64_C(6000000), false);
+    set_frontend_action_status(ctx, status);
+}
+
 static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd,
                                 uint64_t at_time_ns)
 {
@@ -1729,11 +2106,11 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         if (inq_frontend_has_confirm(ctx->frontend))
             return;
         if (!ctx->world && ctx->save_file_path == NULL) {
-            inq_frontend_set_status(ctx->frontend, inq_world_save_disk_supported()
-                                    ? "Start a game first, or pass --save-file to quickload"
-                                    : "Start a game first before quickloading");
+            set_frontend_action_status(ctx, inq_world_save_disk_supported()
+                ? "Start a game first, or pass --save-file to quickload"
+                : "Start a game first before quickloading");
         } else if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
-            inq_frontend_set_status(ctx->frontend, "Quickload unavailable in static mode");
+            set_frontend_action_status(ctx, "Quickload unavailable in static mode");
         } else if (ctx->world != NULL) {
             handle_frontend_prompt_load(ctx);
         } else {
@@ -1752,6 +2129,8 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
     struct inq_fe_action act = {0};
     enum inq_fe_screen prev_screen = inq_frontend_screen(ctx->frontend);
     (void)inq_frontend_apply_cmd(ctx->frontend, cmd, ctx->cfg->width, ctx->cfg->height, &act);
+    if (prev_screen != inq_frontend_screen(ctx->frontend))
+        reset_frontend_scan_status(ctx);
     if (act.kind != INQ_FE_ACT_QUICKSAVE && !inq_frontend_has_confirm(ctx->frontend))
         clear_pending_save_target(ctx);
     if (act.kind == INQ_FE_ACT_OPTIONS_CHANGED) {
@@ -1768,7 +2147,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
     case INQ_FE_ACT_OPTIONS_CHANGED:
         break;
     case INQ_FE_ACT_RESUME:
-        inq_frontend_close(ctx->frontend);
+        open_frontend_screen(ctx, INQ_FE_NONE, false);
         ctx->manual_paused = false;
         ctx->ui_screen = 0;
         break;
@@ -1789,7 +2168,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         break;
     case INQ_FE_ACT_START_NEW_GAME: {
         if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
-            inq_frontend_set_status(ctx->frontend, "Start Game unavailable in static mode");
+            set_frontend_action_status(ctx, "Start Game unavailable in static mode");
             break;
         }
         uint64_t io_start_ns = inq_monotonic_ns();
@@ -1810,7 +2189,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
             !inq_world_init_ex(next_world, ctx->gamedata_dir, &wopts,
                                ctx->cfg->width, ctx->cfg->height)) {
             free(next_world);
-            inq_frontend_set_status(ctx->frontend, "Failed to start new game");
+            set_frontend_action_status(ctx, "Failed to start new game");
             resync_clock_after_io(ctx, io_start_ns);
             break;
         }
@@ -1828,7 +2207,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         ctx->stop_on_resume = false;
         ctx->reconcile_pad_on_resume = false;
         ctx->has_resume_move = false;
-        inq_frontend_close(ctx->frontend);
+        open_frontend_screen(ctx, INQ_FE_NONE, false);
         if (ctx->audio) {
             inq_audio_reset_session(ctx->audio);
             ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
@@ -1837,6 +2216,76 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
             ctx->prev_frontend_open = false;
         }
         resync_clock_after_io(ctx, io_start_ns);
+        break;
+    }
+    case INQ_FE_ACT_OPEN_LOAD:
+        if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+            set_frontend_action_status(ctx, "Load unavailable in static mode");
+        } else if (ctx->has_save_dir) {
+            open_frontend_save_slots(ctx, INQ_FE_LOAD_GAME, ctx->world != NULL);
+        }
+        break;
+    case INQ_FE_ACT_OPEN_SAVE: {
+        const char *blocked = frontend_save_block_reason(ctx);
+        if (blocked) {
+            set_frontend_action_status(ctx, blocked);
+        } else if (ctx->has_save_dir) {
+            open_frontend_save_slots(ctx, INQ_FE_SAVE_GAME, true);
+        }
+        break;
+    }
+    case INQ_FE_ACT_LOAD_SLOT: {
+        if (!ctx->has_save_dir)
+            break;
+        char path[800];
+        enum quickload_result load_res = QL_FAILED;
+        if (!ctx->static_menu_mode && !tick_limit_reached(ctx) &&
+            join_save_slot_path(ctx->save_dir, act.slot.filename, path, sizeof path))
+            load_res = restore_world_from_save_file(ctx, path, &act.slot.id);
+        if (load_res == QL_OK) {
+            open_frontend_screen(ctx, INQ_FE_NONE, false);
+            ctx->manual_paused = false;
+            ctx->ui_screen = 0;
+        }
+        ctx->disk_save_cache.valid = false;
+        if (load_res != QL_OK) {
+            start_frontend_save_slot_scan(ctx, false, UINT64_C(6000000), false);
+            set_frontend_action_status(ctx, load_res == QL_CHANGED
+                ? "Save slot changed on disk; select and confirm again"
+                : "Failed to load saved game");
+        }
+        break;
+    }
+    case INQ_FE_ACT_SAVE_SLOT:
+        handle_frontend_save_slot(ctx, &act.slot);
+        break;
+    case INQ_FE_ACT_DELETE_SLOT: {
+        if (!ctx->has_save_dir)
+            break;
+        if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+            set_frontend_action_status(ctx, "Delete unavailable in static mode");
+            break;
+        }
+        char path[800];
+        uint64_t io_start_ns = inq_monotonic_ns();
+        enum inq_save_delete_status del_res = INQ_SAVE_DELETE_FAILED;
+        if (join_save_slot_path(ctx->save_dir, act.slot.filename, path, sizeof path))
+            del_res = inq_world_save_delete_private_file(path, INQ_SAVE_MODE_CLASSIC, &act.slot.id);
+        resync_clock_after_io(ctx, io_start_ns);
+        ctx->disk_save_cache.valid = false;
+        start_frontend_save_slot_scan(ctx, false, UINT64_C(6000000), false);
+        const char *message = "Failed to delete saved game";
+        switch (del_res) {
+        case INQ_SAVE_DELETE_OK:
+            message = "Saved game deleted";
+            break;
+        case INQ_SAVE_DELETE_UNSYNCED:
+            message = "Saved game deleted (durability uncertain)";
+            break;
+        case INQ_SAVE_DELETE_FAILED:
+            break;
+        }
+        set_frontend_action_status(ctx, message);
         break;
     }
     case INQ_FE_ACT_NONE:
@@ -1885,7 +2334,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 }
                 ctx->ui_screen = 0;
             } else if (ctx->world && ctx->frontend) {
-                inq_frontend_open(ctx->frontend, INQ_FE_MAIN, true);
+                open_frontend_screen(ctx, INQ_FE_MAIN, true);
                 (void)refresh_frontend_disk_save(ctx, at_time_ns, false);
                 inq_frontend_set_has_quicksave(ctx->frontend,
                     ctx->has_quicksave && ctx->has_world_quicksave && ctx->save_file_path == NULL);
@@ -2343,8 +2792,42 @@ struct interactive_opts {
     int32_t spawn_y;
     const char *dump_frame_path;
     const char *save_file_path;
+    const char *save_dir;
     const char *load_save_path;
 };
+
+static bool configure_save_dir(struct interactive_ctx *ctx, const char *dir, bool allow_default)
+{
+    struct inq_platform_paths paths;
+    bool explicit_dir = dir != NULL;
+    if (!explicit_dir) {
+        if (!allow_default || !inq_world_save_disk_supported() ||
+            !inq_platform_resolve_paths(&paths))
+            return true;
+        dir = paths.save_dir;
+    }
+
+    size_t len = strlen(dir);
+    if (len < sizeof ctx->save_dir) {
+        memcpy(ctx->save_dir, dir, len + 1u);
+        ctx->has_save_dir = inq_world_save_ensure_dir(ctx->save_dir) &&
+            join_save_slot_path(ctx->save_dir, "quicksave.inqs", ctx->default_quicksave_path,
+                                 sizeof ctx->default_quicksave_path);
+    }
+    if (ctx->has_save_dir) {
+        ctx->save_file_path = ctx->default_quicksave_path;
+        if (ctx->frontend != NULL) {
+            inq_frontend_set_slot_mode(ctx->frontend, true);
+            inq_frontend_set_slot_actions_disabled(ctx->frontend,
+                                                  ctx->static_menu_mode || tick_limit_reached(ctx));
+            refresh_frontend_save_slots(ctx);
+        }
+    } else if (explicit_dir) {
+        fprintf(stderr, "inquisitorport: invalid --save-dir: %s\n", dir);
+        return false;
+    }
+    return true;
+}
 
 static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                            enum inq_pace_mode pace_mode,
@@ -2403,6 +2886,9 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     ctx->gamedata_dir = iopts ? iopts->gamedata_dir : NULL;
     ctx->dump_frame_path = iopts ? iopts->dump_frame_path : NULL;
     ctx->save_file_path = iopts ? iopts->save_file_path : NULL;
+    ctx->static_menu_mode = (pace_mode == INQ_PACE_EVENT_ONLY);
+    ctx->has_tick_limit = has_max_ticks;
+    ctx->tick_limit = max_ticks;
     bool boot_to_menu = iopts && iopts->gamedata_dir && iopts->start_menu;
     if (iopts && iopts->gamedata_dir && (boot_to_menu || iopts->dump_frame_path == NULL)) {
         ctx->frontend = inq_frontend_create(iopts->gamedata_dir);
@@ -2415,12 +2901,20 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         } else {
             inq_frontend_set_options(ctx->frontend, ctx->master_volume, ctx->music_volume,
                                      ctx->sfx_volume);
-            if (boot_to_menu) {
-                inq_frontend_open(ctx->frontend, INQ_FE_MAIN, false);
-                (void)refresh_frontend_disk_save(ctx, 0u, false);
-            }
         }
     }
+    if (ctx->frontend != NULL && boot_to_menu)
+        open_frontend_screen(ctx, INQ_FE_MAIN, false);
+    if (iopts && iopts->gamedata_dir && iopts->save_file_path == NULL) {
+        bool allow_default = !ctx->static_menu_mode && !has_max_ticks &&
+                             iopts->dump_frame_path == NULL && iopts->load_save_path == NULL;
+        if (!configure_save_dir(ctx, iopts->save_dir, allow_default)) {
+            rc = 1;
+            goto cleanup;
+        }
+    }
+    if (ctx->frontend != NULL && boot_to_menu && !ctx->has_save_dir)
+        (void)refresh_frontend_disk_save(ctx, 0u, false);
     if (iopts && iopts->gamedata_dir && !boot_to_menu) {
         bool have_loaded = iopts->load_save_path != NULL;
         if (have_loaded &&
@@ -2472,8 +2966,6 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             }
         }
     }
-    ctx->has_tick_limit = has_max_ticks;
-    ctx->tick_limit = max_ticks;
     if (!ctx->world)
         inq_sim_init(&ctx->sim, seed);
     /* When --save-file is unset, seed in-memory F9 quickload with the restored
@@ -2491,7 +2983,6 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         inq_world_save_free(&loaded);
     }
     inq_input_init(ctx->router, cfg->width, cfg->height);
-    ctx->static_menu_mode = (pace_mode == INQ_PACE_EVENT_ONLY);
     ctx->manual_paused = false;
     ctx->active_mode = pace_mode;
     if (restored_loaded_save)
@@ -2537,10 +3028,10 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         uint64_t now_ns = inq_monotonic_ns();
         uint64_t input_timer_ns = inq_input_next_timer_ns(ctx->router, now_ns);
         uint64_t next_timer_ns = input_timer_ns;
-        if (!ctx->static_menu_mode && ctx->save_file_path != NULL &&
-            inq_world_save_disk_supported() && ctx->frontend &&
-            inq_frontend_screen(ctx->frontend) == INQ_FE_MAIN &&
-            !inq_frontend_has_confirm(ctx->frontend)) {
+        bool confirming = ctx->frontend && inq_frontend_has_confirm(ctx->frontend);
+        if (ctx->slot_scan != NULL && !confirming) {
+            next_timer_ns = now_ns;
+        } else if (frontend_should_poll_disk_saves(ctx)) {
             uint64_t probe_due_ns = now_ns;
             if (ctx->last_disk_probe_ns != 0u &&
                 !inq_add_u64(ctx->last_disk_probe_ns, UINT64_C(500000000), &probe_due_ns)) {
@@ -2581,9 +3072,13 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             if (ctx->quit_requested) break;
         }
         sync_world_audio(ctx, step_now);
-        if (!ctx->static_menu_mode && ctx->save_file_path != NULL && ctx->frontend &&
-            inq_frontend_screen(ctx->frontend) == INQ_FE_MAIN &&
-            !inq_frontend_has_confirm(ctx->frontend)) {
+        confirming = ctx->frontend && inq_frontend_has_confirm(ctx->frontend);
+        if (ctx->slot_scan != NULL && !confirming) {
+            bool slots_open = frontend_save_slots_open(ctx);
+            bool show_pending = slots_open && !ctx->slot_scan_quiet;
+            uint64_t budget_ns = slots_open ? UINT64_C(6000000) : UINT64_C(2000000);
+            pump_frontend_save_slot_scan(ctx, show_pending, budget_ns);
+        } else if (frontend_should_poll_disk_saves(ctx)) {
             (void)refresh_frontend_disk_save(ctx, step_now, !wait_res.window_damaged);
         }
         mark_dirty_if_visual_changed(ctx);
@@ -2594,6 +3089,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     rc = 0;
 
 cleanup:
+    inq_world_save_scan_destroy(ctx->slot_scan);
+    ctx->slot_scan = NULL;
     inq_world_save_free(&loaded);
     if (ren) {
         if (rc == 0 && ctx->dump_frame_path != NULL &&
@@ -2621,6 +3118,10 @@ cleanup:
     inq_platform_set_text_input(false);
     inq_frontend_destroy(ctx->frontend);
     ctx->frontend = NULL;
+    inq_world_save_slot_cache_destroy(ctx->slot_cache);
+    ctx->slot_cache = NULL;
+    inq_world_save_dir_watch_destroy(ctx->save_dir_watch);
+    ctx->save_dir_watch = NULL;
     inq_platform_shutdown();
     inq_world_save_free(&ctx->quicksave_world);
     if (ctx->world) {
@@ -2657,12 +3158,13 @@ int main(int argc, char *argv[])
                    "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>] "
                    "[--gamedata <dir>] [--menu] [--level <name>] [--spawn <x,y>] "
                    "[--class <paladin|priest|thief>] [--dump-frame <path.ppm>]%s\n",
-                   disk_supported ? " [--save-file <path>] [--load-save <path>]" : "");
+                   disk_supported ? " [--save-file <path>|--save-dir <dir>] [--load-save <path>]" : "");
             puts("  --pace event: static menu/UI session (0 sim ticks; Esc/Space exits root menu)");
             if (disk_supported) {
                 puts("  --save-file <path>: disk quicksave slot for F5/F9 in a dedicated existing user-owned private (0700) directory\n"
-                     "  --load-save <path>: restore initial world state from a save file (seeds in-memory F9 when --save-file is unset)\n"
-                     "  --dump-frame cannot be combined with --save-file or --load-save\n"
+                     "  --save-dir <dir>: private directory for save slots and F5/F9\n"
+                     "  --load-save <path>: restore initial world state from a save file (seeds in-memory F9 when disk quicksave is disabled)\n"
+                     "  --dump-frame cannot be combined with --save-file, --save-dir, or --load-save\n"
                      "  --load-save cannot be combined with --level or --spawn");
             }
             return 0;
@@ -2720,8 +3222,10 @@ int main(int argc, char *argv[])
                    strcmp(arg, "--level") == 0 ||
                    strcmp(arg, "--dump-frame") == 0 ||
                    strcmp(arg, "--save-file") == 0 ||
+                   strcmp(arg, "--save-dir") == 0 ||
                    strcmp(arg, "--load-save") == 0) {
-            if ((strcmp(arg, "--save-file") == 0 || strcmp(arg, "--load-save") == 0) &&
+            if ((strcmp(arg, "--save-file") == 0 || strcmp(arg, "--save-dir") == 0 ||
+                 strcmp(arg, "--load-save") == 0) &&
                 !inq_world_save_disk_supported()) {
                 fprintf(stderr,
                         "inquisitorport: %s is unsupported in this environment (requires Linux with O_PATH and accessible /proc/self/fd)\n",
@@ -2737,6 +3241,7 @@ int main(int argc, char *argv[])
             if (strcmp(arg, "--gamedata") == 0) iopts.gamedata_dir = value;
             else if (strcmp(arg, "--level") == 0) iopts.level_name = value;
             else if (strcmp(arg, "--save-file") == 0) iopts.save_file_path = value;
+            else if (strcmp(arg, "--save-dir") == 0) iopts.save_dir = value;
             else if (strcmp(arg, "--load-save") == 0) iopts.load_save_path = value;
             else iopts.dump_frame_path = value;
         } else if (strcmp(arg, "--spawn") == 0) {
@@ -2788,8 +3293,13 @@ int main(int argc, char *argv[])
         fputs("inquisitorport: --gamedata and --dump-frame require --interactive\n", stderr);
         return 2;
     }
-    if (!interactive && (iopts.save_file_path || iopts.load_save_path)) {
-        fputs("inquisitorport: --save-file and --load-save require --interactive\n", stderr);
+    if (iopts.save_file_path && iopts.save_dir) {
+        fputs("inquisitorport: --save-file and --save-dir are mutually exclusive\n", stderr);
+        return 2;
+    }
+    if (!interactive && (iopts.save_file_path || iopts.save_dir || iopts.load_save_path)) {
+        fputs("inquisitorport: --save-file, --save-dir, and --load-save require --interactive\n",
+              stderr);
         return 2;
     }
     if (!iopts.gamedata_dir && iopts.has_class) {
@@ -2800,12 +3310,13 @@ int main(int argc, char *argv[])
         fputs("inquisitorport: --level and --spawn require --gamedata\n", stderr);
         return 2;
     }
-    if (!iopts.gamedata_dir && (iopts.save_file_path || iopts.load_save_path)) {
-        fputs("inquisitorport: --save-file and --load-save require --gamedata\n", stderr);
+    if (!iopts.gamedata_dir && (iopts.save_file_path || iopts.save_dir || iopts.load_save_path)) {
+        fputs("inquisitorport: --save-file, --save-dir, and --load-save require --gamedata\n",
+              stderr);
         return 2;
     }
-    if (iopts.dump_frame_path && (iopts.save_file_path || iopts.load_save_path)) {
-        fputs("inquisitorport: --dump-frame cannot be combined with --save-file or --load-save\n",
+    if (iopts.dump_frame_path && (iopts.save_file_path || iopts.save_dir || iopts.load_save_path)) {
+        fputs("inquisitorport: --dump-frame cannot be combined with --save-file, --save-dir, or --load-save\n",
               stderr);
         return 2;
     }
