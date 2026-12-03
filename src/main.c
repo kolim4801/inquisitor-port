@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "audio/audio.h"
 #include "core/core.h"
 #include "input/input.h"
 #include "platform/platform.h"
@@ -134,6 +135,13 @@ struct interactive_ctx {
     struct inq_input_router *router;
     struct inq_sim_state sim;
     struct inq_world *world;
+    struct inq_audio *audio;
+    int32_t prev_audio_screen;
+    uint32_t prev_audio_reset_seq;
+    bool prev_audio_paused;
+    uint64_t last_audio_ns;
+    uint32_t audio_step_seq;
+    uint32_t audio_swing_seq;
     const char *dump_frame_path;
     const char *save_file_path;
     struct inq_pacer pacer;
@@ -391,6 +399,146 @@ static bool is_ui_overlay_open(const struct interactive_ctx *ctx)
 static bool tick_limit_reached(const struct interactive_ctx *ctx)
 {
     return ctx->has_tick_limit && ctx->ticks_executed >= ctx->tick_limit;
+}
+
+static bool audio_zone_known(const char *zone_name, void *opaque)
+{
+    return inq_audio_has_zone((const struct inq_audio *)opaque, zone_name);
+}
+
+static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
+{
+    if (!ctx || !ctx->audio || !ctx->world) return;
+
+    static const char *const steps[] = {
+        "audio/characters/step_stone1.wav",
+        "audio/characters/step_stone2.wav",
+        "audio/characters/step_stone3.wav",
+        "audio/characters/step_stone4.wav",
+    };
+    static const char *const swings[] = {
+        "audio/weapons/long_blade1.wav",
+        "audio/weapons/long_blade2.wav",
+        "audio/weapons/long_blade3.wav",
+    };
+    static const char *const spells[] = {
+        "audio/spells/dotek.wav",
+        "audio/spells/vytrvalost.wav",
+        "audio/spells/pozehnani.wav",
+        "audio/spells/stit.wav",
+        "audio/spells/cepel.wav",
+        "audio/spells/blesk.wav",
+        "audio/spells/kulovy_blesk.wav",
+        "audio/spells/dest.wav",
+        "audio/spells/hnev.wav",
+    };
+    static const char *const cue_paths[] = {
+        [INQ_SFX_PLAYER_HURT] = "audio/characters/paladin/paladin_hit.wav",
+        [INQ_SFX_PLAYER_DEATH] = "audio/characters/paladin/paladin_death.wav",
+        [INQ_SFX_ITEM_PICKUP] = "audio/ui/getitem.wav",
+        [INQ_SFX_GOLD_GAIN] = "audio/ui/getitem_gold.wav",
+        [INQ_SFX_EQUIP] = "audio/ui/putitem_armour.wav",
+        [INQ_SFX_POTION] = "audio/ui/useitem_potion.wav",
+        [INQ_SFX_QUEST_NEW] = "audio/ui/setquest.wav",
+        [INQ_SFX_QUEST_DONE] = "audio/ui/donequest.wav",
+        [INQ_SFX_LEVEL_UP] = "audio/ui/new_level.wav",
+        [INQ_SFX_STAT_SPEND] = "audio/ui/add_point.wav",
+        [INQ_SFX_DOOR_OPEN] = "audio/environment/bars1_open.wav",
+        [INQ_SFX_DOOR_CLOSE] = "audio/environment/bars1_close.wav",
+        [INQ_SFX_CONTAINER_OPEN] = "audio/environment/barrel1_open.wav",
+        [INQ_SFX_DIALOG_CLICK] = "audio/ui/dialog_select.wav",
+    };
+
+    bool paused = ctx->manual_paused || ctx->static_menu_mode;
+    inq_audio_set_paused(ctx->audio, paused);
+    if (ctx->world->audio_reset_seq != ctx->prev_audio_reset_seq) {
+        inq_audio_reset_session(ctx->audio);
+        ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
+        ctx->prev_audio_screen = ctx->ui_screen;
+        ctx->last_audio_ns = now_ns;
+        ctx->prev_audio_paused = paused;
+    }
+    if (ctx->ui_screen != ctx->prev_audio_screen) {
+        if (!paused) {
+            bool was_panel = ctx->prev_audio_screen >= 1 && ctx->prev_audio_screen <= 5;
+            bool is_panel = ctx->ui_screen >= 1 && ctx->ui_screen <= 5;
+            const char *path = NULL;
+            if (ctx->ui_screen == 3)
+                path = "audio/ui/use_automapping.wav";
+            else if (ctx->prev_audio_screen == 0 && is_panel)
+                path = "audio/ui/multipanelshow.wav";
+            else if (was_panel && ctx->ui_screen == 0)
+                path = "audio/ui/multipanelhide.wav";
+            else if (was_panel && is_panel)
+                path = "audio/ui/multipanelchange.wav";
+            if (path)
+                inq_audio_play_sfx_path(ctx->audio, path, 100u);
+        }
+        ctx->prev_audio_screen = ctx->ui_screen;
+    }
+
+    struct inq_world_audio_cue cue;
+    while (inq_world_pop_audio_cue(ctx->world, &cue)) {
+        if (paused)
+            continue;
+        const char *path = NULL;
+        char char_path[128];
+        uint8_t volume_pct = 100u;
+        switch (cue.kind) {
+        case INQ_SFX_STEP:
+            path = steps[ctx->audio_step_seq++ % 4u];
+            volume_pct = 75u;
+            break;
+        case INQ_SFX_MELEE_SWING:
+            path = swings[ctx->audio_swing_seq++ % 3u];
+            break;
+        case INQ_SFX_MELEE_HIT:
+        case INQ_SFX_NPC_DEATH:
+            if (cue.name[0] != '\0' && cue.name[0] != '/' && !strstr(cue.name, "..")) {
+                int n = snprintf(char_path, sizeof char_path, "audio/characters/%s.wav", cue.name);
+                if (n > 0 && (size_t)n < sizeof char_path)
+                    path = char_path;
+            }
+            break;
+        case INQ_SFX_SPELL_CAST:
+            if (cue.param < sizeof spells / sizeof spells[0])
+                path = spells[cue.param];
+            break;
+        case INQ_SFX_SCRIPT_SOUND:
+            inq_audio_play_named_sfx(ctx->audio, cue.name, 100u);
+            break;
+        default:
+            if ((size_t)cue.kind < sizeof cue_paths / sizeof cue_paths[0])
+                path = cue_paths[cue.kind];
+            break;
+        }
+        if (path)
+            inq_audio_play_sfx_path(ctx->audio, path, volume_pct);
+    }
+
+    const char *zones[64];
+    bool in_combat = false;
+    size_t zcount = inq_world_audio_zones(ctx->world, zones, sizeof zones / sizeof zones[0],
+                                         audio_zone_known, ctx->audio, &in_combat);
+    uint8_t audio_hour = (uint8_t)((12u + (ctx->world->tick / UINT64_C(1800))) % UINT64_C(24));
+    inq_audio_sync_zones_at_hour(ctx->audio, audio_hour, zones, zcount, in_combat);
+
+    uint32_t dt_ms = 0u;
+    if (paused || ctx->prev_audio_paused || now_ns <= ctx->last_audio_ns) {
+        ctx->last_audio_ns = now_ns;
+    } else {
+        uint64_t delta_ns = now_ns - ctx->last_audio_ns;
+        uint64_t elapsed_ms = delta_ns / UINT64_C(1000000);
+        if (elapsed_ms > 250u) {
+            dt_ms = 250u;
+            ctx->last_audio_ns = now_ns;
+        } else if (elapsed_ms > 0u) {
+            dt_ms = (uint32_t)elapsed_ms;
+            ctx->last_audio_ns += elapsed_ms * UINT64_C(1000000);
+        }
+    }
+    ctx->prev_audio_paused = paused;
+    inq_audio_update(ctx->audio, dt_ms);
 }
 
 static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
@@ -1783,6 +1931,16 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     sync_overlay_state(ctx, ctx->last_clock_ns);
     sync_pacer_next_tick(ctx, ctx->last_clock_ns);
 
+    if (ctx->world != NULL && ctx->dump_frame_path == NULL) {
+        ctx->audio = inq_audio_create(iopts->gamedata_dir, cfg->master_volume,
+                                      cfg->music_volume, cfg->sfx_volume, false);
+        ctx->last_audio_ns = ctx->last_clock_ns;
+        ctx->prev_audio_screen = ctx->ui_screen;
+        ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
+        ctx->prev_audio_paused = (ctx->manual_paused || ctx->static_menu_mode);
+        sync_world_audio(ctx, ctx->last_clock_ns);
+    }
+
     for (;;) {
         if (inq_pacer_should_render(&ctx->pacer)) {
             struct visual_snapshot vis = compute_visual_snapshot(ctx);
@@ -1834,6 +1992,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             }
             if (ctx->quit_requested) break;
         }
+        sync_world_audio(ctx, step_now);
         mark_dirty_if_visual_changed(ctx);
         if (!inq_pacer_should_render(&ctx->pacer) && tick_limit_reached(ctx)) {
             break;
@@ -1863,6 +2022,8 @@ cleanup:
         inq_renderer_destroy(ren);
     }
     inq_window_destroy(win);
+    inq_audio_destroy(ctx->audio);
+    ctx->audio = NULL;
     inq_platform_shutdown();
     inq_world_save_free(&ctx->quicksave_world);
     if (ctx->world) {

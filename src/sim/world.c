@@ -161,6 +161,132 @@ static void copy_slice(char *out, size_t cap, const char *text, size_t len)
     out[len] = '\0';
 }
 
+void inq_world_push_audio_cue(struct inq_world *w, enum inq_world_sfx_event kind,
+                              uint32_t param, const char *name)
+{
+    if (!w || kind == INQ_SFX_NONE)
+        return;
+    if (w->audio_cue_count == INQ_WORLD_AUDIO_QUEUE_MAX) {
+        w->audio_cue_head = (w->audio_cue_head + 1u) % INQ_WORLD_AUDIO_QUEUE_MAX;
+        --w->audio_cue_count;
+    }
+    size_t index = (w->audio_cue_head + w->audio_cue_count) % INQ_WORLD_AUDIO_QUEUE_MAX;
+    struct inq_world_audio_cue *cue = &w->audio_cues[index];
+    memset(cue, 0, sizeof(*cue));
+    cue->kind = kind;
+    cue->param = param;
+    if (name)
+        copy_slice(cue->name, sizeof(cue->name), name, strlen(name));
+    ++w->audio_cue_count;
+}
+
+bool inq_world_pop_audio_cue(struct inq_world *w, struct inq_world_audio_cue *out)
+{
+    if (!w || !out || w->audio_cue_count == 0u)
+        return false;
+    *out = w->audio_cues[w->audio_cue_head];
+    w->audio_cue_head = (w->audio_cue_head + 1u) % INQ_WORLD_AUDIO_QUEUE_MAX;
+    --w->audio_cue_count;
+    return true;
+}
+
+static void add_audio_zone(const char **names, size_t max_names, size_t *count,
+                           inq_world_zone_filter_fn filter, void *filter_opaque,
+                           const char *name)
+{
+    if (!names || !name || !*name || *count >= max_names)
+        return;
+    if (filter && !filter(name, filter_opaque))
+        return;
+    size_t len = strlen(name);
+    for (size_t i = 0u; i < *count; ++i) {
+        if (slice_equal(name, len, names[i]))
+            return;
+    }
+    names[(*count)++] = name;
+}
+
+size_t inq_world_audio_zones(const struct inq_world *w, const char **out_names,
+                             size_t max_names, inq_world_zone_filter_fn filter,
+                             void *filter_opaque, bool *out_in_combat)
+{
+    if (out_names && max_names > 0u) {
+        for (size_t i = 0u; i < max_names; ++i)
+            out_names[i] = NULL;
+    }
+    if (out_in_combat)
+        *out_in_combat = false;
+    if (!w)
+        return 0u;
+
+    size_t count = 0u;
+    if (out_names && max_names > 0u) {
+        const char *fallbacks[2];
+        size_t fallback_count = 0u;
+        if (w->has_level_map && w->level_map.region_count > 0u &&
+            w->level_map.regions[0].rect_count == 0u) {
+            add_audio_zone(fallbacks, 2u, &fallback_count, filter, filter_opaque,
+                           w->level_map.regions[0].name);
+        }
+        add_audio_zone(fallbacks, 2u, &fallback_count, filter, filter_opaque, w->level_name);
+
+        bool fallback_added[2] = {false, false};
+        size_t pending_fallbacks = fallback_count;
+        if (w->has_level_map) {
+            const struct inq_map *map = &w->level_map;
+            for (size_t i = 0u; i < map->region_count && count < max_names; ++i) {
+                const struct inq_map_region *region = &map->regions[i];
+                for (size_t j = 0u; j < region->rect_count; ++j) {
+                    const struct inq_map_rect *rect = &region->rects[j];
+                    if (rect->x1 <= w->player_x && w->player_x <= rect->x2 &&
+                        rect->y1 <= w->player_y && w->player_y <= rect->y2) {
+                        size_t name_len = strlen(region->name);
+                        size_t fb_match = fallback_count;
+                        for (size_t k = 0u; k < fallback_count; ++k) {
+                            if (!fallback_added[k] &&
+                                slice_equal(region->name, name_len, fallbacks[k])) {
+                                fb_match = k;
+                                break;
+                            }
+                        }
+                        size_t reserve_after = fb_match < fallback_count
+                            ? pending_fallbacks - 1u : pending_fallbacks;
+                        size_t region_cap = max_names > reserve_after
+                            ? max_names - reserve_after : 0u;
+                        if (count < region_cap) {
+                            size_t before = count;
+                            add_audio_zone(out_names, region_cap, &count, filter,
+                                           filter_opaque, region->name);
+                            if (count > before && fb_match < fallback_count) {
+                                fallback_added[fb_match] = true;
+                                --pending_fallbacks;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        for (size_t k = 0u; k < fallback_count; ++k) {
+            if (!fallback_added[k])
+                add_audio_zone(out_names, max_names, &count, filter, filter_opaque, fallbacks[k]);
+        }
+    }
+
+    if (out_in_combat) {
+        for (size_t i = 0u; i < w->npc_count; ++i) {
+            const struct inq_world_npc *npc = &w->npcs[i];
+            if (!npc->dead && npc->hostile &&
+                (npc->combat_state == INQ_NPC_CHASE || npc->combat_state == INQ_NPC_ATTACK ||
+                 npc->combat_state == INQ_NPC_HIT)) {
+                *out_in_combat = true;
+                break;
+            }
+        }
+    }
+    return count;
+}
+
 static void lower_string(char *s)
 {
     for (; *s; ++s)
@@ -308,20 +434,97 @@ static int32_t clamp_coord(int64_t value, int32_t low, int32_t high);
 struct npc_xml {
     struct inq_world *w;
     bool active, in_char_attribs, in_default_weapon, in_default_armour;
+    bool in_sounds;
     enum {
         NPC_NO_FIELD, NPC_NAME, NPC_LAYER, NPC_DIALOGUE, NPC_LEVEL, NPC_AIFLAGS,
         NPC_ATTS, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_MIN_MONEY,
-        NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR
+        NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR, NPC_SFX_HIT, NPC_SFX_DEATH
     } field;
     char id[41];
     char layer[64];
     char dialogue[41];
     char def_weapon[64], def_armour[64];
+    char sfx_hit[64], sfx_death[64];
+    char raw_sfx[256];
+    size_t raw_sfx_len;
+    bool raw_sfx_overflow;
+    bool raw_sfx_comment;
     int32_t level;
     int32_t str, dex, con, intel, cha;
     int32_t alignment, exp_gain, vis_range, min_money, max_money;
     uint32_t ai_flags;
 };
+
+static void normalize_char_sfx(const char *raw, size_t len, char *out, size_t cap)
+{
+    if (out && cap)
+        out[0] = '\0';
+    if (!raw || !out || !cap)
+        return;
+
+    const char *comment = memchr(raw, ';', len);
+    if (comment)
+        len = (size_t)(comment - raw);
+    trim_slice(&raw, &len);
+    if (len == 0u || raw[0] == '/' || raw[0] == '\\')
+        return;
+
+    /* Allow the extension and the extra byte in the source "zlodej/" directory. */
+    char stem[sizeof(((struct npc_xml *)0)->sfx_hit) + sizeof(".wav")];
+    size_t stem_len = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        char c = ascii_lower(raw[i]);
+        if (c == '.' && i + 1u < len && raw[i + 1u] == '.')
+            return;
+        if (c == '/' || c == '\\') {
+            if (stem_len > 0u && stem[stem_len - 1u] == '/')
+                continue;
+            c = '/';
+        } else if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+                   c != '_' && c != '.' && c != '-') {
+            return;
+        }
+        if (stem_len == sizeof stem - 1u)
+            return;
+        stem[stem_len++] = c;
+    }
+    if (stem_len >= 4u && memcmp(stem + stem_len - 4u, ".wav", 4u) == 0)
+        stem_len -= 4u;
+    if (stem_len == 0u || stem[stem_len - 1u] == '/')
+        return;
+    stem[stem_len] = '\0';
+
+    const char *prefix = "";
+    size_t skip = 0u;
+    if (strncmp(stem, "zlodej/zlodej_", sizeof "zlodej/zlodej_" - 1u) == 0) {
+        prefix = "rogue/";
+        skip = sizeof "zlodej/" - 1u;
+    } else if (strncmp(stem, "zombieprincezna/", sizeof "zombieprincezna/" - 1u) == 0) {
+        prefix = "zombie-princezna/";
+        skip = sizeof "zombieprincezna/" - 1u;
+    }
+    size_t prefix_len = strlen(prefix);
+    size_t out_len = prefix_len + stem_len - skip;
+    if (out_len < cap) {
+        memcpy(out, prefix, prefix_len);
+        memcpy(out + prefix_len, stem + skip, stem_len - skip + 1u);
+    }
+}
+
+static void finalize_npc_sfx(struct npc_xml *ctx)
+{
+    if (ctx->field != NPC_SFX_HIT && ctx->field != NPC_SFX_DEATH)
+        return;
+    char *dst = (ctx->field == NPC_SFX_HIT) ? ctx->sfx_hit : ctx->sfx_death;
+    size_t cap = sizeof(ctx->sfx_hit);
+    if (ctx->raw_sfx_overflow)
+        dst[0] = '\0';
+    else
+        normalize_char_sfx(ctx->raw_sfx, ctx->raw_sfx_len, dst, cap);
+    ctx->raw_sfx_len = 0u;
+    ctx->raw_sfx_overflow = false;
+    ctx->raw_sfx_comment = false;
+}
 
 static bool scan_npc(const struct inq_xml_tok *tok, void *user)
 {
@@ -329,6 +532,24 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
     if (tok->kind == INQ_XML_TOK_TEXT) {
         if (!ctx->active || ctx->field == NPC_NO_FIELD)
             return true;
+        if (ctx->field == NPC_SFX_HIT || ctx->field == NPC_SFX_DEATH) {
+            for (size_t i = 0u; i < tok->text_len; ++i) {
+                if (ctx->raw_sfx_comment)
+                    break;
+                char c = tok->text[i];
+                if (c == ';') {
+                    ctx->raw_sfx_comment = true;
+                    break;
+                }
+                if (ctx->raw_sfx_len == 0u && isspace((unsigned char)c))
+                    continue;
+                if (ctx->raw_sfx_len < sizeof(ctx->raw_sfx))
+                    ctx->raw_sfx[ctx->raw_sfx_len++] = c;
+                else if (!isspace((unsigned char)c))
+                    ctx->raw_sfx_overflow = true;
+            }
+            return true;
+        }
         const char *text = tok->text;
         size_t len = tok->text_len;
         trim_slice(&text, &len);
@@ -369,7 +590,11 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 *fields[ctx->field] = clamp_coord(strtoimax(numbers, NULL, 10), INT32_MIN, INT32_MAX);
             }
         }
-    } else if (tag_is(tok, "CharType")) {
+        return true;
+    }
+
+    finalize_npc_sfx(ctx);
+    if (tag_is(tok, "CharType")) {
         if (tok->kind == INQ_XML_TOK_CLOSE && ctx->active && ctx->id[0]) {
             lower_string(ctx->layer);
             int32_t index = -1;
@@ -382,6 +607,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 if (!slice_equal(ctx->id, strlen(ctx->id), npc->id))
                     continue;
                 memcpy(npc->dialogue, ctx->dialogue, sizeof(npc->dialogue));
+                memcpy(npc->sfx_hit, ctx->sfx_hit, sizeof(npc->sfx_hit));
+                memcpy(npc->sfx_death, ctx->sfx_death, sizeof(npc->sfx_death));
                 npc->level = ctx->level;
                 npc->ai_flags = ctx->ai_flags;
                 npc->max_hp = clamp_coord(20 + (int64_t)ctx->con * 4 + (int64_t)level * 8,
@@ -419,11 +646,24 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
     } else if (tag_is(tok, "DefaultArmour")) {
         ctx->in_default_armour = tok->kind == INQ_XML_TOK_OPEN;
         ctx->field = NPC_NO_FIELD;
+    } else if (tag_is(tok, "sounds")) {
+        ctx->in_sounds = tok->kind == INQ_XML_TOK_OPEN;
+        ctx->field = NPC_NO_FIELD;
     } else {
         ctx->field = NPC_NO_FIELD;
         if (!ctx->active || tok->kind != INQ_XML_TOK_OPEN)
             return true;
-        if (ctx->in_default_weapon || ctx->in_default_armour) {
+        if (ctx->in_sounds) {
+            if (tag_is(tok, "hit"))
+                ctx->field = NPC_SFX_HIT;
+            else if (tag_is(tok, "death"))
+                ctx->field = NPC_SFX_DEATH;
+            if (ctx->field == NPC_SFX_HIT || ctx->field == NPC_SFX_DEATH) {
+                ctx->raw_sfx_len = 0u;
+                ctx->raw_sfx_overflow = false;
+                ctx->raw_sfx_comment = false;
+            }
+        } else if (ctx->in_default_weapon || ctx->in_default_armour) {
             if (tag_is(tok, "name"))
                 ctx->field = ctx->in_default_weapon ? NPC_WEAPON : NPC_ARMOUR;
         } else if (tag_is(tok, "atts"))
@@ -1062,6 +1302,7 @@ bool inq_world_change_level(struct inq_world *w, const char *level_name,
     inq_world_dialogue_close(w);
     memset(w->projs, 0, sizeof(w->projs));
     ++w->level_gen;
+    w->step_sfx_ticks = 0u;
     return true;
 }
 
@@ -3310,6 +3551,8 @@ static bool update_dlg_quest(struct inq_world *w, const char *id, uint8_t state)
     snprintf(line, sizeof(line), "%s%.*s", state == 2u ? "Completed: " : "Quest: ",
              (int)sizeof(line) - 12, title);
     inq_world_push_log(w, line);
+    inq_world_push_audio_cue(w, state == 2u ? INQ_SFX_QUEST_DONE : INQ_SFX_QUEST_NEW,
+                             0u, NULL);
     return true;
 }
 
@@ -3348,6 +3591,12 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
             *out_back = (size_t)n;
         else
             return false;
+    } else if (slice_equal(verb, len, "playsound")) {
+        char snd[sizeof(w->audio_cues[0].name)] = "";
+        const char *tail = take_script_ident(args, snd, sizeof(snd));
+        if (!snd[0] || *skip_dlg_space(tail))
+            return false;
+        inq_world_push_audio_cue(w, INQ_SFX_SCRIPT_SOUND, 0u, snd);
     } else if (slice_equal(verb, len, "transferplayer")) {
         const char *end = args;
         while (*end && !isspace((unsigned char)*end))
@@ -3823,6 +4072,9 @@ struct dlg_world_snapshot {
     int32_t level, stat_points, max_hp, max_mana;
     uint64_t combat_rng;
     size_t log_count, inventory_count;
+    size_t audio_cue_head, audio_cue_count;
+    /* A full queue can overwrite older cues during dialogue. */
+    struct inq_world_audio_cue audio_cues[INQ_WORLD_AUDIO_QUEUE_MAX];
     uint32_t log_seq;
     char log_lines[INQ_WORLD_LOG_MAX][INQ_WORLD_LOG_LINE_MAX];
     struct inq_world_inv_item inventory[INQ_WORLD_MAX_INVENTORY];
@@ -4464,6 +4716,9 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     }
     inq_world_update_camera(w, vw, vh);
     free(npcs);
+    w->audio_cue_head = w->audio_cue_count = 0u;
+    ++w->audio_reset_seq;
+    w->step_sfx_ticks = 0u;
     return true;
 
 fail:
@@ -4491,6 +4746,9 @@ static bool capture_dlg_snapshot(const struct inq_world *w, struct dlg_world_sna
     snap->max_hp = w->max_hp;
     snap->max_mana = w->max_mana;
     snap->combat_rng = w->combat_rng;
+    snap->audio_cue_head = w->audio_cue_head;
+    snap->audio_cue_count = w->audio_cue_count;
+    memcpy(snap->audio_cues, w->audio_cues, sizeof(snap->audio_cues));
     snap->log_count = w->log_count;
     snap->log_seq = w->log_seq;
     memcpy(snap->log_lines, w->log_lines, sizeof(snap->log_lines));
@@ -4558,6 +4816,9 @@ static void restore_dlg_snapshot(struct inq_world *w, struct dlg_world_snapshot 
     w->max_hp = snap->max_hp;
     w->max_mana = snap->max_mana;
     w->combat_rng = snap->combat_rng;
+    w->audio_cue_head = snap->audio_cue_head;
+    w->audio_cue_count = snap->audio_cue_count;
+    memcpy(w->audio_cues, snap->audio_cues, sizeof(w->audio_cues));
     w->log_count = snap->log_count;
     w->log_seq = snap->log_seq;
     memcpy(w->log_lines, snap->log_lines, sizeof(w->log_lines));
@@ -4773,6 +5034,7 @@ bool inq_world_dialogue_choose(struct inq_world *w, size_t choice_idx, uint32_t 
         }
     }
     free_dlg_snapshot(&snap);
+    inq_world_push_audio_cue(w, INQ_SFX_DIALOG_CLICK, 0u, NULL);
     return true;
 
 action_failed:
@@ -4914,6 +5176,18 @@ static const char *execute_script_block(struct inq_world *w, const char *p,
                 continue;
             }
         }
+        arg = take_script_word(p, "playsound");
+        if (arg != p) {
+            const char *start = skip_script_space(arg, false);
+            const char *sound_end = take_script_ident(start, ident, sizeof(ident));
+            const char *tail = script_stmt_end(sound_end);
+            if (sound_end != start && ident[0] && tail) {
+                if (active)
+                    inq_world_push_audio_cue(w, INQ_SFX_SCRIPT_SOUND, 0u, ident);
+                p = tail;
+                continue;
+            }
+        }
         p = skip_script_statement(p);
     }
     if (depth == 0u)
@@ -4950,6 +5224,7 @@ static int award_ground_item(struct inq_world *w, struct inq_world_item *item)
         return 0;
     item->collected = true;
     record_level_delta(w, 0u, item->map_index, 1u);
+    inq_world_push_audio_cue(w, gold ? INQ_SFX_GOLD_GAIN : INQ_SFX_ITEM_PICKUP, 0u, NULL);
     return gold ? 2 : 1;
 }
 
@@ -4999,6 +5274,8 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
                 break;
             obj->opened = !obj->opened;
             record_level_delta(w, 1u, obj->map_index, obj->opened ? 1u : 0u);
+            inq_world_push_audio_cue(w, obj->opened ? INQ_SFX_DOOR_OPEN : INQ_SFX_DOOR_CLOSE,
+                                     0u, NULL);
             snprintf(line, sizeof(line), "%s %s", obj->opened ? "Opened" : "Closed", obj->name);
             inq_world_push_log(w, line);
         }
@@ -5025,6 +5302,7 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
         if (!blocked && ensure_level_delta_slot(w, 2u, obj->map_index)) {
             obj->looted = true;
             record_level_delta(w, 2u, obj->map_index, 1u);
+            inq_world_push_audio_cue(w, INQ_SFX_CONTAINER_OPEN, 0u, NULL);
         }
         if (!found)
             inq_world_push_log(w, "Empty");
@@ -5432,6 +5710,14 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
     if (step_pending_interaction(w, vw, vh)) {
         inq_world_update_camera(w, vw, vh);
         return;
+    }
+    if (w->player_moving) {
+        if (++w->step_sfx_ticks >= 12u) {
+            w->step_sfx_ticks = 0u;
+            inq_world_push_audio_cue(w, INQ_SFX_STEP, 0u, NULL);
+        }
+    } else {
+        w->step_sfx_ticks = 0u;
     }
     w->anim_elapsed_ms += 33u;
     uint32_t frame_ms = w->player_moving ? 80u : 160u;

@@ -543,6 +543,7 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
     } else {
         log_item(w, "Unequipped", item_label(w, previous));
     }
+    inq_world_push_audio_cue(w, INQ_SFX_EQUIP, 0u, NULL);
     return true;
 
 rollback:
@@ -576,6 +577,7 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
         }
         log_item(w, "Used", item->vis_name[0] ? item->vis_name : item->item_id);
         consume_item(w, inv_idx);
+        inq_world_push_audio_cue(w, INQ_SFX_POTION, 0u, NULL);
         return true;
     }
     enum inq_equip_slot slot = INQ_EQUIP_COUNT;
@@ -622,6 +624,7 @@ bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx)
     if (w->mana > w->max_mana)
         w->mana = w->max_mana;
     --w->stat_points;
+    inq_world_push_audio_cue(w, INQ_SFX_STAT_SPEND, 0u, NULL);
     return true;
 }
 
@@ -872,10 +875,12 @@ void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount)
             w->mana = w->max_mana;
         }
         inq_world_push_log(w, "Level up!");
+        inq_world_push_audio_cue(w, INQ_SFX_LEVEL_UP, 0u, NULL);
     }
 }
 
-static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_dmg)
+static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_dmg,
+                             bool is_melee)
 {
     if (npc_index >= w->npc_count || w->npcs[npc_index].dead)
         return;
@@ -888,6 +893,9 @@ static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_
         npc->combat_state = INQ_NPC_HIT;
         npc->state_ticks = 8u;
         npc->moving = false;
+        if (is_melee)
+            inq_world_push_audio_cue(w, INQ_SFX_MELEE_HIT, 0u,
+                                     npc->sfx_hit[0] ? npc->sfx_hit : NULL);
         return;
     }
 
@@ -916,6 +924,8 @@ static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_
         }
     }
     log_item(w, "Killed", npc->vis_name[0] ? npc->vis_name : npc->id);
+    inq_world_push_audio_cue(w, INQ_SFX_NPC_DEATH, 0u,
+                             npc->sfx_death[0] ? npc->sfx_death : NULL);
 }
 
 bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
@@ -934,7 +944,8 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     w->player_dir = dx || dy ? (combat_chr_dir(dx, dy) + 2u) & 7u : 4u;
     int32_t low, high;
     inq_world_player_dmg_range(w, &low, &high);
-    apply_npc_damage(w, npc_index, roll_range(w, low, high));
+    inq_world_push_audio_cue(w, INQ_SFX_MELEE_SWING, 0u, NULL);
+    apply_npc_damage(w, npc_index, roll_range(w, low, high), true);
     return true;
 }
 
@@ -1030,6 +1041,7 @@ bool inq_world_cast_spell(struct inq_world *w, uint8_t slot, int32_t target_x, i
     default: break;
     }
     log_item(w, "Cast", inq_world_spell_name(w, slot));
+    inq_world_push_audio_cue(w, INQ_SFX_SPELL_CAST, slot, NULL);
     return true;
 }
 
@@ -1208,7 +1220,7 @@ static void tick_projectile(struct inq_world *w, struct inq_world_projectile *pr
     proj->anim_tick = 0u;
     if (proj->aoe_radius <= 0) {
         if (hit < w->npc_count)
-            apply_npc_damage(w, hit, proj->damage);
+            apply_npc_damage(w, hit, proj->damage, false);
         return;
     }
     for (size_t i = 0; i < w->npc_count; ++i) {
@@ -1217,7 +1229,7 @@ static void tick_projectile(struct inq_world *w, struct inq_world_projectile *pr
             within_radius((int64_t)npc->x - proj->x, (int64_t)npc->y - proj->y,
                           proj->aoe_radius) &&
             inq_world_segment_walkable(w, proj->x, proj->y, npc->x, npc->y))
-            apply_npc_damage(w, i, proj->damage);
+            apply_npc_damage(w, i, proj->damage, false);
     }
 }
 
@@ -1257,9 +1269,13 @@ static void tick_npc_combat(struct inq_world *w, struct inq_world_npc *npc)
             npc->attack_cd = 28u;
             int64_t dmg = (int64_t)roll_range(w, npc->attack_min, npc->attack_max) -
                           inq_world_player_armor(w) / 4;
-            int64_t hp = (int64_t)w->hp - (dmg < 1 ? 1 : dmg);
+            int32_t prev_hp = w->hp;
+            int64_t hp = (int64_t)prev_hp - (dmg < 1 ? 1 : dmg);
             w->hp = hp > 0 ? (int32_t)hp : 0;
             w->hit_ticks = 6;
+            if (prev_hp > 0)
+                inq_world_push_audio_cue(w, w->hp == 0 ? INQ_SFX_PLAYER_DEATH :
+                                         INQ_SFX_PLAYER_HURT, 0u, NULL);
         }
         return;
     }

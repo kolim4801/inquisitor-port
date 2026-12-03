@@ -28,6 +28,10 @@ add_executable(test_render test_render.c)
 target_include_directories(test_render PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_render PRIVATE inq_ui inq_render inq_core inq_sdl2 m)
 
+add_executable(test_audio test_audio.c)
+target_include_directories(test_audio PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_audio PRIVATE inq_audio inq_sim inq_vfs inq_fmt inq_core inq_sdl2 m)
+
 option(INQ_ENFORCE_PERF_TESTS "Register wall-clock and process RSS budget gate in CTest" OFF)
 
 add_executable(test_budgets test_budgets.c)
@@ -99,6 +103,16 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     set_tests_properties(save_io_disk PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME input COMMAND test_input)
     add_test(NAME render COMMAND test_render)
+    add_test(NAME audio COMMAND test_audio --unit-only)
+    set_tests_properties(audio PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy")
+    add_test(NAME audio_disk COMMAND test_audio --disk-only)
+    set_tests_properties(audio_disk PROPERTIES
+        ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy"
+        SKIP_RETURN_CODE 77)
+    add_test(NAME audio_mounted COMMAND test_audio --mounted-only)
+    set_tests_properties(audio_mounted PROPERTIES
+        ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy"
+        SKIP_RETURN_CODE 77)
     add_test(NAME budgets COMMAND test_budgets)
     add_test(NAME vfs COMMAND test_vfs)
     add_test(NAME fmt_img COMMAND test_fmt_img)

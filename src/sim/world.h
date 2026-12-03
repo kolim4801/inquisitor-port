@@ -28,6 +28,38 @@ struct inq_vfs;
 
 enum { INQ_WORLD_MAX_HUD_OFFSETS = 128 };
 enum { INQ_WORLD_PALADIN_SPELLS = 9u, INQ_WORLD_MAX_PROJS = 16u };
+enum { INQ_WORLD_AUDIO_QUEUE_MAX = 32u };
+
+enum inq_world_sfx_event {
+    INQ_SFX_NONE = 0,
+    INQ_SFX_STEP,
+    INQ_SFX_MELEE_SWING,
+    INQ_SFX_MELEE_HIT,
+    INQ_SFX_PLAYER_HURT,
+    INQ_SFX_PLAYER_DEATH,
+    INQ_SFX_NPC_DEATH,
+    INQ_SFX_SPELL_CAST,
+    INQ_SFX_ITEM_PICKUP,
+    INQ_SFX_GOLD_GAIN,
+    INQ_SFX_EQUIP,
+    INQ_SFX_POTION,
+    INQ_SFX_QUEST_NEW,
+    INQ_SFX_QUEST_DONE,
+    INQ_SFX_LEVEL_UP,
+    INQ_SFX_STAT_SPEND,
+    INQ_SFX_DOOR_OPEN,
+    INQ_SFX_DOOR_CLOSE,
+    INQ_SFX_CONTAINER_OPEN,
+    INQ_SFX_DIALOG_CLICK,
+    INQ_SFX_SCRIPT_SOUND
+};
+
+struct inq_world_audio_cue {
+    enum inq_world_sfx_event kind;
+    uint32_t param;
+    char name[64];
+};
+
 struct inq_world_hud_offset { int32_t x, y; };
 
 enum inq_world_obj_kind {
@@ -112,6 +144,9 @@ struct inq_world_npc {
     uint16_t state_ticks, attack_cd;
     uint8_t combat_state;
     bool hostile, dead;
+    /* Runtime-only presentation state. */
+    char sfx_hit[64];
+    char sfx_death[64];
 };
 
 struct inq_world_projectile {
@@ -348,6 +383,12 @@ struct inq_world {
     struct inq_world_pro_entry pros[INQ_WORLD_MAX_PROS];
     size_t pro_count;
     uint8_t pro_miss_evict;
+
+    /* Runtime-only presentation state. */
+    struct inq_world_audio_cue audio_cues[INQ_WORLD_AUDIO_QUEUE_MAX];
+    size_t audio_cue_head, audio_cue_count;
+    uint32_t audio_reset_seq;
+    uint8_t step_sfx_ticks;
 };
 
 struct inq_world_save {
@@ -435,6 +476,13 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh);
 void inq_world_update_camera(struct inq_world *w, uint32_t vw, uint32_t vh);
 bool inq_world_ensure_player_sprite(struct inq_world *w);
 void inq_world_push_log(struct inq_world *w, const char *utf8_line);
+void inq_world_push_audio_cue(struct inq_world *w, enum inq_world_sfx_event kind,
+                              uint32_t param, const char *name);
+bool inq_world_pop_audio_cue(struct inq_world *w, struct inq_world_audio_cue *out);
+typedef bool (*inq_world_zone_filter_fn)(const char *zone_name, void *opaque);
+size_t inq_world_audio_zones(const struct inq_world *w, const char **out_names,
+                             size_t max_names, inq_world_zone_filter_fn filter,
+                             void *filter_opaque, bool *out_in_combat);
 enum inq_world_ui_action inq_world_take_ui_action(struct inq_world *w);
 uint64_t inq_world_visible_npc_hash(const struct inq_world *w, uint32_t vw, uint32_t vh);
 uint64_t inq_world_object_state_hash(const struct inq_world *w);
