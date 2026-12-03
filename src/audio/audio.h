@@ -128,4 +128,10 @@ const char *inq_audio_current_overlay(const struct inq_audio *audio);
 uint32_t inq_audio_active_voice_count(const struct inq_audio *audio);
 bool inq_audio_device_open(const struct inq_audio *audio);
 
+void inq_audio_set_cutscene_active(struct inq_audio *audio, bool active);
+size_t inq_audio_push_cutscene_pcm(struct inq_audio *audio, const int16_t *stereo_samples,
+                                  size_t frame_count);
+size_t inq_audio_cutscene_free_frames(struct inq_audio *audio);
+size_t inq_audio_cutscene_queued_frames(struct inq_audio *audio);
+
 #endif

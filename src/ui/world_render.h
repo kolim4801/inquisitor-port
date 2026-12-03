@@ -16,6 +16,11 @@ int32_t inq_world_panel_tab_at(const struct inq_world *world,
                                int32_t x, int32_t y);
 int32_t inq_world_inv_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                              int32_t scroll_offset, int32_t x, int32_t y);
+size_t inq_world_trade_visible_rows(const struct inq_world *world, uint32_t vw, uint32_t vh);
+int32_t inq_world_trade_buy_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    int32_t scroll_offset, int32_t x, int32_t y);
+int32_t inq_world_trade_sell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                     int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                 int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
@@ -49,5 +54,8 @@ void inq_world_render_scene(struct inq_scene *scene,
                             int32_t scroll_offset,
                             inq_world_overlay_fn overlay_fn,
                             void *overlay_ctx);
+
+void inq_world_render_cutscene_paused(struct inq_scene *scene, struct inq_world *world,
+                                      uint32_t vw, uint32_t vh);
 
 #endif

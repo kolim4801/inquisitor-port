@@ -230,6 +230,11 @@ struct inq_audio {
     size_t failed_loop_next;
     bool in_combat;
     unsigned int combat_track;
+    int16_t *cutscene_ring;
+    size_t cutscene_cap;
+    size_t cutscene_read;
+    size_t cutscene_fill;
+    bool cutscene_active;
 };
 
 const char *inq_audio_name(void)
@@ -1745,6 +1750,26 @@ static void mix_frames_locked(struct inq_audio *audio, int16_t *dst_stereo, size
     memset(dst_stereo, 0, frame_count * FRAME_BYTES);
     if (audio->paused)
         return;
+    if (audio->cutscene_active) {
+        size_t avail = frame_count < audio->cutscene_fill ? frame_count : audio->cutscene_fill;
+        size_t read = audio->cutscene_read;
+        for (size_t i = 0u; i < avail; ++i) {
+            for (size_t channel = 0u; channel < INQ_AUDIO_CHANNELS; ++channel) {
+                int32_t sample = audio->cutscene_ring[read * INQ_AUDIO_CHANNELS + channel];
+                sample = sample * (int32_t)audio->master_vol / 100;
+                if (sample < INT16_MIN)
+                    sample = INT16_MIN;
+                if (sample > INT16_MAX)
+                    sample = INT16_MAX;
+                dst_stereo[i * INQ_AUDIO_CHANNELS + channel] = (int16_t)sample;
+            }
+            if (++read == audio->cutscene_cap)
+                read = 0u;
+        }
+        audio->cutscene_read = read;
+        audio->cutscene_fill -= avail;
+        return;
+    }
 
     uint32_t music_gain = audio->master_vol * audio->music_vol;
     uint32_t sfx_gain = audio->master_vol * audio->sfx_vol;
@@ -2000,6 +2025,8 @@ void inq_audio_destroy(struct inq_audio *audio)
     }
     free(audio->sfx_pool);
     audio->sfx_pool = NULL;
+    free(audio->cutscene_ring);
+    audio->cutscene_ring = NULL;
 
     inq_ambient_db_free(&audio->ambient_db);
     if (audio->vfs)
@@ -3681,4 +3708,77 @@ uint32_t inq_audio_active_voice_count(const struct inq_audio *audio)
 bool inq_audio_device_open(const struct inq_audio *audio)
 {
     return audio && audio->dev != 0u;
+}
+
+void inq_audio_set_cutscene_active(struct inq_audio *audio, bool active)
+{
+    if (!audio)
+        return;
+
+    lock_audio(audio);
+    if (active && !audio->cutscene_ring) {
+        size_t cap = RING_FRAMES * 2u;
+        audio->cutscene_ring = calloc(cap * INQ_AUDIO_CHANNELS, sizeof(int16_t));
+        audio->cutscene_cap = audio->cutscene_ring ? cap : 0u;
+    }
+    audio->cutscene_active = active;
+    audio->cutscene_read = 0u;
+    audio->cutscene_fill = 0u;
+    unlock_audio(audio);
+}
+
+size_t inq_audio_cutscene_free_frames(struct inq_audio *audio)
+{
+    if (!audio)
+        return 0u;
+
+    lock_audio(audio);
+    size_t free_frames = (audio->cutscene_active && audio->cutscene_ring) ?
+                         (audio->cutscene_cap - audio->cutscene_fill) : 0u;
+    unlock_audio(audio);
+    return free_frames;
+}
+
+size_t inq_audio_cutscene_queued_frames(struct inq_audio *audio)
+{
+    if (!audio)
+        return 0u;
+
+    lock_audio(audio);
+    size_t queued = audio->cutscene_active ? audio->cutscene_fill : 0u;
+    unlock_audio(audio);
+    return queued;
+}
+
+size_t inq_audio_push_cutscene_pcm(struct inq_audio *audio, const int16_t *stereo_samples,
+                                  size_t frame_count)
+{
+    if (!audio || !stereo_samples || frame_count == 0u)
+        return 0u;
+
+    lock_audio(audio);
+    if (!audio->cutscene_ring) {
+        size_t cap = RING_FRAMES * 2u;
+        audio->cutscene_ring = calloc(cap * INQ_AUDIO_CHANNELS, sizeof(int16_t));
+        if (!audio->cutscene_ring) {
+            unlock_audio(audio);
+            return 0u;
+        }
+        audio->cutscene_cap = cap;
+    }
+
+    size_t space = audio->cutscene_cap - audio->cutscene_fill;
+    size_t pushed = frame_count < space ? frame_count : space;
+    size_t write = (audio->cutscene_read + audio->cutscene_fill) % audio->cutscene_cap;
+    size_t tail = audio->cutscene_cap - write;
+    size_t first = pushed < tail ? pushed : tail;
+    memcpy(audio->cutscene_ring + write * INQ_AUDIO_CHANNELS, stereo_samples,
+           first * FRAME_BYTES);
+    if (pushed > first) {
+        memcpy(audio->cutscene_ring, stereo_samples + first * INQ_AUDIO_CHANNELS,
+               (pushed - first) * FRAME_BYTES);
+    }
+    audio->cutscene_fill += pushed;
+    unlock_audio(audio);
+    return pushed;
 }

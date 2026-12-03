@@ -1666,10 +1666,58 @@ cleanup:
     return result;
 }
 
+static int test_cutscene_pcm(void)
+{
+    int result = 1;
+    struct inq_audio *a = inq_audio_create(NULL, 50u, 100u, 100u, true);
+    int16_t world_samples[] = {30000, 30000, 30000, 30000};
+    const struct inq_audio_pcm clip = {world_samples, 2u};
+    const int16_t cutscene_samples[] = {
+        20000, -20000, 20000, -20000, 20000, -20000, 20000, -20000
+    };
+    int16_t mixed[8];
+
+    CHECK(a != NULL);
+    CHECK(inq_audio_play_pcm_copy(a, &clip, 100u));
+    CHECK(inq_audio_cutscene_free_frames(a) == 0u && inq_audio_cutscene_queued_frames(a) == 0u);
+    inq_audio_set_cutscene_active(a, true);
+    const size_t free0 = inq_audio_cutscene_free_frames(a);
+    CHECK(free0 > 4u && inq_audio_cutscene_queued_frames(a) == 0u);
+    CHECK(inq_audio_push_cutscene_pcm(a, cutscene_samples, 4u) == 4u);
+    CHECK(inq_audio_cutscene_queued_frames(a) == 4u && inq_audio_cutscene_free_frames(a) == free0 - 4u);
+    inq_audio_mix_frames(a, mixed, 4u);
+    CHECK(inq_audio_cutscene_queued_frames(a) == 0u && inq_audio_cutscene_free_frames(a) == free0);
+    for (size_t i = 0u; i < 8u; i += 2u)
+        CHECK(mixed[i] == 10000 && mixed[i + 1u] == -10000);
+
+    inq_audio_mix_frames(a, mixed, 2u);
+    for (size_t i = 0u; i < 4u; ++i)
+        CHECK(mixed[i] == 0);
+
+    CHECK(inq_audio_push_cutscene_pcm(a, cutscene_samples, 2u) == 2u);
+    inq_audio_set_paused(a, true);
+    inq_audio_mix_frames(a, mixed, 2u);
+    for (size_t i = 0u; i < 4u; ++i)
+        CHECK(mixed[i] == 0);
+
+    inq_audio_set_paused(a, false);
+    inq_audio_set_cutscene_active(a, false);
+    CHECK(inq_audio_cutscene_free_frames(a) == 0u && inq_audio_cutscene_queued_frames(a) == 0u);
+    inq_audio_set_cutscene_active(a, true);
+    inq_audio_mix_frames(a, mixed, 2u);
+    for (size_t i = 0u; i < 4u; ++i)
+        CHECK(mixed[i] == 0);
+
+    result = 0;
+cleanup:
+    inq_audio_destroy(a);
+    return result;
+}
+
 static int run_unit_tests(void)
 {
     if (test_wav() || test_downsample_antialias() || test_ambient() || test_mixer() ||
-        test_sdl_device() || test_world_audio() || test_category_mix())
+        test_sdl_device() || test_world_audio() || test_category_mix() || test_cutscene_pcm())
         return 1;
     return 0;
 }

@@ -106,7 +106,20 @@ enum inq_world_ui_action {
     INQ_WORLD_UI_MAP,
     INQ_WORLD_UI_CHARACTER,
     INQ_WORLD_UI_SPELLS,
-    INQ_WORLD_UI_DIALOGUE
+    INQ_WORLD_UI_DIALOGUE,
+    INQ_WORLD_UI_TRADE,
+    INQ_WORLD_UI_PLAY_MOVIE,
+    INQ_WORLD_UI_QUIT_GAME
+};
+
+struct inq_world_travel_target {
+    char level_name[64];
+    char loading_screen[64];
+    int32_t travel_x;
+    int32_t travel_y;
+    uint8_t act;
+    bool start_visible;
+    bool unlocked;
 };
 
 enum inq_equip_slot {
@@ -190,6 +203,7 @@ struct inq_world_object {
     char dst_level[46];
     int32_t dst_x, dst_y;
     bool opened, locked, looted, triggered;
+    bool trapped;
     size_t map_index;
 };
 
@@ -416,6 +430,16 @@ struct inq_world {
     size_t audio_cue_head, audio_cue_count;
     uint32_t audio_reset_seq;
     uint8_t step_sfx_ticks;
+    int32_t trade_npc_index;
+    char pending_movie[64];
+    uint32_t pending_movie_timer_sec;
+    uint32_t pending_movie_delay_ticks;
+    char active_movie[64];
+    bool active_movie_quit_after;
+    bool pending_movie_has_transfer;
+    bool pending_movie_quit_after;
+    char pending_movie_level[64];
+    int32_t pending_movie_x, pending_movie_y;
 };
 
 struct inq_world_save {
@@ -553,6 +577,25 @@ bool inq_world_cast_spell(struct inq_world *w, uint8_t slot, int32_t target_x, i
 void inq_world_select_spell(struct inq_world *w, uint8_t slot);
 uint64_t inq_world_combat_hash(const struct inq_world *w);
 const struct inq_pro *inq_world_load_pro(struct inq_world *w, const char *proj_name, uint8_t dir);
+
+int32_t inq_world_skill_points(const struct inq_world *w);
+bool inq_world_npc_in_custody(const struct inq_world *w, const char *npc_id);
+bool inq_world_companion_joined(const struct inq_world *w, const char *npc_id);
+uint8_t inq_world_current_act(const struct inq_world *w);
+size_t inq_world_list_travel_targets(const struct inq_world *w,
+                                     struct inq_world_travel_target *out,
+                                     size_t cap);
+bool inq_world_take_pending_movie(struct inq_world *w,
+                                  char *out_movie, size_t movie_cap,
+                                  uint32_t *out_timer_sec);
+size_t inq_world_trade_stock_count(const struct inq_world *w);
+const struct inq_item_def *inq_world_trade_stock_item(const struct inq_world *w,
+                                                     size_t stock_idx,
+                                                     int32_t *out_buy_price);
+int32_t inq_world_trade_sell_price(const struct inq_world *w, size_t inv_idx);
+bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx);
+bool inq_world_trade_sell(struct inq_world *w, size_t inv_idx);
+void inq_world_trade_close(struct inq_world *w);
 
 /* Internal world/combat hooks. */
 bool inq_world_combat_valid_asset_segment(const char *s);

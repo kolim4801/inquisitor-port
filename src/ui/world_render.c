@@ -4,6 +4,7 @@
 #include "render/render.h"
 #include "sim/world.h"
 #include "vfs/vfs.h"
+#include "video/video.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -1623,6 +1624,62 @@ int32_t inq_world_inv_row_at(const struct inq_world *world, uint32_t vw, uint32_
                                  world ? world->inventory_count : 0u, scroll_offset, x, y);
 }
 
+struct trade_layout {
+    struct inq_rect_i32 columns[2];
+    uint32_t row_height;
+};
+
+static struct trade_layout trade_layout(const struct inq_world *world, uint32_t vw, uint32_t vh)
+{
+    vw = vw ? vw : 800u;
+    vh = vh ? vh : 600u;
+    return (struct trade_layout){
+        { scale_ui_rect((const int32_t[4]){ 118, 228, 382, 322 }, vw, vh),
+          scale_ui_rect((const int32_t[4]){ 524, 228, 382, 322 }, vw, vh) },
+        (uint32_t)clamp_i32((int64_t)panel_font_step(world) + 6)
+    };
+}
+
+static size_t trade_start(int32_t scroll_offset)
+{
+    return scroll_offset >= 0 ? (size_t)scroll_offset : 0u;
+}
+
+static int32_t trade_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                            bool sell, int32_t scroll_offset, int32_t x, int32_t y)
+{
+    if (!world)
+        return -1;
+    struct trade_layout layout = trade_layout(world, vw, vh);
+    struct inq_rect_i32 column = layout.columns[sell];
+    column.h -= column.h % layout.row_height;
+    if (!ui_rect_contains(column, x, y))
+        return -1;
+    size_t index = trade_start(scroll_offset) + (size_t)((int64_t)y - column.y) / layout.row_height;
+    size_t count = sell ? world->inventory_count : inq_world_trade_stock_count(world);
+    return index < count && index <= INT32_MAX ? (int32_t)index : -1;
+}
+
+int32_t inq_world_trade_buy_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    int32_t scroll_offset, int32_t x, int32_t y)
+{
+    return trade_row_at(world, vw, vh, false, scroll_offset, x, y);
+}
+
+size_t inq_world_trade_visible_rows(const struct inq_world *world, uint32_t vw, uint32_t vh)
+{
+    if (!world)
+        return 0u;
+    struct trade_layout layout = trade_layout(world, vw, vh);
+    return layout.row_height > 0u ? (size_t)(layout.columns[0].h / layout.row_height) : 0u;
+}
+
+int32_t inq_world_trade_sell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                     int32_t scroll_offset, int32_t x, int32_t y)
+{
+    return trade_row_at(world, vw, vh, true, scroll_offset, x, y);
+}
+
 int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                 int32_t scroll_offset, int32_t x, int32_t y)
 {
@@ -2316,12 +2373,166 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
     }
 }
 
+static bool load_modal_text(struct panel_text *text, struct inq_scene *scene,
+                            struct inq_world *world)
+{
+    text->scene = scene;
+    text->font = world->has_font_small ? &world->font_small : &world->font_main;
+    const char *path = world->has_font_small
+        ? "local/fnt/nosferatus.bmp" : "local/fnt/nosferatu.bmp";
+    return (world->has_font_small || world->has_font_main) &&
+           load_sprite(world, path, true, &text->atlas);
+}
+
+static void push_modal_line(struct panel_text text, struct inq_rect_i32 rect,
+                            const char *line, struct inq_rgba8 color)
+{
+    text.x = rect.x;
+    text.y = rect.y;
+    text.w = clamp_i32(rect.w);
+    text.bottom = clamp_i32((int64_t)rect.y + rect.h);
+    push_panel_line(&text, line, color);
+}
+
+static void push_trade_panel(struct inq_scene *scene, struct inq_world *world,
+                             uint32_t vw, uint32_t vh, int32_t scroll_offset)
+{
+    struct trade_layout layout = trade_layout(world, vw, vh);
+    struct inq_rect_i32 backdrop = scale_ui_rect((const int32_t[4]){ 96, 128, 832, 496 }, vw, vh);
+    const struct inq_rgba8 dark = { 20u, 18u, 24u, 255u };
+    (void)inq_scene_push_rect(scene, 3u, 4, backdrop, dark);
+    push_scaled_lgfx_node(scene, world, find_panel_node(world, "shoppingbg_uic"),
+                          3u, 5, vw, vh, SIZE_MAX);
+    for (size_t side = 0u; side < 2u; ++side)
+        (void)inq_scene_push_rect(scene, 3u, 28, layout.columns[side], dark);
+
+    struct panel_text text = { 0 };
+    if (!load_modal_text(&text, scene, world))
+        return;
+
+    const char *merchant = "Merchant";
+    if (world->trade_npc_index >= 0 && (size_t)world->trade_npc_index < world->npc_count) {
+        const struct inq_world_npc *npc = &world->npcs[world->trade_npc_index];
+        merchant = npc->vis_name[0] ? npc->vis_name : npc->id;
+    }
+    char line[256];
+    snprintf(line, sizeof line, "Gold: %" PRId32, world->gold);
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 118, 148, 382, 40 }, vw, vh),
+                    merchant, panel_gold);
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 524, 148, 382, 40 }, vw, vh),
+                    line, panel_gold);
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 118, 192, 382, 36 }, vw, vh),
+                    "MERCHANT (Buy)", panel_gold);
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 524, 192, 382, 36 }, vw, vh),
+                    "INVENTORY (Sell)", panel_gold);
+
+    size_t start = trade_start(scroll_offset);
+    size_t counts[] = { inq_world_trade_stock_count(world), world->inventory_count };
+    for (size_t side = 0u; side < 2u; ++side) {
+        struct inq_rect_i32 column = layout.columns[side];
+        size_t visible = column.h / layout.row_height;
+        struct inq_rect_i32 row = column;
+        row.h = layout.row_height;
+        for (size_t i = start; i < counts[side] && i - start < visible; ++i) {
+            if (side == 0u) {
+                int32_t price = 0;
+                const struct inq_item_def *entry = inq_world_trade_stock_item(world, i, &price);
+                if (!entry)
+                    continue;
+                const char *name = (entry->vis_name && entry->vis_name[0])
+                    ? entry->vis_name : entry->name;
+                size_t rel = i - start;
+                if (rel < 8u)
+                    snprintf(line, sizeof line, "%zu. %s  %" PRId32 "g", rel + 1u, name, price);
+                else
+                    snprintf(line, sizeof line, "%s  %" PRId32 "g", name, price);
+            } else {
+                const struct inq_world_inv_item *item = &world->inventory[i];
+                const char *name = item->vis_name[0] ? item->vis_name
+                    : panel_item_name(world, item->item_id);
+                snprintf(line, sizeof line, "%s  x%" PRIu32 "  %" PRId32 "g",
+                         name, item->count, (int32_t)inq_world_trade_sell_price(world, i));
+            }
+            row.y = clamp_i32((int64_t)column.y + (int64_t)(i - start) * layout.row_height);
+            push_modal_line(text, row, line, panel_cream);
+        }
+    }
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 118, 566, 788, 44 }, vw, vh),
+                    "Click item to Buy/Sell  |  1-8 Buy  |  Esc Close", panel_cream);
+}
+
+static void push_cutscene_panel(struct inq_scene *scene, struct inq_world *world,
+                                uint32_t vw, uint32_t vh)
+{
+    (void)inq_scene_push_rect(scene, 3u, 0, (struct inq_rect_i32){ 0, 0, vw, vh },
+                              (struct inq_rgba8){ 10u, 9u, 14u, 255u });
+    struct inq_rect_i32 card = scale_ui_rect((const int32_t[4]){ 192, 260, 640, 248 }, vw, vh);
+    (void)inq_scene_push_rect(scene, 3u, 4, card, panel_gold);
+    if (card.w > 4u && card.h > 4u) {
+        card.x = clamp_i32((int64_t)card.x + 2);
+        card.y = clamp_i32((int64_t)card.y + 2);
+        card.w -= 4u;
+        card.h -= 4u;
+        (void)inq_scene_push_rect(scene, 3u, 5, card,
+                                  (struct inq_rgba8){ 24u, 21u, 30u, 255u });
+    }
+
+    struct panel_text text = { 0 };
+    if (!load_modal_text(&text, scene, world))
+        return;
+
+    const char *movie = world->active_movie[0] ? world->active_movie : "(none)";
+    const char *status = inq_video_decoder_supported()
+        ? "Cutscene asset unavailable"
+        : "Cutscene decoder unavailable in static build";
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 224, 288, 576, 38 }, vw, vh),
+                    "CUTSCENE", panel_gold);
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 224, 332, 576, 44 }, vw, vh),
+                    movie, panel_cream);
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 224, 380, 576, 38 }, vw, vh),
+                    status, panel_cream);
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 224, 438, 576, 42 }, vw, vh),
+                    "Press Enter, Space, Esc, or Click to continue", panel_cream);
+}
+
+void inq_world_render_cutscene_paused(struct inq_scene *scene, struct inq_world *world,
+                                      uint32_t vw, uint32_t vh)
+{
+    if (!scene || !world)
+        return;
+
+    struct inq_rect_i32 bar = scale_ui_rect((const int32_t[4]){ 192, 690, 640, 56 }, vw, vh);
+    (void)inq_scene_push_rect(scene, 3u, 4, bar, panel_gold);
+    if (bar.w > 4u && bar.h > 4u) {
+        bar.x = clamp_i32((int64_t)bar.x + 2);
+        bar.y = clamp_i32((int64_t)bar.y + 2);
+        bar.w -= 4u;
+        bar.h -= 4u;
+        (void)inq_scene_push_rect(scene, 3u, 5, bar,
+                                  (struct inq_rgba8){ 20u, 18u, 26u, 220u });
+    }
+
+    struct panel_text text = { 0 };
+    if (!load_modal_text(&text, scene, world))
+        return;
+    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 208, 698, 608, 40 }, vw, vh),
+                    "PAUSED  |  Space: Resume  |  Esc / Click: Skip", panel_cream);
+}
+
 static void push_panel(struct inq_scene *scene, struct inq_world *world,
                        const struct inq_lgfx_node *unislots, uint32_t vw, uint32_t vh,
                        int32_t ui_screen, int32_t scroll_offset)
 {
     if (ui_screen == 6 && world->dlg.active) {
         push_dialogue_panel(scene, world, vw, vh);
+        return;
+    }
+    if (ui_screen == 7) {
+        push_trade_panel(scene, world, vw, vh, scroll_offset);
+        return;
+    }
+    if (ui_screen == 8) {
+        push_cutscene_panel(scene, world, vw, vh);
         return;
     }
     static const char *const names[] = {
@@ -2393,7 +2604,7 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
                                   (struct inq_rgba8){ 240u, 240u, 250u, 255u });
     }
 
-    if (overlay_fn)
+    if (overlay_fn && ui_screen != 7 && ui_screen != 8)
         overlay_fn(scene, overlay_ctx);
     if (ui_screen != 0 || (paused && !overlay_fn)) {
         const struct inq_lgfx_node *unislots =
@@ -2401,9 +2612,13 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
         push_panel(scene, world, unislots, vw, vh, ui_screen, scroll_offset);
     }
 
-    const struct inq_lgfx_node *main = inq_world_main_hud(world);
-    if (main)
-        push_hud(scene, world, main, vw, vh);
+    if (ui_screen == 8)
+        return;
+    if (ui_screen != 7) {
+        const struct inq_lgfx_node *main = inq_world_main_hud(world);
+        if (main)
+            push_hud(scene, world, main, vw, vh);
+    }
 
     push_actors(scene, world, vw, vh);
     push_level(scene, world, vw, vh);

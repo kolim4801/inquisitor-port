@@ -32,6 +32,13 @@ add_executable(test_audio test_audio.c)
 target_include_directories(test_audio PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_audio PRIVATE inq_audio inq_sim inq_vfs inq_fmt inq_core inq_sdl2 m)
 
+add_executable(test_video test_video.c)
+target_include_directories(test_video PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_video PRIVATE inq_video inq_vfs inq_core m)
+if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(test_video PRIVATE -static)
+endif()
+
 option(INQ_ENFORCE_PERF_TESTS "Register wall-clock and process RSS budget gate in CTest" OFF)
 
 add_executable(test_budgets test_budgets.c)
@@ -121,6 +128,7 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     set_tests_properties(audio_mounted PROPERTIES
         ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy"
         SKIP_RETURN_CODE 77)
+    add_test(NAME video COMMAND test_video)
     add_test(NAME budgets COMMAND test_budgets)
     add_test(NAME multiclass COMMAND test_multiclass --unit-only)
     add_test(NAME multiclass_mounted COMMAND test_multiclass --mounted-only)

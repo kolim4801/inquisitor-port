@@ -374,6 +374,9 @@ static int test_world_save_and_dialogue_close(void);
 static int test_world_combat_and_spells(void);
 static int test_world_gamedata_combat_and_lp2(void);
 
+static int test_world_script_engine_and_inquisition(void);
+static int test_world_round7_mounted_scripts(void);
+
 int main(void)
 {
     struct inq_tick_clock clk;
@@ -847,6 +850,8 @@ int main(void)
     CHECK(test_world_save_and_dialogue_close() == 0);
     CHECK(test_world_combat_and_spells() == 0);
     CHECK(test_world_gamedata_combat_and_lp2() == 0);
+    CHECK(test_world_script_engine_and_inquisition() == 0);
+    CHECK(test_world_round7_mounted_scripts() == 0);
     return 0;
 }
 
@@ -3752,4 +3757,1003 @@ cleanup:
     inq_world_destroy(w);
     free(w);
     return result;
+}
+
+static bool step_test_map_script(struct inq_world *w, const char *name, const char *text)
+{
+    const size_t index = w->object_count;
+    struct inq_world_object *objects = realloc(w->objects, (index + 1u) * sizeof *objects);
+    if (!objects)
+        return false;
+    w->objects = objects;
+    w->object_cap = index + 1u;
+
+    const size_t count = w->level_map.script_count;
+    struct inq_map_script *scripts = realloc(w->level_map.scripts, (count + 1u) * sizeof *scripts);
+    if (!scripts)
+        return false;
+    w->level_map.scripts = scripts;
+    struct inq_map_script *script = &scripts[count];
+    script->utf8_len = strlen(text);
+    script->utf8 = malloc(script->utf8_len + 1u);
+    if (!script->utf8)
+        return false;
+    memcpy(script->utf8, text, script->utf8_len + 1u);
+    snprintf(script->name, sizeof script->name, "%s", name);
+    ++w->level_map.script_count;
+
+    objects[index] = (struct inq_world_object){
+        .kind = INQ_OBJ_SCRIPT, .x = w->player_x, .y = w->player_y,
+        .interact_x = w->player_x, .interact_y = w->player_y,
+        .map_index = SIZE_MAX - index,
+    };
+    snprintf(objects[index].name, sizeof objects[index].name, "%s", name);
+    ++w->object_count;
+    w->pending_kind = INQ_INTERACT_OBJECT;
+    w->pending_index = (int32_t)index;
+    inq_world_step(w, 800u, 600u);
+    return true;
+}
+
+static bool eq_ci(const char *left, const char *right)
+{
+    while (*left && *right) {
+        unsigned char a = (unsigned char)*left++;
+        unsigned char b = (unsigned char)*right++;
+        if (a >= 0x41u && a <= 0x5au)
+            a += 0x20u;
+        if (b >= 0x41u && b <= 0x5au)
+            b += 0x20u;
+        if (a != b)
+            return false;
+    }
+    return *left == *right;
+}
+
+static int test_world_round7_mounted_scripts(void)
+{
+    const char *gamedata = getenv("INQ_GAMEDATA");
+    if (!gamedata || !*gamedata)
+        return 0;
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+
+    /* A real character from the destination level supplies a spawn type. */
+    CHECK(inq_world_init(w, gamedata, "gatzburg_vychod", false, 0, 0, 800u, 600u));
+    char spawn_id[sizeof w->npcs[0].id] = "";
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        if (w->npcs[i].chr_index >= 0 && w->npcs[i].hostile) {
+            memcpy(spawn_id, w->npcs[i].id, sizeof spawn_id);
+            break;
+        }
+    }
+    CHECK(spawn_id[0]);
+    CHECK(inq_world_change_level(w, "hillbrandt", false, 0, 0, 800u, 600u));
+    CHECK(w->has_level_mps);
+
+    struct inq_world_npc *patrol = NULL;
+    int32_t x = 0, y = 0;
+    for (size_t i = 0u; i < w->npc_count && !patrol; ++i) {
+        struct inq_world_npc *npc = &w->npcs[i];
+        if (!npc->id[0] || npc->dead || npc->hostile ||
+            npc->map_index >= w->level_map.npc_count)
+            continue;
+        const struct inq_map_npc *src = &w->level_map.npcs[npc->map_index];
+        if (src->waypoint_count < 2u)
+            continue;
+        size_t k;
+        for (k = 0u; k < w->npc_count; ++k) {
+            const struct inq_world_npc *other = &w->npcs[k];
+            if (k != i && (eq_ci(other->id, npc->id) ||
+                           (other->dialogue[0] && eq_ci(other->dialogue, npc->id))))
+                break;
+        }
+        if (k < w->npc_count)
+            continue;
+        const int32_t offsets[][2] = { { 32, 0 }, { -32, 0 }, { 0, 32 }, { 0, -32 } };
+        for (size_t j = 0u; j < sizeof offsets / sizeof offsets[0]; ++j) {
+            x = src->waypoints[0].x + offsets[j][0];
+            y = src->waypoints[0].y + offsets[j][1];
+            if ((npc->x != x || npc->y != y) &&
+                inq_world_segment_walkable(w, x, y, src->waypoints[0].x, src->waypoints[0].y)) {
+                patrol = npc;
+                break;
+            }
+        }
+    }
+    CHECK(patrol != NULL && inq_mps_point_walkable(&w->level_mps, x, y, NULL));
+    patrol->moving = true;
+    patrol->wp_index = 1u;
+    patrol->wait_ticks = 60u;
+    patrol->combat_state = INQ_NPC_PATROL;
+    char script[160];
+    int len = snprintf(script, sizeof script, "transfer - \"%s\" hillbrandt %ld %ld;",
+                       patrol->id, (long)x, (long)y);
+    CHECK(len > 0 && (size_t)len < sizeof script);
+    CHECK(step_test_map_script(w, "RelocatedPatrolStaysPut", script));
+    CHECK(w->objects[w->object_count - 1u].triggered);
+    CHECK(patrol->x == x && patrol->y == y);
+    CHECK(!patrol->moving && patrol->wp_index == 0u && patrol->wait_ticks == 0u &&
+          patrol->combat_state == INQ_NPC_IDLE);
+    for (unsigned int i = 0u; i < 30u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(patrol->x == x && patrol->y == y);
+
+    for (size_t i = 0u; i < w->npc_count; ++i)
+        CHECK(strcmp(w->npcs[i].id, spawn_id) != 0);
+    len = snprintf(script, sizeof script, "addbeing_afriend \"%s\" %ld %ld;",
+                   spawn_id, (long)w->player_x, (long)w->player_y);
+    CHECK(len > 0 && (size_t)len < sizeof script);
+    const size_t spawn_index = w->npc_count;
+    CHECK(step_test_map_script(w, "PersistentFriendTrigger", script));
+    CHECK(w->objects[w->object_count - 1u].triggered && w->npc_count == spawn_index + 1u);
+    const struct inq_world_npc spawned = w->npcs[spawn_index];
+    CHECK(strcmp(spawned.id, spawn_id) == 0 && spawned.chr_index >= 0 &&
+          !spawned.dead && spawned.hp > 0 && !spawned.hostile);
+    CHECK(step_test_map_script(w, "LeaveHillbrandt", "transferplayer gatzburg_vychod 0 0;"));
+    CHECK(strcmp(w->level_name, "gatzburg_vychod") == 0);
+    CHECK(step_test_map_script(w, "ReturnToHillbrandt", "transferplayer hillbrandt 0 0;"));
+    CHECK(strcmp(w->level_name, "hillbrandt") == 0);
+    size_t restored = 0u;
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (npc->map_index == SIZE_MAX && npc->x == spawned.x && npc->y == spawned.y) {
+            CHECK(npc->chr_index >= 0 && !npc->dead && npc->hp > 0 && !npc->hostile);
+            ++restored;
+        }
+    }
+    CHECK(restored == 1u);
+    result = 0;
+cleanup:
+    if (w) {
+        inq_world_destroy(w);
+        free(w);
+    }
+    return result;
+}
+
+static int test_world_script_engine_and_inquisition(void)
+{
+    static const char dlg[] =
+        "<P cond=\"ScriptStage == 0\"><N><text id=\"000\"/>"
+        "<P cond=\"$$TargetPop$$ == 70\"><text id=\"001\"/>"
+        "<action>player_getnpc prisoner; open Dvere\\ N; addskillpts 9; "
+        "RollbackFlag = 1; playmovie wrong.wmv; notavalidaction;</action></P>"
+        "<P cond=\"$$moneypopTargetPop$$ == 100\"><text id=\"002\"/>"
+        "<action>pers_money $$moneypopTargetPop$$; "
+        "player_getnpc prisoner; muc_init 1 skripec_muz; muc_torture; "
+        "muc_inittimer 5 testlvl pyre1; addskillpts 3; addattribpts 2; "
+        "ScriptStage = 1; eod</action></P></N></P>"
+        "<P cond=\"ScriptStage == 1\"><N><text id=\"003\"/>"
+        "<P cond=\"playerhasnpc prisoner\"><text id=\"004\"/>"
+        "<action>muc_execute; player_putnpcto prisoner testlvl 120 130; "
+        "pers_threat; pers_fair; pers_flatter; join; ScriptStage = 2; eod</action></P></N></P>"
+        "<P cond=\"ScriptStage == 2\"><N><text id=\"003\"/>"
+        "<P cond=\"joinedbeing witness\"><text id=\"005\"/>"
+        "<action>unjoin witness; ScriptStage = 3; trade</action></P></N></P>"
+        "<P cond=\"ScriptStage == 3\"><N><text id=\"003\"/>"
+        "<P><text id=\"006\"/><action>ScriptStage = 4; playmovie intro.wmv; eod</action></P>"
+        "</N></P>"
+        "<P cond=\"ScriptStage == 4\"><N><text id=\"003\"/>"
+        "<P cond=\"$$getmoney150$$ == 150\"><text id=\"007\"/>"
+        "<action>ScriptStage = 5; quitgame; eod</action></P></N></P>"
+        "<P cond=\"ScriptStage == 5\"><N><text id=\"003\"/>"
+        "<P><text id=\"008\"/><action>givemoney $$givemoney250$$; heal 10; "
+        "random RollVal 1 3; ScriptStage = 6; eod</action></P></N></P>"
+        "<P cond=\"ScriptStage == 6\"><N><text id=\"009\"/>"
+        "<P><text id=\"006\"/><action>ScriptStage = 7; playmovie ending.wmv; "
+        "quitgame; eod; ShouldNotRun = 1</action></P></N></P>"
+        "<P cond=\"ScriptStage == 7\"><N><text id=\"003\"/>"
+        "<P><text id=\"010\"/><action>attack; PostAttackFlag = 1; "
+        "eod; PostAttackFlag = 99</action></P></N></P>";
+    static const char dlt[] =
+        "<strings><string id=\"000\">$$TargetPop$$ / $$moneypopTargetPop$$ / $$getmoney150$$</string>"
+        "<string id=\"001\">Rollback</string><string id=\"002\">Persuade</string>"
+        "<string id=\"003\">Cost: $$moneypopTargetPop$$</string><string id=\"004\">Sentence</string>"
+        "<string id=\"005\">Trade</string><string id=\"006\">Movie</string>"
+        "<string id=\"007\">Quit</string><string id=\"008\">Heal</string>"
+        "<string id=\"009\">Roll: $$var:RollVal$$</string>"
+        "<string id=\"010\">Attack</string></strings>";
+    static const char travel_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>_vislevel_dcs = 1; eod</action></P></N></P>";
+    static const char timer_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"006\"/>"
+        "<action>transferplayertimervideo movie02.wmv 1 testlvl 210 220; eod</action></P></N></P>";
+    static const char quit_only_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"007\"/>"
+        "<action>quitgame; eod</action></P></N></P>";
+    static const char moveout_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>transfer - Riemann hillbrandt 3500 3500; "
+        "transfer - VictorHammerhand hillbrandt 3600 3600; "
+        "transfer - Riemann alvaron_sz 3000 3000; "
+        "player_getnpc VictorHammerhand; eod</action></P></N></P>";
+    static const char alias_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>player_getnpc alias_guard; transfer - alias_scout hillbrandt 100 100; "
+        "eod</action></P>"
+        "<P><text id=\"005\"/><action>join; if (1) (givemoney 5;); eod</action></P></N></P>";
+    static const char tkill_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>transferkill - Truthorn gatzburg_vychod 3500 3500; eod</action></P></N></P>";
+    static const char tkill_temp_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>transferkill - Montesque temp 0 0; eod</action></P></N></P>";
+    static const char release_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>player_putnpcto alias_guard testlvl 150 150; eod</action></P></N></P>";
+    static const char delay_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>transferplayertimervideo movie02.wmv 1 hillbrandt 4600 3900; eod</action></P></N></P>";
+    static const char rearrest_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>player_getnpc alias_guard; eod</action></P></N></P>";
+    static const char putnpc1_dlg[] =
+        "<P><N><text id=\"003\"/><P><text id=\"004\"/>"
+        "<action>player_putnpc alias_guard; eod</action></P></N></P>";
+    static const char unjoin_alias_dlg[] =
+        "<P><N><text id=\"003\"/><P cond=\"joinedbeing alias_guard\"><text id=\"005\"/>"
+        "<action>unjoin alias_guard; eod</action></P></N></P>";
+    const struct dialogue_archive_file files[] = {
+        { "witness_pal.dlg", dlg, sizeof dlg - 1u, DIALOGUE_DLG },
+        { "witness_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "travel_pal.dlg", travel_dlg, sizeof travel_dlg - 1u, DIALOGUE_DLG },
+        { "travel_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "timer_pal.dlg", timer_dlg, sizeof timer_dlg - 1u, DIALOGUE_DLG },
+        { "timer_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "quit_only_pal.dlg", quit_only_dlg, sizeof quit_only_dlg - 1u, DIALOGUE_DLG },
+        { "quit_only_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "moveout_pal.dlg", moveout_dlg, sizeof moveout_dlg - 1u, DIALOGUE_DLG },
+        { "moveout_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "alias_guard_pal.dlg", alias_dlg, sizeof alias_dlg - 1u, DIALOGUE_DLG },
+        { "alias_guard_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "tkill_pal.dlg", tkill_dlg, sizeof tkill_dlg - 1u, DIALOGUE_DLG },
+        { "tkill_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "tkill_temp_pal.dlg", tkill_temp_dlg, sizeof tkill_temp_dlg - 1u, DIALOGUE_DLG },
+        { "tkill_temp_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "release_pal.dlg", release_dlg, sizeof release_dlg - 1u, DIALOGUE_DLG },
+        { "release_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "delay_pal.dlg", delay_dlg, sizeof delay_dlg - 1u, DIALOGUE_DLG },
+        { "delay_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "rearrest_pal.dlg", rearrest_dlg, sizeof rearrest_dlg - 1u, DIALOGUE_DLG },
+        { "rearrest_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "putnpc1_pal.dlg", putnpc1_dlg, sizeof putnpc1_dlg - 1u, DIALOGUE_DLG },
+        { "putnpc1_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        { "unjoin_alias_pal.dlg", unjoin_alias_dlg, sizeof unjoin_alias_dlg - 1u, DIALOGUE_DLG },
+        { "unjoin_alias_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+    };
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *travel = NULL;
+    struct dialogue_archive_paths paths = {0};
+    struct inq_world_save save = {0};
+    struct inq_world_save act_save = {0};
+    struct inq_world_save timer_save = {0};
+    struct inq_world_save timer_quit_save = {0};
+
+    CHECK(w != NULL);
+    CHECK(mount_dialogue_archive(w, &paths, files, sizeof files / sizeof files[0]));
+    strcpy(w->level_name, "testlvl");
+    w->gold = 500;
+    w->level = 1;
+    w->npc_count = 2u;
+    w->npcs[0] = (struct inq_world_npc){
+        .id = "witness", .dialogue = "witness", .level = 10, .hp = 50, .max_hp = 50,
+    };
+    w->npcs[1] = (struct inq_world_npc){ .id = "prisoner", .map_index = 1u };
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(w->dlg.history_count == 1u && w->dlg.choice_count == 2u);
+    CHECK(strcmp(w->dlg.history[0].text, "70 / 100 / 150") == 0);
+    const uint64_t dlg_before = inq_world_dialogue_hash(w);
+    const uint64_t objects_before = inq_world_object_state_hash(w);
+    const int32_t skill_before = inq_world_skill_points(w);
+    const int trade_before = w->trade_npc_index;
+    const int active_before = w->active_npc_index;
+    const size_t flags_before = w->script_flag_count;
+    const size_t deltas_before = w->level_delta_count;
+    const uint32_t log_seq_before = w->log_seq;
+    CHECK(!inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->npc_count == 2u && strcmp(w->npcs[1].id, "prisoner") == 0);
+    CHECK(inq_world_object_state_hash(w) == objects_before);
+    CHECK(inq_world_skill_points(w) == skill_before);
+    CHECK(w->trade_npc_index == trade_before && w->active_npc_index == active_before);
+    CHECK(w->pending_movie[0] == '\0' && !inq_world_npc_in_custody(w, "prisoner"));
+    CHECK(inq_world_dialogue_hash(w) == dlg_before);
+    CHECK(w->script_flag_count == flags_before && w->level_delta_count == deltas_before);
+    CHECK(w->log_seq == log_seq_before + 1u);
+
+    const int stats_before = w->stat_points;
+    CHECK(inq_world_dialogue_choose(w, 1u, 800u, 600u));
+    CHECK(w->gold == 400 && inq_world_npc_in_custody(w, "prisoner"));
+    CHECK(w->npc_count == 1u);
+    CHECK(inq_world_skill_points(w) == skill_before + 3 && w->stat_points == stats_before + 2);
+    CHECK(inq_world_save_capture(w, &save));
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(w->dlg.history_count == 1u && strcmp(w->dlg.history[0].text, "Cost: 10") == 0);
+    CHECK(w->dlg.choice_count == 1u && strcmp(w->dlg.choices[0].text, "Sentence") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(!inq_world_npc_in_custody(w, "prisoner"));
+    CHECK(inq_world_companion_joined(w, "witness"));
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(w->dlg.choice_count == 1u && strcmp(w->dlg.choices[0].text, "Trade") == 0);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(!inq_world_companion_joined(w, "witness"));
+    CHECK(!w->dlg.active && w->pending_ui_action == INQ_WORLD_UI_TRADE && w->trade_npc_index == 0);
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_TRADE);
+    CHECK(w->npc_count >= 1u && !w->has_itm_db && w->itm_db.items == NULL);
+    w->itm_db.items = calloc(1u, sizeof *w->itm_db.items);
+    CHECK(w->itm_db.items != NULL);
+    w->itm_db.count = 1u;
+    w->has_itm_db = true;
+    strcpy(w->itm_db.items[0].name, "TestSword");
+    w->itm_db.items[0].price = 100;
+    w->itm_db.items[0].type = 1u;
+    w->gold = 500;
+    w->cha = 15;
+    const size_t inv_before = w->inventory_count;
+    CHECK(inq_world_trade_stock_count(w) == 1u);
+    int32_t buy_price = 0;
+    const struct inq_item_def *entry = inq_world_trade_stock_item(w, 0u, &buy_price);
+    CHECK(entry != NULL && strcmp(entry->name, "TestSword") == 0 && buy_price == 100);
+    CHECK(inq_world_trade_buy(w, 0u));
+    CHECK(w->gold == 400 && w->inventory_count == inv_before + 1u);
+    CHECK(inq_world_trade_sell_price(w, inv_before) == 55);
+    CHECK(inq_world_trade_sell(w, inv_before));
+    CHECK(w->gold == 455 && w->inventory_count == inv_before);
+    inq_world_trade_close(w);
+    CHECK(w->trade_npc_index == -1);
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_PLAY_MOVIE);
+    char movie[64];
+    uint32_t movie_timer = 0u;
+    CHECK(inq_world_take_pending_movie(w, movie, sizeof movie, &movie_timer));
+    CHECK(strcmp(movie, "intro.wmv") == 0);
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_QUIT_GAME);
+
+    w->hp = 10;
+    w->max_hp = 50;
+    w->stamina = 45;
+    w->max_stamina = 50;
+    w->mana = 15;
+    w->max_mana = 50;
+    const int32_t gold_before_heal = w->gold;
+    CHECK(!w->npcs[0].hostile);
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->gold == gold_before_heal + 250);
+    CHECK(w->hp == 20 && w->stamina == 50 && w->mana == 25);
+
+    CHECK(!w->npcs[0].hostile);
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(w->dlg.history_count == 1u);
+    const char *roll_text = w->dlg.history[0].text;
+    CHECK(strncmp(roll_text, "Roll: ", sizeof "Roll: " - 1u) == 0);
+    const char *roll_digit = roll_text + sizeof "Roll: " - 1u;
+    const int v = roll_digit[0] - '0';
+    CHECK(1 <= v && v <= 3 && roll_digit[1] == '\0');
+    bool roll_matches = false;
+    for (size_t i = 0u; i < w->script_flag_count; ++i) {
+        const struct inq_world_script_var *flag = &w->script_flags[i];
+        if (strcmp(flag->name, "RollVal") == 0 && flag->value == v)
+            roll_matches = true;
+    }
+    CHECK(roll_matches);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_QUIT_GAME);
+    CHECK(inq_world_take_pending_movie(w, w->active_movie, sizeof w->active_movie, &movie_timer));
+    CHECK(strcmp(w->active_movie, "ending.wmv") == 0 && w->pending_movie[0] == '\0');
+    for (size_t i = 0u; i < w->script_flag_count; ++i)
+        CHECK(strcmp(w->script_flags[i].name, "ShouldNotRun") != 0);
+
+    CHECK(!w->npcs[0].hostile);
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(w->npcs[0].hostile);
+    bool post_attack_set = false;
+    for (size_t i = 0u; i < w->script_flag_count; ++i) {
+        const struct inq_world_script_var *flag = &w->script_flags[i];
+        if (strcmp(flag->name, "PostAttackFlag") == 0) {
+            CHECK(flag->value == 1);
+            post_attack_set = true;
+        }
+    }
+    CHECK(post_attack_set);
+
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    CHECK(inq_world_npc_in_custody(w, "prisoner"));
+    CHECK(inq_world_skill_points(w) == skill_before + 3);
+
+    {
+        w->has_target = false;
+        w->move_dir_x = 0;
+        w->move_dir_y = 0;
+        w->player_x = 300;
+        w->player_y = 100;
+        w->world_max_x = 800;
+        w->world_max_y = 600;
+        const struct inq_world_npc npc = w->npcs[0];
+        w->npcs[0] = (struct inq_world_npc){ .id = "timer", .dialogue = "timer" };
+        const bool scheduled = inq_world_start_dialogue(w, 0u, 800u, 600u) &&
+                               inq_world_dialogue_choose(w, 0u, 800u, 600u);
+        w->npcs[0] = npc;
+        CHECK(scheduled);
+        CHECK(w->player_x == 300 && w->player_y == 100);
+        CHECK(w->pending_movie_delay_ticks == 30u);
+        CHECK(inq_world_take_ui_action(w) != INQ_WORLD_UI_PLAY_MOVIE);
+        CHECK(!inq_world_take_pending_movie(w, movie, sizeof movie, &movie_timer));
+        for (unsigned i = 0u; i < 15u; ++i)
+            inq_world_step(w, 800u, 600u);
+        CHECK(w->pending_movie_delay_ticks == 15u && w->player_x == 300);
+        CHECK(inq_world_save_capture(w, &timer_save));
+        for (unsigned i = 0u; i < 14u; ++i)
+            inq_world_step(w, 800u, 600u);
+        CHECK(w->pending_movie_delay_ticks == 1u && w->player_x == 300);
+        inq_world_step(w, 800u, 600u);
+        CHECK(w->player_x == 210 && w->player_y == 220);
+        CHECK(w->pending_movie_delay_ticks == 0u);
+        CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_PLAY_MOVIE);
+        CHECK(inq_world_take_pending_movie(w, movie, sizeof movie, &movie_timer));
+        CHECK(strcmp(movie, "movie02.wmv") == 0);
+
+        w->player_x = 300;
+        w->player_y = 100;
+        CHECK(inq_world_save_restore(w, &timer_save, 800u, 600u));
+        inq_world_save_free(&timer_save);
+        CHECK(w->pending_movie_delay_ticks == 15u && w->pending_movie_has_transfer);
+        CHECK(strcmp(w->pending_movie, "movie02.wmv") == 0);
+        for (size_t i = 0u; i < w->script_flag_count; ++i) {
+            const struct inq_world_script_var *flag = &w->script_flags[i];
+            CHECK(strcmp(flag->scope, "$mv") != 0 && strcmp(flag->name, "$mv") != 0 &&
+                  strcmp(flag->name, "$mv_file") != 0 && strcmp(flag->name, "$mv_lvl") != 0);
+        }
+        for (unsigned i = 0u; i < 15u; ++i)
+            inq_world_step(w, 800u, 600u);
+        CHECK(w->player_x == 210 && w->player_y == 220);
+        CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_PLAY_MOVIE);
+        CHECK(inq_world_take_pending_movie(w, movie, sizeof movie, &movie_timer));
+        CHECK(strcmp(movie, "movie02.wmv") == 0);
+
+        w->player_x = 300;
+        w->player_y = 100;
+        w->npcs[0] = (struct inq_world_npc){ .id = "timer", .dialogue = "timer" };
+        const bool rescheduled = inq_world_start_dialogue(w, 0u, 800u, 600u) &&
+                                 inq_world_dialogue_choose(w, 0u, 800u, 600u);
+        w->npcs[0] = npc;
+        CHECK(rescheduled);
+        CHECK(w->pending_movie_delay_ticks == 30u && !w->pending_movie_quit_after);
+
+        w->npcs[0] = (struct inq_world_npc){ .id = "quit_only", .dialogue = "quit_only" };
+        const bool quit_queued = inq_world_start_dialogue(w, 0u, 800u, 600u) &&
+                                 inq_world_dialogue_choose(w, 0u, 800u, 600u);
+        w->npcs[0] = npc;
+        CHECK(quit_queued);
+        CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_NONE && w->pending_movie_quit_after);
+        CHECK(inq_world_save_capture(w, &timer_quit_save));
+        for (unsigned i = 0u; i < 15u; ++i)
+            inq_world_step(w, 800u, 600u);
+        CHECK(w->pending_movie_delay_ticks == 15u && w->pending_movie_quit_after &&
+              inq_world_take_ui_action(w) == INQ_WORLD_UI_NONE && w->player_x == 300);
+        for (unsigned i = 0u; i < 15u; ++i)
+            inq_world_step(w, 800u, 600u);
+        CHECK(w->player_x == 210 && w->player_y == 220 && w->pending_movie_delay_ticks == 0u &&
+              inq_world_take_ui_action(w) == INQ_WORLD_UI_QUIT_GAME &&
+              inq_world_take_pending_movie(w, movie, sizeof movie, &movie_timer) &&
+              strcmp(movie, "movie02.wmv") == 0);
+
+        w->player_x = 300;
+        w->player_y = 100;
+        CHECK(inq_world_save_restore(w, &timer_quit_save, 800u, 600u));
+        inq_world_save_free(&timer_quit_save);
+        timer_quit_save = (struct inq_world_save){0};
+        CHECK(w->pending_movie_delay_ticks == 30u && w->pending_movie_quit_after);
+        for (unsigned i = 0u; i < 30u; ++i)
+            inq_world_step(w, 800u, 600u);
+        CHECK(w->player_x == 210 && inq_world_take_ui_action(w) == INQ_WORLD_UI_QUIT_GAME &&
+              inq_world_take_pending_movie(w, movie, sizeof movie, &movie_timer) &&
+              strcmp(movie, "movie02.wmv") == 0);
+        w->has_target = false;
+    }
+
+    {
+        static const struct {
+            const char *name;
+            const char *text;
+        } scripts[] = {
+            { "OpenTrigger", "if (!isopen Dvere\\ N & !istrapped Dvere\\ N & istrapped Truhla\\ 0) then "
+                             "(open Dvere\\ N; addbeing_afriend companion1 140 140; "
+                             "addbeing cultist 180 180; kill - cultist; "
+                             "transfer - companion1 hillbrandt 10 20;)" },
+            { "CloseTrigger", "addbeing ghost 160 160; transferkill - ghost temp 0 0; "
+                              "if (isopen Dvere\\ N) then (close Dvere\\ N;)" },
+            { "AttackTrigger", "open \"Dvere N\"; grpattack witness;" },
+            { "FailTrigger", "givemoney 100; addexp 50; open Dvere\\ N; getmoney 999999;" },
+            { "BadXferTrigger", "givemoney 75; transferplayer nonexistent_level_xyz 100 100;" },
+            { "SpawnCapTrigger", "givemoney 50; addbeing extra_mob 120 120;" },
+            { "NoThenTrigger", "if (isopen Dvere\\ N) (givemoney 25;)" },
+            { "MoveAgainTrigger", "transfer - companion1 alvaron_sz 30 40;" },
+            { "ShadowBuiltinTrigger", "pmoney = 42; if (pmoney == 42) (givemoney 13;)" },
+        };
+        free(w->objects);
+        w->objects = calloc(11u, sizeof *w->objects);
+        CHECK(w->objects != NULL);
+        w->object_count = w->object_cap = 11u;
+        w->objects[0] = (struct inq_world_object){
+            .kind = INQ_OBJ_DOOR, .name = "Dvere N", .opened = false,
+        };
+        w->objects[1] = (struct inq_world_object){
+            .kind = INQ_OBJ_CONTAINER, .name = "Truhla 0", .locked = true, .trapped = true, .map_index = 1u,
+        };
+        w->objects[2] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 300, .y = 100,
+            .interact_x = 300, .interact_y = 100, .name = "OpenTrigger", .map_index = 2u,
+        };
+        w->objects[3] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 340, .y = 100,
+            .interact_x = 340, .interact_y = 100, .name = "CloseTrigger", .map_index = 3u,
+        };
+        w->objects[4] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 380, .y = 100,
+            .interact_x = 380, .interact_y = 100, .name = "AttackTrigger", .map_index = 4u,
+        };
+        w->objects[5] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 260, .y = 100,
+            .interact_x = 260, .interact_y = 100, .name = "FailTrigger", .map_index = 5u,
+        };
+        w->objects[6] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 220, .y = 100,
+            .interact_x = 220, .interact_y = 100, .name = "BadXferTrigger", .map_index = 6u,
+        };
+        w->objects[7] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 420, .y = 100,
+            .interact_x = 420, .interact_y = 100, .name = "SpawnCapTrigger", .map_index = 7u,
+        };
+        w->objects[8] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 460, .y = 100,
+            .interact_x = 460, .interact_y = 100, .name = "NoThenTrigger", .map_index = 8u,
+        };
+        w->objects[9] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 455, .y = 100,
+            .interact_x = 455, .interact_y = 100, .name = "MoveAgainTrigger", .map_index = 9u,
+        };
+        w->objects[10] = (struct inq_world_object){
+            .kind = INQ_OBJ_SCRIPT, .x = 450, .y = 100,
+            .interact_x = 450, .interact_y = 100, .name = "ShadowBuiltinTrigger", .map_index = 10u,
+        };
+        w->has_level_map = true;
+        w->level_map.scripts = calloc(sizeof scripts / sizeof scripts[0],
+                                      sizeof *w->level_map.scripts);
+        CHECK(w->level_map.scripts != NULL);
+        w->level_map.script_count = sizeof scripts / sizeof scripts[0];
+        for (size_t i = 0u; i < w->level_map.script_count; ++i) {
+            struct inq_map_script *script = &w->level_map.scripts[i];
+            strcpy(script->name, scripts[i].name);
+            script->utf8_len = strlen(scripts[i].text);
+            script->utf8 = malloc(script->utf8_len + 1u);
+            CHECK(script->utf8 != NULL);
+            memcpy(script->utf8, scripts[i].text, script->utf8_len + 1u);
+        }
+
+        w->player_x = 300;
+        w->player_y = 100;
+        w->world_max_x = 800;
+        w->world_max_y = 600;
+        const int32_t gold_before_fail = w->gold;
+        const int64_t exp_before_fail = w->exp;
+        CHECK(click_world_and_step(w, 260, 100));
+        CHECK(!w->objects[5].triggered && !w->objects[0].opened);
+        CHECK(w->gold == gold_before_fail && w->exp == exp_before_fail);
+
+        w->player_x = 260;
+        w->player_y = 100;
+        CHECK(click_world_and_step(w, 220, 100));
+        CHECK(strcmp(w->level_name, "testlvl") == 0);
+        CHECK(!w->objects[6].triggered && w->gold == gold_before_fail);
+        w->player_x = 300;
+        w->player_y = 100;
+
+        CHECK(click_world_and_step(w, 300, 100));
+        CHECK(w->objects[2].triggered && w->objects[0].opened);
+        bool cultist_dead = false;
+        for (size_t i = 0u; i < w->npc_count; ++i) {
+            CHECK(strcmp(w->npcs[i].id, "companion1") != 0);
+            if (strcmp(w->npcs[i].id, "cultist") == 0)
+                cultist_dead = w->npcs[i].dead;
+        }
+        CHECK(cultist_dead);
+
+        const size_t deltas_before_close = w->level_delta_count;
+        CHECK(click_world_and_step(w, 340, 100));
+        CHECK(w->objects[3].triggered && !w->objects[0].opened);
+        for (size_t i = deltas_before_close; i < w->level_delta_count; ++i)
+            CHECK(w->level_deltas[i].kind != 4u);
+        for (size_t i = 0u; i < w->npc_count; ++i)
+            CHECK(strcmp(w->npcs[i].id, "ghost") != 0);
+        bool companion_transferred = false;
+        bool ghost_hidden = false;
+        for (size_t i = 0u; i < w->script_flag_count; ++i) {
+            const struct inq_world_script_var *flag = &w->script_flags[i];
+            if (strcmp(flag->scope, "$nx:hillbrandt") == 0 &&
+                strcmp(flag->name, "companion1") == 0 && flag->value == 11)
+                companion_transferred = true;
+            if (strcmp(flag->scope, "$nh:testlvl") == 0 &&
+                strcmp(flag->name, "ghost") == 0 && flag->value == 1)
+                ghost_hidden = true;
+        }
+        CHECK(companion_transferred && ghost_hidden);
+
+        w->npcs[0].hostile = false;
+        CHECK(click_world_and_step(w, 380, 100));
+        CHECK(w->objects[4].triggered && w->objects[0].opened);
+        CHECK(w->npcs[0].hostile);
+        w->player_x = 380;
+        w->player_y = 100;
+        const size_t saved_npc_count = w->npc_count;
+        const int32_t saved_gold = w->gold;
+        if (saved_npc_count < INQ_WORLD_MAX_NPCS) {
+            memset(&w->npcs[saved_npc_count], 0,
+                   (INQ_WORLD_MAX_NPCS - saved_npc_count) * sizeof w->npcs[0]);
+        }
+        w->npc_count = INQ_WORLD_MAX_NPCS;
+        CHECK(click_world_and_step(w, 420, 100));
+        CHECK(!w->objects[7].triggered && w->gold == saved_gold);
+        w->npc_count = saved_npc_count;
+        const int32_t gold_before_nothen = w->gold;
+        CHECK(click_world_and_step(w, 460, 100));
+        CHECK(w->objects[8].triggered && w->gold == gold_before_nothen + 25);
+
+        w->player_x = 380;
+        w->player_y = 100;
+        CHECK(click_world_and_step(w, 455, 100));
+        CHECK(w->objects[9].triggered);
+        struct {
+            const char *scope;
+            int32_t value;
+            bool found;
+        } companion_flags[] = {
+            { "$nx:hillbrandt", 0, false },
+            { "$ny:hillbrandt", 0, false },
+            { "$nh:hillbrandt", 1, false },
+            { "$nx:alvaron_sz", 31, false },
+            { "$ny:alvaron_sz", 41, false },
+            { "$nh:alvaron_sz", 0, false },
+        };
+        for (size_t i = 0u; i < w->script_flag_count; ++i) {
+            const struct inq_world_script_var *flag = &w->script_flags[i];
+            if (strcmp(flag->name, "companion1") != 0)
+                continue;
+            for (size_t j = 0u; j < sizeof companion_flags / sizeof companion_flags[0]; ++j) {
+                if (strcmp(flag->scope, companion_flags[j].scope) == 0) {
+                    CHECK(flag->value == companion_flags[j].value);
+                    companion_flags[j].found = true;
+                }
+            }
+        }
+        for (size_t i = 0u; i < sizeof companion_flags / sizeof companion_flags[0]; ++i)
+            CHECK(companion_flags[i].found);
+
+        w->gold = 500;
+        CHECK(click_world_and_step(w, 450, 100));
+        CHECK(w->objects[10].triggered && w->gold == 513);
+    }
+
+    {
+        const size_t guard = w->npc_count;
+        w->npcs[w->npc_count++] = (struct inq_world_npc){
+            .id = "guard_type", .dialogue = "alias_guard", .hp = 40, .max_hp = 40,
+        };
+        w->npcs[w->npc_count++] = (struct inq_world_npc){
+            .id = "scout_type", .dialogue = "alias_scout", .hp = 40, .max_hp = 40,
+        };
+        CHECK(inq_world_start_dialogue(w, guard, 800u, 600u));
+        CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+        CHECK(inq_world_npc_in_custody(w, "guard_type"));
+        CHECK(inq_world_npc_in_custody(w, "alias_guard"));
+        bool guard_in_custody = false;
+        bool scout_removed = false;
+        bool scout_transferred = false;
+        for (size_t i = 0u; i < w->script_flag_count; ++i) {
+            const struct inq_world_script_var *flag = &w->script_flags[i];
+            if (strcmp(flag->scope, "$custody") == 0) {
+                CHECK(strcmp(flag->name, "alias_guard") != 0);
+                if (strcmp(flag->name, "guard_type") == 0)
+                    guard_in_custody = true;
+            }
+            if (strcmp(flag->name, "scout_type") == 0) {
+                if (strcmp(flag->scope, "$nh:testlvl") == 0 && flag->value == 1)
+                    scout_removed = true;
+                if (strcmp(flag->scope, "$nx:hillbrandt") == 0 && flag->value == 101)
+                    scout_transferred = true;
+            }
+        }
+        CHECK(guard_in_custody && scout_removed && scout_transferred);
+
+        char saved_dialogue[sizeof w->npcs[0].dialogue];
+        memcpy(saved_dialogue, w->npcs[0].dialogue, sizeof saved_dialogue);
+        const bool saved_hostile = w->npcs[0].hostile;
+        memcpy(w->npcs[0].dialogue, "release", sizeof "release");
+        w->npcs[0].hostile = false;
+        const bool released = inq_world_start_dialogue(w, 0u, 800u, 600u) &&
+                              inq_world_dialogue_choose(w, 0u, 800u, 600u);
+        memcpy(w->npcs[0].dialogue, saved_dialogue, sizeof saved_dialogue);
+        w->npcs[0].hostile = saved_hostile;
+        CHECK(released);
+        CHECK(!inq_world_npc_in_custody(w, "guard_type"));
+        CHECK(!inq_world_npc_in_custody(w, "alias_guard"));
+
+        bool custody_cleared = false;
+        bool hidden_cleared = false;
+        for (size_t i = 0u; i < w->script_flag_count; ++i) {
+            const struct inq_world_script_var *flag = &w->script_flags[i];
+            if (strcmp(flag->name, "guard_type") == 0) {
+                if (strcmp(flag->scope, "$custody") == 0)
+                    custody_cleared = flag->value == 0;
+                if (strcmp(flag->scope, "$nh:testlvl") == 0)
+                    hidden_cleared = flag->value == 0;
+            }
+        }
+        CHECK(custody_cleared && hidden_cleared);
+        bool guard_restored = false;
+        for (size_t i = 0u; i < w->npc_count; ++i) {
+            if (strcmp(w->npcs[i].id, "guard_type") == 0) {
+                CHECK(w->npcs[i].x == 150 && w->npcs[i].y == 150);
+                guard_restored = true;
+            }
+        }
+        CHECK(guard_restored);
+
+        w->npcs[0].hostile = false;
+        memcpy(w->npcs[0].dialogue, "rearrest", sizeof "rearrest");
+        CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(w, 0u, 800u, 600u));
+        CHECK(inq_world_npc_in_custody(w, "guard_type") &&
+              inq_world_npc_in_custody(w, "alias_guard"));
+        for (size_t i = 0u; i < w->npc_count; ++i)
+            CHECK(strcmp(w->npcs[i].id, "guard_type") != 0);
+
+        w->player_x = 300;
+        w->player_y = 220;
+        memcpy(w->npcs[0].dialogue, "putnpc1", sizeof "putnpc1");
+        const bool released_near_player = inq_world_start_dialogue(w, 0u, 800u, 600u) &&
+                                          inq_world_dialogue_choose(w, 0u, 800u, 600u);
+        memcpy(w->npcs[0].dialogue, saved_dialogue, sizeof saved_dialogue);
+        w->npcs[0].hostile = saved_hostile;
+        CHECK(released_near_player);
+        CHECK(!inq_world_npc_in_custody(w, "guard_type") &&
+              !inq_world_npc_in_custody(w, "alias_guard"));
+
+        size_t restored_guard = 0u;
+        while (restored_guard < w->npc_count &&
+               strcmp(w->npcs[restored_guard].id, "guard_type") != 0)
+            ++restored_guard;
+        CHECK(restored_guard < w->npc_count);
+        CHECK(w->npcs[restored_guard].x == 348 && w->npcs[restored_guard].y == 220);
+        bool guard_x_updated = false;
+        bool guard_y_updated = false;
+        for (size_t i = 0u; i < w->script_flag_count; ++i) {
+            const struct inq_world_script_var *flag = &w->script_flags[i];
+            if (strcmp(flag->name, "guard_type") == 0) {
+                if (strcmp(flag->scope, "$nx:testlvl") == 0)
+                    guard_x_updated = flag->value == 349;
+                if (strcmp(flag->scope, "$ny:testlvl") == 0)
+                    guard_y_updated = flag->value == 221;
+            }
+        }
+        CHECK(guard_x_updated && guard_y_updated);
+
+        memcpy(w->npcs[restored_guard].dialogue, "alias_guard", sizeof "alias_guard");
+        w->npcs[restored_guard].hostile = false;
+        const int32_t gold_before_join = w->gold;
+        CHECK(inq_world_start_dialogue(w, restored_guard, 800u, 600u));
+        CHECK(w->dlg.choice_count == 2u);
+        CHECK(inq_world_dialogue_choose(w, 1u, 800u, 600u));
+        CHECK(w->gold == gold_before_join + 5);
+        CHECK(inq_world_companion_joined(w, "guard_type") &&
+              inq_world_companion_joined(w, "alias_guard"));
+
+        memmove(&w->npcs[restored_guard], &w->npcs[restored_guard + 1u],
+                (w->npc_count - restored_guard - 1u) * sizeof w->npcs[0]);
+        --w->npc_count;
+        CHECK(inq_world_companion_joined(w, "guard_type") &&
+              inq_world_companion_joined(w, "alias_guard"));
+
+        memcpy(w->npcs[0].dialogue, "unjoin_alias", sizeof "unjoin_alias");
+        w->npcs[0].hostile = false;
+        CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+        CHECK(w->dlg.choice_count == 1u);
+        const bool unjoined = inq_world_dialogue_choose(w, 0u, 800u, 600u);
+        memcpy(w->npcs[0].dialogue, saved_dialogue, sizeof saved_dialogue);
+        w->npcs[0].hostile = saved_hostile;
+        CHECK(unjoined);
+        CHECK(!inq_world_companion_joined(w, "guard_type") &&
+              !inq_world_companion_joined(w, "alias_guard"));
+    }
+
+    {
+        CHECK(w->vfs != NULL);
+        CHECK(!inq_vfs_exists(w->vfs, "graphics/no_such_level_xyz_pri.gfx"));
+        CHECK(!inq_vfs_exists(w->vfs, "graphics/no_such_level_xyz.gfx"));
+        const bool had_level_gfx = w->has_level_gfx;
+        w->has_level_gfx = true;
+        const int32_t gold = w->gold;
+        CHECK(step_test_map_script(w, "InactiveXferTrigger",
+              "if (0) then (transferplayer no_such_level_xyz 0 0;) givemoney 17;"));
+        CHECK(w->objects[w->object_count - 1u].triggered && w->gold == gold + 17);
+        CHECK(strcmp(w->level_name, "testlvl") == 0);
+        CHECK(step_test_map_script(w, "ActiveXferTrigger",
+              "if (1) then (transferplayer no_such_level_xyz 0 0;) givemoney 17;"));
+        CHECK(!w->objects[w->object_count - 1u].triggered && w->gold == gold + 17);
+        CHECK(strcmp(w->level_name, "testlvl") == 0);
+        w->has_level_gfx = had_level_gfx;
+    }
+
+    const char *gamedata = getenv("INQ_GAMEDATA");
+    if (gamedata) {
+        travel = calloc(1u, sizeof *travel);
+        CHECK(travel != NULL);
+        CHECK(inq_world_init(travel, gamedata, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(inq_world_current_act(travel) == 1u);
+        struct inq_world_travel_target targets[256];
+        size_t count = inq_world_list_travel_targets(travel, targets, sizeof targets / sizeof targets[0]);
+        CHECK(count > 0u && count <= sizeof targets / sizeof targets[0]);
+        size_t dcs = 0u;
+        while (dcs < count && strcmp(targets[dcs].level_name, "dcs") != 0)
+            ++dcs;
+        CHECK(dcs < count && !targets[dcs].unlocked);
+
+        CHECK(travel->npc_count > 0u && travel->vfs != NULL);
+        const struct inq_world_npc npc = travel->npcs[0];
+        struct inq_vfs *const vfs = travel->vfs;
+        travel->npcs[0] = (struct inq_world_npc){ .id = "travel", .dialogue = "travel" };
+        travel->vfs = w->vfs;
+        const bool unlocked = inq_world_start_dialogue(travel, 0u, 800u, 600u) &&
+                              inq_world_dialogue_choose(travel, 0u, 800u, 600u);
+        travel->vfs = vfs;
+        travel->npcs[0] = npc;
+        CHECK(unlocked);
+        count = inq_world_list_travel_targets(travel, targets, sizeof targets / sizeof targets[0]);
+        CHECK(dcs < count && strcmp(targets[dcs].level_name, "dcs") == 0 && targets[dcs].unlocked);
+
+        CHECK(strcmp(npc.id, "Riemann") != 0 && strcmp(npc.id, "VictorHammerhand") != 0);
+        travel->npcs[0] = (struct inq_world_npc){ .id = "moveout", .dialogue = "moveout" };
+        travel->vfs = w->vfs;
+        const bool moved_out = inq_world_start_dialogue(travel, 0u, 800u, 600u) &&
+                               inq_world_dialogue_choose(travel, 0u, 800u, 600u);
+        travel->vfs = vfs;
+        travel->npcs[0] = npc;
+        CHECK(moved_out);
+        CHECK(inq_world_change_level(travel, "hillbrandt", false, 0, 0, 800u, 600u));
+        for (size_t i = 0u; i < travel->npc_count; ++i) {
+            CHECK(strcmp(travel->npcs[i].id, "Riemann") != 0);
+            CHECK(strcmp(travel->npcs[i].id, "VictorHammerhand") != 0);
+        }
+
+        CHECK(travel->npc_count > 0u);
+        const size_t speaker = strcmp(travel->npcs[0].id, "Truthorn") == 0 ? 1u : 0u;
+        CHECK(speaker < travel->npc_count);
+        const struct inq_world_npc tkill_npc = travel->npcs[speaker];
+        travel->npcs[speaker] = (struct inq_world_npc){ .id = "tkill", .dialogue = "tkill" };
+        travel->vfs = w->vfs;
+        const bool killed = inq_world_start_dialogue(travel, speaker, 800u, 600u) &&
+                            inq_world_dialogue_choose(travel, 0u, 800u, 600u);
+        travel->vfs = vfs;
+        travel->npcs[speaker] = tkill_npc;
+        CHECK(killed);
+        CHECK(inq_world_change_level(travel, "hillbrandt", false, 0, 0, 800u, 600u));
+        for (size_t i = 0u; i < travel->npc_count; ++i)
+            CHECK(strcmp(travel->npcs[i].id, "Truthorn") != 0);
+        CHECK(inq_world_change_level(travel, "gatzburg_vychod", false, 0, 0, 800u, 600u));
+        bool truthorn_dead = false;
+        for (size_t i = 0u; i < travel->npc_count; ++i) {
+            const struct inq_world_npc *dest_npc = &travel->npcs[i];
+            if (strcmp(dest_npc->id, "Truthorn") == 0) {
+                CHECK(dest_npc->dead && dest_npc->hp == 0);
+                truthorn_dead = true;
+            }
+        }
+        CHECK(truthorn_dead);
+
+        CHECK(inq_world_change_level(travel, "arc1", false, 0, 0, 800u, 600u));
+        bool chest_found = false;
+        bool door_found = false;
+        for (size_t i = 0u; i < travel->object_count; ++i) {
+            const struct inq_world_object *object = &travel->objects[i];
+            if (strcmp(object->name, "Truhla 3") == 0) {
+                CHECK(object->trapped);
+                chest_found = true;
+            }
+            if (strcmp(object->name, "Dvere F") == 0) {
+                CHECK(!object->trapped);
+                door_found = true;
+            }
+        }
+        CHECK(chest_found && door_found);
+
+        CHECK(travel->npc_count > 0u);
+        const struct inq_world_npc delay_npc = travel->npcs[0];
+        struct inq_vfs *const delay_vfs = travel->vfs;
+        const bool delay_has_gfx = travel->has_level_gfx;
+        travel->npcs[0] = (struct inq_world_npc){ .id = "delay", .dialogue = "delay" };
+        travel->vfs = w->vfs;
+        travel->has_level_gfx = false;
+        const bool scheduled = inq_world_start_dialogue(travel, 0u, 800u, 600u) &&
+                               inq_world_dialogue_choose(travel, 0u, 800u, 600u);
+        travel->has_level_gfx = delay_has_gfx;
+        travel->vfs = delay_vfs;
+        travel->npcs[0] = delay_npc;
+        CHECK(scheduled);
+        CHECK(travel->pending_movie_delay_ticks == 30u);
+        CHECK(inq_world_change_level(travel, "gatzburg_vychod", false, 0, 0, 800u, 600u));
+        CHECK(travel->pending_movie_delay_ticks == 30u &&
+              strcmp(travel->pending_movie, "movie02.wmv") == 0);
+        for (unsigned i = 0u; i < 30u; ++i)
+            inq_world_step(travel, 800u, 600u);
+        CHECK(strcmp(travel->level_name, "hillbrandt") == 0);
+        CHECK(inq_world_take_ui_action(travel) == INQ_WORLD_UI_PLAY_MOVIE);
+        char movie[sizeof travel->pending_movie];
+        CHECK(inq_world_take_pending_movie(travel, movie, sizeof movie, NULL));
+        CHECK(strcmp(movie, "movie02.wmv") == 0);
+
+        CHECK(inq_world_change_level(travel, "alvaron_sz", false, 0, 0, 800u, 600u));
+        CHECK(inq_world_current_act(travel) == 3u);
+        CHECK(inq_world_change_level(travel, "gatzburg_vychod", false, 0, 0, 800u, 600u));
+        CHECK(inq_world_current_act(travel) == 3u);
+        CHECK(inq_world_save_capture(travel, &act_save));
+        CHECK(inq_world_change_level(travel, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(inq_world_save_restore(travel, &act_save, 800u, 600u));
+        CHECK(strcmp(travel->level_name, "gatzburg_vychod") == 0 &&
+              inq_world_current_act(travel) == 3u);
+        inq_world_save_free(&act_save);
+
+        CHECK(inq_world_change_level(travel, "hillbrandt", false, 0, 0, 800u, 600u));
+        bool montesque_alive = false;
+        size_t temp_speaker = travel->npc_count;
+        for (size_t i = 0u; i < travel->npc_count; ++i) {
+            const struct inq_world_npc *dest_npc = &travel->npcs[i];
+            if (strcmp(dest_npc->id, "Montesque") == 0) {
+                CHECK(!dest_npc->dead && dest_npc->hp > 0);
+                montesque_alive = true;
+            } else if (temp_speaker == travel->npc_count) {
+                temp_speaker = i;
+            }
+        }
+        CHECK(montesque_alive && temp_speaker < travel->npc_count);
+        const struct inq_world_npc temp_npc = travel->npcs[temp_speaker];
+        travel->npcs[temp_speaker] = (struct inq_world_npc){ .id = "tkill_temp", .dialogue = "tkill_temp" };
+        travel->vfs = w->vfs;
+        const bool removed = inq_world_start_dialogue(travel, temp_speaker, 800u, 600u) &&
+                             inq_world_dialogue_choose(travel, 0u, 800u, 600u);
+        travel->vfs = vfs;
+        /* Removing Montesque can shift the speaker's array index. */
+        for (temp_speaker = 0u; temp_speaker < travel->npc_count; ++temp_speaker) {
+            if (strcmp(travel->npcs[temp_speaker].id, "tkill_temp") == 0)
+                break;
+        }
+        CHECK(temp_speaker < travel->npc_count);
+        travel->npcs[temp_speaker] = temp_npc;
+        CHECK(removed);
+        for (size_t i = 0u; i < travel->npc_count; ++i)
+            CHECK(strcmp(travel->npcs[i].id, "Montesque") != 0);
+        CHECK(inq_world_change_level(travel, "hillbrandt", false, 0, 0, 800u, 600u));
+        for (size_t i = 0u; i < travel->npc_count; ++i)
+            CHECK(strcmp(travel->npcs[i].id, "Montesque") != 0);
+    }
+    result = 0;
+cleanup:
+    if (travel) {
+        inq_world_destroy(travel);
+        free(travel);
+    }
+    inq_world_save_free(&act_save);
+    inq_world_save_free(&timer_save);
+    inq_world_save_free(&timer_quit_save);
+    inq_world_save_free(&save);
+    return cleanup_dialogue_archive(w, &paths, result);
 }

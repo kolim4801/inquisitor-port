@@ -18,6 +18,7 @@
 #include "sim/world_save_io.h"
 #include "ui/world_render.h"
 #include "ui/frontend.h"
+#include "video/video.h"
 
 static bool parse_tick_count(const char *s, uint64_t *out)
 {
@@ -151,6 +152,10 @@ struct visual_snapshot {
     int32_t world_gold;
     uint32_t world_inv_count;
     uint32_t world_hotbar_slot;
+    int32_t world_trade_npc;
+    char world_active_movie[64];
+    uint64_t video_frame_seq;
+    bool video_paused;
 };
 
 struct interactive_ctx {
@@ -168,6 +173,10 @@ struct interactive_ctx {
     struct inq_sim_state sim;
     struct inq_world *world;
     struct inq_audio *audio;
+    struct inq_video_player *video_player;
+    uint64_t video_last_ns;
+    uint64_t video_frame_seq;
+    bool video_paused;
     int32_t prev_audio_screen;
     uint32_t prev_audio_reset_seq;
     bool prev_audio_paused;
@@ -337,6 +346,8 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
     v.cursor_y = ctx->router->cursor_y;
     v.ui_menu_index = ctx->ui_menu_index;
     v.ui_screen = ctx->ui_screen;
+    v.video_frame_seq = ctx->video_frame_seq;
+    v.video_paused = ctx->video_paused;
     v.scroll_offset = ctx->scroll_offset;
     v.drag_x = ctx->drag_x;
     v.drag_y = ctx->drag_y;
@@ -373,6 +384,9 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_gold = ctx->world->gold;
         v.world_inv_count = (uint32_t)ctx->world->inventory_count;
         v.world_hotbar_slot = ctx->world->hotbar_slot;
+        v.world_trade_npc = ctx->world->trade_npc_index;
+        snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
+                 ctx->world->active_movie);
     }
     return v;
 }
@@ -400,6 +414,8 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_journal_detail_scroll != b->world_journal_detail_scroll ||
           a->world_gold != b->world_gold ||
           a->world_inv_count != b->world_inv_count ||
+          a->world_trade_npc != b->world_trade_npc ||
+          strcmp(a->world_active_movie, b->world_active_movie) != 0 ||
           a->world_hotbar_slot != b->world_hotbar_slot))) {
         return false;
     }
@@ -411,6 +427,7 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
     }
     return a->cursor_x == b->cursor_x && a->cursor_y == b->cursor_y &&
            a->ui_menu_index == b->ui_menu_index && a->ui_screen == b->ui_screen &&
+           a->video_frame_seq == b->video_frame_seq && a->video_paused == b->video_paused &&
            a->scroll_offset == b->scroll_offset && a->drag_x == b->drag_x &&
            a->drag_y == b->drag_y && a->hotbar_slot == b->hotbar_slot &&
            a->party_stance == b->party_stance &&
@@ -920,6 +937,14 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
         [INQ_SFX_DIALOG_CLICK] = "audio/ui/dialog_select.wav",
     };
 
+    if (ctx->ui_screen == 8 && ctx->video_player != NULL) {
+        bool cutscene_paused = ctx->video_paused || ctx->manual_paused || ctx->static_menu_mode;
+        inq_audio_set_paused(ctx->audio, cutscene_paused);
+        ctx->prev_audio_paused = cutscene_paused;
+        ctx->last_audio_ns = now_ns;
+        return;
+    }
+
     bool paused = ctx->manual_paused || ctx->static_menu_mode;
     inq_audio_set_paused(ctx->audio, paused);
     if (ctx->world->audio_reset_seq != ctx->prev_audio_reset_seq) {
@@ -1104,12 +1129,80 @@ static void reset_world_panel_scroll(struct interactive_ctx *ctx)
     if (ctx->world) ctx->world->journal_detail_scroll = 0;
 }
 
+static void close_cutscene_player(struct interactive_ctx *ctx)
+{
+    if (!ctx)
+        return;
+    if (ctx->video_player) {
+        inq_video_destroy(ctx->video_player);
+        ctx->video_player = NULL;
+    }
+    ctx->video_paused = false;
+    ctx->video_frame_seq = 0u;
+    ctx->video_last_ns = 0u;
+    if (ctx->audio)
+        inq_audio_set_cutscene_active(ctx->audio, false);
+}
+
+static void pump_cutscene_audio(struct interactive_ctx *ctx)
+{
+    if (!ctx || !ctx->audio || !ctx->video_player)
+        return;
+    int16_t buf[2048u * 2u];
+    for (;;) {
+        size_t space = inq_audio_cutscene_free_frames(ctx->audio);
+        if (space == 0u)
+            break;
+        size_t want = space < 2048u ? space : 2048u;
+        size_t n = inq_video_pop_audio(ctx->video_player, buf, want);
+        if (n == 0u)
+            break;
+        size_t pushed = inq_audio_push_cutscene_pcm(ctx->audio, buf, n);
+        if (pushed < n)
+            break;
+    }
+}
+
+static bool cutscene_audio_draining(const struct interactive_ctx *ctx)
+{
+    if (!ctx || !ctx->video_player || !ctx->audio || !inq_audio_device_open(ctx->audio))
+        return false;
+    if (inq_audio_cutscene_queued_frames(ctx->audio) > 0u)
+        return true;
+    return inq_video_pending_audio(ctx->video_player) > 0u &&
+           inq_audio_cutscene_free_frames(ctx->audio) > 0u;
+}
+
+static void dismiss_world_overlay(struct interactive_ctx *ctx)
+{
+    bool quit_after = false;
+    if (ctx->world && ctx->ui_screen == 6) {
+        inq_world_dialogue_close(ctx->world);
+    } else if (ctx->world && ctx->ui_screen == 7) {
+        inq_world_trade_close(ctx->world);
+    } else if (ctx->world && ctx->ui_screen == 8) {
+        close_cutscene_player(ctx);
+        quit_after = ctx->world->active_movie_quit_after;
+        ctx->world->active_movie[0] = '\0';
+        ctx->world->active_movie_quit_after = false;
+    }
+    ctx->ui_screen = 0;
+    if (quit_after) {
+        if (ctx->frontend) open_frontend_screen(ctx, INQ_FE_MAIN, true);
+        else ctx->quit_requested = true;
+    }
+}
+
 static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
 {
-    if (ctx->ui_screen == 6 && screen_id != 6 && ctx->world) {
-        inq_world_dialogue_close(ctx->world);
+    int32_t next = (ctx->ui_screen == screen_id) ? 0 : screen_id;
+    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+        bool quit_after = ctx->world && ctx->ui_screen == 8 &&
+                          ctx->world->active_movie_quit_after;
+        dismiss_world_overlay(ctx);
+        if (quit_after) return;
     }
-    ctx->ui_screen = (ctx->ui_screen == screen_id) ? 0 : screen_id;
+    ctx->ui_screen = next;
     if (ctx->world) reset_world_panel_scroll(ctx);
 }
 
@@ -1128,6 +1221,11 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
             ? ctx->world->inventory_count : INQ_EQUIP_COUNT;
     } else if (ctx->world && ctx->ui_screen == 5) {
         n = INQ_WORLD_PALADIN_SPELLS;
+    } else if (ctx->world && ctx->ui_screen == 7) {
+        n = inq_world_trade_stock_count(ctx->world);
+        if (n < ctx->world->inventory_count) n = ctx->world->inventory_count;
+        size_t last_row = n > 0u ? n - 1u : 0u;
+        return last_row > (size_t)INT32_MAX ? INT32_MAX : (int32_t)last_row;
     } else {
         return 120;
     }
@@ -1202,9 +1300,12 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
         out_status[0] = '\0';
 
     if (!tick_limit_reached(ctx)) {
-        if (ctx->world && (ctx->world->dlg.active || ctx->ui_screen == 6)) {
-            inq_world_push_log(ctx->world, "Cannot save during dialogue");
-            copy_quicksave_status(out_status, out_status_cap, "Cannot save during dialogue");
+        if (ctx->world && (ctx->world->dlg.active || ctx->ui_screen == 6 ||
+                           ctx->ui_screen == 8)) {
+            const char *status = ctx->ui_screen == 8
+                ? "Cannot save during cutscene" : "Cannot save during dialogue";
+            inq_world_push_log(ctx->world, status);
+            copy_quicksave_status(out_status, out_status_cap, status);
             return false;
         }
         if (ctx->world != NULL) {
@@ -1497,8 +1598,10 @@ static enum quickload_result restore_world_from_save_file(
         ctx->prev_frontend_open = false;
     }
     ctx->ui_menu_index = 0;
-    /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
-    if (ctx->ui_screen == 6) ctx->ui_screen = 0;
+    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+        ctx->world->active_movie_quit_after = false;
+        dismiss_world_overlay(ctx);
+    }
     int32_t min_s = (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
         ? 0 : -120;
     int32_t max_s = world_panel_max_scroll(ctx);
@@ -1531,8 +1634,10 @@ static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
         if (ctx->world) {
             if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
                                         ctx->cfg->width, ctx->cfg->height)) return QL_FAILED;
-            /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
-            if (ctx->ui_screen == 6) ctx->ui_screen = 0;
+            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+                ctx->world->active_movie_quit_after = false;
+                dismiss_world_overlay(ctx);
+            }
             if (ctx->ui_screen == ctx->quicksave_ui_screen) {
                 int32_t min_s =
                     (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
@@ -1574,6 +1679,17 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     switch (cmd->kind) {
     case INQ_CMD_MENU_NAV: {
         int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
+        if (ctx->ui_screen == 8) break;
+        if (ctx->world && ctx->ui_screen == 7) {
+            if (step != 0) {
+                int64_t next = (int64_t)ctx->scroll_offset + step;
+                int32_t max_scroll = world_panel_max_scroll(ctx);
+                if (next < 0) next = 0;
+                else if (next > max_scroll) next = max_scroll;
+                ctx->scroll_offset = (int32_t)next;
+            }
+            break;
+        }
         if (ctx->ui_screen == 6 && ctx->world) {
             if (!ctx->world->dlg.active) {
                 ctx->ui_screen = 0;
@@ -1607,6 +1723,11 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     }
     case INQ_CMD_MENU_CONFIRM:
+        if (ctx->ui_screen == 8) {
+            dismiss_world_overlay(ctx);
+            break;
+        }
+        if (ctx->ui_screen == 7) break;
         if (ctx->ui_screen == 6 && ctx->world) {
             if (!ctx->world->dlg.active) {
                 ctx->ui_screen = 0;
@@ -1630,10 +1751,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_MENU_CANCEL:
         if (ctx->ui_screen != 0) {
-            if (ctx->ui_screen == 6 && ctx->world) {
-                inq_world_dialogue_close(ctx->world);
-            }
-            ctx->ui_screen = 0;
+            dismiss_world_overlay(ctx);
             ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0, 3);
         } else if (ctx->static_menu_mode) {
             ctx->quit_requested = true;
@@ -1642,7 +1760,15 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         }
         break;
     case INQ_CMD_HOTBAR_SLOT:
-        if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
+        if (ctx->world && ctx->ui_screen == 7) {
+            size_t visible = inq_world_trade_visible_rows(
+                ctx->world, ctx->cfg->width, ctx->cfg->height);
+            if (visible > 8u)
+                visible = 8u;
+            size_t start = ctx->scroll_offset >= 0 ? (size_t)ctx->scroll_offset : 0u;
+            if (cmd->param < visible)
+                (void)inq_world_trade_buy(ctx->world, start + cmd->param);
+        } else if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
             size_t win_start, win_count;
             inq_world_dialogue_choice_window(ctx->world, ctx->cfg->width, ctx->cfg->height,
                                              &win_start, &win_count);
@@ -1660,20 +1786,19 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_SCREEN_CHARACTER: toggle_screen(ctx, 4); break;
     case INQ_CMD_SCREEN_SPELLS: toggle_screen(ctx, 5); break;
     case INQ_CMD_SCREEN_NEXT_TAB:
-        if (ctx->ui_screen == 6 && ctx->world) {
-            inq_world_dialogue_close(ctx->world);
-        }
+        if (ctx->ui_screen == 8) break;
+        if (ctx->ui_screen == 6 || ctx->ui_screen == 7) dismiss_world_overlay(ctx);
         ctx->ui_screen = (ctx->ui_screen >= 1 && ctx->ui_screen < 5) ? (ctx->ui_screen + 1) : 1;
         if (ctx->world) reset_world_panel_scroll(ctx);
         break;
     case INQ_CMD_SCREEN_PREV_TAB:
-        if (ctx->ui_screen == 6 && ctx->world) {
-            inq_world_dialogue_close(ctx->world);
-        }
+        if (ctx->ui_screen == 8) break;
+        if (ctx->ui_screen == 6 || ctx->ui_screen == 7) dismiss_world_overlay(ctx);
         ctx->ui_screen = (ctx->ui_screen > 1 && ctx->ui_screen <= 5) ? (ctx->ui_screen - 1) : 5;
         if (ctx->world) reset_world_panel_scroll(ctx);
         break;
     case INQ_CMD_SCROLL: {
+        if (ctx->ui_screen == 8) break;
         int64_t d = (cmd->dy != 0) ? (int64_t)cmd->dy : (int64_t)cmd->dx;
         if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
             scroll_dialogue(ctx, -d);
@@ -1683,9 +1808,10 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             scroll_world_journal(ctx, d, d * INT64_C(8));
             break;
         }
-        int64_t next = (int64_t)ctx->scroll_offset + d * INT64_C(8);
-        int32_t min_scroll = ctx->world &&
-            (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5) ? 0 : -120;
+        bool trade = ctx->ui_screen == 7;
+        int64_t next = (int64_t)ctx->scroll_offset + d * (trade ? 1 : 8);
+        int32_t min_scroll = trade || (ctx->world &&
+            (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)) ? 0 : -120;
         int32_t max_scroll = world_panel_max_scroll(ctx);
         if (next < min_scroll) next = min_scroll;
         else if (next > max_scroll) next = max_scroll;
@@ -1716,6 +1842,25 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     }
     case INQ_CMD_PRIMARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+            if (ctx->world && ctx->ui_screen == 8) {
+                dismiss_world_overlay(ctx);
+                break;
+            }
+            if (ctx->world && ctx->ui_screen == 7) {
+                int32_t buy_idx = inq_world_trade_buy_row_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height,
+                    ctx->scroll_offset, cmd->x, cmd->y);
+                if (buy_idx >= 0) {
+                    (void)inq_world_trade_buy(ctx->world, (size_t)buy_idx);
+                    break;
+                }
+                int32_t sell_idx = inq_world_trade_sell_row_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height,
+                    ctx->scroll_offset, cmd->x, cmd->y);
+                if (sell_idx >= 0)
+                    (void)inq_world_trade_sell(ctx->world, (size_t)sell_idx);
+                break;
+            }
             if (ctx->ui_screen == 6 && ctx->world) {
                 if (!ctx->world->dlg.active) {
                     ctx->ui_screen = 0;
@@ -1840,9 +1985,8 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_SECONDARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
-            if (ctx->world && ctx->ui_screen == 6) {
-                inq_world_dialogue_close(ctx->world);
-                ctx->ui_screen = 0;
+            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+                dismiss_world_overlay(ctx);
                 ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0, 3);
                 ctx->ui_confirm_count++;
                 break;
@@ -1885,6 +2029,63 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
         ctx->ui_screen = 6;
         sync_overlay_state(ctx, at_time_ns);
         return true;
+    case INQ_WORLD_UI_TRADE: {
+        inq_world_dialogue_close(ctx->world);
+        int32_t idx = ctx->world->trade_npc_index;
+        if (idx >= 0 && (size_t)idx < ctx->world->npc_count) {
+            const struct inq_world_npc *npc = &ctx->world->npcs[idx];
+            const char *name = npc->vis_name[0] ? npc->vis_name :
+                               (npc->id[0] ? npc->id : "Merchant");
+            char line[128];
+            ctx->ui_screen = 7;
+            ctx->scroll_offset = 0;
+            snprintf(line, sizeof line, "Trading with %.64s", name);
+            inq_world_push_log(ctx->world, line);
+        } else {
+            ctx->ui_screen = 0;
+        }
+        sync_overlay_state(ctx, at_time_ns);
+        return true;
+    }
+    case INQ_WORLD_UI_PLAY_MOVIE:
+    case INQ_WORLD_UI_QUIT_GAME: {
+        bool quit_after = act == INQ_WORLD_UI_QUIT_GAME;
+        if (quit_after && ctx->world->pending_movie_delay_ticks > 0u &&
+            ctx->world->pending_movie[0] != '\0') {
+            ctx->world->pending_movie_quit_after = true;
+            return true;
+        }
+        uint32_t timer_sec = 0u;
+        char movie[sizeof ctx->world->active_movie] = "";
+        if (inq_world_take_pending_movie(ctx->world, movie, sizeof movie, &timer_sec) &&
+            movie[0] != '\0') {
+            close_cutscene_player(ctx);
+            if (ctx->gamedata_dir != NULL)
+                ctx->video_player = inq_video_open_gamedata(ctx->gamedata_dir, movie);
+            if (ctx->video_player != NULL) {
+                ctx->video_last_ns = at_time_ns;
+                ctx->video_paused = false;
+                ctx->video_frame_seq = inq_video_frame_seq(ctx->video_player);
+                if (ctx->audio)
+                    inq_audio_set_cutscene_active(ctx->audio, true);
+                pump_cutscene_audio(ctx);
+            }
+            snprintf(ctx->world->active_movie, sizeof ctx->world->active_movie, "%s", movie);
+            ctx->world->active_movie_quit_after = quit_after;
+            if (ctx->world->dlg.active) inq_world_dialogue_close(ctx->world);
+            ctx->ui_screen = 8;
+            char line[128];
+            snprintf(line, sizeof line, "Cutscene: %.64s", movie);
+            inq_world_push_log(ctx->world, line);
+        } else if (quit_after) {
+            inq_world_dialogue_close(ctx->world);
+            ctx->ui_screen = 0;
+            if (ctx->frontend) open_frontend_screen(ctx, INQ_FE_MAIN, true);
+            else ctx->quit_requested = true;
+        }
+        sync_overlay_state(ctx, at_time_ns);
+        return true;
+    }
     case INQ_WORLD_UI_NONE:      break;
     }
     if (screen_id == 0) return false;
@@ -2566,7 +2767,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
         if (ctx->static_menu_mode) {
             /* D-015 --pace event: static menu/UI session (0 sim ticks); Esc/Space exits root menu. */
             if (cmd.kind == INQ_CMD_PAUSE_TOGGLE) {
-                if (ctx->ui_screen != 0) ctx->ui_screen = 0;
+                if (ctx->ui_screen != 0) dismiss_world_overlay(ctx);
                 else ctx->quit_requested = true;
             } else if (is_ui_cmd(cmd.kind) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
@@ -2578,12 +2779,9 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
         } else if (cmd.kind == INQ_CMD_PAUSE_TOGGLE) {
             if (ctx->manual_paused) {
                 ctx->manual_paused = false;
-                ctx->ui_screen = 0;
+                dismiss_world_overlay(ctx);
             } else if (ctx->ui_screen != 0) {
-                if (ctx->ui_screen == 6 && ctx->world) {
-                    inq_world_dialogue_close(ctx->world);
-                }
-                ctx->ui_screen = 0;
+                dismiss_world_overlay(ctx);
             } else if (ctx->world && ctx->frontend) {
                 open_frontend_screen(ctx, INQ_FE_MAIN, true);
                 (void)refresh_frontend_disk_save(ctx, at_time_ns, false);
@@ -2594,7 +2792,20 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
             }
             sync_overlay_state(ctx, at_time_ns);
         } else if (is_ui_overlay_open(ctx)) {
-            if (cmd.kind == INQ_CMD_STOP_HOLD) {
+            if (ctx->ui_screen == 8 && cmd.kind == INQ_CMD_STOP_HOLD) {
+                if (ctx->video_player != NULL) {
+                    ctx->video_paused = !ctx->video_paused;
+                    inq_video_set_paused(ctx->video_player, ctx->video_paused);
+                    ctx->video_last_ns = at_time_ns;
+                    if (ctx->audio) {
+                        inq_audio_set_paused(ctx->audio,
+                            ctx->video_paused || ctx->manual_paused || ctx->static_menu_mode);
+                    }
+                } else {
+                    dismiss_world_overlay(ctx);
+                }
+                sync_overlay_state(ctx, at_time_ns);
+            } else if (cmd.kind == INQ_CMD_STOP_HOLD) {
                 ctx->stop_on_resume = true;
                 ctx->reconcile_pad_on_resume = false;
                 ctx->has_resume_move = false;
@@ -2610,7 +2821,8 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->stop_on_resume = false;
                 ctx->reconcile_pad_on_resume = false;
             } else if (is_ui_cmd(cmd.kind) ||
-                       (cmd.kind == INQ_CMD_HOTBAR_SLOT && ctx->ui_screen == 6) ||
+                       (cmd.kind == INQ_CMD_HOTBAR_SLOT &&
+                        (ctx->ui_screen == 6 || ctx->ui_screen == 7)) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
                          cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
                         cmd.param != 0u)) {
@@ -2930,6 +3142,24 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
         return;
     }
     if (ctx->world) {
+        if (vis->ui_screen == 8 && ctx->video_player != NULL &&
+            inq_video_has_frame(ctx->video_player)) {
+            struct inq_video_frame vf;
+            if (inq_video_current_frame(ctx->video_player, &vf)) {
+                inq_scene_init(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
+                struct inq_rect_i32 dst = { 0 };
+                if (inq_render_calc_aspect_fit(vf.w, vf.h, cfg->width, cfg->height, &dst)) {
+                    struct inq_surface_view sv = { vf.rgba, vf.w, vf.h, vf.stride_bytes };
+                    (void)inq_scene_push_sprite(scene, 3u, 0, sv,
+                                               (struct inq_rect_i32){ 0, 0, vf.w, vf.h },
+                                               dst, (struct inq_rgba8){ 255u, 255u, 255u, 255u },
+                                               false);
+                }
+                if (vis->video_paused)
+                    inq_world_render_cutscene_paused(scene, ctx->world, cfg->width, cfg->height);
+                return;
+            }
+        }
         struct world_overlay_ctx ov = { (int32_t)cfg->width, (int32_t)cfg->height, vis };
         inq_world_render_scene(scene, ctx->world, cfg->width, cfg->height,
                                vis->cursor_x, vis->cursor_y,
@@ -3316,6 +3546,27 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             if (probe_due_ns < next_timer_ns)
                 next_timer_ns = probe_due_ns;
         }
+        if (ctx->ui_screen == 8 && ctx->video_player != NULL) {
+            uint64_t vid_ns = inq_video_next_deadline_ns(ctx->video_player, now_ns);
+            if (vid_ns == UINT64_MAX && !ctx->video_paused &&
+                inq_video_finished(ctx->video_player)) {
+                if (cutscene_audio_draining(ctx)) {
+                    size_t rem_frames = inq_audio_cutscene_queued_frames(ctx->audio) +
+                                        inq_video_pending_audio(ctx->video_player);
+                    uint64_t rem_ns = ((uint64_t)rem_frames * UINT64_C(1000000000)) /
+                                      (uint64_t)INQ_AUDIO_SAMPLE_RATE;
+                    if (rem_ns < UINT64_C(10000000))
+                        rem_ns = UINT64_C(10000000);
+                    else if (rem_ns > UINT64_C(25000000))
+                        rem_ns = UINT64_C(25000000);
+                    vid_ns = (now_ns <= UINT64_MAX - rem_ns) ? (now_ns + rem_ns) : UINT64_MAX;
+                } else {
+                    vid_ns = now_ns;
+                }
+            }
+            if (vid_ns < next_timer_ns)
+                next_timer_ns = vid_ns;
+        }
         int32_t timeout_ms = inq_pacer_next_timeout_ms(&ctx->pacer, now_ns, next_timer_ns);
         struct inq_event_wait_result wait_res = {0};
         if (!inq_window_wait_events(win, timeout_ms, on_interactive_event, ctx, &wait_res)) {
@@ -3346,6 +3597,23 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 flush_due_input_timers(ctx, step_now);
             }
             if (ctx->quit_requested) break;
+        }
+        if (ctx->ui_screen == 8 && ctx->video_player != NULL &&
+            !tick_limit_reached(ctx) && !ctx->quit_requested) {
+            if (!ctx->video_paused) {
+                uint64_t dt_ns = step_now > ctx->video_last_ns ? step_now - ctx->video_last_ns : 0u;
+                ctx->video_last_ns = step_now;
+                (void)inq_video_advance(ctx->video_player, dt_ns);
+                pump_cutscene_audio(ctx);
+                ctx->video_frame_seq = inq_video_frame_seq(ctx->video_player);
+                if (inq_video_finished(ctx->video_player) && !cutscene_audio_draining(ctx)) {
+                    dismiss_world_overlay(ctx);
+                    sync_overlay_state(ctx, step_now);
+                    if (ctx->quit_requested) break;
+                }
+            } else {
+                ctx->video_last_ns = step_now;
+            }
         }
         sync_world_audio(ctx, step_now);
         confirming = ctx->frontend && inq_frontend_has_confirm(ctx->frontend);
@@ -3389,6 +3657,7 @@ cleanup:
         inq_renderer_destroy(ren);
     }
     inq_window_destroy(win);
+    close_cutscene_player(ctx);
     inq_audio_destroy(ctx->audio);
     ctx->audio = NULL;
     inq_platform_set_text_input(false);
