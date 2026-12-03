@@ -5,7 +5,6 @@
 #include "sim/world.h"
 #include "vfs/vfs.h"
 
-#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
@@ -902,30 +901,56 @@ static void push_log(struct inq_scene *scene, struct inq_world *world,
     }
 }
 
+static size_t find_widget_anim_idx(const struct inq_lgfx_node *node,
+                                  const char *widget_name)
+{
+    if (node && node->anims && node->widgets) {
+        for (size_t i = 0; i < node->widget_count; ++i) {
+            const struct inq_lgfx_widget *widget = &node->widgets[i];
+            int32_t idx = widget->anim_index_count > 0u && widget->anim_indices
+                ? (int32_t)widget->anim_indices[0] : widget->primary_anim_idx;
+            if (strcmp(widget->name, widget_name) == 0 &&
+                idx >= 0 && (size_t)idx < node->anim_count)
+                return (size_t)idx;
+        }
+    }
+    return SIZE_MAX;
+}
+
 static void push_hud(struct inq_scene *scene, struct inq_world *world,
                      const struct inq_lgfx_node *node, uint32_t vw, uint32_t vh)
 {
     struct inq_world_hud_offset offsets[INQ_WORLD_MAX_HUD_OFFSETS];
     inq_world_compute_hud_offsets(node, vw, vh, offsets);
 
+    char portrait_path[INQ_VFS_PATH_MAX];
+    inq_player_class_portrait_path(world->player_class, world->portrait_index, false,
+                                  portrait_path, sizeof portrait_path);
     struct inq_surface_view portrait;
-    if (world->has_portrait &&
-        load_sprite(world, "graphics/ui/portraits/portrait_paladin_1.tga", false, &portrait))
-        push_full_sprite(scene, 2u, 18, portrait, (struct inq_rect_i32){ 1, 7, 76u, 92u });
+    if (world->has_portrait && load_sprite(world, portrait_path, false, &portrait))
+        push_full_sprite(scene, 2u, 18, portrait,
+                         (struct inq_rect_i32){ 1, 7, portrait.w, portrait.h });
 
+    size_t hp_idx = find_widget_anim_idx(node, "health_vpb");
+    size_t sta_idx = find_widget_anim_idx(node, "stamina_vpb");
+    size_t mana_idx = find_widget_anim_idx(node, "mana_vpb");
+    size_t log_idx = find_widget_anim_idx(node, "consoleinfobox_ca_sb");
     for (size_t a = 0; a < node->anim_count; ++a) {
         const struct inq_ani *ani = &node->anims[a];
         struct inq_world_hud_offset off = a < INQ_WORLD_MAX_HUD_OFFSETS
             ? offsets[a] : (struct inq_world_hud_offset){ 0, 0 };
-        switch (a) {
-        case 27u: push_bar(scene, world, ani, off, world->hp, world->max_hp); break;
-        case 29u: push_bar(scene, world, ani, off, world->stamina, world->max_stamina); break;
-        case 30u: push_bar(scene, world, ani, off, world->mana, world->max_mana); break;
-        default: push_ui_ani(scene, world, 2u, hud_sort(node, a), ani, off.x, off.y, vw, vh); break;
-        }
+        if (a == hp_idx)
+            push_bar(scene, world, ani, off, world->hp, world->max_hp);
+        else if (a == sta_idx)
+            push_bar(scene, world, ani, off, world->stamina, world->max_stamina);
+        else if (a == mana_idx)
+            push_bar(scene, world, ani, off, world->mana, world->max_mana);
+        else
+            push_ui_ani(scene, world, 2u, hud_sort(node, a), ani, off.x, off.y, vw, vh);
     }
-    if (node->anim_count > 2u)
-        push_log(scene, world, &node->anims[2], offsets[2]);
+    if (log_idx < node->anim_count)
+        push_log(scene, world, &node->anims[log_idx], log_idx < INQ_WORLD_MAX_HUD_OFFSETS
+                 ? offsets[log_idx] : (struct inq_world_hud_offset){ 0, 0 });
 }
 
 static struct inq_rect_i32 scale_ui_rect(const int32_t box[4], uint32_t vw, uint32_t vh)
@@ -986,17 +1011,8 @@ static const struct inq_lgfx_node *find_panel_node(const struct inq_world *world
 static const struct inq_ani *find_widget_anim(const struct inq_lgfx_node *node,
                                               const char *widget_name)
 {
-    if (node && node->anims) {
-        for (size_t i = 0; i < node->widget_count; ++i) {
-            const struct inq_lgfx_widget *widget = &node->widgets[i];
-            int32_t idx = widget->anim_index_count > 0u && widget->anim_indices
-                ? (int32_t)widget->anim_indices[0] : widget->primary_anim_idx;
-            if (strcmp(widget->name, widget_name) == 0 &&
-                idx >= 0 && (size_t)idx < node->anim_count)
-                return &node->anims[idx];
-        }
-    }
-    return NULL;
+    size_t idx = find_widget_anim_idx(node, widget_name);
+    return node && idx < node->anim_count ? &node->anims[idx] : NULL;
 }
 
 static bool ui_node_has_widget(const struct inq_lgfx_node *node, const char *name)
@@ -1636,7 +1652,7 @@ int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32
 int32_t inq_world_spell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y)
 {
-    return panel_scrolled_row_at(world, vw, vh, false, 1u, INQ_WORLD_PALADIN_SPELLS,
+    return panel_scrolled_row_at(world, vw, vh, false, 1u, INQ_WORLD_CLASS_SPELLS,
                                  scroll_offset, x, y);
 }
 
@@ -1866,10 +1882,11 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
                                         uint32_t vw, uint32_t vh)
 {
     const int32_t empty_box[4] = { 0 };
-    static const struct {
+    const struct {
         const char *widget, *label;
     } labels[] = {
-        { "stats-name_dw", "Paladin" },
+        { "stats-name_dw", world->player_name[0] ? world->player_name :
+                           inq_player_class_name(world->player_class) },
         { "stats-rank_dw", "-" },
         { "stats-exp-title_dw", "EXP" },
         { "stats-level-title_dw", "LEVEL" },
@@ -1977,7 +1994,10 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     }
 
     char line[128];
-    push_panel_row(left, step, "CHARACTER: PALADIN", panel_gold);
+    const char *char_name = world->player_name[0] ? world->player_name
+                                                : inq_player_class_name(world->player_class);
+    snprintf(line, sizeof line, "CHARACTER: %s", char_name);
+    push_panel_row(left, step, line, panel_gold);
     snprintf(line, sizeof line, "LEVEL: %" PRId32, world->level);
     push_panel_row(left, step, line, panel_cream);
     snprintf(line, sizeof line, "EXP: %" PRId32 " / %" PRId64,
@@ -2026,33 +2046,34 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
 static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
                               const struct inq_world *world, size_t scroll, int32_t step)
 {
-    static const char *const effects[INQ_WORLD_PALADIN_SPELLS] = {
-        "Restores health.", "Restores stamina.", "Boosts weapon damage.",
-        "Raises armor.", "Adds fire damage.", "Strikes one enemy.",
-        "Area lightning damage.", "Area fire damage.", "Heavy area damage."
-    };
     char line[128];
-    uint8_t selected = world->selected_spell < INQ_WORLD_PALADIN_SPELLS
+    uint8_t selected = world->selected_spell < INQ_WORLD_CLASS_SPELLS
         ? world->selected_spell : 0u;
-    push_panel_row(left, step, "PALADIN PRAYERS", panel_gold);
+    const char *heading = "PALADIN PRAYERS";
+    if (world->player_class == INQ_CLASS_PRIEST)
+        heading = "PRIEST SPELLS";
+    else if (world->player_class == INQ_CLASS_THIEF)
+        heading = "THIEF ARTS";
+    push_panel_row(left, step, heading, panel_gold);
     size_t visible = panel_visible_rows(
         (struct inq_rect_i32){ left->x, left->y, (uint32_t)left->w, 0u },
-        left->bottom, step, 0u, INQ_WORLD_PALADIN_SPELLS);
-    size_t sp_start = panel_clamped_scroll(scroll, INQ_WORLD_PALADIN_SPELLS, visible);
-    for (size_t i = sp_start; i < INQ_WORLD_PALADIN_SPELLS && left->y < left->bottom; ++i) {
+        left->bottom, step, 0u, INQ_WORLD_CLASS_SPELLS);
+    size_t sp_start = panel_clamped_scroll(scroll, INQ_WORLD_CLASS_SPELLS, visible);
+    for (size_t i = sp_start; i < INQ_WORLD_CLASS_SPELLS && left->y < left->bottom; ++i) {
         if (i == selected)
             (void)inq_scene_push_rect(left->scene, 3u, 29, current_panel_row(left, step),
                                       (struct inq_rgba8){ 105u, 77u, 36u, 115u });
         snprintf(line, sizeof line, "%zu. %s (%" PRId32 " MP)", i + 1u,
                  inq_world_spell_name(world, (uint8_t)i),
-                 inq_world_spell_mana_cost((uint8_t)i));
+                 inq_world_spell_mana_cost_for_world(world, (uint8_t)i));
         push_panel_row(left, step, line, i == selected ? panel_gold : panel_cream);
     }
 
     push_panel_row(right, step, inq_world_spell_name(world, selected), panel_gold);
-    snprintf(line, sizeof line, "MANA COST: %" PRId32, inq_world_spell_mana_cost(selected));
+    snprintf(line, sizeof line, "MANA COST: %" PRId32,
+             inq_world_spell_mana_cost_for_world(world, selected));
     push_panel_row(right, step, line, panel_cream);
-    push_panel_row(right, step, effects[selected], panel_cream);
+    push_panel_row(right, step, inq_world_spell_desc(world, selected), panel_cream);
     push_panel_row(right, step, "Left-click: cast / select", panel_cream);
     push_panel_row(right, step, "Right-click world: cast", panel_cream);
 }

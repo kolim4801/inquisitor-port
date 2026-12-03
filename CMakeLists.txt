@@ -151,6 +151,7 @@ target_sources(inq_fmt PRIVATE
 )
 target_link_libraries(inq_fmt PUBLIC inq_core m)
 target_link_libraries(inq_text PUBLIC inq_vfs inq_fmt inq_core)
+target_sources(inq_text PRIVATE src/text/ui_strings.c)
 target_link_libraries(inq_ai PUBLIC inq_fmt inq_core m)
 target_link_libraries(inq_sim PUBLIC inq_ai inq_fmt inq_vfs inq_text inq_input inq_core m)
 target_link_libraries(inq_endgame PUBLIC inq_sim inq_fmt inq_core m)

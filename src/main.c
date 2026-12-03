@@ -40,6 +40,23 @@ static bool parse_pace_mode(const char *s, enum inq_pace_mode *out)
     return false;
 }
 
+static bool parse_player_class(const char *s, enum inq_player_class *out)
+{
+    if (!s || !out) return false;
+    char name[sizeof "paladin"];
+    size_t i = 0u;
+    for (; s[i] != '\0'; ++i) {
+        if (i == sizeof name - 1u) return false;
+        char c = s[i];
+        name[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+    name[i] = '\0';
+    if (strcmp(name, "paladin") == 0) { *out = INQ_CLASS_PALADIN; return true; }
+    if (strcmp(name, "priest") == 0) { *out = INQ_CLASS_PRIEST; return true; }
+    if (strcmp(name, "thief") == 0) { *out = INQ_CLASS_THIEF; return true; }
+    return false;
+}
+
 static bool parse_seed_u64(const char *s, uint64_t *out)
 {
     if (!s || s[0] < '0' || s[0] > '9') return false;
@@ -110,6 +127,9 @@ struct visual_snapshot {
     int32_t world_px;
     int32_t world_py;
     uint8_t world_dir;
+    uint8_t world_player_class;
+    uint8_t world_portrait_index;
+    char world_player_name[32];
     bool world_moving;
     uint32_t world_anim_frame;
     uint64_t world_level_phase;
@@ -293,6 +313,9 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_px = ctx->world->player_x;
         v.world_py = ctx->world->player_y;
         v.world_dir = ctx->world->player_dir;
+        v.world_player_class = (uint8_t)ctx->world->player_class;
+        v.world_portrait_index = ctx->world->portrait_index;
+        snprintf(v.world_player_name, sizeof v.world_player_name, "%s", ctx->world->player_name);
         v.world_moving = ctx->world->player_moving;
         v.world_anim_frame = ctx->world->anim_frame;
         v.world_level_phase = ctx->world->has_multi_fx ? ctx->world->tick : (ctx->world->tick / 4u);
@@ -321,6 +344,9 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
         (a->has_world &&
          (a->world_px != b->world_px || a->world_py != b->world_py ||
           a->world_dir != b->world_dir || a->world_moving != b->world_moving ||
+          a->world_player_class != b->world_player_class ||
+          a->world_portrait_index != b->world_portrait_index ||
+          strcmp(a->world_player_name, b->world_player_name) != 0 ||
           a->world_anim_frame != b->world_anim_frame ||
           a->world_level_phase != b->world_level_phase ||
           a->world_npc_phase != b->world_npc_phase ||
@@ -432,9 +458,17 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
         "audio/spells/dest.wav",
         "audio/spells/hnev.wav",
     };
+    static const char *const player_hurt_paths[INQ_CLASS_COUNT] = {
+        [INQ_CLASS_PALADIN] = "audio/characters/paladin/paladin_hit.wav",
+        [INQ_CLASS_PRIEST] = "audio/characters/priest/priest_hit.wav",
+        [INQ_CLASS_THIEF] = "audio/characters/rogue/zlodej_hit.wav",
+    };
+    static const char *const player_death_paths[INQ_CLASS_COUNT] = {
+        [INQ_CLASS_PALADIN] = "audio/characters/paladin/paladin_death.wav",
+        [INQ_CLASS_PRIEST] = "audio/characters/priest/priest_death.wav",
+        [INQ_CLASS_THIEF] = "audio/characters/rogue/zlodej_death.wav",
+    };
     static const char *const cue_paths[] = {
-        [INQ_SFX_PLAYER_HURT] = "audio/characters/paladin/paladin_hit.wav",
-        [INQ_SFX_PLAYER_DEATH] = "audio/characters/paladin/paladin_death.wav",
         [INQ_SFX_ITEM_PICKUP] = "audio/ui/getitem.wav",
         [INQ_SFX_GOLD_GAIN] = "audio/ui/getitem_gold.wav",
         [INQ_SFX_EQUIP] = "audio/ui/putitem_armour.wav",
@@ -506,6 +540,13 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
             break;
         case INQ_SFX_SCRIPT_SOUND:
             inq_audio_play_named_sfx(ctx->audio, cue.name, 100u);
+            break;
+        case INQ_SFX_PLAYER_HURT:
+        case INQ_SFX_PLAYER_DEATH:
+            if ((unsigned int)ctx->world->player_class < INQ_CLASS_COUNT)
+                path = cue.kind == INQ_SFX_PLAYER_HURT
+                    ? player_hurt_paths[ctx->world->player_class]
+                    : player_death_paths[ctx->world->player_class];
             break;
         default:
             if ((size_t)cue.kind < sizeof cue_paths / sizeof cue_paths[0])
@@ -718,7 +759,7 @@ static void perform_quicksave(struct interactive_ctx *ctx)
                 struct inq_save_meta meta = {
                     .mode = INQ_SAVE_MODE_CLASSIC,
                     .saved_unix_sec = (int64_t)time(NULL),
-                    .player_class = 0u,
+                    .player_class = (uint8_t)ctx->world->player_class,
                     .lang = (uint8_t)ctx->cfg->lang,
                     .label = "Quicksave"
                 };
@@ -735,7 +776,8 @@ static void perform_quicksave(struct interactive_ctx *ctx)
                     status = "Quicksave failed (disk outcome unknown)";
                 } else {
                     char err[96] = {0};
-                    (void)inq_world_save_check_path(ctx->save_file_path, INQ_SAVE_MODE_CLASSIC, 0u,
+                    (void)inq_world_save_check_path(ctx->save_file_path, INQ_SAVE_MODE_CLASSIC,
+                                                   (uint8_t)ctx->world->player_class,
                                                    err, sizeof err);
                     (void)snprintf(log_msg, sizeof log_msg,
                                    "Quicksave failed (%s)",
@@ -1077,16 +1119,13 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             bool read_ok = inq_world_save_read_private_file(ctx->save_file_path,
                                                             INQ_SAVE_MODE_CLASSIC,
                                                             &disk_snap, &disk_meta);
-            bool unsupported_class = read_ok && disk_meta.player_class != 0u;
-            bool restored = read_ok && !unsupported_class &&
+            bool restored = read_ok &&
                             inq_world_save_restore(ctx->world, &disk_snap,
                                                    ctx->cfg->width, ctx->cfg->height);
             inq_world_save_free(&disk_snap);
             resync_clock_after_io(ctx, io_start_ns);
             if (!restored) {
-                inq_world_push_log(ctx->world,
-                                   unsupported_class ? "Quickload failed (unsupported class)"
-                                                     : "Quickload failed");
+                inq_world_push_log(ctx->world, "Quickload failed");
                 break;
             }
             ctx->ui_menu_index = 0;
@@ -1793,6 +1832,8 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
 struct interactive_opts {
     const char *gamedata_dir;
     const char *level_name;
+    bool has_class;
+    enum inq_player_class player_class;
     bool has_spawn;
     int32_t spawn_x;
     int32_t spawn_y;
@@ -1864,12 +1905,6 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                     iopts->load_save_path);
             goto cleanup;
         }
-        if (have_loaded && loaded_meta.player_class != 0u) {
-            fprintf(stderr,
-                    "inquisitorport: unsupported save class (only Paladin is currently playable): %s\n",
-                    iopts->load_save_path);
-            goto cleanup;
-        }
         ctx->world = calloc(1u, sizeof *ctx->world);
         if (!ctx->world) {
             fputs("inquisitorport: out of memory\n", stderr);
@@ -1883,15 +1918,26 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 goto cleanup;
             }
             restored_loaded_save = true;
-        } else if (!inq_world_init(ctx->world, iopts->gamedata_dir, iopts->level_name,
-                                   iopts->has_spawn, iopts->spawn_x, iopts->spawn_y,
+        } else {
+            struct inq_world_create_opts wopts = {
+                .level_name = iopts->level_name,
+                .player_class = iopts->has_class ? iopts->player_class : INQ_CLASS_PALADIN,
+                .portrait_index = 0u,
+                .difficulty = 1u,
+                .has_spawn_override = iopts->has_spawn,
+                .spawn_x = iopts->spawn_x,
+                .spawn_y = iopts->spawn_y
+            };
+            if (!inq_world_init_ex(ctx->world, iopts->gamedata_dir, &wopts,
                                    cfg->width, cfg->height)) {
-            fputs("inquisitorport: failed to load GameData or level\n", stderr);
-            goto cleanup;
+                fputs("inquisitorport: failed to load GameData or level\n", stderr);
+                goto cleanup;
+            }
         }
         if (iopts->save_file_path != NULL) {
             char save_err[96];
-            if (!inq_world_save_check_path(iopts->save_file_path, INQ_SAVE_MODE_CLASSIC, 0u,
+            if (!inq_world_save_check_path(iopts->save_file_path, INQ_SAVE_MODE_CLASSIC,
+                                           (uint8_t)ctx->world->player_class,
                                            save_err, sizeof save_err)) {
                 fprintf(stderr,
                         "inquisitorport: warning: invalid --save-file %s: %s "
@@ -2058,7 +2104,8 @@ int main(int argc, char *argv[])
             printf("Usage: inquisitorport [--version|--help] "
                    "[--ticks <N>|--replay <N>|--interactive] [--seed <u64>] "
                    "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>] "
-                   "[--gamedata <dir>] [--level <name>] [--spawn <x,y>] [--dump-frame <path.ppm>]%s\n",
+                   "[--gamedata <dir>] [--level <name>] [--spawn <x,y>] "
+                   "[--class <paladin|priest|thief>] [--dump-frame <path.ppm>]%s\n",
                    disk_supported ? " [--save-file <path>] [--load-save <path>]" : "");
             puts("  --pace event: static menu/UI session (0 sim ticks; Esc/Space exits root menu)");
             if (disk_supported) {
@@ -2146,6 +2193,12 @@ int main(int argc, char *argv[])
                 return 2;
             }
             iopts.has_spawn = true;
+        } else if (strcmp(arg, "--class") == 0) {
+            if (i + 1 >= argc || !parse_player_class(argv[++i], &iopts.player_class)) {
+                fputs("inquisitorport: invalid --class value\n", stderr);
+                return 2;
+            }
+            iopts.has_class = true;
         } else {
             fputs("inquisitorport: unknown argument\n", stderr);
             return 2;
@@ -2156,12 +2209,20 @@ int main(int argc, char *argv[])
         fputs("inquisitorport: --ticks, --replay, and --interactive are mutually exclusive\n", stderr);
         return 2;
     }
+    if (!interactive && iopts.has_class) {
+        fputs("inquisitorport: --class requires --interactive\n", stderr);
+        return 2;
+    }
     if (!interactive && (iopts.gamedata_dir || iopts.dump_frame_path)) {
         fputs("inquisitorport: --gamedata and --dump-frame require --interactive\n", stderr);
         return 2;
     }
     if (!interactive && (iopts.save_file_path || iopts.load_save_path)) {
         fputs("inquisitorport: --save-file and --load-save require --interactive\n", stderr);
+        return 2;
+    }
+    if (!iopts.gamedata_dir && iopts.has_class) {
+        fputs("inquisitorport: --class requires --gamedata\n", stderr);
         return 2;
     }
     if (!iopts.gamedata_dir && (iopts.level_name || iopts.has_spawn)) {
@@ -2180,6 +2241,10 @@ int main(int argc, char *argv[])
     if (iopts.load_save_path && (iopts.level_name || iopts.has_spawn)) {
         fputs("inquisitorport: --load-save cannot be combined with --level or --spawn\n",
               stderr);
+        return 2;
+    }
+    if (iopts.load_save_path && iopts.has_class) {
+        fputs("inquisitorport: --load-save cannot be combined with --class\n", stderr);
         return 2;
     }
     if (!have_ticks && !have_replay && !interactive) {

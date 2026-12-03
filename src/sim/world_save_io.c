@@ -26,7 +26,9 @@
 
 enum {
     HEADER_BYTES = 32,
-    PREFIX_BYTES = 320,
+    SAVE_FORMAT_V1 = 1u,
+    PREFIX_BYTES_V1 = 320,
+    PREFIX_BYTES = 352,
     FLAG_BYTES = 100,
     DELTA_BYTES = 76,
     QUEST_BYTES = 65,
@@ -190,7 +192,8 @@ static void wire_count(struct wire *w, size_t *field, size_t max, size_t record_
 #define BOOL(field) wire_bool(w, &(field))
 #define ZERO(bytes) wire_zero(w, bytes)
 
-static void wire_prefix(struct wire *w, struct inq_world_save *s, struct inq_save_meta *m)
+static void wire_prefix(struct wire *w, struct inq_world_save *s, struct inq_save_meta *m,
+                        uint32_t version)
 {
     I64(m->saved_unix_sec);
     U8(m->player_class);
@@ -199,6 +202,14 @@ static void wire_prefix(struct wire *w, struct inq_world_save *s, struct inq_sav
     STRING(m->label);
     if (m->player_class > 2u || m->lang > 3u)
         w->ok = false;
+    if (w->input) {
+        if (version == SAVE_FORMAT_V1) {
+            m->player_class = INQ_CLASS_PALADIN;
+            s->player_class = INQ_CLASS_PALADIN;
+        } else {
+            s->player_class = m->player_class;
+        }
+    }
 
     STRING(s->level_name);
     /* Selected/focused map NPC index; saves are never captured while dlg.active is true. */
@@ -255,7 +266,19 @@ static void wire_prefix(struct wire *w, struct inq_world_save *s, struct inq_sav
     U16(s->buff_fire_ticks);
     ZERO(2);
     U64(s->combat_rng);
-    ZERO(4);
+    if (version == SAVE_FORMAT_V1) {
+        ZERO(4);
+        if (w->input) {
+            s->portrait_index = 0u;
+            s->difficulty = 1u;
+            memset(s->player_name, 0, sizeof s->player_name);
+        }
+    } else {
+        U8(s->portrait_index);
+        U8(s->difficulty);
+        ZERO(2);
+        STRING(s->player_name);
+    }
 }
 
 static void wire_projectile(struct wire *w, struct inq_world_projectile *p)
@@ -388,9 +411,10 @@ static void wire_dynamic_tables(struct wire *w, struct inq_world_save *s)
         wire_npc(w, &s->npcs[i]);
 }
 
-static void wire_payload(struct wire *w, struct inq_world_save *s, struct inq_save_meta *m)
+static void wire_payload(struct wire *w, struct inq_world_save *s, struct inq_save_meta *m,
+                         uint32_t version)
 {
-    wire_prefix(w, s, m);
+    wire_prefix(w, s, m, version);
     wire_fixed_tables(w, s);
     wire_dynamic_tables(w, s);
 }
@@ -424,10 +448,11 @@ static bool valid_pos_pair(int32_t px, int64_t q)
            llabs(q - (int64_t)px * Q16_SCALE) <= Q16_SCALE;
 }
 
-static bool valid_projectile(const struct inq_world_projectile *p)
+static bool valid_projectile(enum inq_player_class cls, const struct inq_world_projectile *p)
 {
-    if (p->proj_name[0] == '\0' ||
-        p->dir >= 8u || p->spell_slot >= INQ_WORLD_PALADIN_SPELLS ||
+    if (p->dir >= 8u || !memchr(p->proj_name, '\0', sizeof p->proj_name) ||
+        p->spell_slot >= INQ_WORLD_CLASS_SPELLS ||
+        !inq_world_combat_valid_proj_for_class_slot(cls, p->spell_slot, p->proj_name) ||
         p->max_range == 0u || p->max_range > 16384u ||
         p->dist_traveled > p->max_range ||
         p->dist_traveled_q16 > ((uint64_t)p->max_range << 16) ||
@@ -609,6 +634,9 @@ static bool validate_save(const struct inq_world_save *s)
         !valid_pos_pair(s->player_y, s->player_y_q16) ||
         !valid_coord(s->target_x) || !valid_coord(s->target_y) ||
         s->player_dir >= 8u ||
+        s->player_class >= INQ_CLASS_COUNT || s->portrait_index >= 4u ||
+        s->difficulty > 2u ||
+        !inq_world_valid_player_name(s->player_name, sizeof s->player_name) ||
         s->move_dir_x < INT16_MIN || s->move_dir_x > INT16_MAX ||
         s->move_dir_y < INT16_MIN || s->move_dir_y > INT16_MAX ||
         (unsigned int)s->pending_kind > INQ_INTERACT_ITEM ||
@@ -625,7 +653,7 @@ static bool validate_save(const struct inq_world_save *s)
         s->mana < 0 || s->max_mana < 0 || s->max_mana > STAT_MAX || s->mana > s->max_mana ||
         s->gold < 0 ||
         s->log_scroll < 0 || s->journal_detail_scroll < 0 ||
-        s->journal_tab > 2u || s->selected_spell >= INQ_WORLD_PALADIN_SPELLS || s->hotbar_slot >= 10u ||
+        s->journal_tab > 2u || s->selected_spell >= INQ_WORLD_CLASS_SPELLS || s->hotbar_slot >= 10u ||
         s->level < 1 || s->level > 99 || s->stat_points < 0 || s->stat_points > STAT_MAX ||
         s->str < 0 || s->str > STAT_MAX || s->dex < 0 || s->dex > STAT_MAX ||
         s->con < 0 || s->con > STAT_MAX || s->intel < 0 || s->intel > STAT_MAX ||
@@ -662,7 +690,7 @@ static bool validate_save(const struct inq_world_save *s)
     }
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
         const struct inq_world_projectile *p = &s->projs[i];
-        if (p->active && !valid_projectile(p))
+        if (p->active && !valid_projectile((enum inq_player_class)s->player_class, p))
             return false;
     }
     _Static_assert(INQ_WORLD_MAX_NPCS * 2u <= 512u, "npc table capacity");
@@ -726,6 +754,7 @@ static bool validate_save(const struct inq_world_save *s)
 }
 
 struct save_header {
+    uint32_t version;
     enum inq_save_mode mode;
     size_t payload_bytes;
     uint64_t checksum;
@@ -757,11 +786,13 @@ static bool parse_header(const uint8_t *buf, size_t file_bytes, struct save_head
     uint64_t flags = get_uint(&w, 4);
     uint64_t payload_bytes = get_uint(&w, 8);
     uint64_t checksum = get_uint(&w, 8);
-    if (!w.ok || version != INQ_SAVE_FORMAT_VERSION || mode > INQ_SAVE_MODE_ETERNAL ||
-        flags != 0u || payload_bytes < PREFIX_BYTES ||
+    size_t min_prefix = (version == SAVE_FORMAT_V1) ? PREFIX_BYTES_V1 : PREFIX_BYTES;
+    if (!w.ok || (version != SAVE_FORMAT_V1 && version != INQ_SAVE_FORMAT_VERSION) ||
+        mode > INQ_SAVE_MODE_ETERNAL || flags != 0u || payload_bytes < min_prefix ||
         payload_bytes != file_bytes - HEADER_BYTES)
         return false;
 
+    header->version = (uint32_t)version;
     header->mode = (enum inq_save_mode)mode;
     header->payload_bytes = (size_t)payload_bytes;
     header->checksum = checksum;
@@ -781,13 +812,19 @@ static void fill_meta(struct inq_save_meta *meta, const struct inq_world_save *s
 bool inq_world_save_encode(const struct inq_world_save *save, const struct inq_save_meta *meta,
                            uint8_t **out_buf, size_t *out_len)
 {
-    struct inq_save_meta metadata = meta ? *meta : (struct inq_save_meta){ .mode = INQ_SAVE_MODE_CLASSIC };
-    if (!save || !out_buf || !out_len || !valid_mode(metadata.mode) || !validate_save(save))
+    if (!save || !out_buf || !out_len || !validate_save(save))
+        return false;
+
+    struct inq_save_meta metadata = meta ? *meta : (struct inq_save_meta){
+        .mode = INQ_SAVE_MODE_CLASSIC,
+        .player_class = save->player_class,
+    };
+    if (!valid_mode(metadata.mode) || metadata.player_class != save->player_class)
         return false;
 
     struct inq_world_save snapshot = *save;
     struct wire sizing = {.len = INQ_SAVE_MAX_FILE_BYTES - HEADER_BYTES, .ok = true};
-    wire_payload(&sizing, &snapshot, &metadata);
+    wire_payload(&sizing, &snapshot, &metadata, INQ_SAVE_FORMAT_VERSION);
     if (!sizing.ok)
         return false;
 
@@ -798,7 +835,7 @@ bool inq_world_save_encode(const struct inq_world_save *save, const struct inq_s
 
     uint8_t *payload = buf + HEADER_BYTES;
     struct wire w = {.output = payload, .len = sizing.pos, .ok = true};
-    wire_payload(&w, &snapshot, &metadata);
+    wire_payload(&w, &snapshot, &metadata, INQ_SAVE_FORMAT_VERSION);
     if (!w.ok || w.pos != sizing.pos) {
         free(buf);
         return false;
@@ -832,7 +869,7 @@ static bool decode_payload(const uint8_t *buf, size_t len, bool check_mode,
     struct inq_world_save tmp = {0};
     struct inq_save_meta meta = {.mode = header.mode};
     struct wire w = {.input = payload, .len = header.payload_bytes, .ok = true};
-    wire_payload(&w, &tmp, &meta);
+    wire_payload(&w, &tmp, &meta, header.version);
     if (!w.ok || available(&w) != 0u || !validate_save(&tmp)) {
         inq_world_save_free(&tmp);
         return false;
@@ -1633,7 +1670,7 @@ enum inq_save_write_status inq_world_save_write_file(const char *path,
         return INQ_SAVE_WRITE_FAILED;
     }
     enum inq_save_mode write_mode = meta ? meta->mode : INQ_SAVE_MODE_CLASSIC;
-    uint8_t write_class = meta ? meta->player_class : 0u;
+    uint8_t write_class = save->player_class;
 
     int parent_fd = open_private_parent(parent_path, true);
     int lock_fd = -1;

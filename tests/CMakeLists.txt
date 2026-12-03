@@ -38,6 +38,10 @@ add_executable(test_budgets test_budgets.c)
 target_include_directories(test_budgets PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_budgets PRIVATE inq_render inq_text inq_sim inq_platform inq_core inq_sdl2 m)
 
+add_executable(test_multiclass test_multiclass.c)
+target_include_directories(test_multiclass PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_multiclass PRIVATE inq_ui inq_sim inq_text inq_render inq_vfs inq_fmt inq_core inq_sdl2 m)
+
 add_executable(test_vfs test_vfs.c)
 target_include_directories(test_vfs PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_vfs PRIVATE inq_vfs inq_core)
@@ -114,6 +118,9 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy"
         SKIP_RETURN_CODE 77)
     add_test(NAME budgets COMMAND test_budgets)
+    add_test(NAME multiclass COMMAND test_multiclass --unit-only)
+    add_test(NAME multiclass_mounted COMMAND test_multiclass --mounted-only)
+    set_tests_properties(multiclass_mounted PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME vfs COMMAND test_vfs)
     add_test(NAME fmt_img COMMAND test_fmt_img)
     add_test(NAME fmt2 COMMAND test_fmt2)
@@ -192,8 +199,14 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
             "-DEXPECT_REGEX=cannot be combined|unsupported in this environment"
             -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
             -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --load-save b.inqs --spawn 100,200)
+        add_test(NAME cli_load_save_class_conflict COMMAND ${CMAKE_COMMAND}
+            -DEXPECTED_RC=2
+            -DSTREAM=STDERR
+            "-DEXPECT_REGEX=cannot be combined|unsupported in this environment"
+            -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+            -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --load-save b.inqs --class thief)
         if(CMAKE_CROSSCOMPILING)
-            set_tests_properties(cli_save_requires_gamedata cli_dump_save_conflict cli_load_save_level_conflict cli_load_save_spawn_conflict PROPERTIES CROSSCOMPILING_EMULATOR "")
+            set_tests_properties(cli_save_requires_gamedata cli_dump_save_conflict cli_load_save_level_conflict cli_load_save_spawn_conflict cli_load_save_class_conflict PROPERTIES CROSSCOMPILING_EMULATOR "")
         endif()
     endif()
     add_test(NAME cli_pace_event_smoke COMMAND ${CMAKE_COMMAND}
@@ -215,8 +228,20 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         "-DEXPECT_REGEX=require --interactive"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --pace adaptive)
+    add_test(NAME cli_class_invalid_error COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=invalid --class value"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --class bard)
+    add_test(NAME cli_class_requires_gamedata COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=requires --gamedata"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --class priest)
     if(CMAKE_CROSSCOMPILING)
-        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error PROPERTIES CROSSCOMPILING_EMULATOR "")
+        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error cli_class_invalid_error cli_class_requires_gamedata PROPERTIES CROSSCOMPILING_EMULATOR "")
     endif()
 else()
     message(STATUS "Cross-compiling without CMAKE_CROSSCOMPILING_EMULATOR: skipping target-binary tests")

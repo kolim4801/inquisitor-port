@@ -8,7 +8,7 @@
 
 #include "sim/world.h"
 
-enum { INQ_SAVE_FORMAT_VERSION = 1u };
+enum { INQ_SAVE_FORMAT_VERSION = 2u };
 #define INQ_SAVE_MAX_FILE_BYTES ((size_t)16u * 1024u * 1024u)
 
 enum inq_save_mode { INQ_SAVE_MODE_CLASSIC = 0u, INQ_SAVE_MODE_ETERNAL = 1u };
@@ -33,10 +33,15 @@ struct inq_save_meta {
 
 /* The encode/decode memory codec is portable C11.
  * meta may be NULL to use INQ_SAVE_MODE_CLASSIC with metadata populated from the save.
+ * When meta is non-NULL, meta->player_class must equal save->player_class.
  * On success the caller owns *out_buf and must free it. */
 bool inq_world_save_encode(const struct inq_world_save *save, const struct inq_save_meta *meta,
                            uint8_t **out_buf, size_t *out_len);
-/* out_save must be zero-initialized or hold an owned snapshot. out_meta may be NULL. */
+/* Decodes format v1 and v2. V1 always normalizes out_save->player_class and
+ * out_meta->player_class (when provided) to INQ_CLASS_PALADIN (0). V1 also sets
+ * portrait_index = 0, difficulty = 1, and an empty player_name, which resolves
+ * to "Paladin" on restore.
+ * out_save must be zero-initialized or hold an owned snapshot. out_meta may be NULL. */
 bool inq_world_save_decode(const uint8_t *buf, size_t len, enum inq_save_mode expected_mode,
                            struct inq_world_save *out_save, struct inq_save_meta *out_meta);
 /* Checks compile-time O_PATH support and runtime /proc/self/fd accessibility. */
@@ -64,17 +69,19 @@ enum inq_save_write_status inq_world_save_write_file(const char *path,
 bool inq_world_save_check_path(const char *path, enum inq_save_mode mode,
                               uint8_t player_class,
                               char *err_buf, size_t err_cap);
-/* Requires accessible /proc/self/fd and a non-symlink regular file.
+/* Decodes format v1 and v2 with the same v1 defaults as inq_world_save_decode.
+ * Requires accessible /proc/self/fd and a non-symlink regular file.
  * out_save must be zero-initialized or hold an owned snapshot. out_meta may be NULL. */
 bool inq_world_save_read_file(const char *path, enum inq_save_mode expected_mode,
                               struct inq_world_save *out_save, struct inq_save_meta *out_meta);
-/* Like inq_world_save_read_file, but also requires a user-owned private (0700)
+/* Decodes format v1 and v2 like inq_world_save_read_file. Also requires a user-owned private (0700)
  * parent directory with R_OK | X_OK access and a non-reserved save basename
  * (for F9 --save-file quickload). Read-only mounts are supported. */
 bool inq_world_save_read_private_file(const char *path, enum inq_save_mode expected_mode,
                                       struct inq_world_save *out_save,
                                       struct inq_save_meta *out_meta);
-/* Requires accessible /proc/self/fd, a non-symlink regular file, and a non-NULL out_meta. */
+/* Reads metadata from format v1 and v2 saves.
+ * Requires accessible /proc/self/fd, a non-symlink regular file, and a non-NULL out_meta. */
 bool inq_world_save_read_meta(const char *path, struct inq_save_meta *out_meta);
 
 #endif

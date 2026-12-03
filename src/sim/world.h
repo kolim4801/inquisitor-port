@@ -13,6 +13,7 @@
 #include "fmt/fmt_itm.h"
 #include "fmt/fmt_map.h"
 #include "fmt/fmt_mps.h"
+#include "text/text.h"
 
 #define INQ_WORLD_LOG_MAX 16u
 #define INQ_WORLD_LOG_LINE_MAX 160u
@@ -28,6 +29,26 @@ struct inq_vfs;
 
 enum { INQ_WORLD_MAX_HUD_OFFSETS = 128 };
 enum { INQ_WORLD_PALADIN_SPELLS = 9u, INQ_WORLD_MAX_PROJS = 16u };
+enum inq_player_class {
+    INQ_CLASS_PALADIN = 0,
+    INQ_CLASS_PRIEST  = 1,
+    INQ_CLASS_THIEF   = 2,
+    INQ_CLASS_COUNT   = 3
+};
+enum { INQ_WORLD_CLASS_SPELLS = INQ_WORLD_PALADIN_SPELLS };
+
+struct inq_world_create_opts {
+    const char *level_name;
+    enum inq_player_class player_class;
+    uint8_t portrait_index; /* 0..3 */
+    uint8_t difficulty;     /* 0=Easy, 1=Normal, 2=Hard */
+    const char *player_name;
+    bool has_custom_stats;
+    int32_t str, dex, con, intel, cha;
+    bool has_spawn_override;
+    int32_t spawn_x, spawn_y;
+};
+
 enum { INQ_WORLD_AUDIO_QUEUE_MAX = 32u };
 
 enum inq_world_sfx_event {
@@ -267,6 +288,12 @@ struct inq_world {
     struct inq_img_cache *img_cache;
     char gamedata_dir[512];
     char level_name[64];
+    enum inq_player_class player_class;
+    uint8_t portrait_index;
+    uint8_t difficulty;
+    char player_name[32];
+    struct inq_ui_strings ui_strings;
+    bool has_ui_strings;
     struct inq_lgfx level_gfx;
     struct inq_map level_map;
     struct inq_mps level_mps;
@@ -396,6 +423,10 @@ struct inq_world_save {
     size_t npc_count;
     int32_t active_npc_index;
     char level_name[64];
+    uint8_t player_class; /* 0 = Paladin */
+    uint8_t portrait_index; /* 0..3 */
+    uint8_t difficulty;     /* 0 = Easy, 1 = Normal, 2 = Hard */
+    char player_name[32];   /* NUL-terminated UTF-8; empty defaults to class name on restore */
     int32_t player_x;
     int32_t player_y;
     int64_t player_x_q16;
@@ -450,9 +481,19 @@ struct inq_world_save {
 };
 
 bool inq_world_valid_level_name(const char *name, size_t cap);
+bool inq_world_valid_player_name(const char *name, size_t cap);
+const char *inq_player_class_name(enum inq_player_class cls);
+const char *inq_player_class_ui_gfx(enum inq_player_class cls);
+const char *inq_player_class_lp2_dir(enum inq_player_class cls);
+const char *inq_player_class_dlg_suffix(enum inq_player_class cls);
+void inq_player_class_portrait_path(enum inq_player_class cls, uint8_t portrait_idx,
+                                    bool creation_large, char *out, size_t cap);
+const char *inq_world_ui_text(const struct inq_world *w, const char *id, const char *fallback);
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
                     const char *level_name, bool has_spawn_override,
                     int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh);
+bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
+                       const struct inq_world_create_opts *opts, uint32_t vw, uint32_t vh);
 bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
                               const struct inq_world_save *save,
                               uint32_t vw, uint32_t vh);
@@ -500,8 +541,11 @@ uint64_t inq_world_dialogue_hash(const struct inq_world *w);
 void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int32_t *out_max);
 int32_t inq_world_player_armor(const struct inq_world *w);
 uint32_t inq_world_spell_id_for_slot(uint8_t slot);
+uint32_t inq_world_spell_id_for_world(const struct inq_world *w, uint8_t slot);
 const char *inq_world_spell_name(const struct inq_world *w, uint8_t slot);
+const char *inq_world_spell_desc(const struct inq_world *w, uint8_t slot);
 int32_t inq_world_spell_mana_cost(uint8_t slot);
+int32_t inq_world_spell_mana_cost_for_world(const struct inq_world *w, uint8_t slot);
 bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx);
 bool inq_world_unequip_slot(struct inq_world *w, enum inq_equip_slot slot);
 bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx);
@@ -512,7 +556,8 @@ const struct inq_pro *inq_world_load_pro(struct inq_world *w, const char *proj_n
 
 /* Internal world/combat hooks. */
 bool inq_world_combat_valid_asset_segment(const char *s);
-bool inq_world_combat_valid_proj_for_slot(uint8_t slot, const char *proj_name);
+bool inq_world_combat_valid_proj_for_class_slot(enum inq_player_class cls,
+                                               uint8_t slot, const char *proj_name);
 bool inq_world_combat_valid_equip_slot(const struct inq_world *w, enum inq_equip_slot slot,
                                       const char *id);
 enum { INQ_WORLD_SAVE_MAX_RECORDS = 65536u };
@@ -522,12 +567,17 @@ bool inq_world_segment_walkable(const struct inq_world *w, int32_t x0, int32_t y
 void inq_world_combat_init_data(struct inq_world *w);
 void inq_world_combat_free_data(struct inq_world *w);
 void inq_world_combat_default_equip(const struct inq_world *w, char out_equip[INQ_EQUIP_COUNT][64]);
+void inq_world_combat_default_equip_for_class(const struct inq_world *w, enum inq_player_class cls,
+                                            char out_equip[INQ_EQUIP_COUNT][64]);
 void inq_world_combat_reset_player(struct inq_world *w);
+void inq_world_combat_default_vitals(enum inq_player_class cls, int32_t *out_hp,
+                                     int32_t *out_stamina, int32_t *out_mana);
 void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount);
 void inq_world_combat_tick(struct inq_world *w);
 bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index);
 void inq_world_combat_set_hostile(struct inq_world *w, size_t npc_index, bool group);
-bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, const char equip[INQ_EQUIP_COUNT][64],
+bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, enum inq_player_class cls,
+                                      const char equip[INQ_EQUIP_COUNT][64],
                                       struct inq_world_lp2_layer out_layers[3]);
 void inq_world_combat_commit_player_lp2(struct inq_world *w, struct inq_world_lp2_layer staged[3]);
 void inq_world_combat_free_staged_lp2(struct inq_world_lp2_layer staged[3]);

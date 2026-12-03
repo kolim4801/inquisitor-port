@@ -1287,6 +1287,61 @@ bool inq_world_valid_level_name(const char *name, size_t cap)
     return true;
 }
 
+bool inq_world_valid_player_name(const char *name, size_t cap)
+{
+    if (!name || cap == 0u)
+        return false;
+    size_t i = 0u;
+    while (i < cap) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '\0')
+            return true;
+        if (c < 0x80u) {
+            if (c < 0x20u || c == 0x7fu)
+                return false;
+            ++i;
+        } else if (c >= 0xc2u && c <= 0xdfu) {
+            if (cap - i < 2u)
+                return false;
+            unsigned char b1 = (unsigned char)name[i + 1u];
+            if ((b1 & 0xc0u) != 0x80u)
+                return false;
+            uint32_t cp = ((uint32_t)(c & 0x1fu) << 6) | (uint32_t)(b1 & 0x3fu);
+            if (cp <= 0x9fu)
+                return false;
+            i += 2u;
+        } else if (c >= 0xe0u && c <= 0xefu) {
+            if (cap - i < 3u)
+                return false;
+            unsigned char b1 = (unsigned char)name[i + 1u];
+            if ((b1 & 0xc0u) != 0x80u)
+                return false;
+            unsigned char b2 = (unsigned char)name[i + 2u];
+            if ((b2 & 0xc0u) != 0x80u ||
+                (c == 0xe0u && b1 < 0xa0u) || (c == 0xedu && b1 > 0x9fu))
+                return false;
+            i += 3u;
+        } else if (c >= 0xf0u && c <= 0xf4u) {
+            if (cap - i < 4u)
+                return false;
+            unsigned char b1 = (unsigned char)name[i + 1u];
+            if ((b1 & 0xc0u) != 0x80u)
+                return false;
+            unsigned char b2 = (unsigned char)name[i + 2u];
+            if ((b2 & 0xc0u) != 0x80u)
+                return false;
+            unsigned char b3 = (unsigned char)name[i + 3u];
+            if ((b3 & 0xc0u) != 0x80u ||
+                (c == 0xf0u && b1 < 0x90u) || (c == 0xf4u && b1 > 0x8fu))
+                return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
 bool inq_world_change_level(struct inq_world *w, const char *level_name,
                             bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
                             uint32_t vw, uint32_t vh)
@@ -1306,13 +1361,76 @@ bool inq_world_change_level(struct inq_world *w, const char *level_name,
     return true;
 }
 
-static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir)
+const char *inq_player_class_name(enum inq_player_class cls)
+{
+    switch (cls) {
+    case INQ_CLASS_PRIEST: return "Priest";
+    case INQ_CLASS_THIEF: return "Thief";
+    default: return "Paladin";
+    }
+}
+
+const char *inq_player_class_ui_gfx(enum inq_player_class cls)
+{
+    switch (cls) {
+    case INQ_CLASS_PRIEST: return "graphics/ui/priest.gfx";
+    case INQ_CLASS_THIEF: return "graphics/ui/thief.gfx";
+    default: return "graphics/ui/paladin.gfx";
+    }
+}
+
+const char *inq_player_class_lp2_dir(enum inq_player_class cls)
+{
+    switch (cls) {
+    case INQ_CLASS_PRIEST: return "knez";
+    case INQ_CLASS_THIEF: return "zlodej";
+    default: return "paladin";
+    }
+}
+
+const char *inq_player_class_dlg_suffix(enum inq_player_class cls)
+{
+    switch (cls) {
+    case INQ_CLASS_PRIEST: return "pri";
+    case INQ_CLASS_THIEF: return "thi";
+    default: return "pal";
+    }
+}
+
+void inq_player_class_portrait_path(enum inq_player_class cls, uint8_t portrait_idx,
+                                    bool creation_large, char *out, size_t cap)
+{
+    if (!out || cap == 0u)
+        return;
+    unsigned idx = (portrait_idx & 3u) + 1u;
+    const char *slug = "paladin";
+    if (cls == INQ_CLASS_PRIEST)
+        slug = "priest";
+    else if (cls == INQ_CLASS_THIEF)
+        slug = "thief";
+    if (creation_large)
+        snprintf(out, cap, "graphics/ui/menu/attribute/portrait_%s_%u.tga", slug, idx);
+    else
+        snprintf(out, cap, "graphics/ui/portraits/portrait_%s_%u.tga", slug, idx);
+}
+
+const char *inq_world_ui_text(const struct inq_world *w, const char *id, const char *fallback)
+{
+    return w && w->has_ui_strings ? inq_ui_strings_get(&w->ui_strings, id, fallback) : fallback;
+}
+
+static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir,
+                                   enum inq_player_class cls, uint8_t portrait_idx,
+                                   uint8_t difficulty, const char *player_name)
 {
     memset(w, 0, sizeof(*w));
+    w->player_class = ((unsigned)cls < INQ_CLASS_COUNT) ? cls : INQ_CLASS_PALADIN;
+    w->portrait_index = portrait_idx & 3u;
+    w->difficulty = (difficulty <= 2u) ? difficulty : 1u;
+    const char *name = (player_name && player_name[0]) ? player_name :
+                       inq_player_class_name(w->player_class);
+    copy_slice(w->player_name, sizeof(w->player_name), name, strlen(name));
     w->active_npc_index = -1;
-    w->hp = w->max_hp = 100;
-    w->stamina = w->max_stamina = 100;
-    w->mana = w->max_mana = 100;
     copy_slice(w->gamedata_dir, sizeof(w->gamedata_dir), gamedata_dir, strlen(gamedata_dir));
 
     struct inq_vfs_mount_opts opts;
@@ -1326,15 +1444,20 @@ static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir
     if (!w->img_cache)
         return false;
 
-    size_t xml_len;
-    char *xml = load_xml(w, "local/texts.txt", &xml_len);
-    if (xml) {
-        struct quest_xml quest = { .w = w };
-        inq_textxml_scan(xml, xml_len, scan_quest_text, &quest);
-        free(xml);
-    }
     uint8_t *raw = NULL;
     size_t raw_len;
+    if (inq_vfs_read_alloc(w->vfs, "local/texts.txt", &raw, &raw_len) == INQ_VFS_OK) {
+        char *xml = NULL;
+        size_t xml_len;
+        if (inq_textxml_to_utf8(raw, raw_len, &xml, &xml_len) == INQ_FMT_OK) {
+            struct quest_xml quest = { .w = w };
+            inq_textxml_scan(xml, xml_len, scan_quest_text, &quest);
+        }
+        free(xml);
+        w->has_ui_strings = inq_ui_strings_parse(raw, raw_len, &w->ui_strings);
+    }
+    free(raw);
+    raw = NULL;
     if (inq_vfs_read_alloc(w->vfs, "local/quests.txt", &raw, &raw_len) == INQ_VFS_OK)
         w->has_quest_db = inq_quests_parse(raw, raw_len, &w->quest_db) == INQ_FMT_OK;
     free(raw);
@@ -1343,35 +1466,82 @@ static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir
         w->has_note_db = inq_notes_parse(raw, raw_len, &w->note_db) == INQ_FMT_OK;
     free(raw);
     inq_world_combat_init_data(w);
+    inq_world_combat_default_vitals(w->player_class, &w->max_hp, &w->max_stamina, &w->max_mana);
+    w->hp = w->max_hp;
+    w->stamina = w->max_stamina;
+    w->mana = w->max_mana;
     inq_world_combat_reset_player(w);
     return true;
 }
 
+static bool load_player_base_lp2(struct inq_vfs *vfs, enum inq_player_class cls,
+                                 struct inq_world_lp2_layer *base)
+{
+    char path[INQ_VFS_PATH_MAX];
+    snprintf(path, sizeof(path), "animations/hlavni_postavy/%s/base_char-noweap-walk.lp2",
+             inq_player_class_lp2_dir(cls));
+    enum inq_vfs_error err = inq_vfs_read_alloc(vfs, path, &base->raw, &base->raw_len);
+    if (err == INQ_VFS_ERR_NOT_FOUND)
+        return true;
+    if (err == INQ_VFS_OK &&
+        inq_lp2_parse(base->raw, base->raw_len, true, &base->lp2) == INQ_FMT_OK) {
+        base->loaded = true;
+        return true;
+    }
+    inq_lp2_free(&base->lp2);
+    free(base->raw);
+    *base = (struct inq_world_lp2_layer){0};
+    return false;
+}
+
 static void world_init_ui_and_base_lp2(struct inq_world *w)
 {
-    w->has_ui_gfx = load_asset(w->vfs, "graphics/ui/paladin.gfx", ASSET_GFX, &w->ui_gfx);
-    w->has_portrait = has_valid_tga(w->vfs, "graphics/ui/portraits/portrait_paladin_1.tga");
+    char portrait_path[INQ_VFS_PATH_MAX];
+    w->has_ui_gfx = load_asset(w->vfs, inq_player_class_ui_gfx(w->player_class),
+                               ASSET_GFX, &w->ui_gfx);
+    inq_player_class_portrait_path(w->player_class, w->portrait_index, false,
+                                  portrait_path, sizeof portrait_path);
+    w->has_portrait = has_valid_tga(w->vfs, portrait_path);
     w->has_font_main = load_asset(w->vfs, "local/fnt/nosferatu.bfi", ASSET_FONT, &w->font_main);
     w->has_font_small = load_asset(w->vfs, "local/fnt/nosferatus.bfi", ASSET_FONT, &w->font_small);
-
-    struct inq_world_lp2_layer *base = &w->lp2_layers[0];
-    if (inq_vfs_read_alloc(w->vfs, "animations/hlavni_postavy/paladin/base_char-noweap-walk.lp2",
-                           &base->raw, &base->raw_len) == INQ_VFS_OK) {
-        base->loaded = inq_lp2_parse(base->raw, base->raw_len, true, &base->lp2) == INQ_FMT_OK;
-        if (!base->loaded) {
-            free(base->raw);
-            base->raw = NULL;
-            base->raw_len = 0;
-        }
-    }
+    (void)load_player_base_lp2(w->vfs, w->player_class, &w->lp2_layers[0]);
 }
 
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
                     const char *level_name, bool has_spawn_override,
                     int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh)
 {
+    const struct inq_world_create_opts opts = {
+        .level_name = level_name,
+        .player_class = INQ_CLASS_PALADIN,
+        .portrait_index = 0u,
+        .difficulty = 1u,
+        .has_spawn_override = has_spawn_override,
+        .spawn_x = spawn_x,
+        .spawn_y = spawn_y
+    };
+    return inq_world_init_ex(w, gamedata_dir, &opts, vw, vh);
+}
+
+bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
+                       const struct inq_world_create_opts *opts, uint32_t vw, uint32_t vh)
+{
     if (!w || !gamedata_dir || !gamedata_dir[0])
         return false;
+    const struct inq_world_create_opts defaults = {
+        .player_class = INQ_CLASS_PALADIN,
+        .difficulty = 1u
+    };
+    if (!opts)
+        opts = &defaults;
+    if ((unsigned)opts->player_class >= INQ_CLASS_COUNT ||
+        opts->portrait_index >= 4u || opts->difficulty > 2u ||
+        (opts->player_name != NULL &&
+         !inq_world_valid_player_name(opts->player_name, sizeof(w->player_name)))) {
+        memset(w, 0, sizeof(*w));
+        return false;
+    }
+    const char *level_name = opts->level_name;
     if (!level_name || !level_name[0])
         level_name = "hillbrandt";
     char init_level[sizeof(w->level_name)];
@@ -1382,14 +1552,36 @@ bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
     copy_slice(init_level, sizeof(init_level), level_name, strlen(level_name));
     lower_string(init_level);
 
-    if (!world_init_vfs_and_dbs(w, gamedata_dir))
+    if (!world_init_vfs_and_dbs(w, gamedata_dir, opts->player_class, opts->portrait_index,
+                                opts->difficulty, opts->player_name))
         goto fail;
-    if (!load_level_content(w, init_level, has_spawn_override, spawn_x, spawn_y, vw, vh, true))
+    if (opts->has_custom_stats) {
+        if (opts->str < 1 || opts->str > 99 || opts->dex < 1 || opts->dex > 99 ||
+            opts->con < 1 || opts->con > 99 || opts->intel < 1 || opts->intel > 99 ||
+            opts->cha < 1 || opts->cha > 99)
+            goto fail;
+        int32_t d_str = opts->str - w->str;
+        int32_t d_dex = opts->dex - w->dex;
+        int32_t d_con = opts->con - w->con;
+        int32_t d_int = opts->intel - w->intel;
+        w->hp = w->max_hp = clamp_coord(w->max_hp + d_str * 2 + d_con * 3, 1, INT32_MAX);
+        w->stamina = w->max_stamina =
+            clamp_coord(w->max_stamina + d_str + d_dex + d_con * 2 + d_int, 1, INT32_MAX);
+        w->mana = w->max_mana = clamp_coord(w->max_mana + d_int * 5, 1, INT32_MAX);
+        w->str = opts->str;
+        w->dex = opts->dex;
+        w->con = opts->con;
+        w->intel = opts->intel;
+        w->cha = opts->cha;
+    }
+    if (!load_level_content(w, init_level, opts->has_spawn_override,
+                            opts->spawn_x, opts->spawn_y, vw, vh, true))
         goto fail;
     world_init_ui_and_base_lp2(w);
     if (w->lp2_layers[0].loaded) {
         struct inq_world_lp2_layer staged[3];
-        if (inq_world_combat_stage_player_lp2(w->vfs, (const char (*)[64])w->equip, staged))
+        if (inq_world_combat_stage_player_lp2(w->vfs, w->player_class,
+                                             (const char (*)[64])w->equip, staged))
             inq_world_combat_commit_player_lp2(w, staged);
     }
     inq_world_ensure_player_sprite(w);
@@ -1405,6 +1597,9 @@ bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
                               uint32_t vw, uint32_t vh)
 {
     if (!w || !gamedata_dir || !gamedata_dir[0] || !save ||
+        save->player_class >= INQ_CLASS_COUNT ||
+        save->portrait_index >= 4u || save->difficulty > 2u ||
+        !inq_world_valid_player_name(save->player_name, sizeof(save->player_name)) ||
         !inq_world_valid_level_name(save->level_name, sizeof(save->level_name)) ||
         strlen(save->level_name) >= sizeof(w->level_name))
         return false;
@@ -1413,7 +1608,8 @@ bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
     copy_slice(init_level, sizeof(init_level), save->level_name, strlen(save->level_name));
     lower_string(init_level);
 
-    if (!world_init_vfs_and_dbs(w, gamedata_dir))
+    if (!world_init_vfs_and_dbs(w, gamedata_dir, (enum inq_player_class)save->player_class,
+                                save->portrait_index, save->difficulty, save->player_name))
         goto fail;
     if (!level_gfx_exists(w->vfs, init_level))
         goto fail;
@@ -1450,6 +1646,7 @@ void inq_world_destroy(struct inq_world *w)
     inq_bfi_free(&w->font_main);
     inq_bfi_free(&w->font_small);
     inq_lgfx_free(&w->ui_gfx);
+    inq_ui_strings_free(&w->ui_strings);
     inq_img_cache_destroy(w->img_cache);
     inq_vfs_destroy(w->vfs);
     memset(w, 0, sizeof(*w));
@@ -4160,12 +4357,12 @@ static bool valid_saved_equip(const struct inq_world *w, const char equip[INQ_EQ
     return true;
 }
 
-static bool valid_saved_projectile(const struct inq_world_projectile *p)
+static bool valid_saved_projectile(enum inq_player_class cls, const struct inq_world_projectile *p)
 {
     /* A pixel-only projectile is synchronized on its next combat tick. */
     if (!has_nul(p->proj_name, sizeof p->proj_name) ||
         !inq_world_combat_valid_asset_segment(p->proj_name) ||
-        !inq_world_combat_valid_proj_for_slot(p->spell_slot, p->proj_name) ||
+        !inq_world_combat_valid_proj_for_class_slot(cls, p->spell_slot, p->proj_name) ||
         p->dir >= 8u || p->max_range == 0u || p->max_range > 16384u ||
         p->dist_traveled > p->max_range ||
         p->dist_traveled_q16 > ((uint64_t)p->max_range << 16) ||
@@ -4265,7 +4462,8 @@ static bool valid_saved_records(const struct inq_world *w, const struct inq_worl
         return false;
 
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
-        if (save->projs[i].active && !valid_saved_projectile(&save->projs[i]))
+        if (save->projs[i].active &&
+            !valid_saved_projectile((enum inq_player_class)save->player_class, &save->projs[i]))
             return false;
     }
     for (size_t i = 0; i < save->inventory_count; ++i) {
@@ -4297,6 +4495,9 @@ static bool valid_saved_records(const struct inq_world *w, const struct inq_worl
 bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *out)
 {
     if (!w || !out || w->dlg.active ||
+        (unsigned)w->player_class >= INQ_CLASS_COUNT ||
+        w->portrait_index >= 4u || w->difficulty > 2u ||
+        !inq_world_valid_player_name(w->player_name, sizeof(w->player_name)) ||
         w->str < 0 || w->dex < 0 || w->con < 0 || w->intel < 0 || w->cha < 0 ||
         w->hp < 0 || w->stamina < 0 || w->mana < 0 ||
         w->level < 1 || w->level > 99 || w->stat_points < 0 ||
@@ -4320,6 +4521,10 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
     snap.player_y_q16 = w->player_y_q16;
     snap.player_dir = w->player_dir;
     snap.player_moving = w->player_moving;
+    snap.player_class = (uint8_t)w->player_class;
+    snap.portrait_index = w->portrait_index;
+    snap.difficulty = w->difficulty;
+    copy_slice(snap.player_name, sizeof(snap.player_name), w->player_name, strlen(w->player_name));
     snap.has_target = w->has_target;
     snap.target_x = w->target_x;
     snap.target_y = w->target_y;
@@ -4457,13 +4662,16 @@ static bool is_legacy_combat_save(const struct inq_world_save *save)
 bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *save,
                             uint32_t vw, uint32_t vh)
 {
-    if (!w || !save)
+    if (!w || !save || save->player_class >= INQ_CLASS_COUNT ||
+        save->portrait_index >= 4u || save->difficulty > 2u ||
+        !inq_world_valid_player_name(save->player_name, sizeof(save->player_name)))
         return false;
 
     struct inq_world_save norm;
     bool legacy_save = is_legacy_combat_save(save);
     if (legacy_save) {
         norm = *save;
+        norm.difficulty = 1u;
         norm.level = 1;
         norm.str = 14;
         norm.dex = 12;
@@ -4471,11 +4679,14 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         norm.intel = 10;
         norm.cha = 10;
         norm.combat_rng = 1u;
-        inq_world_combat_default_equip(w, norm.equip);
+        inq_world_combat_default_equip_for_class(w, (enum inq_player_class)norm.player_class,
+                                                  norm.equip);
         save = &norm;
     }
 
-    if (save->str < 0 || save->dex < 0 || save->con < 0 || save->intel < 0 ||
+    if (save->portrait_index >= 4u || save->difficulty > 2u ||
+        !inq_world_valid_player_name(save->player_name, sizeof(save->player_name)) ||
+        save->str < 0 || save->dex < 0 || save->con < 0 || save->intel < 0 ||
         save->cha < 0 || save->hp < 0 || save->stamina < 0 || save->mana < 0 ||
         save->level < 1 || save->level > 99 || save->stat_points < 0 ||
         save->max_hp < 0 || save->max_stamina < 0 || save->max_mana < 0 ||
@@ -4490,7 +4701,7 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
          (size_t)save->active_npc_index >= save->npc_count) ||
         save->path_count > INQ_WORLD_PATH_MAX || save->path_index > save->path_count ||
         (unsigned int)save->pending_kind > INQ_INTERACT_ITEM ||
-        save->selected_spell >= INQ_WORLD_PALADIN_SPELLS ||
+        save->selected_spell >= INQ_WORLD_CLASS_SPELLS ||
         (save->pending_kind != INQ_INTERACT_NONE && save->pending_index < 0))
         return false;
     if (!valid_saved_records(w, save))
@@ -4502,8 +4713,15 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     struct inq_world_note *notes = NULL;
     struct inq_world_npc *npcs = NULL;
     struct inq_world_lp2_layer staged_lp2[3];
+    struct inq_world_lp2_layer staged_base = {0};
+    struct inq_lgfx staged_ui_gfx = {0};
     struct inq_composed_sprite staged_sprite = {0};
+    enum inq_player_class target_cls = (enum inq_player_class)save->player_class;
+    bool switching = target_cls != w->player_class;
+    bool portrait_changed = switching || save->portrait_index != w->portrait_index;
     bool has_staged_lp2 = false;
+    bool staged_has_ui_gfx = false;
+    bool staged_has_portrait = false;
     void *tmp_ptr;
 
     if (!copy_save_array(save->script_flags, save->script_flag_count, sizeof(*save->script_flags),
@@ -4531,14 +4749,29 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         (save->pending_index < 0 || (size_t)save->pending_index >= save->npc_count))
         goto fail;
 
-    if (w->vfs && w->lp2_layers[0].loaded) {
-        if (!inq_world_combat_stage_player_lp2(w->vfs, save->equip, staged_lp2))
+    if (w->vfs && switching) {
+        if (!load_player_base_lp2(w->vfs, target_cls, &staged_base))
+            goto fail;
+        staged_has_ui_gfx = load_asset(w->vfs, inq_player_class_ui_gfx(target_cls),
+                                       ASSET_GFX, &staged_ui_gfx);
+    }
+    if (w->vfs && portrait_changed) {
+        char portrait_path[INQ_VFS_PATH_MAX];
+        inq_player_class_portrait_path(target_cls, save->portrait_index, false,
+                                      portrait_path, sizeof portrait_path);
+        staged_has_portrait = has_valid_tga(w->vfs, portrait_path);
+    }
+
+    const struct inq_world_lp2_layer *base = switching ? &staged_base : &w->lp2_layers[0];
+    if (w->vfs && (switching || base->loaded)) {
+        if (!inq_world_combat_stage_player_lp2(w->vfs, target_cls, save->equip, staged_lp2))
             goto fail;
         has_staged_lp2 = true;
         struct inq_world_lp2_layer trial[INQ_WORLD_MAX_LP2_LAYERS] = {
-            w->lp2_layers[0], staged_lp2[0], staged_lp2[1], staged_lp2[2]
+            *base, staged_lp2[0], staged_lp2[1], staged_lp2[2]
         };
-        if (!compose_player_sprite_layers(trial, save->player_moving, save->player_dir,
+        if (base->loaded &&
+            !compose_player_sprite_layers(trial, save->player_moving, save->player_dir,
                                           save->anim_frame, &staged_sprite))
             goto fail;
     }
@@ -4706,9 +4939,26 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     w->active_npc_index = restored_active_npc;
     w->pending_ui_action = INQ_WORLD_UI_NONE;
 
+    if (w->vfs && switching) {
+        inq_lp2_free(&w->lp2_layers[0].lp2);
+        free(w->lp2_layers[0].raw);
+        w->lp2_layers[0] = staged_base;
+        inq_lgfx_free(&w->ui_gfx);
+        w->ui_gfx = staged_ui_gfx;
+        w->has_ui_gfx = staged_has_ui_gfx;
+    }
+    if (w->vfs && portrait_changed)
+        w->has_portrait = staged_has_portrait;
+    w->player_class = target_cls;
+    w->portrait_index = save->portrait_index;
+    w->difficulty = save->difficulty;
+    const char *restored_name = save->player_name[0] ? save->player_name :
+                                inq_player_class_name(target_cls);
+    copy_slice(w->player_name, sizeof(w->player_name), restored_name, strlen(restored_name));
     if (has_staged_lp2) {
         inq_world_combat_commit_player_lp2(w, staged_lp2);
         commit_player_sprite(w, &staged_sprite);
+        w->cached_valid = w->lp2_layers[0].loaded;
     } else {
         if (w->lp2_layers[0].loaded)
             w->cached_valid = false;
@@ -4725,6 +4975,9 @@ fail:
     free(staged_sprite.rgba);
     if (has_staged_lp2)
         inq_world_combat_free_staged_lp2(staged_lp2);
+    inq_lp2_free(&staged_base.lp2);
+    free(staged_base.raw);
+    inq_lgfx_free(&staged_ui_gfx);
     free(flags);
     free(deltas);
     free(quests);
@@ -4898,22 +5151,46 @@ bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index, uint32_t vw
     struct inq_dlg tree = {0};
     struct inq_dlt strings = {0};
     char path[sizeof(dlg_id) + sizeof("local/dlg/_pal.dlg")];
-    uint8_t *raw;
-    size_t len;
-    snprintf(path, sizeof(path), "local/dlg/%s_pal.dlg", dlg_id);
-    if (inq_vfs_read_alloc(w->vfs, path, &raw, &len) != INQ_VFS_OK)
-        goto load_failed;
-    enum inq_fmt_err err = inq_dlg_parse(raw, len, &tree);
-    free(raw);
-    if (err != INQ_FMT_OK)
-        goto load_failed;
+    const char *suffixes[2];
+    size_t suffix_count = 0u;
+    suffixes[suffix_count++] = inq_player_class_dlg_suffix(w->player_class);
+    if (w->player_class != INQ_CLASS_PALADIN)
+        suffixes[suffix_count++] = "pal";
 
-    snprintf(path, sizeof(path), "local/dlg/%s_pal.dlt", dlg_id);
-    if (inq_vfs_read_alloc(w->vfs, path, &raw, &len) != INQ_VFS_OK)
-        goto load_failed;
-    err = inq_dlt_parse(raw, len, &strings);
-    free(raw);
-    if (err != INQ_FMT_OK)
+    bool loaded = false;
+    for (size_t i = 0u; i < suffix_count; ++i) {
+        uint8_t *dlg_raw = NULL;
+        uint8_t *dlt_raw = NULL;
+        size_t dlg_len = 0u;
+        size_t dlt_len = 0u;
+        snprintf(path, sizeof(path), "local/dlg/%s_%s.dlg", dlg_id, suffixes[i]);
+        enum inq_vfs_error dlg_err = inq_vfs_read_alloc(w->vfs, path, &dlg_raw, &dlg_len);
+        snprintf(path, sizeof(path), "local/dlg/%s_%s.dlt", dlg_id, suffixes[i]);
+        enum inq_vfs_error dlt_err = inq_vfs_read_alloc(w->vfs, path, &dlt_raw, &dlt_len);
+        if (dlg_err != INQ_VFS_OK || dlt_err != INQ_VFS_OK) {
+            free(dlg_raw);
+            free(dlt_raw);
+            if (i + 1u < suffix_count &&
+                (dlg_err == INQ_VFS_OK || dlg_err == INQ_VFS_ERR_NOT_FOUND) &&
+                (dlt_err == INQ_VFS_OK || dlt_err == INQ_VFS_ERR_NOT_FOUND))
+                continue;
+            goto load_failed;
+        }
+
+        enum inq_fmt_err err = inq_dlg_parse(dlg_raw, dlg_len, &tree);
+        free(dlg_raw);
+        if (err != INQ_FMT_OK) {
+            free(dlt_raw);
+            goto load_failed;
+        }
+        err = inq_dlt_parse(dlt_raw, dlt_len, &strings);
+        free(dlt_raw);
+        if (err != INQ_FMT_OK)
+            goto load_failed;
+        loaded = true;
+        break;
+    }
+    if (!loaded)
         goto load_failed;
 
     struct dlg_world_snapshot snap;

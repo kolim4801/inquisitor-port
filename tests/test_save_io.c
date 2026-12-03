@@ -33,11 +33,16 @@ enum {
     PATH_COUNT = 2, INVENTORY_COUNT = 1, LOG_COUNT = 2,
     HEADER_BYTES = 32, VERSION_OFFSET = 4, MODE_OFFSET = 8, FLAGS_OFFSET = 12,
     PAYLOAD_OFFSET = 16, HASH_OFFSET = 24,
+    PLAYER_CLASS_OFFSET = HEADER_BYTES + 8,
     PADDING_OFFSET = HEADER_BYTES + 10, LABEL_OFFSET = HEADER_BYTES + 12,
     PLAYER_X_Q16_OFFSET = HEADER_BYTES + 152,
     PLAYER_DIR_OFFSET = HEADER_BYTES + 168, MOVING_OFFSET = PLAYER_DIR_OFFSET + 1,
     MAX_HP_OFFSET = HEADER_BYTES + 204, LEVEL_OFFSET = HEADER_BYTES + 264,
-    PREFIX_BYTES = 320,
+    PORTRAIT_INDEX_OFFSET = HEADER_BYTES + 316,
+    DIFFICULTY_OFFSET = HEADER_BYTES + 317,
+    PLAYER_NAME_OFFSET = HEADER_BYTES + 320,
+    PREFIX_BYTES_V1 = 320,
+    PREFIX_BYTES = 352,
     PROJS_OFFSET = HEADER_BYTES + PREFIX_BYTES + INQ_EQUIP_COUNT * 64
         + 8 + PATH_COUNT * 8 + 4 + INVENTORY_COUNT * 119
         + 4 + LOG_COUNT * INQ_WORLD_LOG_LINE_MAX,
@@ -54,19 +59,29 @@ static const struct inq_save_meta slot = {
     .player_class = 1u, .lang = INQ_LANG_CZ, .label = "HillbrandtSlot"
 };
 
-static bool meta_matches(const struct inq_save_meta *meta, const struct inq_world *w)
+static bool meta_matches_slot(const struct inq_save_meta *meta,
+                              const struct inq_save_meta *expected, const struct inq_world *w)
 {
-    return meta->mode == slot.mode && meta->saved_unix_sec == slot.saved_unix_sec &&
-           meta->player_class == slot.player_class && meta->lang == slot.lang &&
-           strcmp(meta->label, slot.label) == 0 &&
+    return meta->mode == expected->mode && meta->saved_unix_sec == expected->saved_unix_sec &&
+           meta->player_class == expected->player_class && meta->lang == expected->lang &&
+           strcmp(meta->label, expected->label) == 0 &&
            strcmp(meta->level_name, w->level_name) == 0 && meta->level == w->level &&
            meta->hp == w->hp && meta->max_hp == w->max_hp && meta->gold == w->gold &&
            meta->tick == w->tick;
 }
 
+static bool meta_matches(const struct inq_save_meta *meta, const struct inq_world *w)
+{
+    return meta_matches_slot(meta, &slot, w);
+}
+
 static bool populate_world(struct inq_world *w)
 {
     strcpy(w->level_name, "testarea");
+    w->player_class = (enum inq_player_class)slot.player_class;
+    w->portrait_index = 2u;
+    w->difficulty = 2u;
+    strcpy(w->player_name, "Aldric");
     w->player_x = 120;
     w->player_y = 240;
     w->player_x_q16 = 120 * INT64_C(65536) + 32;
@@ -144,7 +159,7 @@ static bool populate_world(struct inq_world *w)
     (void)inq_rng_next_u64(&rng);
     w->combat_rng = rng.state;
     w->projs[0] = (struct inq_world_projectile){
-        .active = true, .proj_name = "fireball", .spell_slot = 7u,
+        .active = true, .proj_name = "morath-megafireball", .spell_slot = 7u,
         .x = 136, .y = 240, .vx = 16, .target_x = 300, .target_y = 240,
         .x_q16 = 136 * INT64_C(65536), .y_q16 = 240 * INT64_C(65536),
         .vx_q16 = 16 * INT64_C(65536), .max_range = 240u, .damage = 40,
@@ -211,9 +226,17 @@ static bool rejects_corruption(const uint8_t *original, size_t len,
         {"level", LEVEL_OFFSET, 4u, 0u, true},
         {"player_x_q16", PLAYER_X_Q16_OFFSET, 8u, (uint64_t)INT64_MAX, true},
         {"projectile vx_q16", PROJ_VX_Q16_OFFSET, 8u, (uint64_t)(1024 * INT64_C(65536)), true},
-        {"NPC attack range", NPC_ATTACK_MIN_OFFSET, 4u, 8u, true}
+        {"NPC attack range", NPC_ATTACK_MIN_OFFSET, 4u, 8u, true},
+        {"portrait_index", PORTRAIT_INDEX_OFFSET, 1u, 4u, true},
+        {"difficulty", DIFFICULTY_OFFSET, 1u, 3u, true},
+        {"unterminated player_name", PLAYER_NAME_OFFSET, 32u, 0u, true},
+        {"mismatched class projectile", PLAYER_CLASS_OFFSET, 1u, INQ_CLASS_PALADIN, true},
+        {"malformed utf8 player_name", PLAYER_NAME_OFFSET, 3u, 0u, true}
     };
-    enum { WRONG_MODE = 4, MODE_FLIP, BIT_FLIP, TRUNCATED, TRAILING, UNTERMINATED_LABEL = 11 };
+    enum {
+        WRONG_MODE = 4, MODE_FLIP, BIT_FLIP, TRUNCATED, TRAILING,
+        UNTERMINATED_LABEL = 11, UNTERMINATED_PLAYER_NAME = 20, MALFORMED_UTF8_PLAYER_NAME = 22
+    };
     bool ok = false;
     uint8_t *buf = malloc(len + 1u);
     if (!buf)
@@ -252,6 +275,11 @@ static bool rejects_corruption(const uint8_t *original, size_t len,
         case TRUNCATED: --input_len; break;
         case TRAILING: buf[input_len++] = 0u; break;
         case UNTERMINATED_LABEL: memset(buf + LABEL_OFFSET, 'X', cases[i].width); break;
+        case UNTERMINATED_PLAYER_NAME: memset(buf + PLAYER_NAME_OFFSET, 'X', cases[i].width); break;
+        case MALFORMED_UTF8_PLAYER_NAME:
+            memcpy(buf + PLAYER_NAME_OFFSET, "\xc3\x28", 3u);
+            memset(buf + PLAYER_NAME_OFFSET + 3u, 0, 29u);
+            break;
         default: put_le(buf + cases[i].offset, cases[i].value, cases[i].width); break;
         }
         if (cases[i].rehash)
@@ -304,17 +332,41 @@ static bool rejects_invalid_npc_ranges(const struct inq_world_save *save)
     return true;
 }
 
+static bool build_v1_from_v2(const uint8_t *v2_buf, size_t v2_len,
+                             uint8_t **out_buf, size_t *out_len)
+{
+    if (!v2_buf || !out_buf || !out_len || v2_len < HEADER_BYTES + PREFIX_BYTES)
+        return false;
+    size_t tail_len = v2_len - (HEADER_BYTES + PREFIX_BYTES);
+    size_t v1_len = HEADER_BYTES + PREFIX_BYTES_V1 + tail_len;
+    uint8_t *v1_buf = malloc(v1_len);
+    if (!v1_buf)
+        return false;
+    memcpy(v1_buf, v2_buf, PORTRAIT_INDEX_OFFSET);
+    memset(v1_buf + PORTRAIT_INDEX_OFFSET, 0, 4u);
+    memcpy(v1_buf + HEADER_BYTES + PREFIX_BYTES_V1,
+           v2_buf + HEADER_BYTES + PREFIX_BYTES, tail_len);
+    put_le(v1_buf + VERSION_OFFSET, 1u, 4u);
+    put_le(v1_buf + PAYLOAD_OFFSET, v1_len - HEADER_BYTES, 8u);
+    refresh_hash(v1_buf, v1_len);
+    *out_buf = v1_buf;
+    *out_len = v1_len;
+    return true;
+}
+
 static int test_memory_codec(void)
 {
     int result = 1;
     struct inq_world *source = calloc(1u, sizeof *source);
     struct inq_world *restored = calloc(1u, sizeof *restored);
     struct inq_world *step_w = calloc(1u, sizeof *step_w);
-    struct inq_world_save save = {0}, decoded = {0};
+    struct inq_world_save save = {0}, decoded = {0}, v1_dec = {0};
     struct inq_world_save step_snap = {0};
-    struct inq_save_meta meta = {0};
-    uint8_t *buf = NULL;
-    size_t len = 0u;
+    struct inq_save_meta meta = {0}, v1_meta = {0};
+    uint8_t *buf = NULL, *v1_buf = NULL;
+    uint8_t *pal_buf = NULL, *v2_migrated = NULL;
+    size_t len = 0u, v1_len = 0u;
+    size_t pal_len = 0u, v2_len = 0u;
     char err[96] = {0};
 
     CHECK(source && restored && step_w);
@@ -330,10 +382,40 @@ static int test_memory_codec(void)
     CHECK(meta_matches(&meta, source));
     CHECK(inq_world_save_restore(restored, &decoded, VIEW_W, VIEW_H));
     CHECK(inq_world_digest(restored) == digest);
+    CHECK(restored->player_class == source->player_class && restored->portrait_index == 2u &&
+          restored->difficulty == 2u && strcmp(restored->player_name, "Aldric") == 0);
     CHECK(restored->log_count == source->log_count);
     for (size_t i = 0; i < source->log_count; ++i)
         CHECK(strcmp(restored->log_lines[i], source->log_lines[i]) == 0);
     CHECK(rejects_corruption(buf, len, &decoded, &meta));
+    struct inq_world_save pal_save = save;
+    pal_save.player_class = INQ_CLASS_PALADIN;
+    strcpy(pal_save.projs[0].proj_name, "fireball");
+    struct inq_save_meta pal_slot = slot;
+    pal_slot.player_class = INQ_CLASS_PALADIN;
+    CHECK(inq_world_save_encode(&pal_save, &pal_slot, &pal_buf, &pal_len));
+    CHECK(build_v1_from_v2(pal_buf, pal_len, &v1_buf, &v1_len));
+    v1_buf[PLAYER_CLASS_OFFSET] = INQ_CLASS_PRIEST;
+    refresh_hash(v1_buf, v1_len);
+    CHECK(inq_world_save_decode(v1_buf, v1_len, slot.mode, &v1_dec, &v1_meta));
+    CHECK(meta_matches_slot(&v1_meta, &pal_slot, source));
+    CHECK(v1_dec.player_class == INQ_CLASS_PALADIN && v1_meta.player_class == INQ_CLASS_PALADIN);
+    CHECK(v1_dec.portrait_index == 0u && v1_dec.difficulty == 1u && v1_dec.player_name[0] == '\0');
+    CHECK(inq_world_save_restore(restored, &v1_dec, VIEW_W, VIEW_H));
+    CHECK(restored->player_class == INQ_CLASS_PALADIN && restored->portrait_index == 0u &&
+          restored->difficulty == 1u && strcmp(restored->player_name, "Paladin") == 0);
+    CHECK(inq_world_save_encode(&v1_dec, &v1_meta, &v2_migrated, &v2_len));
+    v1_buf[PLAYER_CLASS_OFFSET] = 3u;
+    refresh_hash(v1_buf, v1_len);
+    CHECK(!inq_world_save_decode(v1_buf, v1_len, slot.mode, &v1_dec, &v1_meta));
+    v1_buf[PLAYER_CLASS_OFFSET] = INQ_CLASS_PRIEST;
+    v1_buf[PORTRAIT_INDEX_OFFSET] = 1u;
+    refresh_hash(v1_buf, v1_len);
+    CHECK(!inq_world_save_decode(v1_buf, v1_len, slot.mode, &v1_dec, &v1_meta));
+    v1_buf[PORTRAIT_INDEX_OFFSET] = 0u;
+    put_le(v1_buf + VERSION_OFFSET, 0u, 4u);
+    refresh_hash(v1_buf, v1_len);
+    CHECK(!inq_world_save_decode(v1_buf, v1_len, slot.mode, &v1_dec, &v1_meta));
 #if defined(__linux__) && defined(O_PATH)
     CHECK(!inq_world_save_read_file("/dev/null", slot.mode, &decoded, &meta));
     CHECK(!inq_world_save_read_meta("/dev/null", &meta));
@@ -383,6 +465,8 @@ static int test_memory_codec(void)
     CHECK(restored->tick == UINT64_MAX);
 
     strcpy(step_w->level_name, "hillbrandt");
+    step_w->player_class = (enum inq_player_class)slot.player_class;
+    step_w->difficulty = 1u;
     step_w->level = 1;
     step_w->pending_index = -1;
     step_w->active_npc_index = -1;
@@ -403,7 +487,29 @@ static int test_memory_codec(void)
 
     free(buf);
     buf = NULL;
+    struct inq_save_meta wrong_cls = slot;
+    wrong_cls.player_class = INQ_CLASS_PALADIN;
+    CHECK(!inq_world_save_encode(&save, &wrong_cls, &buf, &len));
     struct inq_world_save invalid = save;
+    invalid.player_class = INQ_CLASS_COUNT;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    invalid.portrait_index = 4u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    invalid.difficulty = 3u;
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    memset(invalid.player_name, 'X', sizeof invalid.player_name);
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    strcpy(invalid.player_name, "bad\xc3\x28");
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    strcpy(invalid.player_name, "bad\n");
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
+    strcpy(invalid.projs[0].proj_name, "fireball");
+    CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
+    invalid = save;
     invalid.move_dir_x = 32768;
     CHECK(!inq_world_save_encode(&invalid, &slot, &buf, &len));
     invalid = save;
@@ -560,6 +666,10 @@ static int test_memory_codec(void)
 
 cleanup:
     free(buf);
+    free(v1_buf);
+    free(pal_buf);
+    free(v2_migrated);
+    inq_world_save_free(&v1_dec);
     inq_world_save_free(&step_snap);
     inq_world_save_free(&decoded);
     inq_world_save_free(&save);
@@ -647,6 +757,7 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
         SYN_DIR_SLASH,
         SYN_SYM_SAVE,
         SYN_DOTDOT_SAVE,
+        SYN_V1_COMPAT,
         SYN_COUNT
     };
     static const struct {
@@ -686,14 +797,17 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
         [SYN_DIR_SLASH] = { "", SYN_CLEAN_NONE },
         [SYN_SYM_SAVE] = { "sym_parent/priv/ok.inqs", SYN_CLEAN_NONE },
         [SYN_DOTDOT_SAVE] = { "sub/../sub/priv/ok.inqs", SYN_CLEAN_NONE },
+        [SYN_V1_COMPAT] = { "v1-compat.inqs", SYN_CLEAN_UNLINK },
     };
     char *paths[SYN_COUNT] = {0};
     struct inq_world *source = calloc(1u, sizeof *source);
     struct inq_world *restored = calloc(1u, sizeof *restored);
     struct inq_world_save save = {0}, decoded = {0}, disk = {0};
     struct inq_save_meta meta = {0};
-    uint8_t *buf = NULL;
-    size_t len = 0u;
+    uint8_t *buf = NULL, *v1_buf = NULL;
+    uint8_t *pal_buf = NULL;
+    size_t len = 0u, v1_len = 0u;
+    size_t pal_len = 0u;
     char err[96] = {0};
 
     CHECK(saved_cwd_fd >= 0);
@@ -976,6 +1090,35 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
     CHECK(!inq_world_save_check_path(prefix_path, slot.mode, slot.player_class, err, sizeof err));
     CHECK(inq_world_save_write_file(prefix_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
 
+    struct inq_save_meta paladin_slot = slot;
+    paladin_slot.player_class = INQ_CLASS_PALADIN;
+    struct inq_world_save paladin_save = save;
+    paladin_save.player_class = INQ_CLASS_PALADIN;
+    strcpy(paladin_save.projs[0].proj_name, "fireball");
+    CHECK(inq_world_save_encode(&paladin_save, &paladin_slot, &pal_buf, &pal_len));
+    CHECK(build_v1_from_v2(pal_buf, pal_len, &v1_buf, &v1_len));
+    v1_buf[PLAYER_CLASS_OFFSET] = INQ_CLASS_PRIEST;
+    refresh_hash(v1_buf, v1_len);
+    const char *v1_path = paths[SYN_V1_COMPAT];
+    FILE *v1_file = fopen(v1_path, "wb");
+    CHECK(v1_file);
+    size_t v1_written = fwrite(v1_buf, 1u, v1_len, v1_file);
+    int v1_close = fclose(v1_file);
+    CHECK(v1_written == v1_len && v1_close == 0);
+    CHECK(chmod(v1_path, 0600) == 0);
+    CHECK(inq_world_save_read_meta(v1_path, &meta));
+    CHECK(meta_matches_slot(&meta, &paladin_slot, source));
+    CHECK(inq_world_save_read_file(v1_path, slot.mode, &disk, &meta));
+    CHECK(disk.player_class == INQ_CLASS_PALADIN && disk.player_name[0] == '\0' &&
+          disk.difficulty == 1u && disk.portrait_index == 0u);
+    CHECK(inq_world_save_check_path(v1_path, slot.mode, INQ_CLASS_PALADIN, err, sizeof err));
+    CHECK(!inq_world_save_check_path(v1_path, slot.mode, INQ_CLASS_PRIEST, err, sizeof err));
+    CHECK(inq_world_save_write_file(v1_path, &paladin_save, &paladin_slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_file(v1_path, slot.mode, &disk, &meta));
+    CHECK(disk.player_class == INQ_CLASS_PALADIN && strcmp(disk.player_name, "Aldric") == 0 &&
+          disk.portrait_index == 2u && disk.difficulty == 2u);
+    CHECK(encodes_identically(&disk, &meta, pal_buf, pal_len));
+
     free(buf);
     buf = NULL;
     struct inq_save_meta eternal_slot = slot;
@@ -988,9 +1131,8 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
     CHECK(inq_world_save_read_file(eternal_path, INQ_SAVE_MODE_ETERNAL, &disk, &meta));
     CHECK(encodes_identically(&disk, &meta, buf, len));
 
-    struct inq_save_meta paladin_slot = slot;
-    paladin_slot.player_class = 0u;
-    CHECK(inq_world_save_write_file(path, &save, &paladin_slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file(path, &paladin_save, &paladin_slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_write_file(path, &paladin_save, NULL) == INQ_SAVE_WRITE_FAILED);
     err[0] = '\0';
     CHECK(!inq_world_save_check_path(path, slot.mode, paladin_slot.player_class, err, sizeof err) && err[0]);
     CHECK(!inq_world_save_check_path(path, slot.mode, 3u, err, sizeof err) && err[0]);
@@ -1030,6 +1172,8 @@ cleanup:
     (void)unlink(sym_path);
     (void)unlink(path);
     free(buf);
+    free(v1_buf);
+    free(pal_buf);
     inq_world_save_free(&disk);
     inq_world_save_free(&decoded);
     inq_world_save_free(&save);
@@ -1064,6 +1208,8 @@ static int test_mounted(const char *path)
     struct inq_world *w = NULL;
     struct inq_world_save save = {0}, decoded = {0}, recaptured = {0};
     struct inq_save_meta meta = {0};
+    struct inq_save_meta mounted_slot = slot;
+    mounted_slot.player_class = INQ_CLASS_PALADIN;
     uint8_t *buf = NULL, *buf2 = NULL;
     size_t len = 0u, len2 = 0u;
 
@@ -1085,8 +1231,8 @@ static int test_mounted(const char *path)
     ++w->stat_points;
     ++w->str;
     CHECK(inq_world_save_capture(w, &save));
-    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
-    CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
+    CHECK(inq_world_save_write_file(path, &save, &mounted_slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_encode(&save, &mounted_slot, &buf, &len));
     inq_world_save_free(&save);
 
     inq_world_destroy(w);
@@ -1094,33 +1240,33 @@ static int test_mounted(const char *path)
     CHECK(inq_world_change_level(w, "muc1", true, 385, 285, VIEW_W, VIEW_H));
     CHECK(w->level_gen == 1u);
     CHECK(strcmp(w->level_name, "muc1") == 0);
-    CHECK(inq_world_save_read_file(path, slot.mode, &decoded, &meta));
+    CHECK(inq_world_save_read_file(path, mounted_slot.mode, &decoded, &meta));
     CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));
     CHECK(w->level_gen == 2u);
     CHECK(strcmp(w->level_name, "hillbrandt") == 0);
-    CHECK(meta_matches(&meta, w));
+    CHECK(meta_matches_slot(&meta, &mounted_slot, w));
     CHECK(inq_world_save_capture(w, &recaptured));
-    CHECK(encodes_identically(&recaptured, &slot, buf, len));
+    CHECK(encodes_identically(&recaptured, &mounted_slot, buf, len));
     inq_world_save_free(&recaptured);
 
     CHECK(inq_world_change_level(w, "muc1", true, 385, 285, VIEW_W, VIEW_H));
     CHECK(inq_world_change_level(w, "hillbrandt", true, 6440, 4300, VIEW_W, VIEW_H));
     CHECK(w->level_gen == 4u);
     CHECK(inq_world_save_capture(w, &save));
-    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
-    CHECK(inq_world_save_encode(&save, &slot, &buf2, &len2));
+    CHECK(inq_world_save_write_file(path, &save, &mounted_slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_encode(&save, &mounted_slot, &buf2, &len2));
     inq_world_save_free(&save);
 
     inq_world_destroy(w);
     CHECK(inq_world_init(w, dir, "muc1", false, 0, 0, VIEW_W, VIEW_H));
     CHECK(w->level_gen == 0u);
-    CHECK(inq_world_save_read_file(path, slot.mode, &decoded, &meta));
+    CHECK(inq_world_save_read_file(path, mounted_slot.mode, &decoded, &meta));
     CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));
     CHECK(w->level_gen == 1u);
     CHECK(strcmp(w->level_name, "hillbrandt") == 0);
-    CHECK(meta_matches(&meta, w));
+    CHECK(meta_matches_slot(&meta, &mounted_slot, w));
     CHECK(inq_world_save_capture(w, &recaptured));
-    CHECK(encodes_identically(&recaptured, &slot, buf2, len2));
+    CHECK(encodes_identically(&recaptured, &mounted_slot, buf2, len2));
     recaptured.tick = UINT64_MAX;
     CHECK(inq_world_save_restore(w, &recaptured, VIEW_W, VIEW_H));
     CHECK(w->tick == UINT64_MAX);
@@ -1131,17 +1277,17 @@ static int test_mounted(const char *path)
     CHECK(recaptured.tick == 0u);
     free(buf);
     buf = NULL;
-    CHECK(inq_world_save_encode(&recaptured, &slot, &buf, &len));
+    CHECK(inq_world_save_encode(&recaptured, &mounted_slot, &buf, &len));
     const uint32_t gen_before = w->level_gen;
-    CHECK(inq_world_save_write_file(path, &recaptured, &slot) == INQ_SAVE_WRITE_OK);
-    CHECK(inq_world_save_read_file(path, slot.mode, &decoded, &meta));
+    CHECK(inq_world_save_write_file(path, &recaptured, &mounted_slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_file(path, mounted_slot.mode, &decoded, &meta));
     CHECK(meta.tick == 0u);
     CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));
     CHECK(w->level_gen == gen_before + 1u);
     CHECK(w->tick == 0u);
     inq_world_save_free(&recaptured);
     CHECK(inq_world_save_capture(w, &recaptured));
-    CHECK(encodes_identically(&recaptured, &slot, buf, len));
+    CHECK(encodes_identically(&recaptured, &mounted_slot, buf, len));
     inq_world_destroy(w);
     CHECK(inq_world_init_from_save(w, dir, &decoded, VIEW_W, VIEW_H));
     CHECK(w->level_gen == 1u);
@@ -1150,7 +1296,7 @@ static int test_mounted(const char *path)
     const uint64_t init_from_save_digest = inq_world_digest(w);
     inq_world_save_free(&recaptured);
     CHECK(inq_world_save_capture(w, &recaptured));
-    CHECK(encodes_identically(&recaptured, &slot, buf, len));
+    CHECK(encodes_identically(&recaptured, &mounted_slot, buf, len));
     inq_world_destroy(w);
     CHECK(inq_world_init(w, dir, "muc1", false, 0, 0, VIEW_W, VIEW_H));
     CHECK(inq_world_save_restore(w, &decoded, VIEW_W, VIEW_H));

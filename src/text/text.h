@@ -49,4 +49,26 @@ const char *inq_text_cache_get(struct inq_text_cache *tc, uint64_t page_id, size
 /** Copy LRU usage statistics from the underlying text cache. */
 void inq_text_cache_stats(const struct inq_text_cache *tc, struct inq_lru_stats *out);
 
+struct inq_ui_string_entry {
+    char *id;
+    char *text;
+};
+
+struct inq_ui_strings {
+    struct inq_ui_string_entry *entries;
+    size_t count;
+};
+
+/** Parse UTF-16LE/ASCII `<string id="...">text</string>` fragments into a sorted UI string table.
+ * out must be zero-initialized or hold an owned struct inq_ui_strings; on success any previous
+ * contents are freed and replaced, and on failure *out is left unchanged.
+ */
+bool inq_ui_strings_parse(const uint8_t *raw, size_t len, struct inq_ui_strings *out);
+
+/** Free all entries and strings owned by tbl and reset it to zero. */
+void inq_ui_strings_free(struct inq_ui_strings *tbl);
+
+/** Lookup string id (ASCII case-insensitive); return fallback when tbl is NULL or id is missing. */
+const char *inq_ui_strings_get(const struct inq_ui_strings *tbl, const char *id, const char *fallback);
+
 #endif /* INQ_TEXT_H */

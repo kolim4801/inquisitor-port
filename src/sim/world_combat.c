@@ -10,10 +10,26 @@
 #include "core/core.h"
 #include "vfs/vfs.h"
 
-static const char default_equip[INQ_EQUIP_COUNT][64] = {
-    [INQ_EQUIP_WEAPON] = "Tesak",
-    [INQ_EQUIP_SHIELD] = "PestniStit"
+static const char default_equip[INQ_CLASS_COUNT][INQ_EQUIP_COUNT][64] = {
+    [INQ_CLASS_PALADIN] = {
+        [INQ_EQUIP_WEAPON] = "Tesak",
+        [INQ_EQUIP_SHIELD] = "PestniStit"
+    },
+    [INQ_CLASS_PRIEST] = {
+        [INQ_EQUIP_WEAPON] = "BojovaHul",
+        [INQ_EQUIP_SHIELD] = ""
+    },
+    [INQ_CLASS_THIEF] = {
+        [INQ_EQUIP_WEAPON] = "Dyka",
+        [INQ_EQUIP_SHIELD] = ""
+    }
 };
+
+static enum inq_player_class class_index(const struct inq_world *w)
+{
+    return (w && (unsigned)w->player_class < INQ_CLASS_COUNT) ?
+        w->player_class : INQ_CLASS_PALADIN;
+}
 
 static bool has_nul_str(const char *s, size_t n)
 {
@@ -22,35 +38,69 @@ static bool has_nul_str(const char *s, size_t n)
 
 static enum inq_equip_slot fallback_default_slot(const char *id)
 {
-    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
-        if (default_equip[i][0] && id && id[0] && strcmp(default_equip[i], id) == 0)
-            return (enum inq_equip_slot)i;
+    if (!id || !id[0])
+        return INQ_EQUIP_COUNT;
+    for (size_t c = 0; c < INQ_CLASS_COUNT; ++c) {
+        for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
+            if (strcmp(default_equip[c][i], id) == 0)
+                return (enum inq_equip_slot)i;
+        }
     }
     return INQ_EQUIP_COUNT;
 }
 
-static const struct {
+struct class_spell {
     uint32_t id;
     const char *name;
     int32_t cost;
     const char *projectile;
     int32_t damage, radius;
-} prayers[INQ_WORLD_PALADIN_SPELLS] = {
-    {43u, "Healing Touch", 12, NULL, 0, 0},
-    {41u, "Endurance", 10, NULL, 0, 0},
-    {40u, "Bless", 15, NULL, 0, 0},
-    {34u, "Shield of Faith", 18, NULL, 0, 0},
-    {62u, "Blade of Fire", 20, NULL, 0, 0},
-    {36u, "Lightning", 22, "azriah-lightning", 25, 0},
-    {58u, "Ball of Lightning", 30, "kulovy blesk multi", 32, 48},
-    {59u, "Rain of Fire", 35, "fireball", 40, 64},
-    {69u, "Divine Wrath", 45, "goraphiel", 55, 80}
+    const char *desc;
 };
 
-bool inq_world_combat_valid_proj_for_slot(uint8_t slot, const char *proj_name)
+static const struct class_spell class_spells[INQ_CLASS_COUNT][INQ_WORLD_CLASS_SPELLS] = {
+    [INQ_CLASS_PALADIN] = {
+        {43u, "Healing Touch", 12, NULL, 0, 0, "Restores health."},
+        {41u, "Endurance", 10, NULL, 0, 0, "Restores stamina."},
+        {40u, "Bless", 15, NULL, 0, 0, "Boosts weapon damage."},
+        {34u, "Shield of Faith", 18, NULL, 0, 0, "Raises armor."},
+        {62u, "Blade of Fire", 20, NULL, 0, 0, "Adds fire damage."},
+        {36u, "Lightning", 22, "azriah-lightning", 25, 0, "Strikes one enemy."},
+        {58u, "Ball of Lightning", 30, "kulovy blesk multi", 32, 48, "Area lightning damage."},
+        {59u, "Rain of Fire", 35, "fireball", 40, 64, "Area fire damage."},
+        {69u, "Divine Wrath", 45, "goraphiel", 55, 80, "Heavy area damage."}
+    },
+    [INQ_CLASS_PRIEST] = {
+        {43u, "Healing Touch", 10, NULL, 0, 0, "Restores health."},
+        {57u, "Regeneration", 12, NULL, 0, 0, "Restores health and stamina."},
+        {40u, "Bless", 12, NULL, 0, 0, "Boosts weapon damage."},
+        {34u, "Shield of Faith", 14, NULL, 0, 0, "Raises armor."},
+        {62u, "Blade of Fire", 16, NULL, 0, 0, "Adds fire damage."},
+        {15u, "Frost", 18, "ziraliah-iceball", 24, 0, "Strikes one enemy with frost."},
+        {58u, "Ball of Lightning", 26, "kulovy blesk multi", 34, 48, "Area lightning damage."},
+        {18u, "Infernal Flames", 32, "morath-megafireball", 44, 64, "Area fire damage."},
+        {69u, "Divine Wrath", 40, "goraphiel", 60, 80, "Heavy area damage."}
+    },
+    [INQ_CLASS_THIEF] = {
+        {43u, "Healing Touch", 12, NULL, 0, 0, "Restores health."},
+        {41u, "Endurance", 8, NULL, 0, 0, "Restores stamina."},
+        {51u, "Keen Senses", 14, NULL, 0, 0, "Boosts weapon damage."},
+        {33u, "Protection", 16, NULL, 0, 0, "Raises armor."},
+        {62u, "Blade of Fire", 18, NULL, 0, 0, "Adds fire damage."},
+        {12u, "Poisonous Saliva", 18, "poison-trap", 24, 0, "Strikes one enemy with venom."},
+        {15u, "Frost", 22, "ziraliah-iceball", 28, 32, "Area frost damage."},
+        {59u, "Rain of Fire", 30, "fireball", 38, 56, "Area fire damage."},
+        {29u, "Turn to Ashes", 38, "morath-megafireball", 48, 72, "Heavy area fire damage."}
+    }
+};
+
+bool inq_world_combat_valid_proj_for_class_slot(enum inq_player_class cls,
+                                               uint8_t slot, const char *proj_name)
 {
-    return slot < INQ_WORLD_PALADIN_SPELLS && prayers[slot].projectile != NULL &&
-           proj_name != NULL && strcmp(proj_name, prayers[slot].projectile) == 0;
+    if ((unsigned)cls >= INQ_CLASS_COUNT || slot >= INQ_WORLD_CLASS_SPELLS || !proj_name)
+        return false;
+    const char *projectile = class_spells[cls][slot].projectile;
+    return projectile != NULL && strcmp(proj_name, projectile) == 0;
 }
 
 static char ascii_lower(char c)
@@ -114,9 +164,10 @@ static const struct inq_item_def *find_item(const struct inq_world *w, const cha
     return w->has_itm_db && id[0] ? inq_itm_find(&w->itm_db, id) : NULL;
 }
 
-static const char *default_equip_id(const struct inq_world *w, enum inq_equip_slot slot)
+static const char *default_equip_id_for_class(const struct inq_world *w,
+                                             enum inq_player_class cls, enum inq_equip_slot slot)
 {
-    const char *id = default_equip[slot];
+    const char *id = default_equip[cls][slot];
     if (!id[0])
         return "";
     if (!w || !w->has_itm_db)
@@ -124,7 +175,7 @@ static const char *default_equip_id(const struct inq_world *w, enum inq_equip_sl
     if (!inq_world_combat_valid_equip_slot(w, slot, id))
         return "";
     if (slot == INQ_EQUIP_SHIELD) {
-        const char *def_wep = default_equip_id(w, INQ_EQUIP_WEAPON);
+        const char *def_wep = default_equip_id_for_class(w, cls, INQ_EQUIP_WEAPON);
         const struct inq_item_def *weapon = find_item(w, def_wep);
         if (weapon && weapon->two_handed)
             return "";
@@ -183,27 +234,73 @@ void inq_world_combat_free_data(struct inq_world *w)
     w->pro_miss_evict = 0u;
 }
 
-void inq_world_combat_default_equip(const struct inq_world *w, char out_equip[INQ_EQUIP_COUNT][64])
+void inq_world_combat_default_equip_for_class(const struct inq_world *w, enum inq_player_class cls,
+                                            char out_equip[INQ_EQUIP_COUNT][64])
 {
+    if ((unsigned)cls >= INQ_CLASS_COUNT)
+        cls = INQ_CLASS_PALADIN;
     memset(out_equip, 0, INQ_EQUIP_COUNT * sizeof out_equip[0]);
     for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
-        const char *id = default_equip_id(w, (enum inq_equip_slot)i);
+        const char *id = default_equip_id_for_class(w, cls, (enum inq_equip_slot)i);
         if (id[0])
             memcpy(out_equip[i], id, strlen(id) + 1u);
     }
 }
 
+void inq_world_combat_default_equip(const struct inq_world *w, char out_equip[INQ_EQUIP_COUNT][64])
+{
+    inq_world_combat_default_equip_for_class(w, w ? w->player_class : INQ_CLASS_PALADIN, out_equip);
+}
+
+void inq_world_combat_default_vitals(enum inq_player_class cls, int32_t *out_hp,
+                                     int32_t *out_stamina, int32_t *out_mana)
+{
+    int32_t hp, stamina, mana;
+    switch (cls) {
+    case INQ_CLASS_PRIEST:
+        hp = 88;
+        stamina = 95;
+        mana = 140;
+        break;
+    case INQ_CLASS_THIEF:
+        hp = 92;
+        stamina = 125;
+        mana = 95;
+        break;
+    default:
+        hp = 100;
+        stamina = 100;
+        mana = 100;
+        break;
+    }
+    if (out_hp)
+        *out_hp = hp;
+    if (out_stamina)
+        *out_stamina = stamina;
+    if (out_mana)
+        *out_mana = mana;
+}
+
+static const struct {
+    int32_t str, dex, con, intel, cha;
+} class_default_stats[INQ_CLASS_COUNT] = {
+    [INQ_CLASS_PALADIN] = {14, 12, 14, 10, 10},
+    [INQ_CLASS_PRIEST] = {10, 10, 12, 16, 12},
+    [INQ_CLASS_THIEF] = {11, 16, 11, 11, 15}
+};
+
 void inq_world_combat_reset_player(struct inq_world *w)
 {
     if (!w)
         return;
+    enum inq_player_class cls = class_index(w);
     w->level = 1;
     w->stat_points = 0;
-    w->str = 14;
-    w->dex = 12;
-    w->con = 14;
-    w->intel = 10;
-    w->cha = 10;
+    w->str = class_default_stats[cls].str;
+    w->dex = class_default_stats[cls].dex;
+    w->con = class_default_stats[cls].con;
+    w->intel = class_default_stats[cls].intel;
+    w->cha = class_default_stats[cls].cha;
     w->attack_cd = 0;
     w->hit_ticks = 0;
     w->buff_bless_ticks = 0u;
@@ -245,11 +342,13 @@ static bool load_lp2_layer(struct inq_vfs *vfs, const char *path,
     return false;
 }
 
-bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, const char equip[INQ_EQUIP_COUNT][64],
+bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, enum inq_player_class cls,
+                                      const char equip[INQ_EQUIP_COUNT][64],
                                       struct inq_world_lp2_layer out_layers[3])
 {
-    if (!vfs || !equip || !out_layers)
+    if (!vfs || !equip || !out_layers || (unsigned)cls >= INQ_CLASS_COUNT)
         return false;
+    const char *class_dir = inq_player_class_lp2_dir(cls);
     memset(out_layers, 0, 3u * sizeof out_layers[0]);
     for (size_t i = 0; i < 3u; ++i) {
         struct inq_world_lp2_layer *candidate = &out_layers[i];
@@ -259,14 +358,14 @@ bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, const char equip[INQ
                 goto fail;
             char path[INQ_VFS_PATH_MAX];
             int n = snprintf(path, sizeof path,
-                             "animations/hlavni_postavy/paladin/%s_v1_k1-noweap-walk.lp2", id);
+                             "animations/hlavni_postavy/%s/%s_v1_k1-noweap-walk.lp2", class_dir, id);
             if (n < 0 || (size_t)n >= sizeof path)
                 goto fail;
             lowercase(path);
             if (!load_lp2_layer(vfs, path, candidate))
                 goto fail;
         }
-        if (!candidate->loaded && i == INQ_EQUIP_ARMOR &&
+        if (cls == INQ_CLASS_PALADIN && !candidate->loaded && i == INQ_EQUIP_ARMOR &&
             !load_lp2_layer(vfs, "animations/hlavni_postavy/paladin/zasteranormal-noweap-walk.lp2",
                             candidate))
             goto fail;
@@ -297,7 +396,8 @@ bool inq_world_combat_reload_player_lp2(struct inq_world *w)
 
     struct inq_world_lp2_layer staged[3];
     /* C11 requires a cast to add const to the elements of an array pointer. */
-    if (!inq_world_combat_stage_player_lp2(w->vfs, (const char (*)[64])w->equip, staged))
+    if (!inq_world_combat_stage_player_lp2(w->vfs, w->player_class,
+                                           (const char (*)[64])w->equip, staged))
         return false;
     struct inq_world_lp2_layer old[3];
     memcpy(old, &w->lp2_layers[1], sizeof old);
@@ -630,25 +730,51 @@ bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx)
 
 uint32_t inq_world_spell_id_for_slot(uint8_t slot)
 {
-    return slot < INQ_WORLD_PALADIN_SPELLS ? prayers[slot].id : 0u;
+    return slot < INQ_WORLD_CLASS_SPELLS ? class_spells[INQ_CLASS_PALADIN][slot].id : 0u;
+}
+
+uint32_t inq_world_spell_id_for_world(const struct inq_world *w, uint8_t slot)
+{
+    return slot < INQ_WORLD_CLASS_SPELLS ? class_spells[class_index(w)][slot].id : 0u;
 }
 
 const char *inq_world_spell_name(const struct inq_world *w, uint8_t slot)
 {
-    if (!w || slot >= INQ_WORLD_PALADIN_SPELLS)
+    if (!w || slot >= INQ_WORLD_CLASS_SPELLS)
         return "";
-    const char *name = w->has_spell_names ? w->spell_names.names[prayers[slot].id] : NULL;
-    return name && name[0] ? name : prayers[slot].name;
+    const struct class_spell *sp = &class_spells[class_index(w)][slot];
+    const char *name = w->has_spell_names ? w->spell_names.names[sp->id] : NULL;
+    return name && name[0] ? name : sp->name;
+}
+
+const char *inq_world_spell_desc(const struct inq_world *w, uint8_t slot)
+{
+    if (!w || slot >= INQ_WORLD_CLASS_SPELLS)
+        return "";
+    const struct class_spell *sp = &class_spells[class_index(w)][slot];
+    if (w->has_ui_strings) {
+        char key[32];
+        snprintf(key, sizeof key, "SpellDesc_%u", sp->id);
+        const char *loc = inq_world_ui_text(w, key, NULL);
+        if (loc && loc[0])
+            return loc;
+    }
+    return sp->desc;
 }
 
 int32_t inq_world_spell_mana_cost(uint8_t slot)
 {
-    return slot < INQ_WORLD_PALADIN_SPELLS ? prayers[slot].cost : 0;
+    return slot < INQ_WORLD_CLASS_SPELLS ? class_spells[INQ_CLASS_PALADIN][slot].cost : 0;
+}
+
+int32_t inq_world_spell_mana_cost_for_world(const struct inq_world *w, uint8_t slot)
+{
+    return slot < INQ_WORLD_CLASS_SPELLS ? class_spells[class_index(w)][slot].cost : 0;
 }
 
 void inq_world_select_spell(struct inq_world *w, uint8_t slot)
 {
-    if (w && slot < INQ_WORLD_PALADIN_SPELLS)
+    if (w && slot < INQ_WORLD_CLASS_SPELLS)
         w->selected_spell = slot;
 }
 
@@ -980,7 +1106,8 @@ static bool launch_projectile(struct inq_world *w, uint8_t slot, int32_t target_
     if (!proj)
         return false;
 
-    const char *name = prayers[slot].projectile;
+    const struct class_spell *sp = &class_spells[class_index(w)][slot];
+    const char *name = sp->projectile;
     const struct inq_proj_detail *def = w->has_proj_db ?
         inq_proj_details_find(&w->proj_db, name) : NULL;
     int32_t speed = def ? def->speed / 40 : 16;
@@ -1003,8 +1130,8 @@ static bool launch_projectile(struct inq_world *w, uint8_t slot, int32_t target_
         .x_q16 = (int64_t)w->player_x * 65536,
         .y_q16 = (int64_t)w->player_y * 65536,
         .target_x = target_x, .target_y = target_y,
-        .damage = clamp_i32((int64_t)prayers[slot].damage + w->intel),
-        .aoe_radius = prayers[slot].radius,
+        .damage = clamp_i32((int64_t)sp->damage + w->intel),
+        .aoe_radius = sp->radius,
         .max_range = def && def->range > 0 ?
             (def->range > 16384 ? 16384u : (uint32_t)def->range) : 240u
     };
@@ -1021,19 +1148,26 @@ static bool launch_projectile(struct inq_world *w, uint8_t slot, int32_t target_
 
 bool inq_world_cast_spell(struct inq_world *w, uint8_t slot, int32_t target_x, int32_t target_y)
 {
-    if (!w || w->dlg.active || w->hp <= 0 ||
-        slot >= INQ_WORLD_PALADIN_SPELLS || w->mana < prayers[slot].cost)
+    if (!w || w->dlg.active || w->hp <= 0 || slot >= INQ_WORLD_CLASS_SPELLS)
         return false;
-    if (prayers[slot].projectile && !launch_projectile(w, slot, target_x, target_y))
+    const struct class_spell *sp = &class_spells[class_index(w)][slot];
+    if (w->mana < sp->cost)
+        return false;
+    if (sp->projectile && !launch_projectile(w, slot, target_x, target_y))
         return false;
 
-    w->mana -= prayers[slot].cost;
+    w->mana -= sp->cost;
     switch (slot) {
     case 0:
         restore_vital(&w->hp, w->max_hp, INT64_C(40) + (int64_t)w->intel * 2);
         break;
     case 1:
-        restore_vital(&w->stamina, w->max_stamina, INT64_C(50) + w->intel);
+        if (class_index(w) == INQ_CLASS_PRIEST) {
+            restore_vital(&w->hp, w->max_hp, INT64_C(25) + w->intel);
+            restore_vital(&w->stamina, w->max_stamina, INT64_C(35) + w->intel);
+        } else {
+            restore_vital(&w->stamina, w->max_stamina, INT64_C(50) + w->intel);
+        }
         break;
     case 2: w->buff_bless_ticks = 300u; break;
     case 3: w->buff_shield_ticks = 300u; break;
@@ -1345,15 +1479,22 @@ bool inq_world_combat_has_nondefault_state(const struct inq_world *w)
 {
     if (!w)
         return false;
-    if (w->level != 1 || w->stat_points != 0 || w->str != 14 || w->dex != 12 ||
-        w->con != 14 || w->intel != 10 || w->cha != 10 || w->attack_cd != 0 ||
+    enum inq_player_class cls = class_index(w);
+    int32_t def_hp, def_sta, def_mana;
+    inq_world_combat_default_vitals(cls, &def_hp, &def_sta, &def_mana);
+    if (w->level != 1 || w->stat_points != 0 ||
+        w->str != class_default_stats[cls].str || w->dex != class_default_stats[cls].dex ||
+        w->con != class_default_stats[cls].con || w->intel != class_default_stats[cls].intel ||
+        w->cha != class_default_stats[cls].cha || w->attack_cd != 0 ||
         w->hit_ticks != 0 || w->buff_bless_ticks || w->buff_shield_ticks ||
         w->buff_fire_ticks || w->selected_spell || w->combat_rng != 1u ||
-        w->hp != 100 || w->max_hp != 100 || w->stamina != 100 || w->max_stamina != 100 ||
-        w->mana != 100 || w->max_mana != 100)
+        w->hp != def_hp || w->max_hp != def_hp ||
+        w->stamina != def_sta || w->max_stamina != def_sta ||
+        w->mana != def_mana || w->max_mana != def_mana)
         return true;
     for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
-        if (strcmp(w->equip[i], default_equip_id(w, (enum inq_equip_slot)i)) != 0)
+        if (strcmp(w->equip[i], default_equip_id_for_class(w, cls,
+                                                          (enum inq_equip_slot)i)) != 0)
             return true;
     }
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
