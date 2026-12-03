@@ -771,9 +771,235 @@ int main(void)
     CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCROLL);
     CHECK(inq_input_next_timer_ns(&r, UINT64_C(5033000000)) == UINT64_C(5066000000));
 
+    inq_input_init(&r, 800u, 600u);
+    CHECK(r.text_input_mode == false);
+    raw = (struct inq_raw_event){
+        .kind = INQ_RAW_KEY_DOWN, .code = INQ_KEY_BACKSPACE,
+        .tick = 2600u, .now_ms = 6000u
+    };
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(!inq_input_pop(&r, &c));
+
+    raw.kind = INQ_RAW_TEXT_CHAR;
+    raw.code = 'A';
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(inq_input_queue_len(&r) == 0u);
+
+    SDL_Event sev = {0};
+    sev.type = SDL_TEXTINPUT;
+    snprintf(sev.text.text, sizeof sev.text.text, "Hi");
+    CHECK(!inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(!inq_input_pop(&r, &c));
+
+    inq_input_set_text_mode(&r, true);
+    CHECK(r.text_input_mode == true);
+    raw.kind = INQ_RAW_KEY_DOWN;
+    const uint32_t hotkeys[] = {INQ_KEY_A, INQ_KEY_I, INQ_KEY_SPACE, INQ_KEY_F5};
+    for (size_t i = 0u; i < sizeof hotkeys / sizeof hotkeys[0]; ++i) {
+        raw.code = hotkeys[i];
+        CHECK(inq_input_push_raw(&r, &raw));
+        CHECK(!inq_input_pop(&r, &c));
+    }
+
+    const struct {
+        uint32_t key;
+        enum inq_cmd_kind command;
+    } text_keys[] = {
+        {INQ_KEY_BACKSPACE, INQ_CMD_TEXT_BACKSPACE},
+        {INQ_KEY_ESCAPE, INQ_CMD_PAUSE_TOGGLE},
+        {INQ_KEY_RETURN, INQ_CMD_MENU_CONFIRM},
+        {INQ_KEY_TAB, INQ_CMD_SCREEN_NEXT_TAB},
+        {INQ_KEY_DOWN, INQ_CMD_MENU_NAV}
+    };
+    for (size_t i = 0u; i < sizeof text_keys / sizeof text_keys[0]; ++i) {
+        raw.code = text_keys[i].key;
+        CHECK(inq_input_push_raw(&r, &raw));
+        CHECK(inq_input_pop(&r, &c) && c.kind == text_keys[i].command);
+        if (raw.code == INQ_KEY_DOWN)
+            CHECK(c.dy == 1);
+        CHECK(!inq_input_pop(&r, &c));
+    }
+
+    raw.kind = INQ_RAW_TEXT_CHAR;
+    const uint32_t invalid_codepoints[] = {'\n', 0x7fu, 0x85u, 0xD800u, 0x110000u};
+    for (size_t i = 0u; i < sizeof invalid_codepoints / sizeof invalid_codepoints[0]; ++i) {
+        raw.code = invalid_codepoints[i];
+        CHECK(inq_input_push_raw(&r, &raw));
+        CHECK(!inq_input_pop(&r, &c));
+    }
+
+    snprintf(sev.text.text, sizeof sev.text.text, "Tom\xc3\xa1\xc5\xa1");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    const uint32_t codepoints[] = {'T', 'o', 'm', 0x00E1u, 0x0161u};
+    for (size_t i = 0u; i < sizeof codepoints / sizeof codepoints[0]; ++i) {
+        CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_TEXT_CHAR && c.param == codepoints[i]);
+        CHECK(c.dx == 0 && c.dy == 0);
+    }
+    CHECK(!inq_input_pop(&r, &c));
+
+    snprintf(sev.text.text, sizeof sev.text.text, "\xc3\x28");
+    CHECK(!inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(!inq_input_pop(&r, &c));
+    snprintf(sev.text.text, sizeof sev.text.text, "\xc0\xaf");
+    CHECK(!inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(!inq_input_pop(&r, &c));
+    memset(sev.text.text, 'A', sizeof sev.text.text);
+    CHECK(!inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(!inq_input_pop(&r, &c));
+
+    raw.kind = INQ_RAW_TEXT_CHAR;
+    raw.code = 'X';
+    while (inq_input_queue_len(&r) < INQ_INPUT_QUEUE_CAP - 1u)
+        CHECK(inq_input_push_raw(&r, &raw));
+    uint64_t drops_before = r.dropped_cmd_count;
+    snprintf(sev.text.text, sizeof sev.text.text, "ab");
+    CHECK(!inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(inq_input_queue_len(&r) == INQ_INPUT_QUEUE_CAP - 1u);
+    CHECK(r.dropped_cmd_count == drops_before + 2u);
+    while (inq_input_pop(&r, &c)) {}
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_TEXTEDITING;
+    snprintf(sev.edit.text, sizeof sev.edit.text, "ni");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u) && r.ime_composing);
+    CHECK(strcmp(inq_input_ime_preedit(&r), "ni") == 0);
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_KEYDOWN;
+    const SDL_Keycode ime_keys[] = {
+        SDLK_RETURN, SDLK_RIGHT, SDLK_LEFT, SDLK_DOWN, SDLK_BACKSPACE, SDLK_DELETE,
+        SDLK_ESCAPE
+    };
+    for (size_t i = 0u; i < sizeof ime_keys / sizeof ime_keys[0]; ++i) {
+        sev.key.keysym.sym = ime_keys[i];
+        CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+        CHECK(!inq_input_pop(&r, &c));
+    }
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_TEXTINPUT;
+    snprintf(sev.text.text, sizeof sev.text.text, "n");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u) && !r.ime_composing);
+    CHECK(inq_input_ime_preedit(&r)[0] == '\0');
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_TEXT_CHAR && c.param == 'n');
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_KEYDOWN;
+    sev.key.keysym.sym = SDLK_DELETE;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_TEXT_CLEAR);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_TEXTEDITING;
+    snprintf(sev.edit.text, sizeof sev.edit.text, "ka");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u) && r.ime_composing);
+    CHECK(strcmp(inq_input_ime_preedit(&r), "ka") == 0);
+    sev.edit.text[0] = '\0';
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u) && !r.ime_composing);
+    CHECK(inq_input_ime_preedit(&r)[0] == '\0');
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_KEYDOWN;
+    sev.key.keysym.sym = SDLK_RETURN;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_MENU_CONFIRM);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_TEXTEDITING;
+    snprintf(sev.edit.text, sizeof sev.edit.text, "ni");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(r.ime_composing && strcmp(inq_input_ime_preedit(&r), "ni") == 0);
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_WINDOWEVENT;
+    sev.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(!r.ime_composing && inq_input_ime_preedit(&r)[0] == '\0');
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_KEYDOWN;
+    sev.key.keysym.sym = SDLK_RETURN;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_MENU_CONFIRM);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_TEXTEDITING;
+    memset(sev.edit.text, 'A', sizeof sev.edit.text);
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(strlen(inq_input_ime_preedit(&r)) == sizeof sev.edit.text);
+    inq_input_set_text_mode(&r, false);
+    CHECK(!r.ime_composing);
+    CHECK(inq_input_ime_preedit(&r)[0] == '\0');
+    CHECK(r.text_input_mode == false);
+    sev = (SDL_Event){0};
+    sev.type = SDL_KEYDOWN;
+    sev.key.keysym.sym = SDLK_DELETE;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2600u, 6000u));
+    CHECK(!inq_input_pop(&r, &c));
+
+    raw.kind = INQ_RAW_KEY_DOWN;
+    raw.code = INQ_KEY_I;
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCREEN_INVENTORY);
+    CHECK(!inq_input_pop(&r, &c));
+
+    inq_input_set_text_mode(&r, true);
+    sev = (SDL_Event){0};
+    sev.type = SDL_TEXTINPUT;
+    memcpy(sev.text.text, "A", sizeof "A");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2601u, 6000u));
+    memcpy(sev.text.text, "B", sizeof "B");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2601u, 6000u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_TEXT_CHAR && c.param == 'A');
+    CHECK(c.dx == 0 && c.dy == 0);
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_TEXT_CHAR && c.param == 'B');
+    CHECK(c.dx == 0 && c.dy == 0);
+    CHECK(!inq_input_pop(&r, &c));
+
+    const char first_chunk[] = "1234567890123456789012345678901";
+    memcpy(sev.text.text, first_chunk, sizeof first_chunk);
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2601u, 6000u));
+    memcpy(sev.text.text, "23", sizeof "23");
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2601u, 6005u));
+    CHECK(inq_input_queue_len(&r) == 33u);
+    const char split_text[] = "123456789012345678901234567890123";
+    for (size_t i = 0u; i < sizeof split_text - 1u; ++i) {
+        CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_TEXT_CHAR);
+        CHECK(c.param == (uint32_t)split_text[i]);
+        CHECK(c.dx == 0 && c.dy == 0);
+    }
+    CHECK(!inq_input_pop(&r, &c));
+
     uint64_t d1 = run_deterministic_script();
     uint64_t d2 = run_deterministic_script();
     CHECK(d1 == d2 && d1 != 0u);
+
+    sev = (SDL_Event){0};
+    sev.type = SDL_TEXTINPUT;
+    memcpy(sev.text.text, "Ab\xc3\x28", sizeof "Ab\xc3\x28");
+    CHECK(!inq_input_feed_sdl_event(&r, &sev, 2601u, 6005u));
+    CHECK(!inq_input_pop(&r, &c));
+
+    const char *const empty_preedits[] = {"\x01", "\xc3\x28"};
+    for (size_t i = 0u; i < sizeof empty_preedits / sizeof empty_preedits[0]; ++i) {
+        sev = (SDL_Event){0};
+        sev.type = SDL_TEXTEDITING;
+        snprintf(sev.edit.text, sizeof sev.edit.text, "%s", empty_preedits[i]);
+        CHECK(inq_input_feed_sdl_event(&r, &sev, 2601u, 6005u));
+        CHECK(!r.ime_composing && inq_input_ime_preedit(&r)[0] == '\0');
+
+        sev = (SDL_Event){0};
+        sev.type = SDL_KEYDOWN;
+        sev.key.keysym.sym = SDLK_RETURN;
+        CHECK(inq_input_feed_sdl_event(&r, &sev, 2601u, 6005u));
+        CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_MENU_CONFIRM);
+        CHECK(!inq_input_pop(&r, &c));
+    }
+
     printf("INPUT_DIGEST=0x%016llx\n", (unsigned long long)d1);
     return 0;
 }

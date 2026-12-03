@@ -171,6 +171,22 @@ void inq_input_set_ui_mode(struct inq_input_router *r, bool ui_mode)
     (void)sync_pad_move_dir(r, r->last_tick);
 }
 
+void inq_input_set_text_mode(struct inq_input_router *r, bool enabled)
+{
+    if (r) {
+        r->text_input_mode = enabled;
+        if (!enabled) {
+            r->ime_composing = false;
+            r->ime_preedit[0] = '\0';
+        }
+    }
+}
+
+const char *inq_input_ime_preedit(const struct inq_input_router *r)
+{
+    return (r && r->text_input_mode && r->ime_composing) ? r->ime_preedit : "";
+}
+
 static int32_t scale_axis(int64_t rel, uint32_t dst_dim, uint32_t logical_dim)
 {
     if (logical_dim <= 1u || dst_dim <= 1u) return 0;
@@ -208,11 +224,98 @@ static bool emit_cmd(struct inq_input_router *r, uint64_t tick,
     return emit_cmd_raw(r, tick, src, kind, x, y, dx, dy, param);
 }
 
+static bool is_valid_text_cp(uint32_t cp)
+{
+    return cp >= 0x20u && cp <= 0x10FFFFu &&
+           !(cp >= 0x7Fu && cp <= 0x9Fu) &&
+           !(cp >= 0xD800u && cp <= 0xDFFFu);
+}
+
+static bool decode_utf8_next(const char *s, size_t cap, size_t *pos, uint32_t *out_cp)
+{
+    uint32_t lead;
+    uint32_t cp, minimum;
+    size_t length;
+
+    if (!s || !pos || !out_cp || *pos >= cap) return false;
+    lead = (unsigned char)s[*pos];
+    if (lead == 0u) return false;
+    if (lead <= 0x7Fu) {
+        cp = lead;
+        minimum = 0u;
+        length = 1u;
+    } else if (lead >= 0xC2u && lead <= 0xDFu) {
+        cp = lead & 0x1Fu;
+        minimum = 0x80u;
+        length = 2u;
+    } else if (lead >= 0xE0u && lead <= 0xEFu) {
+        cp = lead & 0x0Fu;
+        minimum = 0x800u;
+        length = 3u;
+    } else if (lead >= 0xF0u && lead <= 0xF4u) {
+        cp = lead & 0x07u;
+        minimum = 0x10000u;
+        length = 4u;
+    } else {
+        return false;
+    }
+
+    if (length > cap - *pos) return false;
+    for (size_t i = 1u; i < length; ++i) {
+        uint32_t byte = (unsigned char)s[*pos + i];
+        if (byte < 0x80u || byte > 0xBFu) return false;
+        cp = (cp << 6) | (byte & 0x3Fu);
+    }
+    if (cp < minimum || cp > 0x10FFFFu ||
+        (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+
+    *pos += length;
+    *out_cp = cp;
+    return true;
+}
+
+static void set_ime_preedit(struct inq_input_router *r, const char *text, size_t cap)
+{
+    r->ime_preedit[0] = '\0';
+    r->ime_composing = false;
+    if (!text || cap == 0u || text[0] == '\0') return;
+
+    size_t pos = 0u;
+    size_t out = 0u;
+    while (pos < cap) {
+        size_t prev = pos;
+        uint32_t cp;
+        if (!decode_utf8_next(text, cap, &pos, &cp)) break;
+        if (!is_valid_text_cp(cp)) continue;
+        if (out + (pos - prev) >= sizeof r->ime_preedit) break;
+        memcpy(r->ime_preedit + out, text + prev, pos - prev);
+        out += pos - prev;
+    }
+    r->ime_preedit[out] = '\0';
+    r->ime_composing = (out > 0u);
+}
+
 static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_event *ev)
 {
     if (ev->code == (uint32_t)INQ_KEY_UNKNOWN) return true;
     r->active_source = INQ_INPUT_KBM;
     if (ev->kind == INQ_RAW_KEY_UP) return true;
+    if (r->text_input_mode) {
+        if (r->ime_composing) return true;
+        switch ((enum inq_key_code)ev->code) {
+        case INQ_KEY_BACKSPACE:
+            return emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_TEXT_BACKSPACE,
+                            r->cursor_x, r->cursor_y, 0, 0, 0u);
+        case INQ_KEY_DELETE:
+            return emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_TEXT_CLEAR,
+                            r->cursor_x, r->cursor_y, 0, 0, 0u);
+        case INQ_KEY_ESCAPE: case INQ_KEY_RETURN: case INQ_KEY_TAB:
+        case INQ_KEY_UP: case INQ_KEY_DOWN: case INQ_KEY_LEFT: case INQ_KEY_RIGHT:
+            break;
+        default:
+            return true;
+        }
+    }
     enum inq_cmd_kind kind = INQ_CMD_NONE;
     int32_t dx = 0, dy = 0;
     uint32_t param = 0u;
@@ -574,6 +677,8 @@ bool inq_input_push_raw(struct inq_input_router *r, const struct inq_raw_event *
     case INQ_RAW_PAD_REMOVED:
         return handle_pad_event(r, ev);
     case INQ_RAW_FOCUS_LOST: {
+        r->ime_composing = false;
+        r->ime_preedit[0] = '\0';
         if (r->left_drag_active) {
             r->left_drag_active = false;
             (void)emit_cmd_end_lifecycle(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_END,
@@ -604,6 +709,11 @@ bool inq_input_push_raw(struct inq_input_router *r, const struct inq_raw_event *
         r->rt_down = false;
         return sync_pad_move_dir(r, ev->tick);
     }
+    case INQ_RAW_TEXT_CHAR:
+        if (!r->text_input_mode || !is_valid_text_cp(ev->code)) return true;
+        r->active_source = INQ_INPUT_KBM;
+        return emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_TEXT_CHAR,
+                        r->cursor_x, r->cursor_y, ev->dx, ev->dy, ev->code);
     default:
         return false;
     }
@@ -611,7 +721,8 @@ bool inq_input_push_raw(struct inq_input_router *r, const struct inq_raw_event *
 
 bool inq_input_pop(struct inq_input_router *r, struct inq_input_cmd *out)
 {
-    if (!r || !out || r->q_count == 0u) return false;
+    if (!r || !out) return false;
+    if (r->q_count == 0u) return false;
     *out = r->queue[r->q_head];
     r->q_head = (r->q_head + 1u) % INQ_INPUT_QUEUE_CAP;
     r->q_count--;
@@ -1091,6 +1202,8 @@ static enum inq_key_code map_sdl_key(SDL_Keycode sym)
     case SDLK_RIGHT: return INQ_KEY_RIGHT;
     case SDLK_F5: return INQ_KEY_F5;
     case SDLK_F9: return INQ_KEY_F9;
+    case SDLK_BACKSPACE: return INQ_KEY_BACKSPACE;
+    case SDLK_DELETE: return INQ_KEY_DELETE;
     default: return INQ_KEY_UNKNOWN;
     }
 }
@@ -1151,12 +1264,52 @@ bool inq_input_feed_sdl_event(struct inq_input_router *r, const void *sdl_event_
         enum inq_key_code kc = map_sdl_key(ev->key.keysym.sym);
         if (ev->type == SDL_KEYDOWN && ev->key.repeat != 0 &&
             kc != INQ_KEY_UP && kc != INQ_KEY_DOWN &&
-            kc != INQ_KEY_LEFT && kc != INQ_KEY_RIGHT) {
+            kc != INQ_KEY_LEFT && kc != INQ_KEY_RIGHT && kc != INQ_KEY_BACKSPACE) {
             return true;
         }
         raw.kind = (ev->type == SDL_KEYDOWN) ? INQ_RAW_KEY_DOWN : INQ_RAW_KEY_UP;
         raw.code = (uint32_t)kc;
         return inq_input_push_raw(r, &raw);
+    }
+    case SDL_TEXTEDITING:
+        if (!r->text_input_mode) return false;
+        set_ime_preedit(r, ev->edit.text, sizeof ev->edit.text);
+        return true;
+#if SDL_VERSION_ATLEAST(2, 0, 22)
+    case SDL_TEXTEDITING_EXT:
+        /* Borrowed const SDL_Event*: caller (platform.c free_event_payload) frees ev->editExt.text. */
+        if (!r->text_input_mode) return false;
+        set_ime_preedit(r, ev->editExt.text, SIZE_MAX);
+        return true;
+#endif
+    case SDL_TEXTINPUT: {
+        if (!r->text_input_mode) return false;
+        r->ime_composing = false;
+        r->ime_preedit[0] = '\0';
+        const char *s = ev->text.text;
+        size_t pos = 0u;
+        uint32_t cps[sizeof ev->text.text];
+        size_t count = 0u;
+        uint32_t cp;
+        while (decode_utf8_next(s, sizeof ev->text.text, &pos, &cp)) {
+            if (is_valid_text_cp(cp)) cps[count++] = cp;
+        }
+        if (pos >= sizeof ev->text.text || s[pos] != '\0' || count == 0u) return false;
+
+        size_t used = r->q_count + reserved_slots(r);
+        if (used >= INQ_INPUT_QUEUE_CAP || (INQ_INPUT_QUEUE_CAP - used) < count) {
+            r->dropped_cmd_count += (uint64_t)count;
+            return false;
+        }
+
+        raw.kind = INQ_RAW_TEXT_CHAR;
+        raw.dx = 0;
+        raw.dy = 0;
+        for (size_t i = 0u; i < count; ++i) {
+            raw.code = cps[i];
+            (void)inq_input_push_raw(r, &raw);
+        }
+        return true;
     }
     case SDL_MOUSEMOTION:
         raw.kind = INQ_RAW_MOUSE_MOVE;

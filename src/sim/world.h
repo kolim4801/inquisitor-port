@@ -44,7 +44,7 @@ struct inq_world_create_opts {
     uint8_t difficulty;     /* 0=Easy, 1=Normal, 2=Hard */
     const char *player_name;
     bool has_custom_stats;
-    int32_t str, dex, con, intel, cha;
+    int32_t str, dex, con, intel, cha; /* 5th base attribute (BaseAttrib_5: Speed) */
     bool has_spawn_override;
     int32_t spawn_x, spawn_y;
 };
@@ -400,7 +400,7 @@ struct inq_world {
     struct inq_proj_db proj_db;
     struct inq_spell_names spell_names;
     bool has_itm_db, has_proj_db, has_spell_names;
-    int32_t level, stat_points, str, dex, con, intel, cha;
+    int32_t level, stat_points, str, dex, con, intel, cha; /* 5th base attribute (BaseAttrib_5: Speed) */
     int32_t attack_cd, hit_ticks;
     uint16_t buff_bless_ticks, buff_shield_ticks, buff_fire_ticks;
     char equip[INQ_EQUIP_COUNT][64];
@@ -572,6 +572,10 @@ void inq_world_combat_default_equip_for_class(const struct inq_world *w, enum in
 void inq_world_combat_reset_player(struct inq_world *w);
 void inq_world_combat_default_vitals(enum inq_player_class cls, int32_t *out_hp,
                                      int32_t *out_stamina, int32_t *out_mana);
+void inq_world_combat_default_stats(enum inq_player_class cls,
+                                    int32_t *out_str, int32_t *out_dex,
+                                    int32_t *out_con, int32_t *out_intel,
+                                    int32_t *out_speed);
 void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount);
 void inq_world_combat_tick(struct inq_world *w);
 bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index);

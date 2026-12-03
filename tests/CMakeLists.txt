@@ -42,6 +42,10 @@ add_executable(test_multiclass test_multiclass.c)
 target_include_directories(test_multiclass PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_multiclass PRIVATE inq_ui inq_sim inq_text inq_render inq_vfs inq_fmt inq_core inq_sdl2 m)
 
+add_executable(test_frontend test_frontend.c)
+target_include_directories(test_frontend PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_frontend PRIVATE inq_ui inq_sim inq_text inq_render inq_vfs inq_fmt inq_input inq_core inq_sdl2 m)
+
 add_executable(test_vfs test_vfs.c)
 target_include_directories(test_vfs PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_vfs PRIVATE inq_vfs inq_core)
@@ -121,6 +125,9 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME multiclass COMMAND test_multiclass --unit-only)
     add_test(NAME multiclass_mounted COMMAND test_multiclass --mounted-only)
     set_tests_properties(multiclass_mounted PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME frontend COMMAND test_frontend --unit-only)
+    add_test(NAME frontend_mounted COMMAND test_frontend --mounted-only)
+    set_tests_properties(frontend_mounted PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME vfs COMMAND test_vfs)
     add_test(NAME fmt_img COMMAND test_fmt_img)
     add_test(NAME fmt2 COMMAND test_fmt2)
@@ -240,8 +247,32 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         "-DEXPECT_REGEX=requires --gamedata"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --class priest)
+    add_test(NAME cli_menu_requires_interactive COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=requires --interactive"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --menu)
+    add_test(NAME cli_menu_requires_gamedata COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=requires --gamedata"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --menu)
+    add_test(NAME cli_menu_class_conflict COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=cannot be combined"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --menu --class thief)
+    add_test(NAME cli_menu_pace_event_conflict COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=cannot be combined"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --menu --pace event)
     if(CMAKE_CROSSCOMPILING)
-        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error cli_class_invalid_error cli_class_requires_gamedata PROPERTIES CROSSCOMPILING_EMULATOR "")
+        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error cli_class_invalid_error cli_class_requires_gamedata cli_menu_requires_interactive cli_menu_requires_gamedata cli_menu_class_conflict cli_menu_pace_event_conflict PROPERTIES CROSSCOMPILING_EMULATOR "")
     endif()
 else()
     message(STATUS "Cross-compiling without CMAKE_CROSSCOMPILING_EMULATOR: skipping target-binary tests")

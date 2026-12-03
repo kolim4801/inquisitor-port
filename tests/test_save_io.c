@@ -758,6 +758,7 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
         SYN_SYM_SAVE,
         SYN_DOTDOT_SAVE,
         SYN_V1_COMPAT,
+        SYN_CROSS_CLASS,
         SYN_COUNT
     };
     static const struct {
@@ -798,6 +799,7 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
         [SYN_SYM_SAVE] = { "sym_parent/priv/ok.inqs", SYN_CLEAN_NONE },
         [SYN_DOTDOT_SAVE] = { "sub/../sub/priv/ok.inqs", SYN_CLEAN_NONE },
         [SYN_V1_COMPAT] = { "v1-compat.inqs", SYN_CLEAN_UNLINK },
+        [SYN_CROSS_CLASS] = { "cross-class.inqs", SYN_CLEAN_UNLINK },
     };
     char *paths[SYN_COUNT] = {0};
     struct inq_world *source = calloc(1u, sizeof *source);
@@ -860,8 +862,14 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
     CHECK(chmod(sub_dir, 0700) == 0);
     CHECK(mkdir(priv_dir, 0700) == 0);
     CHECK(chmod(priv_dir, 0700) == 0);
+    CHECK(inq_world_save_read_private_file_status(priv_save, slot.mode, NULL, NULL)
+          == INQ_SAVE_READ_MISSING);
     CHECK(inq_world_save_check_path(priv_save, slot.mode, slot.player_class, err, sizeof err));
     CHECK(inq_world_save_write_file(priv_save, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_private_file_status(priv_save, slot.mode, NULL, &meta)
+          == INQ_SAVE_READ_OK);
+    CHECK(meta.mode == slot.mode && meta.saved_unix_sec == slot.saved_unix_sec &&
+          meta.player_class == slot.player_class);
     CHECK(inq_world_save_read_private_file(priv_save, slot.mode, &disk, &meta));
     inq_world_save_free(&disk);
 
@@ -938,7 +946,45 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
     CHECK(rmdir(um_dir) == 0);
 
     CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
-    CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    struct inq_save_file_id id1 = { .valid = true };
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, false, NULL, &id1) == INQ_SAVE_WRITE_OK);
+    CHECK(!id1.valid);
+    int32_t first_gold = save.gold;
+    save.gold = first_gold == 0 ? 1 : 0;
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, false, NULL, &id1)
+          == INQ_SAVE_WRITE_EXISTS);
+    CHECK(id1.valid);
+    struct inq_save_file_id tmp_id = id1;
+    const struct inq_save_file_id zero_id = {0};
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, false, &id1, &tmp_id)
+          == INQ_SAVE_WRITE_FAILED);
+    CHECK(!tmp_id.valid);
+    tmp_id = id1;
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, true, &zero_id, &tmp_id)
+          == INQ_SAVE_WRITE_FAILED);
+    CHECK(!tmp_id.valid);
+    CHECK(inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(disk.gold == first_gold);
+    struct inq_save_file_id id = id1;
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, true, &id, &id) == INQ_SAVE_WRITE_OK);
+    CHECK(!id.valid);
+    CHECK(inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(disk.gold == save.gold);
+    save.gold = first_gold;
+    struct inq_save_file_id id2 = {0};
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, true, &id1, &id2)
+          == INQ_SAVE_WRITE_EXISTS);
+    CHECK(id2.valid);
+    CHECK(inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(disk.gold == (first_gold == 0 ? 1 : 0));
+    struct inq_save_file_id stale_id = id1;
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, true, &stale_id, &stale_id)
+          == INQ_SAVE_WRITE_EXISTS);
+    CHECK(stale_id.valid);
+    CHECK(inq_world_save_write_file_ex(path, &save, &slot, true, &stale_id, &stale_id)
+          == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_private_file(path, slot.mode, &disk, &meta));
+    CHECK(disk.gold == first_gold);
     CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
     CHECK(lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
     CHECK(chmod(path, 0644) == 0);
@@ -1002,6 +1048,9 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
     CHECK(chmod(lock_path, 0644) == 0);
     CHECK(!inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err) && err[0]);
     CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    CHECK(inq_world_save_read_private_file_status(path, slot.mode, NULL, NULL) == INQ_SAVE_READ_OK);
+    CHECK(!inq_world_save_check_path_ex(path, slot.mode, false, slot.player_class, err, sizeof err)
+          && err[0] && strstr(err, "lock") != NULL);
     CHECK(chmod(lock_path, 0600) == 0);
     CHECK(inq_world_save_check_path(path, slot.mode, slot.player_class, err, sizeof err));
     CHECK(inq_world_save_write_file(path, &save, &slot) == INQ_SAVE_WRITE_OK);
@@ -1050,6 +1099,8 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
                                     garbage_file);
     int garbage_close = fclose(garbage_file);
     CHECK(garbage_written == sizeof garbage_contents - 1u && garbage_close == 0);
+    CHECK(inq_world_save_read_private_file_status(garbage_path, slot.mode, NULL, NULL)
+          == INQ_SAVE_READ_FAILED);
     CHECK(inq_world_save_write_file(garbage_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
 
     char garbage_readback[sizeof garbage_contents];
@@ -1126,17 +1177,49 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
     CHECK(inq_world_save_encode(&save, &eternal_slot, &buf, &len));
     CHECK(inq_world_save_write_file(eternal_path, &save, &eternal_slot) == INQ_SAVE_WRITE_OK);
     CHECK(inq_world_save_write_file(eternal_path, &save, &slot) == INQ_SAVE_WRITE_FAILED);
+    struct inq_save_file_id out_id = id2;
+    CHECK(inq_world_save_write_file_ex(eternal_path, &save, &slot, false, NULL, &out_id)
+          == INQ_SAVE_WRITE_FAILED);
+    CHECK(!out_id.valid);
+    out_id = id2;
+    CHECK(inq_world_save_write_file_ex(other_path, &save, &slot, false, NULL, &out_id)
+          == INQ_SAVE_WRITE_FAILED);
+    CHECK(!out_id.valid);
     err[0] = '\0';
     CHECK(!inq_world_save_check_path(eternal_path, slot.mode, slot.player_class, err, sizeof err) && err[0]);
+    CHECK(!inq_world_save_check_path_ex(eternal_path, slot.mode, false, slot.player_class,
+                                       err, sizeof err));
+    CHECK(!inq_world_save_check_path_ex(other_path, slot.mode, false, slot.player_class,
+                                       err, sizeof err));
     CHECK(inq_world_save_read_file(eternal_path, INQ_SAVE_MODE_ETERNAL, &disk, &meta));
     CHECK(encodes_identically(&disk, &meta, buf, len));
 
     CHECK(inq_world_save_write_file(path, &paladin_save, &paladin_slot) == INQ_SAVE_WRITE_FAILED);
     CHECK(inq_world_save_write_file(path, &paladin_save, NULL) == INQ_SAVE_WRITE_FAILED);
+    struct inq_save_file_id diff_id = {0};
+    CHECK(inq_world_save_write_file_ex(path, &paladin_save, &paladin_slot, false, NULL, &diff_id)
+          == INQ_SAVE_WRITE_EXISTS);
+    CHECK(diff_id.valid);
     err[0] = '\0';
     CHECK(!inq_world_save_check_path(path, slot.mode, paladin_slot.player_class, err, sizeof err) && err[0]);
+    CHECK(inq_world_save_check_path_ex(path, slot.mode, false, paladin_slot.player_class,
+                                      err, sizeof err));
     CHECK(!inq_world_save_check_path(path, slot.mode, 3u, err, sizeof err) && err[0]);
     CHECK(inq_world_save_read_file(path, slot.mode, &disk, &meta) && meta.player_class == slot.player_class);
+
+    const char *cross_class_path = paths[SYN_CROSS_CLASS];
+    CHECK(inq_world_save_write_file(cross_class_path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_write_file_ex(cross_class_path, &paladin_save, &paladin_slot,
+                                      false, NULL, &diff_id) == INQ_SAVE_WRITE_EXISTS);
+    CHECK(diff_id.valid);
+    CHECK(inq_world_save_write_file_ex(cross_class_path, &paladin_save, &paladin_slot,
+                                      true, &diff_id, NULL) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_read_private_file(cross_class_path, slot.mode, &disk, &meta));
+    CHECK(meta.player_class == INQ_CLASS_PALADIN);
+    CHECK(unlink(cross_class_path) == 0);
+    CHECK(inq_world_save_write_file_ex(cross_class_path, &paladin_save, &paladin_slot,
+                                      true, &diff_id, NULL) == INQ_SAVE_WRITE_OK);
+    CHECK(unlink(cross_class_path) == 0);
 
     CHECK(inq_world_save_read_file(path, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
     CHECK(inq_world_save_restore(restored, &decoded, VIEW_W, VIEW_H));
@@ -1145,6 +1228,31 @@ static int test_synthetic(const char *dir, const char *path, const char *sym_pat
     CHECK(inq_world_save_write_file("/", &save, NULL) == INQ_SAVE_WRITE_FAILED);
     CHECK(inq_world_save_write_file(".", &save, NULL) == INQ_SAVE_WRITE_FAILED);
     CHECK(inq_world_save_write_file("..", &save, NULL) == INQ_SAVE_WRITE_FAILED);
+
+    struct inq_save_probe_cache cache = {0};
+    CHECK(inq_world_save_probe_private_file_cached(new_save_path, slot.mode, &cache)
+          == INQ_SAVE_READ_MISSING);
+    CHECK(cache.valid && !cache.exists);
+    CHECK(inq_world_save_write_file(new_save_path, &save, &slot) == INQ_SAVE_WRITE_OK);
+    CHECK(inq_world_save_probe_private_file_cached(new_save_path, slot.mode, &cache)
+          == INQ_SAVE_READ_OK);
+    CHECK(cache.valid && cache.exists);
+    CHECK(inq_world_save_probe_private_file_cached(new_save_path, slot.mode, &cache)
+          == INQ_SAVE_READ_OK);
+
+    const uint8_t corrupt_header[HEADER_BYTES] = {0};
+    FILE *corrupt_file = fopen(new_save_path, "wb");
+    CHECK(corrupt_file);
+    size_t corrupt_written = fwrite(corrupt_header, 1u, sizeof corrupt_header, corrupt_file);
+    int corrupt_close = fclose(corrupt_file);
+    CHECK(corrupt_written == sizeof corrupt_header && corrupt_close == 0);
+    CHECK(inq_world_save_probe_private_file_cached(new_save_path, slot.mode, &cache)
+          == INQ_SAVE_READ_FAILED);
+    CHECK(cache.valid && cache.exists);
+    CHECK(unlink(new_save_path) == 0);
+    CHECK(inq_world_save_probe_private_file_cached(new_save_path, slot.mode, &cache)
+          == INQ_SAVE_READ_MISSING);
+    CHECK(cache.valid && !cache.exists);
     result = 0;
 
 cleanup:

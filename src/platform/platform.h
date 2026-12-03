@@ -70,6 +70,9 @@ bool inq_window_wait_events(struct inq_window *win, int32_t timeout_ms,
 /** Convert an opaque SDL_Event*'s original timestamp into monotonic nanoseconds (clamped <= fallback_now_ns). */
 uint64_t inq_platform_event_time_ns(const void *sdl_event_ptr, uint64_t fallback_now_ns);
 
+/** Toggle OS text input events when SDL video is active. */
+void inq_platform_set_text_input(bool enabled);
+
 /** Read current RSS (VmRSS) and peak RSS (VmHWM) in bytes from /proc/self/status. */
 bool inq_platform_rss_bytes(uint64_t *out_current_bytes, uint64_t *out_peak_bytes);
 

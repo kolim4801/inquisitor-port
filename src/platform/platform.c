@@ -146,6 +146,9 @@ static void free_event_payload(SDL_Event *ev)
 
 static bool init_sdl_once(void)
 {
+#if SDL_VERSION_ATLEAST(2, 0, 22) && defined(SDL_HINT_IME_SUPPORT_EXTENDED_TEXT)
+    (void)SDL_SetHint(SDL_HINT_IME_SUPPORT_EXTENDED_TEXT, "1");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0)
         return false;
     uint64_t ns0 = inq_monotonic_ns();
@@ -154,6 +157,7 @@ static bool init_sdl_once(void)
     g_sdl_anchor_ns = (ns1 >= ns0) ? (ns0 + (ns1 - ns0) / 2u) : ns0;
     g_sdl_anchor_ms = ms0;
     g_sdl_init = true;
+    SDL_StopTextInput();
     g_app_quit = false;
     g_sdl_epoch++;
     return true;
@@ -194,12 +198,26 @@ void inq_platform_shutdown(void)
     g_app_quit = false;
     g_sdl_anchor_ns = 0u;
     g_sdl_anchor_ms = 0u;
+    inq_platform_set_text_input(false);
     if (g_sdl_init) {
         SDL_Quit();
         g_sdl_init = false;
     }
     g_sdl_epoch++;
     g_plat_init = false;
+}
+
+void inq_platform_set_text_input(bool enabled)
+{
+    if (!g_sdl_init)
+        return;
+    bool active = SDL_IsTextInputActive() != SDL_FALSE;
+    if (enabled == active)
+        return;
+    if (enabled)
+        SDL_StartTextInput();
+    else
+        SDL_StopTextInput();
 }
 
 struct inq_window *inq_window_create(const char *title, uint32_t width,

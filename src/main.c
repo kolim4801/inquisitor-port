@@ -17,6 +17,7 @@
 #include "sim/world.h"
 #include "sim/world_save_io.h"
 #include "ui/world_render.h"
+#include "ui/frontend.h"
 
 static bool parse_tick_count(const char *s, uint64_t *out)
 {
@@ -123,6 +124,8 @@ struct visual_snapshot {
     bool static_menu_mode;
     bool paused;
     bool drag_active;
+    bool fe_open;
+    uint64_t fe_hash;
     bool has_world;
     int32_t world_px;
     int32_t world_py;
@@ -151,19 +154,27 @@ struct visual_snapshot {
 };
 
 struct interactive_ctx {
+    struct inq_frontend *frontend;
+    const char *gamedata_dir;
     const struct inq_settings *cfg;
     struct inq_input_router *router;
     struct inq_sim_state sim;
     struct inq_world *world;
     struct inq_audio *audio;
+    uint32_t master_volume, music_volume, sfx_volume;
     int32_t prev_audio_screen;
     uint32_t prev_audio_reset_seq;
     bool prev_audio_paused;
+    bool prev_frontend_open;
     uint64_t last_audio_ns;
     uint32_t audio_step_seq;
     uint32_t audio_swing_seq;
     const char *dump_frame_path;
     const char *save_file_path;
+    struct inq_save_probe_cache disk_save_cache;
+    bool has_pending_save_target;
+    struct inq_save_file_id pending_save_target;
+    uint64_t last_disk_probe_ns;
     struct inq_pacer pacer;
     struct inq_tick_clock clock;
     enum inq_pace_mode active_mode;
@@ -225,6 +236,9 @@ static bool is_ui_cmd(enum inq_cmd_kind kind)
     case INQ_CMD_DRAG_BEGIN:
     case INQ_CMD_DRAG_MOVE:
     case INQ_CMD_DRAG_END:
+    case INQ_CMD_TEXT_CHAR:
+    case INQ_CMD_TEXT_BACKSPACE:
+    case INQ_CMD_TEXT_CLEAR:
         return true;
     default:
         return false;
@@ -308,6 +322,8 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
     v.static_menu_mode = ctx->static_menu_mode;
     v.paused = ctx->static_menu_mode || ctx->manual_paused;
     v.drag_active = ctx->drag_active;
+    v.fe_open = ctx->frontend && inq_frontend_is_open(ctx->frontend);
+    v.fe_hash = v.fe_open ? inq_frontend_visual_hash(ctx->frontend) : 0u;
     if (ctx->world) {
         v.has_world = true;
         v.world_px = ctx->world->player_x;
@@ -378,6 +394,7 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
            a->ui_confirm_count == b->ui_confirm_count &&
            a->quicksave_flash == b->quicksave_flash &&
            a->static_menu_mode == b->static_menu_mode &&
+           a->fe_open == b->fe_open && a->fe_hash == b->fe_hash &&
            a->paused == b->paused && a->drag_active == b->drag_active;
 }
 
@@ -417,9 +434,43 @@ static void resync_clock_after_io(struct interactive_ctx *ctx, uint64_t io_start
     sync_pacer_next_tick(ctx, ctx->last_clock_ns);
 }
 
+static enum inq_save_read_status probe_disk_save(struct interactive_ctx *ctx)
+{
+    if (!inq_world_save_disk_supported() || ctx->save_file_path == NULL)
+        return INQ_SAVE_READ_MISSING;
+
+    uint64_t io_start_ns = inq_monotonic_ns();
+    enum inq_save_read_status status = inq_world_save_probe_private_file_cached(
+        ctx->save_file_path, INQ_SAVE_MODE_CLASSIC, &ctx->disk_save_cache);
+    if (ctx->last_clock_ns != 0u)
+        resync_clock_after_io(ctx, io_start_ns);
+    return status;
+}
+
+static enum inq_save_read_status refresh_frontend_disk_save(struct interactive_ctx *ctx,
+                                                            uint64_t now_ns,
+                                                            bool throttle)
+{
+    if (!ctx || !ctx->frontend)
+        return INQ_SAVE_READ_MISSING;
+    if (ctx->save_file_path == NULL || !inq_world_save_disk_supported()) {
+        inq_frontend_set_has_disk_save(ctx->frontend, false);
+        return INQ_SAVE_READ_MISSING;
+    }
+    if (throttle && ctx->last_disk_probe_ns != 0u && now_ns >= ctx->last_disk_probe_ns &&
+        now_ns - ctx->last_disk_probe_ns < UINT64_C(500000000)) {
+        return ctx->disk_save_cache.valid ? ctx->disk_save_cache.status : INQ_SAVE_READ_MISSING;
+    }
+    enum inq_save_read_status st = probe_disk_save(ctx);
+    ctx->last_disk_probe_ns = now_ns ? now_ns : inq_monotonic_ns();
+    inq_frontend_set_has_disk_save(ctx->frontend, st == INQ_SAVE_READ_OK);
+    return st;
+}
+
 static bool is_ui_overlay_open(const struct interactive_ctx *ctx)
 {
-    return ctx->static_menu_mode || ctx->manual_paused || (ctx->ui_screen != 0);
+    return ctx->static_menu_mode || ctx->manual_paused || (ctx->ui_screen != 0) ||
+           inq_frontend_is_open(ctx->frontend);
 }
 
 static bool tick_limit_reached(const struct interactive_ctx *ctx)
@@ -432,9 +483,51 @@ static bool audio_zone_known(const char *zone_name, void *opaque)
     return inq_audio_has_zone((const struct inq_audio *)opaque, zone_name);
 }
 
+static uint32_t calc_audio_dt_ms(struct interactive_ctx *ctx, uint64_t now_ns, bool paused)
+{
+    if (paused || ctx->prev_audio_paused || now_ns <= ctx->last_audio_ns) {
+        ctx->last_audio_ns = now_ns;
+        return 0u;
+    }
+    uint64_t elapsed_ms = (now_ns - ctx->last_audio_ns) / UINT64_C(1000000);
+    if (elapsed_ms > 250u) {
+        ctx->last_audio_ns = now_ns;
+        return 250u;
+    }
+    ctx->last_audio_ns += elapsed_ms * UINT64_C(1000000);
+    return (uint32_t)elapsed_ms;
+}
+
 static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
 {
-    if (!ctx || !ctx->audio || !ctx->world) return;
+    if (!ctx || !ctx->audio) return;
+    bool frontend_open = ctx->frontend && inq_frontend_is_open(ctx->frontend);
+    if (!ctx->world || frontend_open) {
+        if (frontend_open && !ctx->static_menu_mode) {
+            if (ctx->world && !ctx->prev_frontend_open) {
+                struct inq_world_audio_cue cue;
+                while (inq_world_pop_audio_cue(ctx->world, &cue))
+                    continue;
+                inq_audio_sync_zones(ctx->audio, NULL, 0u, false);
+                ctx->prev_audio_screen = ctx->ui_screen;
+            }
+            inq_audio_set_paused(ctx->audio, false);
+            const char *cur = inq_audio_current_music(ctx->audio);
+            if (!cur || strcmp(cur, "chram") != 0)
+                (void)inq_audio_play_music(ctx->audio, "chram");
+            uint32_t dt_ms = calc_audio_dt_ms(ctx, now_ns, false);
+            ctx->prev_audio_paused = false;
+            ctx->prev_frontend_open = true;
+            inq_audio_update(ctx->audio, dt_ms);
+        } else {
+            inq_audio_set_paused(ctx->audio, true);
+            ctx->last_audio_ns = now_ns;
+            ctx->prev_audio_paused = true;
+            ctx->prev_frontend_open = frontend_open;
+        }
+        return;
+    }
+    ctx->prev_frontend_open = false;
 
     static const char *const steps[] = {
         "audio/characters/step_stone1.wav",
@@ -564,20 +657,7 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
     uint8_t audio_hour = (uint8_t)((12u + (ctx->world->tick / UINT64_C(1800))) % UINT64_C(24));
     inq_audio_sync_zones_at_hour(ctx->audio, audio_hour, zones, zcount, in_combat);
 
-    uint32_t dt_ms = 0u;
-    if (paused || ctx->prev_audio_paused || now_ns <= ctx->last_audio_ns) {
-        ctx->last_audio_ns = now_ns;
-    } else {
-        uint64_t delta_ns = now_ns - ctx->last_audio_ns;
-        uint64_t elapsed_ms = delta_ns / UINT64_C(1000000);
-        if (elapsed_ms > 250u) {
-            dt_ms = 250u;
-            ctx->last_audio_ns = now_ns;
-        } else if (elapsed_ms > 0u) {
-            dt_ms = (uint32_t)elapsed_ms;
-            ctx->last_audio_ns += elapsed_ms * UINT64_C(1000000);
-        }
-    }
+    uint32_t dt_ms = calc_audio_dt_ms(ctx, now_ns, paused);
     ctx->prev_audio_paused = paused;
     inq_audio_update(ctx->audio, dt_ms);
 }
@@ -658,6 +738,11 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
     }
     ctx->router->last_tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
     inq_input_set_ui_mode(ctx->router, want_overlay);
+    bool want_text = inq_frontend_wants_text_input(ctx->frontend);
+    inq_input_set_text_mode(ctx->router, want_text);
+    if (ctx->frontend)
+        inq_frontend_set_ime_preedit(ctx->frontend, inq_input_ime_preedit(ctx->router));
+    inq_platform_set_text_input(want_text);
 }
 
 static void reset_world_panel_scroll(struct interactive_ctx *ctx)
@@ -740,19 +825,44 @@ static void scroll_dialogue(struct interactive_ctx *ctx, int64_t delta)
     ctx->world->dlg.scroll_offset = (int32_t)next;
 }
 
-static void perform_quicksave(struct interactive_ctx *ctx)
+static void copy_quicksave_status(char *out_status, size_t out_status_cap, const char *status)
 {
+    if (out_status && out_status_cap > 0u)
+        (void)snprintf(out_status, out_status_cap, "%s", status);
+}
+
+static void clear_pending_save_target(struct interactive_ctx *ctx)
+{
+    ctx->has_pending_save_target = false;
+    ctx->pending_save_target = (struct inq_save_file_id){0};
+}
+
+static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
+                              const struct inq_save_file_id *expected_existing,
+                              char *out_status, size_t out_status_cap, bool *out_exists,
+                              struct inq_save_file_id *out_existing)
+{
+    if (out_exists != NULL)
+        *out_exists = false;
+    if (out_existing != NULL)
+        *out_existing = (struct inq_save_file_id){0};
+    if (out_status && out_status_cap > 0u)
+        out_status[0] = '\0';
+
     if (!tick_limit_reached(ctx)) {
         if (ctx->world && (ctx->world->dlg.active || ctx->ui_screen == 6)) {
             inq_world_push_log(ctx->world, "Cannot save during dialogue");
-            return;
+            copy_quicksave_status(out_status, out_status_cap, "Cannot save during dialogue");
+            return false;
         }
         if (ctx->world != NULL) {
             struct inq_world_save snap = {0};
             if (!inq_world_save_capture(ctx->world, &snap)) {
-                inq_world_push_log(ctx->world,
-                    ctx->world->dlg.active ? "Cannot save during dialogue" : "Quicksave failed");
-                return;
+                const char *status =
+                    ctx->world->dlg.active ? "Cannot save during dialogue" : "Quicksave failed";
+                inq_world_push_log(ctx->world, status);
+                copy_quicksave_status(out_status, out_status_cap, status);
+                return false;
             }
             if (ctx->save_file_path != NULL) {
                 /* When --save-file is configured, F5/F9 operate strictly on that disk slot. */
@@ -765,7 +875,15 @@ static void perform_quicksave(struct interactive_ctx *ctx)
                 };
                 uint64_t io_start_ns = inq_monotonic_ns();
                 enum inq_save_write_status write_st =
-                    inq_world_save_write_file(ctx->save_file_path, &snap, &meta);
+                    inq_world_save_write_file_ex(ctx->save_file_path, &snap, &meta,
+                                                 allow_overwrite, expected_existing, out_existing);
+                if (write_st == INQ_SAVE_WRITE_EXISTS) {
+                    if (out_exists != NULL)
+                        *out_exists = true;
+                    resync_clock_after_io(ctx, io_start_ns);
+                    inq_world_save_free(&snap);
+                    return false;
+                }
                 char log_msg[INQ_WORLD_LOG_LINE_MAX];
                 const char *status;
                 if (write_st == INQ_SAVE_WRITE_OK) {
@@ -776,21 +894,25 @@ static void perform_quicksave(struct interactive_ctx *ctx)
                     status = "Quicksave failed (disk outcome unknown)";
                 } else {
                     char err[96] = {0};
-                    (void)inq_world_save_check_path(ctx->save_file_path, INQ_SAVE_MODE_CLASSIC,
-                                                   (uint8_t)ctx->world->player_class,
-                                                   err, sizeof err);
+                    bool require_same_class = allow_overwrite && expected_existing == NULL;
+                    (void)inq_world_save_check_path_ex(ctx->save_file_path, INQ_SAVE_MODE_CLASSIC,
+                                                       require_same_class,
+                                                       (uint8_t)ctx->world->player_class,
+                                                       err, sizeof err);
                     (void)snprintf(log_msg, sizeof log_msg,
                                    "Quicksave failed (%s)",
                                    err[0] ? err : "disk save failed");
                     status = log_msg;
                 }
                 inq_world_push_log(ctx->world, status);
+                copy_quicksave_status(out_status, out_status_cap, status);
                 resync_clock_after_io(ctx, io_start_ns);
                 inq_world_save_free(&snap);
                 if (write_st == INQ_SAVE_WRITE_OK || write_st == INQ_SAVE_WRITE_UNSYNCED) {
                     ctx->quicksave_flash++;
+                    return true;
                 }
-                return;
+                return false;
             }
             inq_world_save_free(&ctx->quicksave_world);
             ctx->quicksave_world = snap;
@@ -803,7 +925,11 @@ static void perform_quicksave(struct interactive_ctx *ctx)
         ctx->quicksave_menu_index = ctx->ui_menu_index;
         ctx->has_quicksave = true;
         ctx->quicksave_flash++;
+        copy_quicksave_status(out_status, out_status_cap, "Quicksaved");
+        return true;
     }
+    copy_quicksave_status(out_status, out_status_cap, "Quicksave failed");
+    return false;
 }
 
 static int32_t menu_scroll_row(int32_t scroll_offset)
@@ -894,7 +1020,7 @@ static void activate_menu_row(struct interactive_ctx *ctx, int32_t row)
         ctx->ui_screen = 1;
         break;
     case 2:
-        perform_quicksave(ctx);
+        perform_quicksave(ctx, true, NULL, NULL, 0u, NULL, NULL);
         break;
     case 3:
         ctx->quit_requested = true;
@@ -973,9 +1099,118 @@ static void reconcile_input_after_quickload(struct interactive_ctx *ctx)
     }
 }
 
+enum quickload_result { QL_OK = 0, QL_NONE, QL_FAILED };
+
+static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
+{
+    if (tick_limit_reached(ctx))
+        return QL_FAILED;
+    if (ctx->save_file_path != NULL &&
+        (ctx->world != NULL || ctx->gamedata_dir != NULL)) {
+        bool had_world = (ctx->world != NULL);
+        struct inq_world_save disk_snap = {0};
+        struct inq_save_meta disk_meta = {0};
+        uint64_t io_start_ns = inq_monotonic_ns();
+        enum inq_save_read_status read_status = inq_world_save_read_private_file_status(
+            ctx->save_file_path, INQ_SAVE_MODE_CLASSIC, &disk_snap, &disk_meta);
+        bool read_ok = (read_status == INQ_SAVE_READ_OK);
+        bool restored = false;
+        if (had_world) {
+            restored = read_ok && inq_world_save_restore(ctx->world, &disk_snap,
+                                                         ctx->cfg->width, ctx->cfg->height);
+        } else if (read_ok &&
+                   inq_world_valid_level_name(disk_snap.level_name, sizeof disk_snap.level_name)) {
+            struct inq_world *next_world = calloc(1u, sizeof *next_world);
+            if (next_world && inq_world_init_from_save(next_world, ctx->gamedata_dir, &disk_snap,
+                                                       ctx->cfg->width, ctx->cfg->height)) {
+                ctx->world = next_world;
+                ctx->ui_screen = 0;
+                ctx->manual_paused = false;
+                ctx->scroll_offset = 0;
+                restored = true;
+            } else {
+                free(next_world);
+            }
+        }
+        inq_world_save_free(&disk_snap);
+        resync_clock_after_io(ctx, io_start_ns);
+        if (read_status == INQ_SAVE_READ_MISSING)
+            return QL_NONE;
+        if (!restored)
+            return QL_FAILED;
+        if (!had_world && ctx->audio) {
+            inq_audio_reset_session(ctx->audio);
+            ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
+            ctx->prev_audio_screen = 0;
+            ctx->prev_audio_paused = false;
+            ctx->prev_frontend_open = false;
+        }
+        ctx->ui_menu_index = 0;
+        /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
+        if (ctx->ui_screen == 6) ctx->ui_screen = 0;
+        int32_t min_s = (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
+            ? 0 : -120;
+        int32_t max_s = world_panel_max_scroll(ctx);
+        if (max_s < min_s) max_s = min_s;
+        ctx->scroll_offset = clamp_i32_local(ctx->scroll_offset, min_s, max_s);
+        int32_t detail_max = INT32_MAX;
+        if (ctx->ui_screen == 2) {
+            detail_max = inq_world_journal_detail_max_scroll(
+                ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+        }
+        ctx->world->journal_detail_scroll =
+            clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
+        ctx->stop_on_resume = false;
+        ctx->reconcile_pad_on_resume = false;
+        ctx->has_resume_move = false;
+        ctx->router->last_tick = ctx->world->tick;
+        reconcile_input_after_quickload(ctx);
+        ctx->quicksave_flash++;
+        return QL_OK;
+    } else if (ctx->has_quicksave && (!ctx->world || ctx->has_world_quicksave)) {
+        if (ctx->world) {
+            if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
+                                        ctx->cfg->width, ctx->cfg->height)) return QL_FAILED;
+            /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
+            if (ctx->ui_screen == 6) ctx->ui_screen = 0;
+            if (ctx->ui_screen == ctx->quicksave_ui_screen) {
+                int32_t min_s =
+                    (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
+                    ? 0 : -120;
+                int32_t max_s = world_panel_max_scroll(ctx);
+                if (max_s < min_s) max_s = min_s;
+                ctx->scroll_offset = clamp_i32_local(ctx->quicksave_scroll, min_s, max_s);
+                int32_t detail_max = INT32_MAX;
+                if (ctx->ui_screen == 2) {
+                    detail_max = inq_world_journal_detail_max_scroll(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+                }
+                ctx->world->journal_detail_scroll =
+                    clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
+            } else {
+                ctx->scroll_offset = 0;
+                ctx->world->journal_detail_scroll = 0;
+            }
+        } else {
+            ctx->scroll_offset = ctx->quicksave_scroll;
+            ctx->sim = ctx->quicksave_sim;
+        }
+        ctx->ui_menu_index = ctx->quicksave_menu_index;
+        ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0,
+                                            (ctx->world && ctx->ui_screen == 4) ? 4 : 3);
+        ctx->stop_on_resume = false;
+        ctx->reconcile_pad_on_resume = false;
+        ctx->has_resume_move = false;
+        ctx->router->last_tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
+        reconcile_input_after_quickload(ctx);
+        ctx->quicksave_flash++;
+        return QL_OK;
+    }
+    return QL_NONE;
+}
+
 static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
 {
-    bool sim_locked = tick_limit_reached(ctx);
     switch (cmd->kind) {
     case INQ_CMD_MENU_NAV: {
         int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
@@ -1109,85 +1344,16 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         ctx->drag_y = cmd->y;
         break;
     case INQ_CMD_QUICKSAVE:
-        perform_quicksave(ctx);
+        (void)perform_quicksave(ctx, true, NULL, NULL, 0u, NULL, NULL);
         break;
-    case INQ_CMD_QUICKLOAD:
-        if (!sim_locked && ctx->world != NULL && ctx->save_file_path != NULL) {
-            struct inq_world_save disk_snap = {0};
-            struct inq_save_meta disk_meta = {0};
-            uint64_t io_start_ns = inq_monotonic_ns();
-            bool read_ok = inq_world_save_read_private_file(ctx->save_file_path,
-                                                            INQ_SAVE_MODE_CLASSIC,
-                                                            &disk_snap, &disk_meta);
-            bool restored = read_ok &&
-                            inq_world_save_restore(ctx->world, &disk_snap,
-                                                   ctx->cfg->width, ctx->cfg->height);
-            inq_world_save_free(&disk_snap);
-            resync_clock_after_io(ctx, io_start_ns);
-            if (!restored) {
-                inq_world_push_log(ctx->world, "Quickload failed");
-                break;
-            }
-            ctx->ui_menu_index = 0;
-            /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
-            if (ctx->ui_screen == 6) ctx->ui_screen = 0;
-            int32_t min_s = (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
-                ? 0 : -120;
-            int32_t max_s = world_panel_max_scroll(ctx);
-            if (max_s < min_s) max_s = min_s;
-            ctx->scroll_offset = clamp_i32_local(ctx->scroll_offset, min_s, max_s);
-            int32_t detail_max = INT32_MAX;
-            if (ctx->ui_screen == 2) {
-                detail_max = inq_world_journal_detail_max_scroll(
-                    ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
-            }
-            ctx->world->journal_detail_scroll =
-                clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
-            ctx->stop_on_resume = false;
-            ctx->reconcile_pad_on_resume = false;
-            ctx->has_resume_move = false;
-            ctx->router->last_tick = ctx->world->tick;
-            reconcile_input_after_quickload(ctx);
-            ctx->quicksave_flash++;
-        } else if (!sim_locked && ctx->has_quicksave && (!ctx->world || ctx->has_world_quicksave)) {
-            if (ctx->world) {
-                if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
-                                            ctx->cfg->width, ctx->cfg->height)) break;
-                /* Snapshots are never captured during active dialogue (inq_world_save_capture rejects dlg.active); close any open dialogue screen on restore. */
-                if (ctx->ui_screen == 6) ctx->ui_screen = 0;
-                if (ctx->ui_screen == ctx->quicksave_ui_screen) {
-                    int32_t min_s =
-                        (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)
-                        ? 0 : -120;
-                    int32_t max_s = world_panel_max_scroll(ctx);
-                    if (max_s < min_s) max_s = min_s;
-                    ctx->scroll_offset = clamp_i32_local(ctx->quicksave_scroll, min_s, max_s);
-                    int32_t detail_max = INT32_MAX;
-                    if (ctx->ui_screen == 2) {
-                        detail_max = inq_world_journal_detail_max_scroll(
-                            ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
-                    }
-                    ctx->world->journal_detail_scroll =
-                        clamp_i32_local(ctx->world->journal_detail_scroll, 0, detail_max);
-                } else {
-                    ctx->scroll_offset = 0;
-                    ctx->world->journal_detail_scroll = 0;
-                }
-            } else {
-                ctx->scroll_offset = ctx->quicksave_scroll;
-                ctx->sim = ctx->quicksave_sim;
-            }
-            ctx->ui_menu_index = ctx->quicksave_menu_index;
-            ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0,
-                                                (ctx->world && ctx->ui_screen == 4) ? 4 : 3);
-            ctx->stop_on_resume = false;
-            ctx->reconcile_pad_on_resume = false;
-            ctx->has_resume_move = false;
-            ctx->router->last_tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
-            reconcile_input_after_quickload(ctx);
-            ctx->quicksave_flash++;
+    case INQ_CMD_QUICKLOAD: {
+        enum quickload_result ql = perform_quickload(ctx);
+        if (ql != QL_OK && ctx->world != NULL) {
+            inq_world_push_log(ctx->world,
+                               ql == QL_NONE ? "No quicksave available" : "Quickload failed");
         }
         break;
+    }
     case INQ_CMD_PRIMARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
             if (ctx->ui_screen == 6 && ctx->world) {
@@ -1367,12 +1533,336 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
     return true;
 }
 
+static void drain_frontend_sfx(struct interactive_ctx *ctx);
+
+static void report_frontend_quicksave(struct interactive_ctx *ctx, bool saved, const char *status)
+{
+    ctx->disk_save_cache.valid = false;
+    (void)refresh_frontend_disk_save(ctx, 0u, false);
+    inq_frontend_set_has_quicksave(ctx->frontend,
+        ctx->has_quicksave && ctx->has_world_quicksave && ctx->save_file_path == NULL);
+    inq_frontend_set_status(ctx->frontend,
+        status[0] ? status : (saved ? "Quicksaved" : "Quicksave failed"));
+}
+
+static void handle_frontend_prompt_save(struct interactive_ctx *ctx);
+
+static void handle_frontend_quicksave(struct interactive_ctx *ctx)
+{
+    if (inq_frontend_has_confirm(ctx->frontend))
+        return;
+    if (!ctx->world) {
+        inq_frontend_set_status(ctx->frontend, "Start a game before quicksaving");
+        return;
+    }
+    if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+        inq_frontend_set_status(ctx->frontend, "Quicksave unavailable in static mode");
+        return;
+    }
+
+    bool have_expected = ctx->has_pending_save_target && ctx->pending_save_target.valid;
+    struct inq_save_file_id expected = ctx->pending_save_target;
+    clear_pending_save_target(ctx);
+
+    char status[INQ_WORLD_LOG_LINE_MAX] = {0};
+    if (ctx->save_file_path != NULL) {
+        if (!have_expected) {
+            handle_frontend_prompt_save(ctx);
+            return;
+        }
+        bool exists = false;
+        struct inq_save_file_id fresh_id = {0};
+        bool saved = perform_quicksave(ctx, true, &expected, status, sizeof status,
+                                       &exists, &fresh_id);
+        if (exists) {
+            ctx->disk_save_cache.valid = false;
+            (void)refresh_frontend_disk_save(ctx, 0u, false);
+            if (fresh_id.valid && inq_frontend_prompt_save(ctx->frontend)) {
+                ctx->pending_save_target = fresh_id;
+                ctx->has_pending_save_target = true;
+                inq_frontend_set_status(ctx->frontend,
+                                        "Save slot changed on disk; confirm overwrite again");
+                drain_frontend_sfx(ctx);
+            } else {
+                report_frontend_quicksave(ctx, false, "Save slot changed on disk");
+            }
+            return;
+        }
+        report_frontend_quicksave(ctx, saved, status);
+        return;
+    }
+
+    bool saved = perform_quicksave(ctx, true, NULL, status, sizeof status, NULL, NULL);
+    report_frontend_quicksave(ctx, saved, status);
+}
+
+static void handle_frontend_prompt_save(struct interactive_ctx *ctx)
+{
+    if (inq_frontend_has_confirm(ctx->frontend))
+        return;
+    if (!ctx->world) {
+        inq_frontend_set_status(ctx->frontend, "Start a game before quicksaving");
+        return;
+    }
+    if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+        inq_frontend_set_status(ctx->frontend, "Quicksave unavailable in static mode");
+        return;
+    }
+    if (ctx->world->dlg.active || ctx->ui_screen == 6) {
+        inq_frontend_set_status(ctx->frontend, "Cannot save during dialogue");
+        return;
+    }
+
+    clear_pending_save_target(ctx);
+
+    char status[INQ_WORLD_LOG_LINE_MAX] = {0};
+    bool exists = false;
+    bool saved = false;
+    struct inq_save_file_id existing_id = {0};
+    if (ctx->save_file_path != NULL) {
+        saved = perform_quicksave(ctx, false, NULL, status, sizeof status, &exists, &existing_id);
+    } else {
+        exists = ctx->has_quicksave && ctx->has_world_quicksave;
+    }
+    if (exists) {
+        if (ctx->save_file_path != NULL) {
+            ctx->disk_save_cache.valid = false;
+            (void)refresh_frontend_disk_save(ctx, 0u, false);
+            if (!existing_id.valid) {
+                report_frontend_quicksave(ctx, false, "Quicksave failed");
+                return;
+            }
+        }
+        if (inq_frontend_prompt_save(ctx->frontend)) {
+            if (ctx->save_file_path != NULL) {
+                ctx->pending_save_target = existing_id;
+                ctx->has_pending_save_target = true;
+            }
+            drain_frontend_sfx(ctx);
+        }
+        return;
+    }
+
+    if (ctx->audio && !ctx->static_menu_mode) {
+        inq_audio_set_paused(ctx->audio, false);
+        inq_audio_play_sfx_path(ctx->audio, "audio/ui/dialog_select.wav", 100u);
+    }
+    if (ctx->save_file_path == NULL)
+        handle_frontend_quicksave(ctx);
+    else
+        report_frontend_quicksave(ctx, saved, status);
+}
+
+static void handle_frontend_quickload(struct interactive_ctx *ctx)
+{
+    if (inq_frontend_has_confirm(ctx->frontend))
+        return;
+    if (!ctx->world && ctx->save_file_path == NULL) {
+        inq_frontend_set_status(ctx->frontend, inq_world_save_disk_supported()
+                                ? "Start a game first, or pass --save-file to quickload"
+                                : "Start a game first before quickloading");
+    } else if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+        inq_frontend_set_status(ctx->frontend, "Quickload unavailable in static mode");
+    } else {
+        enum quickload_result ql = perform_quickload(ctx);
+        if (ql == QL_OK) {
+            inq_frontend_close(ctx->frontend);
+            ctx->manual_paused = false;
+            ctx->ui_screen = 0;
+        } else {
+            if (ctx->save_file_path != NULL) {
+                ctx->disk_save_cache.valid = false;
+                (void)refresh_frontend_disk_save(ctx, 0u, false);
+            }
+            inq_frontend_set_status(ctx->frontend,
+                                    ql == QL_NONE ? "No quicksave available" : "Quickload failed");
+        }
+    }
+}
+
+static void handle_frontend_prompt_load(struct interactive_ctx *ctx)
+{
+    if (inq_frontend_has_confirm(ctx->frontend))
+        return;
+    if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+        inq_frontend_set_status(ctx->frontend, "Quickload unavailable in static mode");
+        return;
+    }
+    bool mem_ok = ctx->has_quicksave && ctx->has_world_quicksave &&
+                  ctx->save_file_path == NULL;
+    enum inq_save_read_status disk_st = refresh_frontend_disk_save(ctx, 0u, false);
+    bool disk_ok = (disk_st == INQ_SAVE_READ_OK);
+    inq_frontend_set_has_quicksave(ctx->frontend, mem_ok);
+    if (!(mem_ok || disk_ok)) {
+        inq_frontend_set_status(ctx->frontend,
+            ctx->save_file_path != NULL && disk_st == INQ_SAVE_READ_FAILED
+            ? "Quickload failed" : "No quicksave available");
+    } else if (inq_frontend_prompt_load(ctx->frontend)) {
+        drain_frontend_sfx(ctx);
+    }
+}
+
+static void drain_frontend_sfx(struct interactive_ctx *ctx)
+{
+    enum inq_fe_sfx sfx;
+    while ((sfx = inq_frontend_pop_sfx(ctx->frontend)) != INQ_FE_SFX_NONE) {
+        if (ctx->audio && !ctx->static_menu_mode) {
+            inq_audio_set_paused(ctx->audio, false);
+            if (sfx == INQ_FE_SFX_CLICK)
+                inq_audio_play_sfx_path(ctx->audio, "audio/ui/dialog_select.wav", 100u);
+            else if (sfx == INQ_FE_SFX_STAT_POINT)
+                inq_audio_play_sfx_path(ctx->audio, "audio/ui/add_point.wav", 100u);
+        }
+    }
+}
+
+static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd,
+                                uint64_t at_time_ns)
+{
+    if (cmd->kind == INQ_CMD_QUICKSAVE) {
+        handle_frontend_prompt_save(ctx);
+        sync_overlay_state(ctx, at_time_ns);
+        return;
+    }
+
+    if (cmd->kind == INQ_CMD_QUICKLOAD) {
+        if (inq_frontend_has_confirm(ctx->frontend))
+            return;
+        if (!ctx->world && ctx->save_file_path == NULL) {
+            inq_frontend_set_status(ctx->frontend, inq_world_save_disk_supported()
+                                    ? "Start a game first, or pass --save-file to quickload"
+                                    : "Start a game first before quickloading");
+        } else if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+            inq_frontend_set_status(ctx->frontend, "Quickload unavailable in static mode");
+        } else if (ctx->world != NULL) {
+            handle_frontend_prompt_load(ctx);
+        } else {
+            handle_frontend_quickload(ctx);
+        }
+        sync_overlay_state(ctx, at_time_ns);
+        return;
+    }
+
+    if (!is_ui_cmd(cmd->kind) &&
+        !((cmd->kind == INQ_CMD_PRIMARY_ACTION || cmd->kind == INQ_CMD_SECONDARY_ACTION) &&
+          cmd->param != 0u) &&
+        cmd->kind != INQ_CMD_PAUSE_TOGGLE && cmd->kind != INQ_CMD_HOTBAR_SLOT)
+        return;
+
+    struct inq_fe_action act = {0};
+    enum inq_fe_screen prev_screen = inq_frontend_screen(ctx->frontend);
+    (void)inq_frontend_apply_cmd(ctx->frontend, cmd, ctx->cfg->width, ctx->cfg->height, &act);
+    if (act.kind != INQ_FE_ACT_QUICKSAVE && !inq_frontend_has_confirm(ctx->frontend))
+        clear_pending_save_target(ctx);
+    if (act.kind == INQ_FE_ACT_OPTIONS_CHANGED) {
+        ctx->master_volume = act.options.master_volume;
+        ctx->music_volume = act.options.music_volume;
+        ctx->sfx_volume = act.options.sfx_volume;
+        if (ctx->audio != NULL)
+            inq_audio_set_volumes(ctx->audio, ctx->master_volume, ctx->music_volume,
+                                  ctx->sfx_volume);
+    }
+    drain_frontend_sfx(ctx);
+
+    switch (act.kind) {
+    case INQ_FE_ACT_OPTIONS_CHANGED:
+        break;
+    case INQ_FE_ACT_RESUME:
+        inq_frontend_close(ctx->frontend);
+        ctx->manual_paused = false;
+        ctx->ui_screen = 0;
+        break;
+    case INQ_FE_ACT_QUIT:
+        ctx->quit_requested = true;
+        break;
+    case INQ_FE_ACT_QUICKSAVE:
+        handle_frontend_quicksave(ctx);
+        break;
+    case INQ_FE_ACT_PROMPT_SAVE:
+        handle_frontend_prompt_save(ctx);
+        break;
+    case INQ_FE_ACT_QUICKLOAD:
+        handle_frontend_quickload(ctx);
+        break;
+    case INQ_FE_ACT_PROMPT_LOAD:
+        handle_frontend_prompt_load(ctx);
+        break;
+    case INQ_FE_ACT_START_NEW_GAME: {
+        if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
+            inq_frontend_set_status(ctx->frontend, "Start Game unavailable in static mode");
+            break;
+        }
+        uint64_t io_start_ns = inq_monotonic_ns();
+        struct inq_world *next_world = calloc(1u, sizeof *next_world);
+        struct inq_world_create_opts wopts = {
+            .player_class = act.new_game.player_class,
+            .portrait_index = act.new_game.portrait_index,
+            .difficulty = act.new_game.difficulty,
+            .player_name = act.new_game.player_name[0] ? act.new_game.player_name : NULL,
+            .has_custom_stats = true,
+            .str = act.new_game.str,
+            .dex = act.new_game.dex,
+            .con = act.new_game.con,
+            .intel = act.new_game.intel,
+            .cha = act.new_game.speed /* BaseAttrib_5 (Speed) */
+        };
+        if (!next_world || !ctx->gamedata_dir ||
+            !inq_world_init_ex(next_world, ctx->gamedata_dir, &wopts,
+                               ctx->cfg->width, ctx->cfg->height)) {
+            free(next_world);
+            inq_frontend_set_status(ctx->frontend, "Failed to start new game");
+            resync_clock_after_io(ctx, io_start_ns);
+            break;
+        }
+        if (ctx->world) {
+            inq_world_destroy(ctx->world);
+            free(ctx->world);
+        }
+        ctx->world = next_world;
+        inq_world_save_free(&ctx->quicksave_world);
+        ctx->has_quicksave = false;
+        ctx->has_world_quicksave = false;
+        ctx->ui_screen = 0;
+        ctx->manual_paused = false;
+        ctx->scroll_offset = 0;
+        ctx->stop_on_resume = false;
+        ctx->reconcile_pad_on_resume = false;
+        ctx->has_resume_move = false;
+        inq_frontend_close(ctx->frontend);
+        if (ctx->audio) {
+            inq_audio_reset_session(ctx->audio);
+            ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
+            ctx->prev_audio_screen = 0;
+            ctx->prev_audio_paused = false;
+            ctx->prev_frontend_open = false;
+        }
+        resync_clock_after_io(ctx, io_start_ns);
+        break;
+    }
+    case INQ_FE_ACT_NONE:
+        break;
+    }
+    if (prev_screen != INQ_FE_MAIN && inq_frontend_screen(ctx->frontend) == INQ_FE_MAIN &&
+        ctx->save_file_path != NULL) {
+        (void)refresh_frontend_disk_save(ctx, at_time_ns, false);
+    }
+    sync_overlay_state(ctx, at_time_ns);
+}
+
 static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
 {
     if (tick_limit_reached(ctx) || ctx->quit_requested) return;
     struct inq_input_cmd cmd;
     while (!tick_limit_reached(ctx) && !ctx->quit_requested &&
            inq_input_pop(ctx->router, &cmd)) {
+        if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
+            /* Reuse overlay movement reconciliation when a world is paused. */
+            if (!ctx->world || ctx->static_menu_mode ||
+                (cmd.kind != INQ_CMD_STOP_HOLD && cmd.kind != INQ_CMD_MOVE_DIR)) {
+                handle_frontend_cmd(ctx, &cmd, at_time_ns);
+                continue;
+            }
+        }
         if (ctx->static_menu_mode) {
             /* D-015 --pace event: static menu/UI session (0 sim ticks); Esc/Space exits root menu. */
             if (cmd.kind == INQ_CMD_PAUSE_TOGGLE) {
@@ -1394,6 +1884,11 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                     inq_world_dialogue_close(ctx->world);
                 }
                 ctx->ui_screen = 0;
+            } else if (ctx->world && ctx->frontend) {
+                inq_frontend_open(ctx->frontend, INQ_FE_MAIN, true);
+                (void)refresh_frontend_disk_save(ctx, at_time_ns, false);
+                inq_frontend_set_has_quicksave(ctx->frontend,
+                    ctx->has_quicksave && ctx->has_world_quicksave && ctx->save_file_path == NULL);
             } else {
                 ctx->manual_paused = true;
             }
@@ -1527,6 +2022,7 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     uint64_t ev_ns = inq_platform_event_time_ns(ev_ptr, now_ns);
     if (ev_ns < ctx->last_clock_ns) ev_ns = ctx->last_clock_ns;
     if (ev_ns < ctx->last_event_ns) ev_ns = ctx->last_event_ns;
+
     ctx->last_event_ns = ev_ns;
     uint64_t pre_ev_ns = (ev_ns > 0u) ? (ev_ns - 1u) : 0u;
     advance_clock_to(ctx, pre_ev_ns);
@@ -1538,6 +2034,8 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
     (void)inq_input_feed_sdl_event(ctx->router, ev_ptr, tick,
                                    ev_ns / UINT64_C(1000000));
+    if (ctx->frontend)
+        inq_frontend_set_ime_preedit(ctx->frontend, inq_input_ime_preedit(ctx->router));
     drain_input_cmds(ctx, ev_ns);
 }
 
@@ -1725,6 +2223,11 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                                      const struct interactive_ctx *ctx,
                                      const struct visual_snapshot *vis)
 {
+    if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
+        inq_frontend_render(ctx->frontend, scene, cfg->width, cfg->height,
+                            vis->cursor_x, vis->cursor_y);
+        return;
+    }
     if (ctx->world) {
         struct world_overlay_ctx ov = { (int32_t)cfg->width, (int32_t)cfg->height, vis };
         inq_world_render_scene(scene, ctx->world, cfg->width, cfg->height,
@@ -1830,6 +2333,7 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
 }
 
 struct interactive_opts {
+    bool start_menu;
     const char *gamedata_dir;
     const char *level_name;
     bool has_class;
@@ -1893,9 +2397,31 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     }
 
     ctx->cfg = cfg;
+    ctx->master_volume = cfg->master_volume;
+    ctx->music_volume = cfg->music_volume;
+    ctx->sfx_volume = cfg->sfx_volume;
+    ctx->gamedata_dir = iopts ? iopts->gamedata_dir : NULL;
     ctx->dump_frame_path = iopts ? iopts->dump_frame_path : NULL;
     ctx->save_file_path = iopts ? iopts->save_file_path : NULL;
-    if (iopts && iopts->gamedata_dir) {
+    bool boot_to_menu = iopts && iopts->gamedata_dir && iopts->start_menu;
+    if (iopts && iopts->gamedata_dir && (boot_to_menu || iopts->dump_frame_path == NULL)) {
+        ctx->frontend = inq_frontend_create(iopts->gamedata_dir);
+        if (!ctx->frontend) {
+            if (boot_to_menu) {
+                fputs("inquisitorport: failed to load GameData or frontend\n", stderr);
+                goto cleanup;
+            }
+            fputs("inquisitorport: warning: frontend creation failed\n", stderr);
+        } else {
+            inq_frontend_set_options(ctx->frontend, ctx->master_volume, ctx->music_volume,
+                                     ctx->sfx_volume);
+            if (boot_to_menu) {
+                inq_frontend_open(ctx->frontend, INQ_FE_MAIN, false);
+                (void)refresh_frontend_disk_save(ctx, 0u, false);
+            }
+        }
+    }
+    if (iopts && iopts->gamedata_dir && !boot_to_menu) {
         bool have_loaded = iopts->load_save_path != NULL;
         if (have_loaded &&
             (!inq_world_save_read_file(iopts->load_save_path, INQ_SAVE_MODE_CLASSIC,
@@ -1977,13 +2503,14 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     sync_overlay_state(ctx, ctx->last_clock_ns);
     sync_pacer_next_tick(ctx, ctx->last_clock_ns);
 
-    if (ctx->world != NULL && ctx->dump_frame_path == NULL) {
-        ctx->audio = inq_audio_create(iopts->gamedata_dir, cfg->master_volume,
-                                      cfg->music_volume, cfg->sfx_volume, false);
+    if (ctx->gamedata_dir != NULL && ctx->dump_frame_path == NULL) {
+        ctx->audio = inq_audio_create(ctx->gamedata_dir, ctx->master_volume,
+                                      ctx->music_volume, ctx->sfx_volume, false);
         ctx->last_audio_ns = ctx->last_clock_ns;
         ctx->prev_audio_screen = ctx->ui_screen;
-        ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
-        ctx->prev_audio_paused = (ctx->manual_paused || ctx->static_menu_mode);
+        ctx->prev_audio_reset_seq = ctx->world ? ctx->world->audio_reset_seq : 0u;
+        ctx->prev_audio_paused = (ctx->world != NULL) &&
+                                 (ctx->manual_paused || ctx->static_menu_mode);
         sync_world_audio(ctx, ctx->last_clock_ns);
     }
 
@@ -1992,7 +2519,9 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             struct visual_snapshot vis = compute_visual_snapshot(ctx);
             render_interactive_scene(scene, cfg, ctx, &vis);
             bool presented = inq_renderer_present(ren, scene);
-            if (ctx->world && ctx->world->img_cache)
+            if (vis.fe_open && ctx->frontend)
+                inq_frontend_end_frame(ctx->frontend);
+            else if (ctx->world && ctx->world->img_cache)
                 inq_img_cache_end_frame(ctx->world->img_cache);
             if (!presented) {
                 fputs("inquisitorport: renderer present failed\n", stderr);
@@ -2007,7 +2536,20 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
         uint64_t now_ns = inq_monotonic_ns();
         uint64_t input_timer_ns = inq_input_next_timer_ns(ctx->router, now_ns);
-        int32_t timeout_ms = inq_pacer_next_timeout_ms(&ctx->pacer, now_ns, input_timer_ns);
+        uint64_t next_timer_ns = input_timer_ns;
+        if (!ctx->static_menu_mode && ctx->save_file_path != NULL &&
+            inq_world_save_disk_supported() && ctx->frontend &&
+            inq_frontend_screen(ctx->frontend) == INQ_FE_MAIN &&
+            !inq_frontend_has_confirm(ctx->frontend)) {
+            uint64_t probe_due_ns = now_ns;
+            if (ctx->last_disk_probe_ns != 0u &&
+                !inq_add_u64(ctx->last_disk_probe_ns, UINT64_C(500000000), &probe_due_ns)) {
+                probe_due_ns = UINT64_MAX;
+            }
+            if (probe_due_ns < next_timer_ns)
+                next_timer_ns = probe_due_ns;
+        }
+        int32_t timeout_ms = inq_pacer_next_timeout_ms(&ctx->pacer, now_ns, next_timer_ns);
         struct inq_event_wait_result wait_res = {0};
         if (!inq_window_wait_events(win, timeout_ms, on_interactive_event, ctx, &wait_res)) {
             fputs("inquisitorport: event wait failed\n", stderr);
@@ -2039,6 +2581,11 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             if (ctx->quit_requested) break;
         }
         sync_world_audio(ctx, step_now);
+        if (!ctx->static_menu_mode && ctx->save_file_path != NULL && ctx->frontend &&
+            inq_frontend_screen(ctx->frontend) == INQ_FE_MAIN &&
+            !inq_frontend_has_confirm(ctx->frontend)) {
+            (void)refresh_frontend_disk_save(ctx, step_now, !wait_res.window_damaged);
+        }
         mark_dirty_if_visual_changed(ctx);
         if (!inq_pacer_should_render(&ctx->pacer) && tick_limit_reached(ctx)) {
             break;
@@ -2057,7 +2604,8 @@ cleanup:
         if (rc == 0) {
             uint64_t rdigest = inq_renderer_last_digest(ren);
             uint64_t sdigest = ctx->world ? inq_world_digest(ctx->world)
-                                         : inq_sim_digest(&ctx->sim);
+                               : ctx->frontend ? inq_frontend_visual_hash(ctx->frontend)
+                                               : inq_sim_digest(&ctx->sim);
             uint64_t sticks = ctx->ticks_executed;
             printf("RESULT mode=interactive ticks=%" PRIu64 " frames=%" PRIu64
                    " seed=0x%016" PRIx64 " digest=0x%016" PRIx64
@@ -2070,6 +2618,9 @@ cleanup:
     inq_window_destroy(win);
     inq_audio_destroy(ctx->audio);
     ctx->audio = NULL;
+    inq_platform_set_text_input(false);
+    inq_frontend_destroy(ctx->frontend);
+    ctx->frontend = NULL;
     inq_platform_shutdown();
     inq_world_save_free(&ctx->quicksave_world);
     if (ctx->world) {
@@ -2104,7 +2655,7 @@ int main(int argc, char *argv[])
             printf("Usage: inquisitorport [--version|--help] "
                    "[--ticks <N>|--replay <N>|--interactive] [--seed <u64>] "
                    "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>] "
-                   "[--gamedata <dir>] [--level <name>] [--spawn <x,y>] "
+                   "[--gamedata <dir>] [--menu] [--level <name>] [--spawn <x,y>] "
                    "[--class <paladin|priest|thief>] [--dump-frame <path.ppm>]%s\n",
                    disk_supported ? " [--save-file <path>] [--load-save <path>]" : "");
             puts("  --pace event: static menu/UI session (0 sim ticks; Esc/Space exits root menu)");
@@ -2140,6 +2691,8 @@ int main(int argc, char *argv[])
             have_replay = true;
         } else if (strcmp(arg, "--interactive") == 0) {
             interactive = true;
+        } else if (strcmp(arg, "--menu") == 0) {
+            iopts.start_menu = true;
         } else if (strcmp(arg, "--max-ticks") == 0) {
             if (i + 1 >= argc || !parse_tick_count(argv[++i], &max_ticks)) {
                 fputs("inquisitorport: invalid --max-ticks value\n", stderr);
@@ -2207,6 +2760,24 @@ int main(int argc, char *argv[])
 
     if ((have_ticks ? 1 : 0) + (have_replay ? 1 : 0) + (interactive ? 1 : 0) > 1) {
         fputs("inquisitorport: --ticks, --replay, and --interactive are mutually exclusive\n", stderr);
+        return 2;
+    }
+    if (!interactive && iopts.start_menu) {
+        fputs("inquisitorport: --menu requires --interactive\n", stderr);
+        return 2;
+    }
+    if (!iopts.gamedata_dir && iopts.start_menu) {
+        fputs("inquisitorport: --menu requires --gamedata\n", stderr);
+        return 2;
+    }
+    if (iopts.start_menu &&
+        (iopts.level_name || iopts.has_spawn || iopts.has_class || iopts.load_save_path)) {
+        fputs("inquisitorport: --menu cannot be combined with --level, --spawn, --class, or --load-save\n",
+              stderr);
+        return 2;
+    }
+    if (iopts.start_menu && pace_mode == INQ_PACE_EVENT_ONLY) {
+        fputs("inquisitorport: --menu cannot be combined with --pace event\n", stderr);
         return 2;
     }
     if (!interactive && iopts.has_class) {

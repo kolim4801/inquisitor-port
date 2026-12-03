@@ -17,7 +17,8 @@ enum inq_save_write_status {
     INQ_SAVE_WRITE_OK = 0,       /* file written, synced, published, and parent directory synced */
     INQ_SAVE_WRITE_UNSYNCED = 1, /* file written, synced, and published, but parent sync/close failed */
     INQ_SAVE_WRITE_FAILED = 2,   /* failed without modifying the target path */
-    INQ_SAVE_WRITE_UNKNOWN = 3   /* publication failed and its outcome is uncertain */
+    INQ_SAVE_WRITE_UNKNOWN = 3,  /* publication failed and its outcome is uncertain */
+    INQ_SAVE_WRITE_EXISTS = 4   /* no-overwrite write refused an existing target */
 };
 
 struct inq_save_meta {
@@ -62,13 +63,46 @@ bool inq_world_save_disk_supported(void);
 enum inq_save_write_status inq_world_save_write_file(const char *path,
                                                      const struct inq_world_save *save,
                                                      const struct inq_save_meta *meta);
+struct inq_save_file_id {
+    bool valid;
+    uint64_t parent_dev, parent_ino, dev, ino, nlink, size;
+    uint32_t file_mode, uid;
+    int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
+    uint64_t content_hash;
+};
+
+/* The legacy wrapper (true, NULL, NULL) also rejects different-class saves.
+ * All forms return INQ_SAVE_WRITE_FAILED for non-private, unrelated or corrupt
+ * targets and opposite-mode saves.
+ * With (false, NULL), atomically create if absent. For an existing private
+ * same-mode save of any valid class, return INQ_SAVE_WRITE_EXISTS and report
+ * its identity in out_existing if provided.
+ * A non-NULL expected_existing requires allow_overwrite and a valid identity,
+ * otherwise return INQ_SAVE_WRITE_FAILED. Overwrite a private same-mode save
+ * of any valid class only when its live identity matches. On a valid mismatch,
+ * return INQ_SAVE_WRITE_EXISTS and report the live identity without modifying
+ * the file. If absent, publish without replacement and re-verify on EEXIST.
+ * out_existing, when provided, is cleared unless an identity is reported.
+ * expected_existing and out_existing may safely alias the same struct inq_save_file_id. */
+enum inq_save_write_status inq_world_save_write_file_ex(const char *path,
+                                                        const struct inq_world_save *save,
+                                                        const struct inq_save_meta *meta,
+                                                        bool allow_overwrite,
+                                                        const struct inq_save_file_id *expected_existing,
+                                                        struct inq_save_file_id *out_existing);
 /* Read-only preflight for inq_world_save_write_file. Verifies the parent directory,
  * /proc/self/fd, any existing .inqs.lock or .inqs.tmp, and any existing target save without
  * creating files or acquiring locks. On failure, writes a short reason to err_buf
- * if supplied with a nonzero err_cap. */
+ * if supplied with a nonzero err_cap. inq_world_save_check_path forwards with
+ * require_same_class = true. With require_same_class = false, any valid private
+ * same-mode save is accepted regardless of class. Parent, procfs, lock, staging,
+ * corrupt-save and opposite-mode errors are still reported. */
 bool inq_world_save_check_path(const char *path, enum inq_save_mode mode,
                               uint8_t player_class,
                               char *err_buf, size_t err_cap);
+bool inq_world_save_check_path_ex(const char *path, enum inq_save_mode mode,
+                                 bool require_same_class, uint8_t player_class,
+                                 char *err_buf, size_t err_cap);
 /* Decodes format v1 and v2 with the same v1 defaults as inq_world_save_decode.
  * Requires accessible /proc/self/fd and a non-symlink regular file.
  * out_save must be zero-initialized or hold an owned snapshot. out_meta may be NULL. */
@@ -80,6 +114,39 @@ bool inq_world_save_read_file(const char *path, enum inq_save_mode expected_mode
 bool inq_world_save_read_private_file(const char *path, enum inq_save_mode expected_mode,
                                       struct inq_world_save *out_save,
                                       struct inq_save_meta *out_meta);
+enum inq_save_read_status {
+    INQ_SAVE_READ_OK = 0,
+    INQ_SAVE_READ_MISSING,
+    INQ_SAVE_READ_FAILED
+};
+/* Same private-file checks. Pass NULL for out_save to validate and optionally
+ * read metadata without allocating or modifying a caller-owned snapshot. */
+enum inq_save_read_status inq_world_save_read_private_file_status(
+    const char *path, enum inq_save_mode expected_mode,
+    struct inq_world_save *out_save, struct inq_save_meta *out_meta);
+
+struct inq_save_probe_cache {
+    bool valid;
+    bool exists;
+    enum inq_save_mode mode;
+    enum inq_save_read_status status;
+    uint64_t parent_dev;
+    uint64_t parent_ino;
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t nlink;
+    uint64_t size;
+    uint32_t file_mode;
+    uint32_t uid;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    int64_t ctime_sec;
+    int64_t ctime_nsec;
+};
+
+enum inq_save_read_status inq_world_save_probe_private_file_cached(
+    const char *path, enum inq_save_mode expected_mode,
+    struct inq_save_probe_cache *cache);
 /* Reads metadata from format v1 and v2 saves.
  * Requires accessible /proc/self/fd, a non-symlink regular file, and a non-NULL out_meta. */
 bool inq_world_save_read_meta(const char *path, struct inq_save_meta *out_meta);

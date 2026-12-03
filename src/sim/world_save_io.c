@@ -895,6 +895,16 @@ bool inq_world_save_decode(const uint8_t *buf, size_t len, enum inq_save_mode ex
     return decode_payload(buf, len, true, expected_mode, out_save, out_meta);
 }
 
+bool inq_world_save_read_private_file(const char *path, enum inq_save_mode expected_mode,
+                                      struct inq_world_save *out_save,
+                                      struct inq_save_meta *out_meta)
+{
+    if (!out_save)
+        return false;
+    return inq_world_save_read_private_file_status(path, expected_mode, out_save, out_meta)
+        == INQ_SAVE_READ_OK;
+}
+
 #if defined(__linux__) && defined(O_PATH)
 static const char lock_name[] = ".inqs.lock";
 static const char staging_name[] = ".inqs.tmp";
@@ -1333,10 +1343,12 @@ static bool check_save_lock(int parent_fd)
 }
 
 static bool verify_existing_save(int parent_fd, const char *base, enum inq_save_mode expected_mode,
-                                 uint8_t expected_class,
-                                 bool *out_missing, struct stat *out_st)
+                                 bool require_same_class, uint8_t expected_class,
+                                 bool *out_missing, struct stat *out_st,
+                                 uint64_t *out_content_hash)
 {
     if (out_missing) *out_missing = false;
+    if (out_content_hash) *out_content_hash = 0u;
     size_t len;
     bool missing;
     int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &missing);
@@ -1356,8 +1368,61 @@ static bool verify_existing_save(int parent_fd, const char *base, enum inq_save_
         return false;
     struct inq_save_meta existing_meta = {0};
     bool ok = decode_payload(buf, len, true, expected_mode, NULL, &existing_meta);
+    if (ok && out_content_hash) {
+        struct inq_hash64 hash;
+        inq_hash64_init(&hash);
+        inq_hash64_bytes(&hash, buf, len);
+        *out_content_hash = inq_hash64_finish(&hash);
+    }
     free(buf);
-    return ok && existing_meta.player_class == expected_class;
+    return ok && (!require_same_class || existing_meta.player_class == expected_class);
+}
+
+static struct inq_save_file_id make_save_file_id(const struct stat *parent_st,
+                                                 const struct stat *st, uint64_t content_hash)
+{
+    return (struct inq_save_file_id){
+        .valid = true,
+        .parent_dev = (uint64_t)parent_st->st_dev,
+        .parent_ino = (uint64_t)parent_st->st_ino,
+        .dev = (uint64_t)st->st_dev,
+        .ino = (uint64_t)st->st_ino,
+        .nlink = (uint64_t)st->st_nlink,
+        .size = (uint64_t)st->st_size,
+        .file_mode = (uint32_t)st->st_mode,
+        .uid = (uint32_t)st->st_uid,
+        .mtime_sec = (int64_t)st->st_mtim.tv_sec,
+        .mtime_nsec = (int64_t)st->st_mtim.tv_nsec,
+        .ctime_sec = (int64_t)st->st_ctim.tv_sec,
+        .ctime_nsec = (int64_t)st->st_ctim.tv_nsec,
+        .content_hash = content_hash
+    };
+}
+
+static bool save_file_id_equal(const struct inq_save_file_id *a,
+                               const struct inq_save_file_id *b)
+{
+    return a->valid && b->valid && a->parent_dev == b->parent_dev &&
+           a->parent_ino == b->parent_ino && a->dev == b->dev && a->ino == b->ino &&
+           a->nlink == b->nlink && a->size == b->size && a->file_mode == b->file_mode &&
+           a->uid == b->uid && a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
+           a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec &&
+           a->content_hash == b->content_hash;
+}
+
+static bool probe_raced_existing_save(int parent_fd, const struct stat *parent_st,
+                                      const char *base, enum inq_save_mode write_mode,
+                                      uint8_t write_class, struct inq_save_file_id *out_existing)
+{
+    bool missing;
+    struct stat st;
+    uint64_t content_hash;
+    if (!verify_existing_save(parent_fd, base, write_mode, false, write_class,
+                              &missing, &st, &content_hash) || missing)
+        return false;
+    if (out_existing)
+        *out_existing = make_save_file_id(parent_st, &st, content_hash);
+    return true;
 }
 
 static char *split_save_path(const char *path, const char **base)
@@ -1535,38 +1600,158 @@ static int open_private_parent(const char *parent_path, bool require_write)
     return parent_fd;
 }
 
-bool inq_world_save_read_private_file(const char *path, enum inq_save_mode expected_mode,
-                                      struct inq_world_save *out_save,
-                                      struct inq_save_meta *out_meta)
+enum inq_save_read_status inq_world_save_read_private_file_status(
+    const char *path, enum inq_save_mode expected_mode,
+    struct inq_world_save *out_save, struct inq_save_meta *out_meta)
 {
-    if (!out_save || !valid_mode(expected_mode))
-        return false;
+    if (!valid_mode(expected_mode))
+        return INQ_SAVE_READ_FAILED;
 
     const char *base;
     char *parent_path = split_save_path(path, &base);
     if (!parent_path || !valid_save_basename(base)) {
         free(parent_path);
-        return false;
+        return INQ_SAVE_READ_FAILED;
     }
 
     int parent_fd = open_private_parent(parent_path, false);
     free(parent_path);
     if (parent_fd < 0)
-        return false;
+        return INQ_SAVE_READ_FAILED;
 
     size_t len = 0u;
-    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, NULL);
+    bool missing = false;
+    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &missing);
     (void)close(parent_fd);
     if (fd < 0)
-        return false;
+        return missing ? INQ_SAVE_READ_MISSING : INQ_SAVE_READ_FAILED;
 
     uint8_t *buf = NULL;
     if (!read_fd_bytes(fd, len, &buf))
-        return false;
+        return INQ_SAVE_READ_FAILED;
 
-    bool ok = inq_world_save_decode(buf, len, expected_mode, out_save, out_meta);
+    bool ok = decode_payload(buf, len, true, expected_mode, out_save, out_meta);
     free(buf);
-    return ok;
+    return ok ? INQ_SAVE_READ_OK : INQ_SAVE_READ_FAILED;
+}
+
+static void fill_probe_cache(struct inq_save_probe_cache *cache,
+                             enum inq_save_mode mode, enum inq_save_read_status status,
+                             const struct stat *parent_st, const struct stat *st)
+{
+    if (!cache)
+        return;
+
+    *cache = (struct inq_save_probe_cache){
+        .valid = true,
+        .exists = st != NULL,
+        .mode = mode,
+        .status = status,
+        .parent_dev = (uint64_t)parent_st->st_dev,
+        .parent_ino = (uint64_t)parent_st->st_ino
+    };
+    if (st) {
+        cache->dev = (uint64_t)st->st_dev;
+        cache->ino = (uint64_t)st->st_ino;
+        cache->nlink = (uint64_t)st->st_nlink;
+        cache->size = (uint64_t)st->st_size;
+        cache->file_mode = (uint32_t)st->st_mode;
+        cache->uid = (uint32_t)st->st_uid;
+        cache->mtime_sec = (int64_t)st->st_mtim.tv_sec;
+        cache->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+        cache->ctime_sec = (int64_t)st->st_ctim.tv_sec;
+        cache->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
+    }
+}
+
+enum inq_save_read_status inq_world_save_probe_private_file_cached(
+    const char *path, enum inq_save_mode expected_mode,
+    struct inq_save_probe_cache *cache)
+{
+    if (!valid_mode(expected_mode))
+        goto failed;
+
+    const char *base;
+    char *parent_path = split_save_path(path, &base);
+    if (!parent_path || !valid_save_basename(base)) {
+        free(parent_path);
+        goto failed;
+    }
+
+    int parent_fd = open_private_parent(parent_path, false);
+    free(parent_path);
+    if (parent_fd < 0)
+        goto failed;
+
+    struct stat parent_st;
+    if (fstat(parent_fd, &parent_st) < 0) {
+        (void)close(parent_fd);
+        goto failed;
+    }
+
+    struct stat st;
+    int stat_result = fstatat(parent_fd, base, &st, AT_SYMLINK_NOFOLLOW);
+    if (stat_result < 0 && errno == ENOENT) {
+        (void)close(parent_fd);
+        goto missing_file;
+    }
+    if (stat_result < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 0777) != (S_IRUSR | S_IWUSR) ||
+        st.st_size < (intmax_t)HEADER_BYTES ||
+        (uintmax_t)st.st_size > INQ_SAVE_MAX_FILE_BYTES) {
+        (void)close(parent_fd);
+        goto failed;
+    }
+
+    if (cache && cache->valid && cache->exists && cache->mode == expected_mode &&
+        st.st_nlink <= 1 &&
+        cache->parent_dev == (uint64_t)parent_st.st_dev &&
+        cache->parent_ino == (uint64_t)parent_st.st_ino &&
+        cache->dev == (uint64_t)st.st_dev && cache->ino == (uint64_t)st.st_ino &&
+        cache->nlink == (uint64_t)st.st_nlink && cache->size == (uint64_t)st.st_size &&
+        cache->file_mode == (uint32_t)st.st_mode && cache->uid == (uint32_t)st.st_uid &&
+        cache->mtime_sec == (int64_t)st.st_mtim.tv_sec &&
+        cache->mtime_nsec == (int64_t)st.st_mtim.tv_nsec &&
+        cache->ctime_sec == (int64_t)st.st_ctim.tv_sec &&
+        cache->ctime_nsec == (int64_t)st.st_ctim.tv_nsec) {
+        (void)close(parent_fd);
+        return cache->status;
+    }
+
+    size_t len = 0u;
+    bool missing = false;
+    int fd = open_pinned_reg_at(parent_fd, base, O_RDONLY, true, true, &len, &missing);
+    (void)close(parent_fd);
+    if (fd < 0) {
+        if (missing)
+            goto missing_file;
+        goto failed;
+    }
+
+    struct stat pinned_st;
+    if (fstat(fd, &pinned_st) < 0) {
+        (void)close(fd);
+        goto failed;
+    }
+
+    uint8_t *buf = NULL;
+    if (!read_fd_bytes(fd, len, &buf))
+        goto failed;
+
+    bool ok = decode_payload(buf, len, true, expected_mode, NULL, NULL);
+    free(buf);
+    enum inq_save_read_status status = ok ? INQ_SAVE_READ_OK : INQ_SAVE_READ_FAILED;
+    fill_probe_cache(cache, expected_mode, status, &parent_st, &pinned_st);
+    return status;
+
+missing_file:
+    fill_probe_cache(cache, expected_mode, INQ_SAVE_READ_MISSING, &parent_st, NULL);
+    return INQ_SAVE_READ_MISSING;
+
+failed:
+    if (cache)
+        cache->valid = false;
+    return INQ_SAVE_READ_FAILED;
 }
 
 static bool procfs_reopen_available(int dir_fd)
@@ -1617,9 +1802,9 @@ bool inq_world_save_disk_supported(void)
     return false;
 }
 
-bool inq_world_save_check_path(const char *path, enum inq_save_mode mode,
-                              uint8_t player_class,
-                              char *err_buf, size_t err_cap)
+bool inq_world_save_check_path_ex(const char *path, enum inq_save_mode mode,
+                                 bool require_same_class, uint8_t player_class,
+                                 char *err_buf, size_t err_cap)
 {
     const char *err = NULL;
     const char *base;
@@ -1641,8 +1826,11 @@ bool inq_world_save_check_path(const char *path, enum inq_save_mode mode,
                 err = "existing lock file must be a user-owned 0600 regular file";
             else if (!check_staging_slot(parent_fd))
                 err = "existing staging file .inqs.tmp must be a user-owned private regular file";
-            else if (!verify_existing_save(parent_fd, base, mode, player_class, NULL, NULL))
-                err = "existing file is not a valid private (0600) save for this mode and class";
+            else if (!verify_existing_save(parent_fd, base, mode, require_same_class, player_class,
+                                           NULL, NULL, NULL))
+                err = require_same_class
+                    ? "existing file is not a valid private (0600) save for this mode and class"
+                    : "existing file is not a valid private (0600) save for this mode";
             (void)close(parent_fd);
         }
     }
@@ -1652,10 +1840,22 @@ bool inq_world_save_check_path(const char *path, enum inq_save_mode mode,
     return err == NULL;
 }
 
-enum inq_save_write_status inq_world_save_write_file(const char *path,
-                                                     const struct inq_world_save *save,
-                                                     const struct inq_save_meta *meta)
+enum inq_save_write_status inq_world_save_write_file_ex(const char *path,
+                                                        const struct inq_world_save *save,
+                                                        const struct inq_save_meta *meta,
+                                                        bool allow_overwrite,
+                                                        const struct inq_save_file_id *expected_existing,
+                                                        struct inq_save_file_id *out_existing)
 {
+    bool has_expected = expected_existing != NULL;
+    struct inq_save_file_id expected_copy = {0};
+    if (has_expected)
+        expected_copy = *expected_existing;
+    if (out_existing)
+        *out_existing = (struct inq_save_file_id){0};
+    if (has_expected && (!allow_overwrite || !expected_copy.valid))
+        return INQ_SAVE_WRITE_FAILED;
+
     const char *base;
     char *parent_path = split_save_path(path, &base);
     if (!parent_path || !valid_save_basename(base)) {
@@ -1685,11 +1885,26 @@ enum inq_save_write_status inq_world_save_write_file(const char *path,
     lock_fd = open_and_lock_save_lock(parent_fd);
     if (lock_fd < 0)
         goto failed;
+    struct stat parent_st;
+    if (fstat(parent_fd, &parent_st) != 0)
+        goto failed;
 
+    bool require_same_class = allow_overwrite && !has_expected;
     bool target_missing = false;
     struct stat existing_st = {0};
-    if (!verify_existing_save(parent_fd, base, write_mode, write_class, &target_missing, &existing_st))
+    uint64_t existing_hash;
+    if (!verify_existing_save(parent_fd, base, write_mode, require_same_class, write_class,
+                              &target_missing, &existing_st, &existing_hash))
         goto failed;
+    if (!target_missing) {
+        struct inq_save_file_id live_id = make_save_file_id(&parent_st, &existing_st, existing_hash);
+        if (!allow_overwrite ||
+            (has_expected && !save_file_id_equal(&live_id, &expected_copy))) {
+            if (out_existing)
+                *out_existing = live_id;
+            goto exists;
+        }
+    }
     if (!check_staging_slot(parent_fd))
         goto failed;
 
@@ -1719,8 +1934,13 @@ enum inq_save_write_status inq_world_save_write_file(const char *path,
                 return synced ? INQ_SAVE_WRITE_OK : INQ_SAVE_WRITE_UNSYNCED;
             }
             (void)close(tmp_fd);
-            if (link_err == EEXIST)
+            if (link_err == EEXIST) {
+                if ((!allow_overwrite || has_expected) &&
+                    probe_raced_existing_save(parent_fd, &parent_st, base, write_mode,
+                                              write_class, out_existing))
+                    goto exists;
                 goto failed;
+            }
             if (link_err != EOPNOTSUPP && link_err != EXDEV &&
                 link_err != EINVAL && link_err != ENOSYS &&
                 link_err != EPERM && link_err != EACCES && link_err != ENOENT) {
@@ -1758,8 +1978,13 @@ enum inq_save_write_status inq_world_save_write_file(const char *path,
         if (!publish_noreplace(parent_fd, staging_name, base, &tmp_st, &staging_unlinked,
                                &pub_err)) {
             (void)close(tmp_fd);
-            if (pub_err == EEXIST)
+            if (pub_err == EEXIST) {
+                if ((!allow_overwrite || has_expected) &&
+                    probe_raced_existing_save(parent_fd, &parent_st, base, write_mode,
+                                              write_class, out_existing))
+                    goto exists;
                 goto failed;
+            }
             (void)close(lock_fd);
             (void)close(parent_fd);
             free(buf);
@@ -1790,6 +2015,12 @@ enum inq_save_write_status inq_world_save_write_file(const char *path,
     free(buf);
     return (synced && staging_unlinked) ? INQ_SAVE_WRITE_OK : INQ_SAVE_WRITE_UNSYNCED;
 
+exists:
+    (void)close(lock_fd);
+    (void)close(parent_fd);
+    free(buf);
+    return INQ_SAVE_WRITE_EXISTS;
+
 failed:
     if (lock_fd >= 0)
         (void)close(lock_fd);
@@ -1800,15 +2031,26 @@ failed:
 #else
 bool inq_world_save_disk_supported(void) { return false; }
 
-bool inq_world_save_read_private_file(const char *path, enum inq_save_mode expected_mode,
-                                      struct inq_world_save *out_save,
-                                      struct inq_save_meta *out_meta)
+enum inq_save_read_status inq_world_save_read_private_file_status(
+    const char *path, enum inq_save_mode expected_mode,
+    struct inq_world_save *out_save, struct inq_save_meta *out_meta)
 {
     (void)path;
     (void)expected_mode;
     (void)out_save;
     (void)out_meta;
-    return false;
+    return INQ_SAVE_READ_FAILED;
+}
+
+enum inq_save_read_status inq_world_save_probe_private_file_cached(
+    const char *path, enum inq_save_mode expected_mode,
+    struct inq_save_probe_cache *cache)
+{
+    (void)path;
+    (void)expected_mode;
+    if (cache)
+        cache->valid = false;
+    return INQ_SAVE_READ_FAILED;
 }
 
 bool inq_world_save_read_file(const char *path, enum inq_save_mode expected_mode,
@@ -1828,25 +2070,47 @@ bool inq_world_save_read_meta(const char *path, struct inq_save_meta *out_meta)
     return false;
 }
 
-bool inq_world_save_check_path(const char *path, enum inq_save_mode mode,
-                              uint8_t player_class,
-                              char *err_buf, size_t err_cap)
+bool inq_world_save_check_path_ex(const char *path, enum inq_save_mode mode,
+                                 bool require_same_class, uint8_t player_class,
+                                 char *err_buf, size_t err_cap)
 {
     (void)path;
     (void)mode;
+    (void)require_same_class;
     (void)player_class;
     if (err_buf && err_cap > 0)
         (void)snprintf(err_buf, err_cap, "disk save I/O requires Linux with O_PATH");
     return false;
 }
 
-enum inq_save_write_status inq_world_save_write_file(const char *path,
-                                                     const struct inq_world_save *save,
-                                                     const struct inq_save_meta *meta)
+enum inq_save_write_status inq_world_save_write_file_ex(const char *path,
+                                                        const struct inq_world_save *save,
+                                                        const struct inq_save_meta *meta,
+                                                        bool allow_overwrite,
+                                                        const struct inq_save_file_id *expected_existing,
+                                                        struct inq_save_file_id *out_existing)
 {
     (void)path;
     (void)save;
     (void)meta;
+    (void)allow_overwrite;
+    (void)expected_existing;
+    if (out_existing)
+        *out_existing = (struct inq_save_file_id){0};
     return INQ_SAVE_WRITE_FAILED;
 }
 #endif
+
+bool inq_world_save_check_path(const char *path, enum inq_save_mode mode,
+                              uint8_t player_class,
+                              char *err_buf, size_t err_cap)
+{
+    return inq_world_save_check_path_ex(path, mode, true, player_class, err_buf, err_cap);
+}
+
+enum inq_save_write_status inq_world_save_write_file(const char *path,
+                                                     const struct inq_world_save *save,
+                                                     const struct inq_save_meta *meta)
+{
+    return inq_world_save_write_file_ex(path, save, meta, true, NULL, NULL);
+}

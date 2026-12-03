@@ -1,0 +1,929 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "ui/frontend_priv.h"
+#include "fmt/fmt_img.h"
+#include "render/render.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const struct inq_rgba8 white = {255, 255, 255, 255};
+static const struct inq_rgba8 cream = {245, 227, 188, 255};
+static const struct inq_rgba8 dark = {35, 25, 30, 235};
+static const struct inq_rgba8 dim_tint = {110u, 100u, 105u, 200u};
+
+static enum inq_blend_mode fe_blend_mode(uint8_t blend)
+{
+    switch (blend) {
+    case 0x41: return INQ_BLEND_SHADOW_MUL;
+    case 0x62: return INQ_BLEND_PREMUL;
+    case 0x22: return INQ_BLEND_ADD_ONE;
+    case 0x23: return INQ_BLEND_ADD_SRCCOLOR;
+    case 0x25: return INQ_BLEND_ADDITIVE;
+    case 0x29: return INQ_BLEND_LIGHT_MUL;
+    default: return INQ_BLEND_ALPHA;
+    }
+}
+
+static bool fe_load_sprite(const struct inq_frontend *fe, const char *path,
+                           bool luma_alpha, struct inq_surface_view *sv)
+{
+    return fe->vfs && fe->img_cache && path && path[0] &&
+        inq_render_cache_load_vfs(fe->img_cache, fe->vfs, path, luma_alpha, sv) == INQ_FMT_OK;
+}
+
+static void fe_push_ani_frame(struct inq_scene *scene, const struct inq_frontend *fe,
+                              uint8_t layer, int32_t y_sort, const struct inq_ani *ani,
+                              const struct inq_ani_frame *frame, struct inq_rect_i32 fit,
+                              int32_t off_x, int32_t off_y, const struct inq_rect_i32 *dst_override,
+                              bool dimmed)
+{
+    struct inq_surface_view sv;
+    if (!ani || !ani->enabled || !frame || !fe_load_sprite(fe, frame->path, false, &sv))
+        return;
+    int32_t box[4] = {
+        inq_fe_clamp_i32((int64_t)ani->box[0] + off_x, INT32_MIN, INT32_MAX),
+        inq_fe_clamp_i32((int64_t)ani->box[1] + off_y, INT32_MIN, INT32_MAX),
+        ani->box[2] > 0 ? ani->box[2] : (int32_t)sv.w,
+        ani->box[3] > 0 ? ani->box[3] : (int32_t)sv.h
+    };
+    struct inq_rect_i32 dst = dst_override ? *dst_override : inq_fe_scale_rect(fit, box);
+    if (dst.w && dst.h && inq_scene_push_sprite(scene, layer, y_sort, sv,
+            (struct inq_rect_i32){0, 0, sv.w, sv.h}, dst, dimmed ? dim_tint : white, false))
+        inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+}
+
+static uint32_t fe_utf8_next_cp(const char **p)
+{
+    const unsigned char *s = (const unsigned char *)*p;
+    uint32_t cp = s[0];
+    ++*p;
+    if (cp < 0x80u)
+        return cp;
+
+    unsigned length;
+    uint32_t minimum;
+    if (cp >= 0xc2u && cp <= 0xdfu) {
+        length = 2;
+        minimum = 0x80u;
+        cp &= 0x1fu;
+    } else if (cp >= 0xe0u && cp <= 0xefu) {
+        length = 3;
+        minimum = 0x800u;
+        cp &= 0x0fu;
+    } else if (cp >= 0xf0u && cp <= 0xf4u) {
+        length = 4;
+        minimum = 0x10000u;
+        cp &= 0x07u;
+    } else {
+        return 0xFFFDu;
+    }
+
+    for (unsigned i = 1; i < length; ++i) {
+        if ((s[i] & 0xc0u) != 0x80u)
+            return 0xFFFDu;
+        cp = (cp << 6) | (s[i] & 0x3fu);
+    }
+    if (cp < minimum || (cp >= 0xd800u && cp <= 0xdfffu) || cp > 0x10ffffu)
+        return 0xFFFDu;
+    *p += length - 1u;
+    return cp;
+}
+
+static unsigned char fe_fallback_fold_cp(uint32_t cp)
+{
+    if (cp == 0xFFFDu || cp < 0x20u || cp == 0x7Fu)
+        return '?';
+    if (cp < 0x80u)
+        return (unsigned char)cp;
+    return 0u;
+}
+
+static uint32_t fe_fallback_cp_glyphs(uint32_t cp)
+{
+    if (fe_fallback_fold_cp(cp) != 0u)
+        return 1u;
+    return cp <= 0xFFFFu ? 6u : 8u;
+}
+
+enum { glyph_w = 3, glyph_h = 5 };
+
+static void fe_push_fallback_glyph(struct inq_scene *scene, uint8_t layer, int32_t y_sort,
+                                   struct inq_surface_view atlas, const char *glyphs,
+                                   unsigned char ch, struct inq_rect_i32 dst,
+                                   struct inq_rgba8 color, int64_t right, int64_t top,
+                                   int64_t bottom)
+{
+    int64_t x = dst.x, y = dst.y, x2 = x + dst.w, y2 = y + dst.h;
+    int64_t cx0 = x, cx1 = x2 > right ? right : x2;
+    int64_t cy0 = y < top ? top : y, cy1 = y2 > bottom ? bottom : y2;
+    if (!scene || ch == ' ' || cx0 >= cx1 || cy0 >= cy1)
+        return;
+    const char *glyph = strchr(glyphs, ch);
+    if (!glyph)
+        glyph = strchr(glyphs, '?');
+    int32_t sx = (int32_t)(glyph - glyphs) * glyph_w;
+    if (inq_scene_push_sprite(scene, layer, y_sort, atlas,
+            (struct inq_rect_i32){sx, 0, glyph_w, glyph_h}, dst, color, false) &&
+        (cx1 < x2 || cy0 > y || cy1 < y2)) {
+        struct inq_draw_cmd *cmd = &scene->cmds[scene->count - 1u];
+        cmd->has_clip = true;
+        cmd->clip = (struct inq_rect_i32){(int32_t)cx0, (int32_t)cy0,
+            (uint32_t)(cx1 - cx0), (uint32_t)(cy1 - cy0)};
+    }
+}
+
+static int32_t fe_draw_fallback_text(struct inq_scene *scene, uint8_t layer, int32_t y_sort,
+                                     struct inq_rect_i32 rect, const char *text,
+                                     struct inq_rgba8 color, int32_t clip_top,
+                                     int32_t clip_bottom)
+{
+    static const char glyphs[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "abcdefghijklmnopqrstuvwxyz"
+        "0123456789"
+        "+-<>:_/."
+        "\"\\!#$%&'()*,;=@[]^`{|}~"
+        "?";
+    /* Each octal digit encodes one row of three pixels, from top to bottom. */
+    static const uint16_t masks[] = {
+        025755, 065656, 034443, 065556, 074647, 074644, 034553, /* A-G */
+        055755, 072227, 011153, 055655, 044447, 057555, 057775, /* H-N */
+        025552, 065644, 025573, 065655, 034216, 072222, 055557, /* O-U */
+        055552, 055757, 055255, 055222, 071247,                 /* V-Z */
+        006157, 044656, 003443, 011353, 003743, 034644, 003536, /* a-g */
+        044655, 020222, 010152, 044565, 044443, 007755, 006555, /* h-n */
+        002552, 006564, 003531, 003444, 003616, 027223, 005553, /* o-u */
+        005552, 005575, 005225, 005536, 007127,                 /* v-z */
+        075557, 026227, 061247, 061316, 055711,                 /* 0-4 */
+        074316, 034657, 071222, 075757, 075713,                 /* 5-9 */
+        002720, 000700, 012421, 042124, 002020, 000007, 011244, 000002, /* +-<>:_/. */
+        055000, 044211, 022202, 057575, 027632, 051245, 025253, 022000, /* "\!#$%&' */
+        012221, 042224, 052725, 000024, 002024, 007070, 075747, 032223, /* ()*,;=@[ */
+        062226, 025000, 042000, 032623, 022222, 062326, 003600,         /* ]^`{|}~ */
+        061202                                                          /* ? (fallback last) */
+    };
+    _Static_assert(sizeof masks / sizeof masks[0] == sizeof glyphs - 1,
+                   "Fallback glyph map and bitmap count must match");
+    enum { atlas_w = (sizeof glyphs - 1) * glyph_w };
+    static uint8_t rgba[atlas_w * glyph_h * 4];
+    static bool atlas_ready;
+    if (scene && !atlas_ready) {
+        for (size_t g = 0; g < sizeof masks / sizeof masks[0]; ++g) {
+            for (unsigned row = 0; row < glyph_h; ++row) {
+                for (unsigned col = 0; col < glyph_w; ++col) {
+                    size_t pixel = (row * atlas_w + g * glyph_w + col) * 4u;
+                    unsigned bit = (glyph_h - 1u - row) * glyph_w + glyph_w - 1u - col;
+                    if ((masks[g] >> bit) & 1u)
+                        memset(rgba + pixel, 255, 4u);
+                }
+            }
+        }
+        atlas_ready = true;
+    }
+
+    const struct inq_surface_view atlas = {rgba, atlas_w, glyph_h, atlas_w * 4u};
+    uint32_t scale = rect.h >= 22u ? 2u : 1u;
+    int64_t left = (int64_t)rect.x + 2;
+    int64_t right = inq_fe_clamp_i32((int64_t)rect.x + rect.w, INT32_MIN, INT32_MAX);
+    if (left >= right)
+        return rect.y;
+    int64_t top = scene ? (int64_t)clip_top : (int64_t)INT32_MIN;
+    int64_t bottom = scene ? (int64_t)clip_bottom : (int64_t)INT32_MAX;
+    int64_t x = left;
+    int64_t y = (int64_t)rect.y + 2;
+    uint32_t w = glyph_w * scale;
+    uint32_t h = glyph_h * scale;
+    uint32_t adv = 4u * scale;
+    uint32_t line_h = 6u * scale;
+    bool wrapped = false;
+    while (*text && y < bottom) {
+        if (*text == '\n') {
+            ++text;
+            x = left;
+            y += line_h;
+            wrapped = false;
+            continue;
+        }
+        if (*text == ' ') {
+            ++text;
+            if (x == left && wrapped)
+                continue;
+            if (x < right)
+                x += adv;
+            continue;
+        }
+
+        const char *scan = text;
+        size_t word_glyphs = 0u;
+        while (*scan && *scan != '\n' && *scan != ' ')
+            word_glyphs += fe_fallback_cp_glyphs(fe_utf8_next_cp(&scan));
+        int64_t word_w = word_glyphs ? (int64_t)word_glyphs * (int64_t)adv - (int64_t)scale : 0;
+        if (x > left && x + word_w > right) {
+            x = left;
+            y += line_h;
+            wrapped = true;
+            if (y >= bottom)
+                break;
+        }
+
+        while (text < scan && y < bottom) {
+            uint32_t cp = fe_utf8_next_cp(&text);
+            unsigned char ch = fe_fallback_fold_cp(cp);
+            char tag[12] = {(char)ch, '\0'};
+            if (ch == 0u)
+                snprintf(tag, sizeof tag, cp <= 0xFFFFu ? "U+%04X" : "U+%06X", (unsigned)cp);
+            size_t tag_len = strlen(tag);
+            int64_t tag_w = tag_len ? (int64_t)tag_len * (int64_t)adv - (int64_t)scale : 0;
+            if (x > left && x + tag_w > right) {
+                x = left;
+                y += line_h;
+                wrapped = true;
+                if (y >= bottom)
+                    break;
+            }
+            for (const char *p = tag; *p && y < bottom; ++p) {
+                if (x > left && x + (int64_t)w > right) {
+                    x = left;
+                    y += line_h;
+                    wrapped = true;
+                    if (y >= bottom)
+                        break;
+                }
+                fe_push_fallback_glyph(scene, layer, y_sort, atlas, glyphs, (unsigned char)*p,
+                    (struct inq_rect_i32){(int32_t)x, (int32_t)y, w, h}, color, right, top, bottom);
+                x += adv;
+            }
+        }
+    }
+    int32_t hi = rect.y <= (int32_t)bottom ? (int32_t)bottom : rect.y;
+    return inq_fe_clamp_i32(y + line_h, rect.y, hi);
+}
+
+static int32_t fe_measure_text_height(const struct inq_bfi_font *font,
+                                      struct inq_rect_i32 rect, const char *text)
+{
+    if (font)
+        return inq_render_measure_bfi_height(font, (int32_t)rect.w, text);
+    rect.y = 0;
+    return fe_draw_fallback_text(NULL, 0, 0, rect, text, cream, INT32_MIN, INT32_MAX);
+}
+
+static int32_t fe_layout_text_window(struct inq_scene *scene, const struct inq_frontend *fe,
+                                     uint8_t layer, int32_t y_sort, struct inq_rect_i32 rect,
+                                     const char *text, struct inq_rgba8 color, bool prefer_main,
+                                     bool unescape_newlines, int32_t clip_top, int32_t clip_bottom)
+{
+    if (!fe || !text || !text[0] || !rect.w || !rect.h)
+        return rect.y;
+
+    char tmp[512];
+    char *heap = NULL;
+    if (unescape_newlines && strstr(text, "\\n")) {
+        size_t len = strlen(text);
+        char *buf = tmp;
+        if (len >= sizeof tmp) {
+            heap = malloc(len + 1u);
+            if (!heap)
+                return rect.y;
+            buf = heap;
+        }
+        const char *p = text;
+        size_t i = 0;
+        while (*p) {
+            if (p[0] == '\\' && p[1] == 'n') {
+                buf[i++] = '\n';
+                p += 2;
+            } else {
+                buf[i++] = *p++;
+            }
+        }
+        buf[i] = '\0';
+        text = buf;
+    }
+    bool main = fe->has_font_main && (prefer_main || !fe->has_font_small);
+    const struct inq_bfi_font *font = main ? &fe->font_main : &fe->font_small;
+    struct inq_surface_view atlas;
+    if ((!fe->has_font_small && !fe->has_font_main) ||
+        !fe_load_sprite(fe, main ? "local/fnt/nosferatu.bmp" : "local/fnt/nosferatus.bmp",
+                        true, &atlas))
+        font = NULL;
+    int32_t end;
+    if (!scene)
+        end = inq_fe_clamp_i32((int64_t)rect.y + fe_measure_text_height(font, rect, text),
+                               rect.y, INT32_MAX);
+    else if (!font)
+        end = fe_draw_fallback_text(scene, layer, y_sort, rect, text, color, clip_top, clip_bottom);
+    else
+        end = inq_render_draw_bfi_text_window(scene, layer, y_sort, font, atlas, rect.x,
+            rect.y, (int32_t)rect.w, clip_top, clip_bottom, text, color);
+    free(heap);
+    return end;
+}
+
+static int32_t fe_draw_text_box(struct inq_scene *scene, const struct inq_frontend *fe,
+                                uint8_t layer, int32_t y_sort, struct inq_rect_i32 rect,
+                                const char *text, struct inq_rgba8 color, bool prefer_main,
+                                bool unescape_newlines)
+{
+    return fe_layout_text_window(scene, fe, layer, y_sort, rect, text, color, prefer_main,
+        unescape_newlines, INT32_MIN,
+        inq_fe_clamp_i32((int64_t)rect.y + rect.h, INT32_MIN, INT32_MAX));
+}
+
+struct fe_frame_override {
+    const struct inq_ani *ani;
+    const struct inq_ani_frame *frame;
+    const struct inq_rect_i32 *dst;
+    bool dimmed;
+};
+
+static void fe_draw_lgfx_frames(struct inq_scene *scene, const struct inq_frontend *fe,
+                                const struct inq_lgfx *gfx, uint8_t layer, int32_t base_sort,
+                                struct inq_rect_i32 fit, int32_t off_x, int32_t off_y,
+                                const struct fe_frame_override *overrides, size_t count)
+{
+    for (size_t a = 0; a < gfx->anim_count; ++a) {
+        const struct inq_ani *ani = &gfx->anims[a];
+        const struct inq_ani_frame *frame = ani->frame_count ? ani->frames : NULL;
+        const struct inq_rect_i32 *dst = NULL;
+        bool dimmed = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (ani == overrides[i].ani) {
+                frame = overrides[i].frame;
+                dst = overrides[i].dst;
+                dimmed = overrides[i].dimmed;
+                break;
+            }
+        }
+        fe_push_ani_frame(scene, fe, layer, base_sort, ani, frame, fit, off_x, off_y, dst, dimmed);
+    }
+}
+
+static void fe_draw_lgfx_all(struct inq_scene *scene, const struct inq_frontend *fe,
+                             const struct inq_lgfx *gfx, uint8_t layer, int32_t base_sort,
+                             struct inq_rect_i32 fit, int32_t off_x, int32_t off_y)
+{
+    fe_draw_lgfx_frames(scene, fe, gfx, layer, base_sort, fit, off_x, off_y, NULL, 0);
+}
+
+static enum fe_button_state fe_button_state(int32_t idx, int32_t hover, int32_t focus)
+{
+    return idx == hover || idx == focus ? FE_BUTTON_LOCK : FE_BUTTON_NORMAL;
+}
+
+static void fe_menu_buttons(struct inq_scene *scene, const struct inq_frontend *fe,
+                            const struct inq_lgfx *gfx, struct inq_rect_i32 fit,
+                            uint8_t layer, int32_t sort, int32_t hover, int32_t focus,
+                            const char *const names[], const char *const labels[],
+                            int32_t count, unsigned disabled,
+                            struct inq_rect_i32 (*rect)(const struct inq_frontend *, int32_t,
+                                                        struct inq_rect_i32),
+                            struct fe_frame_override *frames)
+{
+    for (int32_t i = 0; i < count; ++i) {
+        enum fe_button_state state = disabled & (1u << i) ? FE_BUTTON_UNUSE :
+                                     fe_button_state(i, hover, focus);
+        if (gfx && names && frames) {
+            const struct inq_ani *ani = inq_fe_find_widget_anim(gfx, names[i]);
+            bool exact = false;
+            const struct inq_ani_frame *frame =
+                (ani && ani->enabled) ? inq_fe_pick_button_frame(ani, state, &exact) : NULL;
+            bool dim_fallback = (state == FE_BUTTON_UNUSE && !exact);
+            struct inq_surface_view sv;
+            if (frame && fe_load_sprite(fe, frame->path, false, &sv) && sv.w > 0u && sv.h > 0u) {
+                if (ani->box[2] > 0 && ani->box[3] > 0) {
+                    frames[i] = (struct fe_frame_override){
+                        .ani = ani, .frame = frame, .dimmed = dim_fallback
+                    };
+                    continue;
+                }
+                frames[i] = (struct fe_frame_override){.ani = ani};
+                struct inq_rect_i32 btn_rect = rect(fe, i, fit);
+                if (btn_rect.w && btn_rect.h &&
+                    inq_scene_push_sprite(scene, layer, sort + 1, sv,
+                        (struct inq_rect_i32){0, 0, sv.w, sv.h}, btn_rect,
+                        dim_fallback ? dim_tint : white, false))
+                    inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+                continue;
+            }
+            frames[i] = (struct fe_frame_override){.ani = ani};
+        }
+        struct inq_rect_i32 btn_rect = rect(fe, i, fit);
+        bool locked = state == FE_BUTTON_LOCK;
+        bool unavailable = state == FE_BUTTON_UNUSE;
+        inq_scene_push_rect(scene, layer, sort + 1, btn_rect,
+            unavailable ? (struct inq_rgba8){28, 22, 26, 200} : locked ? cream : dark);
+        if (labels && labels[i])
+            fe_draw_text_box(scene, fe, layer, sort + 2, btn_rect, labels[i],
+                unavailable ? (struct inq_rgba8){130, 120, 115, 255} : locked ? dark : cream,
+                false, false);
+    }
+}
+
+static void fe_render_main(struct inq_scene *scene, const struct inq_frontend *fe,
+                           struct inq_rect_i32 fit, bool interactive)
+{
+    static const char *const names[] = {
+        "menu-newgame_btn", "menu-resumegame_btr", "menu-savegame_btn", "menu-loadgame_btn",
+        "menu-options_btn", "menu-credits_btn", "menu-exit_btr"
+    };
+    static const char *const labels[] = {"New Game", "Resume", "Save", "Load",
+        "Options", "Credits", "Exit"};
+    struct fe_frame_override buttons[7];
+    unsigned disabled = 0u;
+    for (int32_t i = 0; i < 7; ++i) {
+        if (!inq_fe_main_btn_enabled(fe, i))
+            disabled |= 1u << i;
+    }
+    fe_menu_buttons(scene, fe, fe->has_gfx_main ? &fe->gfx_main : NULL, fit, 0, 0,
+        interactive ? fe->hover_index : -1, interactive ? fe->focus_index : -1,
+        names, labels, 7, disabled, inq_fe_main_btn_rect, buttons);
+    if (fe->has_gfx_main)
+        fe_draw_lgfx_frames(scene, fe, &fe->gfx_main, 0, 0, fit, 0, 0, buttons, 7);
+    if (!interactive)
+        return;
+    if (fe->has_gfx_table)
+        fe_draw_lgfx_all(scene, fe, &fe->gfx_table, 0, 3, fit, 0, 0);
+    const struct inq_lgfx *table = fe->has_gfx_table ? &fe->gfx_table : NULL;
+    const struct inq_ani *version = table ?
+        inq_fe_find_widget_anim(table, "menu-inquisitor-version_dw") : NULL;
+    fe_draw_text_box(scene, fe, 0, 4, inq_fe_scale_rect(fit,
+        version && version->box[2] > 0 && version->box[3] > 0 ?
+        version->box : (const int32_t[4]){616, 685, 169, 18}),
+        "Inquisitor Port 0.1.0", cream, false, false);
+}
+
+static void fe_render_options(struct inq_scene *scene, const struct inq_frontend *fe,
+                              struct inq_rect_i32 fit)
+{
+    static const char *const labels[] = {"-", "+", "-", "+", "-", "+", "Back"};
+    const struct {
+        const char *label;
+        uint32_t volume;
+        int32_t y;
+    } rows[] = {
+        {"Master Volume", fe->opt_master_vol, 220},
+        {"Music Volume", fe->opt_music_vol, 290},
+        {"SFX Volume", fe->opt_sfx_vol, 360}
+    };
+
+    fe_render_main(scene, fe, fit, false);
+    inq_scene_push_rect(scene, 1, 0,
+        inq_fe_scale_rect(fit, (const int32_t[4]){430, 80, 540, 610}),
+        (struct inq_rgba8){18, 14, 18, 235});
+    fe_draw_text_box(scene, fe, 1, 3,
+        inq_fe_scale_rect(fit, (const int32_t[4]){605, 40, 187, 23}),
+        inq_fe_ui_text(fe, "Options", "Options"), cream, true, true);
+
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; ++i) {
+        int32_t y = rows[i].y;
+        uint32_t volume = rows[i].volume;
+        char value[sizeof "4294967295%"];
+        snprintf(value, sizeof value, "%u%%", (unsigned)volume);
+        fe_draw_text_box(scene, fe, 1, 3,
+            inq_fe_scale_rect(fit, (const int32_t[4]){460, y, 260, 34}),
+            inq_fe_ui_text(fe, rows[i].label, rows[i].label), cream, false, false);
+        fe_draw_text_box(scene, fe, 1, 3,
+            inq_fe_scale_rect(fit, (const int32_t[4]){785, y, 94, 34}),
+            value, cream, false, false);
+        int32_t track[4] = {460, y + 40, 469, 10};
+        inq_scene_push_rect(scene, 1, 1, inq_fe_scale_rect(fit, track), dark);
+        track[2] = (int32_t)(469u * volume / 100u);
+        if (track[2] > 0)
+            inq_scene_push_rect(scene, 1, 2, inq_fe_scale_rect(fit, track), cream);
+    }
+
+    fe_menu_buttons(scene, fe, NULL, fit, 1, 2, fe->hover_index, fe->focus_index,
+        NULL, labels, 7, 0, inq_fe_options_ctrl_rect, NULL);
+}
+
+static void fe_render_difficulty(struct inq_scene *scene, const struct inq_frontend *fe,
+                                 struct inq_rect_i32 fit)
+{
+    static const char *const names[] = {"menu-newgame-difficulty-easy_btr",
+        "menu-newgame-difficulty-medium_btr", "menu-newgame-difficulty-hard_btr"};
+    static const char *const labels[] = {"Easy", "Medium", "Hard"};
+    struct fe_frame_override buttons[3];
+    fe_render_main(scene, fe, fit, false);
+    fe_menu_buttons(scene, fe, fe->has_gfx_diff ? &fe->gfx_diff : NULL, fit, 1, 0,
+        fe->hover_index, fe->focus_index, names, labels, 3, 0, inq_fe_diff_btn_rect, buttons);
+    if (fe->has_gfx_diff)
+        fe_draw_lgfx_frames(scene, fe, &fe->gfx_diff, 1, 0, fit, 0, 0, buttons, 3);
+    fe_draw_text_box(scene, fe, 1, 3, inq_fe_scale_rect(fit, (const int32_t[4]){605, 40, 187, 23}),
+                     inq_fe_ui_text(fe, "Difficulty", "Difficulty"), cream, true, true);
+}
+
+static struct inq_rect_i32 fe_credits_body_rect(struct inq_rect_i32 fit)
+{
+    return inq_fe_scale_rect(fit, (const int32_t[4]){445, 108, 505, 558});
+}
+
+static const char fe_credits_missing_msg[] = "Credits unavailable";
+
+static const char *fe_credits_lookup(const struct inq_frontend *fe, int32_t line)
+{
+    if (!fe || !fe->has_ui_strings)
+        return NULL;
+    char id[32];
+    snprintf(id, sizeof id, "CreditsText_%02d", (int)(line + 1));
+    return inq_ui_strings_get(&fe->ui_strings, id, NULL);
+}
+
+static int32_t fe_credits_last_nonempty(const struct inq_frontend *fe)
+{
+    for (int32_t i = (int32_t)FE_CREDITS_LINES - 1; i >= 0; --i) {
+        const char *raw = fe_credits_lookup(fe, i);
+        if (raw && raw[0])
+            return i;
+    }
+    return -1;
+}
+
+static int32_t fe_credits_entry_height(const struct inq_frontend *fe, struct inq_rect_i32 body,
+                                       const char *text)
+{
+    struct inq_rect_i32 probe = {body.x, 0, body.w, body.h};
+    return fe_layout_text_window(NULL, fe, 1, 3, probe, text, cream, false, true,
+                                 INT32_MIN, INT32_MAX);
+}
+
+int32_t inq_fe_credits_line_step(const struct inq_frontend *fe, struct inq_rect_i32 fit)
+{
+    struct inq_rect_i32 body = fe_credits_body_rect(fit);
+    if (!body.w || !body.h)
+        return 12;
+    struct inq_rect_i32 probe = {body.x, 0, body.w, body.h};
+    int32_t step = fe_layout_text_window(NULL, fe, 1, 3, probe, " ", cream, false,
+                                        false, INT32_MIN, INT32_MAX);
+    return step > 0 ? step : 1;
+}
+
+int32_t inq_fe_credits_max_scroll(const struct inq_frontend *fe, struct inq_rect_i32 fit)
+{
+    if (!fe)
+        return 0;
+    struct inq_rect_i32 body = fe_credits_body_rect(fit);
+    if (!body.w || !body.h)
+        return 0;
+    int32_t last = fe_credits_last_nonempty(fe);
+    int64_t total_h = 0;
+    if (last < 0) {
+        total_h = fe_credits_entry_height(fe, body, fe_credits_missing_msg);
+    } else {
+        for (int32_t i = 0; i <= last; ++i) {
+            const char *raw = fe_credits_lookup(fe, i);
+            if (!raw)
+                continue;
+            total_h += fe_credits_entry_height(fe, body, raw[0] ? raw : " ");
+        }
+    }
+    return inq_fe_clamp_i32(total_h - (int64_t)body.h, 0, INT32_MAX);
+}
+
+static void fe_render_credits(struct inq_scene *scene, const struct inq_frontend *fe,
+                              struct inq_rect_i32 fit)
+{
+    static const char *const names[] = {"menu-credits_btnup_sb", "menu-credits_btndn_sb"};
+    static const char *const labels[] = {"^", "v"};
+    struct fe_frame_override arrows[2];
+    fe_render_main(scene, fe, fit, false);
+    fe_menu_buttons(scene, fe, fe->has_gfx_credits ? &fe->gfx_credits : NULL, fit, 1, 0,
+        -1, -1, names, labels, 2, 0, inq_fe_credits_arrow_rect, arrows);
+    if (fe->has_gfx_credits)
+        fe_draw_lgfx_frames(scene, fe, &fe->gfx_credits, 1, 0, fit, 0, 0, arrows, 2);
+    fe_draw_text_box(scene, fe, 1, 3, inq_fe_scale_rect(fit, (const int32_t[4]){605, 40, 187, 23}),
+                     inq_fe_ui_text(fe, "Credits", "Credits"), cream, true, true);
+    struct inq_rect_i32 body = fe_credits_body_rect(fit);
+    int32_t top = body.y;
+    int32_t bottom = inq_fe_clamp_i32((int64_t)body.y + body.h, INT32_MIN, INT32_MAX);
+    int32_t last = fe_credits_last_nonempty(fe);
+    int32_t scroll = inq_fe_clamp_i32(fe->credits_scroll, 0, inq_fe_credits_max_scroll(fe, fit));
+    int64_t draw_y = (int64_t)top - scroll;
+    if (last < 0) {
+        if (draw_y < bottom &&
+            draw_y + fe_credits_entry_height(fe, body, fe_credits_missing_msg) > top)
+            fe_layout_text_window(scene, fe, 1, 3,
+                (struct inq_rect_i32){body.x, inq_fe_clamp_i32(draw_y, INT32_MIN, INT32_MAX),
+                                      body.w, body.h},
+                fe_credits_missing_msg, cream, false, true, top, bottom);
+        return;
+    }
+    for (int32_t i = 0; i <= last; ++i) {
+        const char *raw = fe_credits_lookup(fe, i);
+        if (!raw)
+            continue;
+        const char *text = raw[0] ? raw : " ";
+        int32_t entry_h = fe_credits_entry_height(fe, body, text);
+        if (draw_y >= bottom)
+            break;
+        if (draw_y + entry_h > top)
+            fe_layout_text_window(scene, fe, 1, 3,
+                (struct inq_rect_i32){body.x, inq_fe_clamp_i32(draw_y, INT32_MIN, INT32_MAX),
+                                      body.w, body.h},
+                text, cream, false, true, top, bottom);
+        draw_y += entry_h;
+    }
+}
+
+static void fe_render_select_player(struct inq_scene *scene, const struct inq_frontend *fe,
+                                    struct inq_rect_i32 fit)
+{
+    static const char *const names[] = {"newgame-selectplayer-paladin_btr",
+        "newgame-selectplayer-priest_btr", "newgame-selectplayer-thief_btr",
+        "newgame-selectplayer-back_btr"};
+    static const char *const labels[] = {"Paladin", "Priest", "Thief", "Back"};
+    int32_t active_cls = inq_fe_select_active_cls(fe);
+
+    struct fe_frame_override frames[10];
+    struct inq_rect_i32 figure_rects[3];
+    fe_menu_buttons(scene, fe, fe->has_gfx_select ? &fe->gfx_select : NULL, fit, 0, 0,
+        fe->hover_index, fe->focus_index, names, labels, 4, 0, inq_fe_select_btn_rect, frames);
+    if (fe->has_gfx_select) {
+        for (int32_t cls = 0; cls < 3; ++cls) {
+            const struct inq_ani *loiter =
+                inq_fe_find_widget_anim(&fe->gfx_select, inq_fe_select_figure_names[cls][0]);
+            const struct inq_ani *intro =
+                inq_fe_find_widget_anim(&fe->gfx_select, inq_fe_select_figure_names[cls][1]);
+            bool use_intro = cls == active_cls && intro && intro->enabled && intro->frame_count > 0;
+            struct fe_frame_override *pair = &frames[4 + cls * 2];
+            pair[0] = (struct fe_frame_override){.ani = loiter};
+            pair[1] = (struct fe_frame_override){.ani = intro};
+            struct fe_frame_override *chosen = &pair[use_intro ? 1 : 0];
+            const struct inq_ani *ani = chosen->ani;
+            if (ani && ani->enabled && ani->frame_count > 0) {
+                chosen->frame = &ani->frames[use_intro ? ani->frame_count / 2 : 0];
+                if (ani->box[2] <= 0 || ani->box[3] <= 0) {
+                    figure_rects[cls] = inq_fe_select_figure_rect(fe, cls, fit);
+                    chosen->dst = &figure_rects[cls];
+                }
+            }
+        }
+        fe_draw_lgfx_frames(scene, fe, &fe->gfx_select, 0, 0, fit, 0, 0, frames, 10);
+    }
+    fe_draw_text_box(scene, fe, 0, 3, inq_fe_scale_rect(fit, (const int32_t[4]){434, 11, 225, 28}),
+                     inq_fe_ui_text(fe, "ChooseYourCharacter", ""), cream, true, true);
+}
+
+static void fe_render_confirm(struct inq_scene *scene, const struct inq_frontend *fe,
+                              struct inq_rect_i32 fit, uint32_t vw, uint32_t vh)
+{
+    static const char *const names[] = {"menu-questionbox-yes_btr", "menu-questionbox-no_btr"};
+    static const char *const labels[] = {"Yes", "No"};
+    struct fe_frame_override buttons[2];
+    inq_scene_push_rect(scene, 4, 0, (struct inq_rect_i32){0, 0, vw, vh},
+                        (struct inq_rgba8){10, 8, 12, 165});
+    fe_menu_buttons(scene, fe, fe->has_gfx_qbox ? &fe->gfx_qbox : NULL, fit, 4, 1,
+        fe->confirm_hover, fe->confirm_focus, names, labels, 2, 0, inq_fe_confirm_btn_rect, buttons);
+    if (fe->has_gfx_qbox)
+        fe_draw_lgfx_frames(scene, fe, &fe->gfx_qbox, 4, 1, fit, 237, 225, buttons, 2);
+    const char *prompt;
+    if (fe->confirm_kind == FE_CONFIRM_AUTO_POINTS)
+        prompt = inq_fe_ui_text(fe, "NewGame_Err_PointsLeft", "Use remaining points?");
+    else if (fe->confirm_kind == FE_CONFIRM_QUIT_GAME)
+        prompt = "Quit current game and exit? Unsaved progress will be lost.";
+    else if (fe->confirm_kind == FE_CONFIRM_LOAD_GAME)
+        prompt = "Load saved game? Unsaved progress will be lost.";
+    else if (fe->confirm_kind == FE_CONFIRM_SAVE_GAME)
+        prompt = "Overwrite existing saved game? Previous save will be replaced.";
+    else
+        prompt = inq_fe_ui_text(fe, "StartGame_EndGameQ", "Quit current game and start new?");
+    char prompt_buf[256];
+    if (fe->has_in_memory_quicksave &&
+        (fe->confirm_kind == FE_CONFIRM_NEW_GAME_QUIT || fe->confirm_kind == FE_CONFIRM_QUIT_GAME)) {
+        snprintf(prompt_buf, sizeof prompt_buf, "%s\\n(Also clears in-memory quicksave)", prompt);
+        prompt = prompt_buf;
+    }
+    fe_draw_text_box(scene, fe, 4, 4, inq_fe_scale_rect(fit,
+        (const int32_t[4]){237 + 136, 225 + 88, 297, 113}), prompt, cream, false, true);
+}
+
+static void fe_render_cursor(struct inq_scene *scene, const struct inq_frontend *fe,
+                              int32_t cursor_x, int32_t cursor_y)
+{
+    struct inq_surface_view sv;
+    if (fe_load_sprite(fe, "graphics/ui/cursor/default/default_pri.tga", false, &sv))
+        inq_scene_push_sprite(scene, 5, 0, sv, (struct inq_rect_i32){0, 0, sv.w, sv.h},
+                              (struct inq_rect_i32){cursor_x, cursor_y, sv.w, sv.h}, white, false);
+    else
+        inq_scene_push_rect(scene, 5, 0, (struct inq_rect_i32){cursor_x, cursor_y, 10, 10}, white);
+}
+
+static const int32_t *fe_attrib_box(const struct inq_lgfx *gfx, const char *suffix,
+                                   const int32_t fallback[4])
+{
+    char name[64];
+    snprintf(name, sizeof name, "newgame-attribs-%s", suffix);
+    const struct inq_ani *ani = gfx ? inq_fe_find_widget_anim(gfx, name) : NULL;
+    if (gfx && !ani)
+        ani = inq_fe_find_widget_anim(gfx, suffix);
+    return ani && ani->box[2] > 0 && ani->box[3] > 0 ? ani->box : fallback;
+}
+
+static void fe_draw_attrib_text(struct inq_scene *scene, const struct inq_frontend *fe,
+                                const struct inq_lgfx *gfx, struct inq_rect_i32 fit,
+                                const char *suffix, const int32_t box[4],
+                                const char *text, bool prefer_main, bool unescape_newlines)
+{
+    fe_draw_text_box(scene, fe, 3, 0, inq_fe_scale_rect(fit, fe_attrib_box(gfx, suffix, box)),
+                     text, cream, prefer_main, unescape_newlines);
+}
+
+static const char *fe_fit_name_tail(const struct inq_frontend *fe, struct inq_rect_i32 rect,
+                                    const char *name)
+{
+    const char *tail = name;
+    bool main = fe->has_font_main;
+    const struct inq_bfi_font *font = main ? &fe->font_main : &fe->font_small;
+    struct inq_surface_view atlas;
+    if ((fe->has_font_main || fe->has_font_small) &&
+        fe_load_sprite(fe, main ? "local/fnt/nosferatu.bmp" : "local/fnt/nosferatus.bmp",
+                       true, &atlas)) {
+        int32_t single_h = inq_render_measure_bfi_height(font, (int32_t)rect.w, "_");
+        while (tail[0] && tail[1] &&
+               inq_render_measure_bfi_height(font, (int32_t)rect.w, tail) > single_h)
+            (void)fe_utf8_next_cp(&tail);
+    } else {
+        uint32_t scale = rect.h >= 22u ? 2u : 1u;
+        int64_t avail = (int64_t)rect.w - 2;
+        size_t total = 0;
+        for (const char *p = tail; *p;) {
+            uint32_t cp = fe_utf8_next_cp(&p);
+            total += fe_fallback_cp_glyphs(cp);
+        }
+        while (tail[0] && tail[1] &&
+               (int64_t)total * (int64_t)(4u * scale) - (int64_t)scale > avail) {
+            uint32_t cp = fe_utf8_next_cp(&tail);
+            total -= fe_fallback_cp_glyphs(cp);
+        }
+    }
+    return tail;
+}
+
+static void fe_render_attrib(struct inq_scene *scene, const struct inq_frontend *fe,
+                             struct inq_rect_i32 fit)
+{
+    static const char *const names[] = {
+        "newgame-attribs-up-strength_btr", "newgame-attribs-up-dex_btr",
+        "newgame-attribs-up-int_btr", "newgame-attribs-up-const_btr",
+        "newgame-attribs-up-speed_btr", "newgame-attribs-down-strength_btr",
+        "newgame-attribs-down-dex_btr", "newgame-attribs-down-int_btr",
+        "newgame-attribs-down-const_btr", "newgame-attribs-down-speed_btr",
+        "newgame-attribs-prevportrait_btr", "newgame-attribs-nextportrait_btr",
+        "newgame-attribs-startgame_btr", "newgame-attribs-mainmenu_btr"
+    };
+    static const char *const labels[] = {"+", "+", "+", "+", "+", "-", "-", "-", "-", "-",
+        "<", ">", "Start Game", "Main Menu"};
+    const struct inq_lgfx *gfx = fe->has_gfx_attrib ? &fe->gfx_attrib : NULL;
+    const struct inq_fe_new_game *d = &fe->draft;
+    struct fe_frame_override buttons[sizeof names / sizeof names[0]];
+    fe_menu_buttons(scene, fe, gfx, fit, 0, 0, fe->hover_index, fe->focus_index,
+        names, labels, sizeof buttons / sizeof buttons[0], 0, inq_fe_attrib_ctrl_rect, buttons);
+    if (gfx) {
+        for (size_t a = 0; a < gfx->anim_count; ++a) {
+            const struct inq_ani *ani = &gfx->anims[a];
+            if (!ani->frame_count || strstr(ani->frames[0].path, "attribute_ram_"))
+                continue;
+            const struct inq_ani_frame *frame = &ani->frames[0];
+            for (size_t i = 0; i < sizeof buttons / sizeof buttons[0]; ++i) {
+                if (buttons[i].ani == ani) {
+                    frame = buttons[i].frame;
+                    break;
+                }
+            }
+            fe_push_ani_frame(scene, fe, 0, 0, ani, frame, fit, 0, 0, NULL, false);
+        }
+    }
+
+    static const int32_t fallback_pb[4] = {791, 313, 5, 5};
+    const int32_t *pb = fe_attrib_box(gfx, "portraitpos", fallback_pb);
+    int64_t cx = (int64_t)pb[0] + pb[2] / 2;
+    int64_t cy = (int64_t)pb[1] + pb[3] / 2;
+    char ppath[INQ_VFS_PATH_MAX];
+    struct inq_surface_view psv;
+    inq_player_class_portrait_path(d->player_class, d->portrait_index, true, ppath, sizeof ppath);
+    if (fe_load_sprite(fe, ppath, false, &psv) && psv.w > 0u && psv.h > 0u) {
+        const int32_t box[4] = {
+            inq_fe_clamp_i32(cx - (int64_t)psv.w / 2, INT32_MIN, INT32_MAX),
+            inq_fe_clamp_i32(cy - (int64_t)psv.h / 2, INT32_MIN, INT32_MAX),
+            (int32_t)psv.w, (int32_t)psv.h
+        };
+        inq_scene_push_sprite(scene, 1, 0, psv, (struct inq_rect_i32){0, 0, psv.w, psv.h},
+                              inq_fe_scale_rect(fit, box), white, false);
+    } else {
+        const int32_t pbox[4] = {
+            inq_fe_clamp_i32(cx - 90, INT32_MIN, INT32_MAX),
+            inq_fe_clamp_i32(cy - 110, INT32_MIN, INT32_MAX),
+            180, 220
+        };
+        struct inq_rect_i32 rect = inq_fe_scale_rect(fit, pbox);
+        char plabel[32];
+        snprintf(plabel, sizeof plabel, "Portrait %u/4", (unsigned)d->portrait_index + 1u);
+        inq_scene_push_rect(scene, 1, 0, rect, dark);
+        fe_draw_text_box(scene, fe, 1, 1, rect, plabel, cream, true, false);
+    }
+
+    if (gfx) {
+        for (size_t a = 0; a < gfx->anim_count; ++a) {
+            const struct inq_ani *ani = &gfx->anims[a];
+            if (ani->frame_count && strstr(ani->frames[0].path, "attribute_ram_"))
+                fe_push_ani_frame(scene, fe, 2, 0, ani, &ani->frames[0], fit, 0, 0, NULL, false);
+        }
+    }
+
+    char name[sizeof fe->name_edit + sizeof fe->ime_preedit + 4];
+    if (fe->ime_preedit[0])
+        snprintf(name, sizeof name, "%s[%s]_", fe->name_edit, fe->ime_preedit);
+    else
+        snprintf(name, sizeof name, "%s_", fe->name_edit);
+    fe_draw_attrib_text(scene, fe, gfx, fit, "prof_dw", (const int32_t[4]){122, 73, 161, 26},
+                        inq_fe_class_label(fe, d->player_class), true, true);
+    struct inq_rect_i32 name_rect =
+        inq_fe_scale_rect(fit, fe_attrib_box(gfx, "name_dw", (const int32_t[4]){101, 121, 203, 26}));
+    fe_draw_text_box(scene, fe, 3, 0, name_rect, fe_fit_name_tail(fe, name_rect, name), cream, true, false);
+    fe_draw_attrib_text(scene, fe, gfx, fit, "attribtitle_dw", (const int32_t[4]){101, 168, 203, 26},
+                        inq_fe_ui_text(fe, "Attributes", "Attributes"), true, true);
+
+    int32_t bhp, bsta, bmana, bstr, bdex, bcon, bint, bcha;
+    inq_world_combat_default_vitals(d->player_class, &bhp, &bsta, &bmana);
+    inq_world_combat_default_stats(d->player_class, &bstr, &bdex, &bcon, &bint, &bcha);
+    int64_t str_delta = (int64_t)d->str - bstr, dex_delta = (int64_t)d->dex - bdex;
+    int64_t con_delta = (int64_t)d->con - bcon, int_delta = (int64_t)d->intel - bint;
+    int32_t hp = inq_fe_clamp_i32(bhp + str_delta * 2 + con_delta * 3, 1, INT32_MAX);
+    int32_t mana = inq_fe_clamp_i32(bmana + int_delta * 5, 1, INT32_MAX);
+    int32_t sta = inq_fe_clamp_i32(bsta + str_delta + dex_delta + con_delta * 2 + int_delta, 1, INT32_MAX);
+    const struct {
+        const char *widget, *id, *fallback;
+        int32_t label_x, y, label_w, value_x, value;
+    } rows[] = {
+        {"strength", "BaseAttrib_1", "Strength", 98, 211, 123, 233, d->str},
+        {"dex", "BaseAttrib_2", "Dexterity", 98, 246, 123, 233, d->dex},
+        {"int", "BaseAttrib_4", "Intelligence", 98, 280, 123, 233, d->intel},
+        {"const", "BaseAttrib_3", "Constitution", 98, 315, 123, 233, d->con},
+        {"speed", "BaseAttrib_5", "Speed", 98, 351, 123, 233, d->speed},
+        {"attribpnts", "NewGame_DistPoints", "Points to use", 98, 393, 144, 263, fe->points_left},
+        {"health", "Health", "Health", 378, 82, 154, 546, hp},
+        {"stamina", "Stamina", "Stamina", 378, 118, 154, 546, sta},
+        {"mana", "Mana", "Mana", 378, 154, 154, 546, mana}
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; ++i) {
+        char widget[32], value[16];
+        snprintf(widget, sizeof widget, "%s-title_dw", rows[i].widget);
+        fe_draw_attrib_text(scene, fe, gfx, fit, widget,
+            (const int32_t[4]){rows[i].label_x, rows[i].y, rows[i].label_w, 22},
+            inq_fe_ui_text(fe, rows[i].id, rows[i].fallback), false, true);
+        snprintf(widget, sizeof widget, "%s_dw", rows[i].widget);
+        snprintf(value, sizeof value, "%" PRId32, rows[i].value);
+        fe_draw_attrib_text(scene, fe, gfx, fit, widget,
+            (const int32_t[4]){rows[i].value_x, rows[i].y, 36, 22}, value, false, false);
+    }
+    fe_draw_attrib_text(scene, fe, gfx, fit, "magic-title_dw", (const int32_t[4]){92, 440, 225, 26},
+                        inq_fe_ui_text(fe, "MagicalBooks", "Arcane Tomes"), true, true);
+    fe_draw_attrib_text(scene, fe, gfx, fit, "skills-title_dw", (const int32_t[4]){381, 200, 203, 26},
+                        inq_fe_ui_text(fe, "Skills", "Skills"), true, true);
+}
+
+static void fe_render_status(struct inq_scene *scene, const struct inq_frontend *fe,
+                             struct inq_rect_i32 fit)
+{
+    if (!fe->status_msg[0])
+        return;
+    static const int32_t box_default[4] = {390, 640, 600, 32};
+    static const int32_t box_attrib[4]  = {112, 722, 800, 32};
+    static const int32_t box_select[4]  = {212, 46, 600, 32};
+    const int32_t *box = box_default;
+    if (fe->screen == INQ_FE_ATTRIB)
+        box = box_attrib;
+    else if (fe->screen == INQ_FE_SELECT_PLAYER)
+        box = box_select;
+    struct inq_rect_i32 banner = inq_fe_scale_rect(fit, box);
+    inq_scene_push_rect(scene, 3, 20, banner, dark);
+    fe_draw_text_box(scene, fe, 3, 21, banner, fe->status_msg, cream, false, false);
+}
+
+void inq_frontend_render(struct inq_frontend *fe, struct inq_scene *scene,
+                         uint32_t vw, uint32_t vh, int32_t cursor_x, int32_t cursor_y)
+{
+    inq_scene_init(scene, (struct inq_rgba8){12u, 10u, 14u, 255u});
+    if (!fe || !scene || fe->screen == INQ_FE_NONE)
+        return;
+    if (fe->img_cache)
+        inq_img_cache_begin_frame(fe->img_cache);
+    struct inq_rect_i32 fit = inq_fe_calc_menu_fit(vw, vh);
+    vw = vw ? vw : 800u;
+    vh = vh ? vh : 600u;
+    switch (fe->screen) {
+    case INQ_FE_MAIN: fe_render_main(scene, fe, fit, true); break;
+    case INQ_FE_OPTIONS: fe_render_options(scene, fe, fit); break;
+    case INQ_FE_DIFFICULTY: fe_render_difficulty(scene, fe, fit); break;
+    case INQ_FE_CREDITS: fe_render_credits(scene, fe, fit); break;
+    case INQ_FE_SELECT_PLAYER: fe_render_select_player(scene, fe, fit); break;
+    case INQ_FE_ATTRIB: fe_render_attrib(scene, fe, fit); break;
+    case INQ_FE_NONE: break;
+    }
+    fe_render_status(scene, fe, fit);
+    if (fe->confirm_kind != FE_CONFIRM_NONE)
+        fe_render_confirm(scene, fe, fit, vw, vh);
+    fe_render_cursor(scene, fe, cursor_x, cursor_y);
+}

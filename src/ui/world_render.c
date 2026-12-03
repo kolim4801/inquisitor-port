@@ -1897,7 +1897,7 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
         { "stats-dex-title_dw", "DEX" },
         { "stats-int-title_dw", "INT" },
         { "stats-const-title_dw", "CON" },
-        { "stats-speed-title_dw", "CHA" },
+        { "stats-speed-title_dw", "SPD" },
         { "stats-resfire-title_dw", "FIRE" },
         { "stats-resfreeze-title_dw", "COLD" },
         { "stats-reslightning-title_dw", "LIGHTNING" },
@@ -2013,7 +2013,7 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     push_panel_row(left, step, line, panel_cream);
     push_combat_stats(left, world, step);
 
-    static const char *const attrs[] = { "STR", "DEX", "CON", "INT", "CHA" };
+    static const char *const attrs[] = { "STR", "DEX", "CON", "INT", "SPD" };
     const int32_t values[] = { world->str, world->dex, world->con, world->intel, world->cha };
     push_panel_row(right, step, "ATTRIBUTES", panel_gold);
     snprintf(line, sizeof line, "STAT POINTS: %" PRId32, world->stat_points);

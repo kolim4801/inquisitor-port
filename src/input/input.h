@@ -59,7 +59,10 @@ enum inq_cmd_kind {
     INQ_CMD_SCREEN_PREV_TAB,
     INQ_CMD_QUICKSAVE,
     INQ_CMD_QUICKLOAD,
-    INQ_CMD_CURSOR_MOVE
+    INQ_CMD_CURSOR_MOVE,
+    INQ_CMD_TEXT_CHAR,
+    INQ_CMD_TEXT_BACKSPACE,
+    INQ_CMD_TEXT_CLEAR
 };
 
 /** Tick-stamped logical command consumed by sim and UI. */
@@ -88,7 +91,8 @@ enum inq_raw_event_kind {
     INQ_RAW_PAD_BUTTON_UP,
     INQ_RAW_PAD_AXIS,
     INQ_RAW_PAD_REMOVED,
-    INQ_RAW_FOCUS_LOST
+    INQ_RAW_FOCUS_LOST,
+    INQ_RAW_TEXT_CHAR
 };
 
 enum inq_key_code {
@@ -99,7 +103,9 @@ enum inq_key_code {
     INQ_KEY_I, INQ_KEY_J, INQ_KEY_M, INQ_KEY_Z,
     INQ_KEY_ESCAPE, INQ_KEY_SPACE, INQ_KEY_RETURN, INQ_KEY_TAB,
     INQ_KEY_UP, INQ_KEY_DOWN, INQ_KEY_LEFT, INQ_KEY_RIGHT,
-    INQ_KEY_F5, INQ_KEY_F9
+    INQ_KEY_F5, INQ_KEY_F9,
+    INQ_KEY_BACKSPACE,
+    INQ_KEY_DELETE
 };
 
 enum inq_mouse_button {
@@ -177,6 +183,9 @@ struct inq_input_router {
     uint64_t last_tick;
     enum inq_input_source active_source;
     bool ui_mode;
+    bool text_input_mode;
+    bool ime_composing;
+    char ime_preedit[64];
     bool has_active_pad;
     int32_t active_pad_id;
     bool pad_move_dir_nonzero;
@@ -226,6 +235,8 @@ void inq_input_set_viewport(struct inq_input_router *r, uint32_t logical_w,
 
 /** Toggle UI menu navigation mode vs. isometric gameplay mode. */
 void inq_input_set_ui_mode(struct inq_input_router *r, bool ui_mode);
+void inq_input_set_text_mode(struct inq_input_router *r, bool enabled);
+const char *inq_input_ime_preedit(const struct inq_input_router *r);
 
 /** Map window coordinates into clamped logical viewport coordinates. */
 bool inq_input_map_window_point(const struct inq_input_router *r, int32_t win_x,
@@ -243,7 +254,12 @@ void inq_input_update_due(struct inq_input_router *r, uint64_t tick, uint64_t no
 /** Return next monotonic ns deadline for active time-based input (long-press/analog), or UINT64_MAX if none. */
 uint64_t inq_input_next_timer_ns(const struct inq_input_router *r, uint64_t now_ns);
 
-/** Translate an SDL_Event* (passed opaquely as const void*) with SDL_TOUCH_MOUSEID dedup. */
+/**
+ * Translate an SDL event with SDL_TOUCH_MOUSEID dedup.
+ * sdl_event_ptr is a borrowed const SDL_Event *. The caller retains ownership
+ * of SDL-allocated payloads such as drop.file and editExt.text, which platform.c
+ * frees in free_event_payload().
+ */
 bool inq_input_feed_sdl_event(struct inq_input_router *r, const void *sdl_event_ptr,
                               uint64_t tick, uint64_t now_ms);
 

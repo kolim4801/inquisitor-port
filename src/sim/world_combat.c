@@ -289,6 +289,26 @@ static const struct {
     [INQ_CLASS_THIEF] = {11, 16, 11, 11, 15}
 };
 
+void inq_world_combat_default_stats(enum inq_player_class cls,
+                                    int32_t *out_str, int32_t *out_dex,
+                                    int32_t *out_con, int32_t *out_intel,
+                                    int32_t *out_cha)
+{
+    if ((unsigned)cls >= INQ_CLASS_COUNT)
+        cls = INQ_CLASS_PALADIN;
+
+    if (out_str)
+        *out_str = class_default_stats[cls].str;
+    if (out_dex)
+        *out_dex = class_default_stats[cls].dex;
+    if (out_con)
+        *out_con = class_default_stats[cls].con;
+    if (out_intel)
+        *out_intel = class_default_stats[cls].intel;
+    if (out_cha)
+        *out_cha = class_default_stats[cls].cha;
+}
+
 void inq_world_combat_reset_player(struct inq_world *w)
 {
     if (!w)
