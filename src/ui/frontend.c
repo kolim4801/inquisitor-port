@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,29 @@
 static const char FE_NAME_TOO_LONG_MSG[] = "Name is too long (max 31 bytes; Del clears)";
 static const char FE_IME_START_MSG[] = "Finish text composition before starting";
 static const char FE_NAME_INVALID_MSG[] = "Invalid hero name";
+
+static bool options_subscreen(enum inq_fe_screen screen)
+{
+    return screen >= INQ_FE_OPTIONS_VIDEO && screen <= INQ_FE_OPTIONS_CONTROLS;
+}
+
+static void reset_options_draft(struct inq_frontend *fe, enum inq_fe_screen screen)
+{
+    fe->opt_draft = fe->options;
+    fe->opt_selected = 0;
+    fe->opt_scroll = 0;
+    if (screen == INQ_FE_OPTIONS_VIDEO) {
+        int32_t resolutions = inq_fe_opt_video_row_count(fe) - 1;
+        for (int32_t row = 0; row < resolutions; ++row) {
+            uint32_t width = 0, height = 0;
+            if (inq_fe_opt_video_row_value(fe, row, &width, &height, NULL) &&
+                width == fe->options.width && height == fe->options.height) {
+                fe->opt_selected = row;
+                break;
+            }
+        }
+    }
+}
 
 static bool fe_load_lgfx(struct inq_vfs *vfs, const char *path, struct inq_lgfx *gfx)
 {
@@ -516,9 +540,8 @@ struct inq_frontend *inq_frontend_create(const char *gamedata_dir)
     fe->slots_hash = inq_world_save_slots_hash(NULL, 0u);
     inq_frontend_close(fe);
     fe->draft.difficulty = 1;
-    fe->opt_master_vol = 100u;
-    fe->opt_music_vol = 80u;
-    fe->opt_sfx_vol = 100u;
+    inq_fe_options_defaults(&fe->options);
+    fe->opt_draft = fe->options;
     if (!gamedata_dir) {
         fe_reset_draft_for_class(fe, INQ_CLASS_PALADIN);
         return fe;
@@ -556,6 +579,20 @@ struct inq_frontend *inq_frontend_create(const char *gamedata_dir)
     fe->has_gfx_save = fe_load_lgfx(fe->vfs, "graphics/ui/menu/save_game.gfx", &fe->gfx_save);
     fe->has_gfx_slotbox =
         fe_load_lgfx(fe->vfs, "graphics/ui/menu/load_save_floatbox.gfx", &fe->gfx_slotbox);
+    fe->has_gfx_options =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/options.gfx", &fe->gfx_options);
+    fe->has_gfx_opt_video =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/options_video.gfx", &fe->gfx_opt_video);
+    fe->has_gfx_opt_video_row =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/options_video_float.gfx", &fe->gfx_opt_video_row);
+    fe->has_gfx_opt_audio =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/options_audio.gfx", &fe->gfx_opt_audio);
+    fe->has_gfx_opt_audio_bar =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/options_audio_bar.gfx", &fe->gfx_opt_audio_bar);
+    fe->has_gfx_opt_controls =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/options_controls.gfx", &fe->gfx_opt_controls);
+    fe->has_gfx_opt_controls_row =
+        fe_load_lgfx(fe->vfs, "graphics/ui/menu/options_controls_float.gfx", &fe->gfx_opt_controls_row);
     fe->has_assets = true;
     return fe;
 
@@ -578,6 +615,13 @@ void inq_frontend_destroy(struct inq_frontend *fe)
     inq_lgfx_free(&fe->gfx_load);
     inq_lgfx_free(&fe->gfx_save);
     inq_lgfx_free(&fe->gfx_slotbox);
+    inq_lgfx_free(&fe->gfx_options);
+    inq_lgfx_free(&fe->gfx_opt_video);
+    inq_lgfx_free(&fe->gfx_opt_video_row);
+    inq_lgfx_free(&fe->gfx_opt_audio);
+    inq_lgfx_free(&fe->gfx_opt_audio_bar);
+    inq_lgfx_free(&fe->gfx_opt_controls);
+    inq_lgfx_free(&fe->gfx_opt_controls_row);
     inq_bfi_free(&fe->font_main);
     inq_bfi_free(&fe->font_small);
     inq_ui_strings_free(&fe->ui_strings);
@@ -613,6 +657,8 @@ void inq_frontend_open(struct inq_frontend *fe, enum inq_fe_screen screen,
     fe->confirm_slot = (struct inq_fe_slot_action){0};
     fe->slot_scroll = 0;
     fe->slot_selected = screen == INQ_FE_LOAD_GAME && fe->slot_count == 0u ? -1 : 0;
+    if (options_subscreen(screen))
+        reset_options_draft(fe, screen);
     switch (screen) {
     case INQ_FE_MAIN:
         fe->focus_index = has_active_world ? 1 : 0;
@@ -655,27 +701,71 @@ void inq_frontend_set_status(struct inq_frontend *fe, const char *msg)
         snprintf(fe->status_msg, sizeof fe->status_msg, "%s", msg ? msg : "");
 }
 
-void inq_frontend_set_options(struct inq_frontend *fe, uint32_t master_vol,
-                              uint32_t music_vol, uint32_t sfx_vol)
+static const size_t audio_volume_offsets[FE_OPT_AUDIO_COUNT] = {
+    offsetof(struct inq_fe_options, music_volume),
+    offsetof(struct inq_fe_options, ambient_volume),
+    offsetof(struct inq_fe_options, player_volume),
+    offsetof(struct inq_fe_options, npc_volume),
+    offsetof(struct inq_fe_options, other_volume),
+    offsetof(struct inq_fe_options, ui_volume),
+    offsetof(struct inq_fe_options, ambient_ogg_volume),
+    offsetof(struct inq_fe_options, sfx_volume),
+    offsetof(struct inq_fe_options, master_volume)
+};
+
+uint32_t inq_fe_opt_audio_row_volume(const struct inq_fe_options *opts, int32_t row)
 {
-    if (!fe)
-        return;
-    fe->opt_master_vol = master_vol > 100u ? 100u : master_vol;
-    fe->opt_music_vol = music_vol > 100u ? 100u : music_vol;
-    fe->opt_sfx_vol = sfx_vol > 100u ? 100u : sfx_vol;
+    if (!opts || row < 0 || row >= FE_OPT_AUDIO_COUNT)
+        return 0;
+    return *(const uint32_t *)((const unsigned char *)opts + audio_volume_offsets[row]);
 }
 
-void inq_frontend_get_options(const struct inq_frontend *fe, uint32_t *out_master,
-                              uint32_t *out_music, uint32_t *out_sfx)
+static uint32_t *audio_row_volume(struct inq_fe_options *opts, int32_t row)
 {
-    if (!fe)
+    return (uint32_t *)((unsigned char *)opts + audio_volume_offsets[row]);
+}
+
+void inq_fe_options_defaults(struct inq_fe_options *out)
+{
+    if (out) {
+        *out = (struct inq_fe_options){
+            .width = 800, .height = 600, .fullscreen = false,
+            .master_volume = 80, .music_volume = 70, .sfx_volume = 80,
+            .ambient_volume = 100u, .ambient_ogg_volume = 100u, .player_volume = 100u,
+            .npc_volume = 100u, .other_volume = 100u, .ui_volume = 100u
+        };
+    }
+}
+
+static bool valid_video_size(uint32_t width, uint32_t height)
+{
+    return width >= 640 && width <= 7680 && height >= 480 && height <= 4320;
+}
+
+void inq_frontend_set_options(struct inq_frontend *fe, const struct inq_fe_options *opts)
+{
+    if (!fe || !opts)
         return;
-    if (out_master)
-        *out_master = fe->opt_master_vol;
-    if (out_music)
-        *out_music = fe->opt_music_vol;
-    if (out_sfx)
-        *out_sfx = fe->opt_sfx_vol;
+    fe->options = *opts;
+    if (!valid_video_size(fe->options.width, fe->options.height)) {
+        fe->options.width = 800;
+        fe->options.height = 600;
+    }
+    for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row) {
+        uint32_t *volume = audio_row_volume(&fe->options, row);
+        if (*volume > 100)
+            *volume = 100;
+    }
+    if (fe->screen == INQ_FE_OPTIONS_VIDEO)
+        reset_options_draft(fe, fe->screen);
+    else
+        fe->opt_draft = fe->options;
+}
+
+void inq_frontend_get_options(const struct inq_frontend *fe, struct inq_fe_options *out)
+{
+    if (fe && out)
+        *out = fe->options;
 }
 
 static void fe_reconcile_main_focus(struct inq_frontend *fe)
@@ -943,6 +1033,15 @@ void inq_frontend_end_frame(struct inq_frontend *fe)
         inq_img_cache_end_frame(fe->img_cache);
 }
 
+static void hash_options(struct inq_hash64 *hash, const struct inq_fe_options *opts)
+{
+    inq_hash64_u32_le(hash, opts->width);
+    inq_hash64_u32_le(hash, opts->height);
+    inq_hash64_u32_le(hash, opts->fullscreen);
+    for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row)
+        inq_hash64_u32_le(hash, inq_fe_opt_audio_row_volume(opts, row));
+}
+
 uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
 {
     if (!fe)
@@ -959,10 +1058,12 @@ uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
         d->player_class, d->portrait_index, d->difficulty,
         (uint32_t)d->str, (uint32_t)d->dex, (uint32_t)d->con,
         (uint32_t)d->intel, (uint32_t)d->speed, (uint32_t)fe->points_left,
-        fe->name_edit_overflow, fe->opt_master_vol, fe->opt_music_vol, fe->opt_sfx_vol
+        fe->name_edit_overflow, (uint32_t)fe->opt_selected, (uint32_t)fe->opt_scroll
     };
     for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i)
         inq_hash64_u32_le(&h, values[i]);
+    hash_options(&h, &fe->options);
+    hash_options(&h, &fe->opt_draft);
     if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME) {
         inq_hash64_u32_le(&h, (uint32_t)fe->slot_count);
         inq_hash64_u32_le(&h, (uint32_t)fe->slot_selected);
@@ -989,16 +1090,178 @@ bool inq_fe_main_btn_enabled(const struct inq_frontend *fe, int32_t idx)
 struct inq_rect_i32 inq_fe_options_ctrl_rect(const struct inq_frontend *fe,
                                             int32_t ctrl, struct inq_rect_i32 fit)
 {
+    static const struct fe_widget_rect controls[] = {
+        {"menu-options-video_btr", {589, 170, 228, 39}},
+        {"menu-options-audio_btr", {589, 244, 228, 39}},
+        {"menu-options-controls_btr", {590, 317, 228, 39}}
+    };
+    if (ctrl < 0 || ctrl >= 3)
+        return (struct inq_rect_i32){0};
+    return widget_or_fallback_rect(&fe->gfx_options, fe->has_gfx_options,
+                                   controls[ctrl].name, controls[ctrl].box, 0, 0, fit);
+}
+
+struct inq_rect_i32 inq_fe_opt_sub_ctrl_rect(const struct inq_frontend *fe,
+                                            enum inq_fe_screen screen, int32_t ctrl,
+                                            struct inq_rect_i32 fit)
+{
+    static const char *const names[][5] = {
+        {"menu-options-video-back_btr", "menu-options-video-ok_btr",
+         "menu-options-video-default_btr", "menu-options-video_btnup_sb",
+         "menu-options-video_btndn_sb"},
+        {"menu-options-audio-back_btr", "menu-options-audio-ok_btr",
+         "menu-options-audio-default_btr", "menu-options-audio_btnup_sb",
+         "menu-options-audio_btndn_sb"},
+        {"menu-options-controls-back_btr", NULL, NULL,
+         "menu-options-controls_btnup_sb", "menu-options-controls_btndn_sb"}
+    };
     static const int32_t boxes[][4] = {
-        {735, 220, 44, 34}, {885, 220, 44, 34},
-        {735, 290, 44, 34}, {885, 290, 44, 34},
-        {735, 360, 44, 34}, {885, 360, 44, 34},
-        {620, 560, 160, 40}
+        {430, 699, 164, 38}, {606, 698, 164, 38}, {786, 699, 164, 38},
+        {977, 114, 40, 40}, {977, 608, 39, 39}
+    };
+    const struct inq_lgfx *const gfx[] = {
+        &fe->gfx_opt_video, &fe->gfx_opt_audio, &fe->gfx_opt_controls
+    };
+    const bool has_gfx[] = {
+        fe->has_gfx_opt_video, fe->has_gfx_opt_audio, fe->has_gfx_opt_controls
+    };
+    bool controls = screen == INQ_FE_OPTIONS_CONTROLS;
+    if (!options_subscreen(screen) || ctrl < 0 || ctrl >= (controls ? 3 : 5))
+        return (struct inq_rect_i32){0};
+    int32_t index = screen - INQ_FE_OPTIONS_VIDEO;
+    int32_t button = controls && ctrl > 0 ? ctrl + 2 : ctrl;
+    const int32_t *box = boxes[controls && ctrl == 0 ? 1 : button];
+    return widget_or_fallback_rect(gfx[index], has_gfx[index],
+                                   names[index][button], box, 0, 0, fit);
+}
+
+static const uint32_t video_presets[FE_OPT_VIDEO_PRESETS][2] = {
+    {800, 600}, {1024, 768}, {1280, 720}, {1280, 960}, {1600, 1200}, {1920, 1080}
+};
+
+int32_t inq_fe_opt_video_row_count(const struct inq_frontend *fe)
+{
+    uint32_t width = fe->options.width, height = fe->options.height;
+    if (valid_video_size(width, height)) {
+        for (int32_t i = 0; i < FE_OPT_VIDEO_PRESETS; ++i) {
+            if (width == video_presets[i][0] && height == video_presets[i][1])
+                return FE_OPT_VIDEO_PRESETS + 1;
+        }
+        return FE_OPT_VIDEO_PRESETS + 2;
+    }
+    return FE_OPT_VIDEO_PRESETS + 1;
+}
+
+bool inq_fe_opt_video_row_value(const struct inq_frontend *fe, int32_t row,
+                               uint32_t *out_w, uint32_t *out_h, bool *out_is_fullscreen)
+{
+    int32_t count = inq_fe_opt_video_row_count(fe);
+    if (row < 0 || row >= count)
+        return false;
+    bool fullscreen = row == count - 1;
+    if (out_w)
+        *out_w = fullscreen ? 0u : row < FE_OPT_VIDEO_PRESETS ? video_presets[row][0] : fe->options.width;
+    if (out_h)
+        *out_h = fullscreen ? 0u : row < FE_OPT_VIDEO_PRESETS ? video_presets[row][1] : fe->options.height;
+    if (out_is_fullscreen)
+        *out_is_fullscreen = fullscreen;
+    return true;
+}
+
+struct inq_rect_i32 inq_fe_opt_video_row_rect(const struct inq_frontend *fe,
+                                             int32_t vis_row, struct inq_rect_i32 fit)
+{
+    (void)fe;
+    if (vis_row < 0 || vis_row >= FE_OPT_VIDEO_VISIBLE)
+        return (struct inq_rect_i32){0};
+    return inq_fe_scale_rect(fit, (const int32_t[4]){503, 114 + vis_row * 68, 389, 56});
+}
+
+struct inq_rect_i32 inq_fe_opt_audio_row_rect(const struct inq_frontend *fe,
+                                             int32_t vis_row, struct inq_rect_i32 fit)
+{
+    (void)fe;
+    if (vis_row < 0 || vis_row >= FE_OPT_AUDIO_VISIBLE)
+        return (struct inq_rect_i32){0};
+    return inq_fe_scale_rect(fit, (const int32_t[4]){515, 104 + vis_row * 94, 366, 83});
+}
+
+struct inq_rect_i32 inq_fe_opt_audio_btn_rect(const struct inq_frontend *fe,
+                                             int32_t vis_row, int32_t part,
+                                             struct inq_rect_i32 fit)
+{
+    static const int32_t boxes[][4] = {
+        {0, 28, 16, 16}, {350, 29, 15, 15}, {16, 18, 334, 28}
     };
     (void)fe;
-    if (ctrl < 0 || (size_t)ctrl >= sizeof boxes / sizeof boxes[0])
+    if (vis_row < 0 || vis_row >= FE_OPT_AUDIO_VISIBLE || part < 0 || part >= 3)
         return (struct inq_rect_i32){0};
-    return inq_fe_scale_rect(fit, boxes[ctrl]);
+    const int32_t *box = boxes[part];
+    return inq_fe_scale_rect(fit, (const int32_t[4]){
+        515 + box[0], 104 + vis_row * 94 + box[1], box[2], box[3]
+    });
+}
+
+void inq_fe_opt_audio_slider_metrics(const struct inq_frontend *fe,
+                                     int32_t *out_track_x, int32_t *out_track_w,
+                                     int32_t *out_thumb_w, int32_t *out_travel)
+{
+    const int32_t track_x = 16;
+    const int32_t track_w = 334;
+    int32_t thumb_w = 12;
+    if (fe && fe->has_gfx_opt_audio_bar) {
+        const struct inq_ani *rider =
+            inq_fe_find_widget_anim(&fe->gfx_opt_audio_bar, "opt-horiz-slider_rider_hsl");
+        thumb_w = rider && rider->box[2] > 0 && rider->box[2] < track_w ? rider->box[2] : 37;
+    }
+    int32_t travel = track_w - thumb_w;
+
+    if (out_track_x)
+        *out_track_x = track_x;
+    if (out_track_w)
+        *out_track_w = track_w;
+    if (out_thumb_w)
+        *out_thumb_w = thumb_w;
+    if (out_travel)
+        *out_travel = travel;
+}
+
+struct inq_rect_i32 inq_fe_opt_audio_thumb_rect(const struct inq_frontend *fe,
+                                               int32_t vis_row, uint32_t volume,
+                                               struct inq_rect_i32 fit)
+{
+    if (vis_row < 0 || vis_row >= FE_OPT_AUDIO_VISIBLE)
+        return (struct inq_rect_i32){0};
+    volume = volume > 100u ? 100u : volume;
+
+    int32_t track_x, track_w, thumb_w, travel;
+    inq_fe_opt_audio_slider_metrics(fe, &track_x, &track_w, &thumb_w, &travel);
+    int32_t slider_pos = (int32_t)(((int64_t)travel * volume + 50) / 100);
+    return inq_fe_scale_rect(fit, (const int32_t[4]){
+        515 + track_x + slider_pos, 104 + vis_row * 94 + 27, thumb_w, 18
+    });
+}
+
+struct inq_rect_i32 inq_fe_opt_controls_row_rect(const struct inq_frontend *fe,
+                                                int32_t vis_row, struct inq_rect_i32 fit)
+{
+    (void)fe;
+    if (vis_row < 0 || vis_row >= FE_OPT_CONTROLS_VISIBLE)
+        return (struct inq_rect_i32){0};
+    return inq_fe_scale_rect(fit, (const int32_t[4]){480, 104 + vis_row * 36, 436, 32});
+}
+
+int32_t inq_fe_opt_max_scroll(const struct inq_frontend *fe, enum inq_fe_screen screen)
+{
+    (void)fe;
+    switch (screen) {
+    case INQ_FE_OPTIONS_AUDIO:
+        return FE_OPT_AUDIO_COUNT - FE_OPT_AUDIO_VISIBLE;
+    case INQ_FE_OPTIONS_CONTROLS:
+        return FE_OPT_CONTROLS_COUNT - FE_OPT_CONTROLS_VISIBLE;
+    default:
+        return 0;
+    }
 }
 
 static int32_t hit_test(const struct inq_frontend *fe, const struct inq_input_cmd *cmd,
@@ -1157,25 +1420,267 @@ static void activate_attrib(struct inq_frontend *fe, int32_t idx, struct inq_fe_
     }
 }
 
-static void activate_options(struct inq_frontend *fe, int32_t idx,
-                             struct inq_fe_action *out_action)
+static void activate_options(struct inq_frontend *fe, int32_t idx)
 {
-    if (idx >= 0 && idx < 6) {
-        uint32_t *volumes[] = {&fe->opt_master_vol, &fe->opt_music_vol, &fe->opt_sfx_vol};
-        uint32_t *vol = volumes[idx / 2];
-        int32_t delta = idx % 2 == 0 ? -10 : 10;
-        uint32_t next = (uint32_t)inq_fe_clamp_i32((int64_t)*vol + delta, 0, 100);
-        if (next != *vol) {
-            *vol = next;
-            out_action->kind = INQ_FE_ACT_OPTIONS_CHANGED;
-            out_action->options = (struct inq_fe_options){
-                fe->opt_master_vol, fe->opt_music_vol, fe->opt_sfx_vol
-            };
-            fe_push_sfx(fe, INQ_FE_SFX_CLICK);
-        }
-    } else if (idx == 6) {
-        change_screen(fe, INQ_FE_MAIN, 4);
+    enum inq_fe_screen sub = INQ_FE_OPTIONS_VIDEO + idx;
+    reset_options_draft(fe, sub);
+    change_screen(fe, sub, 0);
+}
+
+static bool audio_options_differ(const struct inq_fe_options *a,
+                                 const struct inq_fe_options *b)
+{
+    for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row) {
+        if (inq_fe_opt_audio_row_volume(a, row) != inq_fe_opt_audio_row_volume(b, row))
+            return true;
     }
+    return false;
+}
+
+static void cancel_options_audio(struct inq_frontend *fe, struct inq_fe_action *out_action)
+{
+    if (audio_options_differ(&fe->opt_draft, &fe->options)) {
+        out_action->kind = INQ_FE_ACT_OPTIONS_CHANGED;
+        out_action->options = fe->options;
+    }
+    fe->opt_draft = fe->options;
+    change_screen(fe, INQ_FE_OPTIONS, 1);
+}
+
+static void scroll_options_list(struct inq_frontend *fe, int64_t delta)
+{
+    fe->opt_scroll = inq_fe_clamp_i32((int64_t)fe->opt_scroll + delta, 0,
+                                     inq_fe_opt_max_scroll(fe, fe->screen));
+    if (fe->screen == INQ_FE_OPTIONS_AUDIO) {
+        fe->opt_selected = inq_fe_clamp_i32(fe->opt_selected, fe->opt_scroll,
+                                           fe->opt_scroll + FE_OPT_AUDIO_VISIBLE - 1);
+    }
+    fe->hover_index = -1;
+}
+
+static void activate_video_row(struct inq_frontend *fe)
+{
+    uint32_t width, height;
+    bool fullscreen;
+    if (!inq_fe_opt_video_row_value(fe, fe->opt_selected, &width, &height, &fullscreen))
+        return;
+    if (fullscreen) {
+        fe->opt_draft.fullscreen = !fe->opt_draft.fullscreen;
+    } else {
+        fe->opt_draft.width = width;
+        fe->opt_draft.height = height;
+    }
+    fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+}
+
+static void change_audio_volume(struct inq_frontend *fe, int64_t value,
+                                struct inq_fe_action *out_action)
+{
+    uint32_t *volume = audio_row_volume(&fe->opt_draft, fe->opt_selected);
+    uint32_t next = (uint32_t)inq_fe_clamp_i32(value, 0, 100);
+    if (*volume == next)
+        return;
+    *volume = next;
+    out_action->kind = INQ_FE_ACT_OPTIONS_CHANGED;
+    out_action->options = fe->opt_draft;
+    fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+}
+
+static void activate_options_sub_ctrl(struct inq_frontend *fe, int32_t ctrl,
+                                      struct inq_fe_action *out_action)
+{
+    bool audio = fe->screen == INQ_FE_OPTIONS_AUDIO;
+    bool controls = fe->screen == INQ_FE_OPTIONS_CONTROLS;
+    if (ctrl == 0) {
+        if (audio) {
+            cancel_options_audio(fe, out_action);
+        } else {
+            fe->opt_draft = fe->options;
+            change_screen(fe, INQ_FE_OPTIONS, controls ? 2 : 0);
+        }
+    } else if (controls) {
+        scroll_options_list(fe, ctrl == 1 ? -3 : 3);
+    } else if (ctrl == 1) {
+        fe->options = fe->opt_draft;
+        out_action->kind = INQ_FE_ACT_OPTIONS_APPLY;
+        out_action->options = fe->options;
+        change_screen(fe, INQ_FE_OPTIONS, audio ? 1 : 0);
+    } else if (ctrl == 2) {
+        struct inq_fe_options defs;
+        inq_fe_options_defaults(&defs);
+        fe->focus_index = 3;
+        if (audio) {
+            if (audio_options_differ(&fe->opt_draft, &defs)) {
+                for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row) {
+                    *audio_row_volume(&fe->opt_draft, row) =
+                        inq_fe_opt_audio_row_volume(&defs, row);
+                }
+                out_action->kind = INQ_FE_ACT_OPTIONS_CHANGED;
+                out_action->options = fe->opt_draft;
+            }
+        } else {
+            fe->opt_draft.width = defs.width;
+            fe->opt_draft.height = defs.height;
+            fe->opt_draft.fullscreen = defs.fullscreen;
+            fe->opt_selected = 0;
+        }
+        fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+    } else if (audio) {
+        scroll_options_list(fe, ctrl == 3 ? -1 : 1);
+    }
+}
+
+static void apply_options_subscreen_pointer(struct inq_frontend *fe,
+                                            const struct inq_input_cmd *cmd,
+                                            struct inq_rect_i32 fit,
+                                            struct inq_fe_action *out_action)
+{
+    bool audio = fe->screen == INQ_FE_OPTIONS_AUDIO;
+    bool controls = fe->screen == INQ_FE_OPTIONS_CONTROLS;
+    int32_t ctrl = -1;
+    for (int32_t i = 0; i < (controls ? 3 : 5); ++i) {
+        if (inq_fe_rect_contains(inq_fe_opt_sub_ctrl_rect(fe, fe->screen, i, fit),
+                                 cmd->x, cmd->y)) {
+            ctrl = i;
+            break;
+        }
+    }
+
+    bool move = cmd->kind == INQ_CMD_CURSOR_MOVE;
+    if (move) {
+        fe->hover_index = ctrl;
+        if (ctrl >= 0 && ctrl < (controls ? 1 : 3))
+            fe->focus_index = ctrl + 1;
+    } else if (inq_fe_rect_contains(inq_fe_main_btn_rect(fe, 4, fit), cmd->x, cmd->y)) {
+        activate_options_sub_ctrl(fe, 0, out_action);
+        return;
+    } else if (ctrl >= 0) {
+        activate_options_sub_ctrl(fe, ctrl, out_action);
+    }
+    if (ctrl >= 0)
+        return;
+
+    int32_t vis;
+    if (controls) {
+        vis = hit_test(fe, cmd, fit, FE_OPT_CONTROLS_VISIBLE, inq_fe_opt_controls_row_rect);
+    } else if (audio) {
+        vis = hit_test(fe, cmd, fit, FE_OPT_AUDIO_VISIBLE, inq_fe_opt_audio_row_rect);
+    } else {
+        vis = hit_test(fe, cmd, fit, inq_fe_opt_video_row_count(fe), inq_fe_opt_video_row_rect);
+    }
+    if (vis < 0)
+        return;
+
+    int32_t part = -1;
+    struct inq_rect_i32 rect = {0};
+    if (audio) {
+        for (int32_t i = 0; i < 3; ++i) {
+            rect = inq_fe_opt_audio_btn_rect(fe, vis, i, fit);
+            if (inq_fe_rect_contains(rect, cmd->x, cmd->y)) {
+                part = i;
+                break;
+            }
+        }
+    }
+    if (move) {
+        fe->hover_index = part >= 0 && part < 2 ? 200 + vis * 2 + part : 100 + vis;
+    } else if (!controls) {
+        fe->focus_index = 0;
+        fe->opt_selected = fe->opt_scroll + vis;
+        if (!audio) {
+            activate_video_row(fe);
+        } else if (part == 2) {
+            struct inq_rect_i32 thumb0 = inq_fe_opt_audio_thumb_rect(fe, vis, 0u, fit);
+            struct inq_rect_i32 thumb100 = inq_fe_opt_audio_thumb_rect(fe, vis, 100u, fit);
+            int64_t min_x = (int64_t)thumb0.x + (int64_t)thumb0.w / 2;
+            int64_t max_x = (int64_t)thumb100.x + (int64_t)thumb100.w / 2;
+            int64_t den = max_x > min_x ? max_x - min_x : 1;
+            int64_t rel = (int64_t)cmd->x - min_x;
+            if (rel < 0)
+                rel = 0;
+            else if (rel > den)
+                rel = den;
+            change_audio_volume(fe, (rel * 100 + den / 2) / den, out_action);
+        } else if (part >= 0) {
+            int64_t volume = inq_fe_opt_audio_row_volume(&fe->opt_draft, fe->opt_selected);
+            change_audio_volume(fe, volume + (part == 0 ? -10 : 10), out_action);
+        }
+    }
+}
+
+static bool apply_options_subscreen_cmd(struct inq_frontend *fe, const struct inq_input_cmd *cmd,
+                                        struct inq_rect_i32 fit, int32_t step,
+                                        struct inq_fe_action *out_action)
+{
+    bool audio = fe->screen == INQ_FE_OPTIONS_AUDIO;
+    bool controls = fe->screen == INQ_FE_OPTIONS_CONTROLS;
+    switch (cmd->kind) {
+    case INQ_CMD_CURSOR_MOVE:
+    case INQ_CMD_PRIMARY_ACTION:
+        apply_options_subscreen_pointer(fe, cmd, fit, out_action);
+        return true;
+    case INQ_CMD_MENU_CANCEL:
+    case INQ_CMD_PAUSE_TOGGLE:
+    case INQ_CMD_SECONDARY_ACTION:
+        activate_options_sub_ctrl(fe, 0, out_action);
+        return true;
+    case INQ_CMD_MENU_CONFIRM:
+        if (controls || fe->focus_index > 0)
+            activate_options_sub_ctrl(fe, controls ? 0 : fe->focus_index - 1, out_action);
+        else if (!audio)
+            activate_video_row(fe);
+        return true;
+    case INQ_CMD_SCROLL:
+        if ((audio || controls) && cmd->dy)
+            scroll_options_list(fe, cmd->dy > 0 ? -1 : 1);
+        return true;
+    case INQ_CMD_SCREEN_NEXT_TAB:
+        if (!controls) {
+            fe->focus_index = fe->focus_index == 0 ? 2 : 0;
+            fe->hover_index = -1;
+        }
+        return true;
+    case INQ_CMD_MENU_NAV:
+        break;
+    default:
+        return false;
+    }
+
+    if (!step)
+        return true;
+    fe->hover_index = -1;
+    if (controls) {
+        if (cmd->dy)
+            scroll_options_list(fe, cmd->dy < 0 ? -1 : 1);
+        return true;
+    }
+
+    int32_t last = (audio ? FE_OPT_AUDIO_COUNT : inq_fe_opt_video_row_count(fe)) - 1;
+    if (cmd->dy) {
+        if (fe->focus_index == 0) {
+            int64_t next = (int64_t)fe->opt_selected + step;
+            fe->opt_selected = inq_fe_clamp_i32(next, 0, last);
+            if (next > last)
+                fe->focus_index = 2;
+        } else if (step < 0) {
+            fe->focus_index = 0;
+            fe->opt_selected = last;
+        }
+        if (audio) {
+            if (fe->opt_selected < fe->opt_scroll)
+                fe->opt_scroll = fe->opt_selected;
+            else if (fe->opt_selected >= fe->opt_scroll + FE_OPT_AUDIO_VISIBLE)
+                fe->opt_scroll = fe->opt_selected - FE_OPT_AUDIO_VISIBLE + 1;
+        }
+    } else if (fe->focus_index > 0) {
+        fe->focus_index = (fe->focus_index - 1 + (step < 0 ? 2 : 1)) % 3 + 1;
+    } else if (audio) {
+        int64_t volume = inq_fe_opt_audio_row_volume(&fe->opt_draft, fe->opt_selected);
+        change_audio_volume(fe, volume + (step < 0 ? -10 : 10), out_action);
+    } else if (fe->opt_selected == last) {
+        activate_video_row(fe);
+    }
+    return true;
 }
 
 static void activate_main(struct inq_frontend *fe, int32_t idx, struct inq_fe_action *out_action)
@@ -1415,7 +1920,7 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         [INQ_FE_DIFFICULTY] = {3, inq_fe_diff_btn_rect},
         [INQ_FE_SELECT_PLAYER] = {4, inq_fe_select_btn_rect},
         [INQ_FE_ATTRIB] = {14, inq_fe_attrib_ctrl_rect},
-        [INQ_FE_OPTIONS] = {7, inq_fe_options_ctrl_rect}
+        [INQ_FE_OPTIONS] = {3, inq_fe_options_ctrl_rect}
     };
     struct inq_fe_action dummy = {0};
     if (!out_action)
@@ -1431,6 +1936,8 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         return apply_confirm_cmd(fe, cmd, fit, out_action);
 
     int32_t step = cmd->dy ? cmd->dy : cmd->dx;
+    if (options_subscreen(fe->screen))
+        return apply_options_subscreen_cmd(fe, cmd, fit, step, out_action);
     if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME)
         return apply_slot_screen_cmd(fe, cmd, fit, out_action);
     if (fe->screen == INQ_FE_CREDITS)
@@ -1463,9 +1970,6 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
             fe->hover_index = -1;
             activate_attrib(fe, idx < 10 ? idx % 5 + (step < 0 ? 5 : 0)
                                         : (step < 0 ? 10 : 11), out_action);
-        } else if (options && !cmd->dy && cmd->dx && idx >= 0 && idx < 6) {
-            fe->hover_index = -1;
-            activate_options(fe, (idx / 2) * 2 + (step < 0 ? 0 : 1), out_action);
         } else if (step) {
             for (int32_t i = 0; i < count; ++i) {
                 idx = ((idx % count + step % count) % count + count) % count;
@@ -1479,6 +1983,11 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         return true;
     case INQ_CMD_PRIMARY_ACTION:
     case INQ_CMD_MENU_CONFIRM:
+        if (options && idx < 0 && cmd->kind == INQ_CMD_PRIMARY_ACTION &&
+            inq_fe_rect_contains(inq_fe_main_btn_rect(fe, 4, fit), cmd->x, cmd->y)) {
+            change_screen(fe, INQ_FE_MAIN, 4);
+            return true;
+        }
         if (!enabled)
             return true;
         if (main) {
@@ -1486,7 +1995,7 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         } else if (attrib) {
             activate_attrib(fe, idx, out_action);
         } else if (options) {
-            activate_options(fe, idx, out_action);
+            activate_options(fe, idx);
         } else if (fe->screen == INQ_FE_DIFFICULTY) {
             fe->draft.difficulty = (uint8_t)idx;
             change_screen(fe, INQ_FE_SELECT_PLAYER, (int32_t)fe->draft.player_class);

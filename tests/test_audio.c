@@ -654,6 +654,254 @@ static char *resolve_audio_temp_root(void)
     return storage;
 }
 
+static int test_category_mix(void)
+{
+    static const uint8_t corrupt_wav[] = "RIFF\x04\x00\x00\x00WAVEjunk";
+    static const uint8_t corrupt_ogg[] = "OggS\x00\x02" "corrupt-vorbis-payload";
+    static const uint8_t ambient[] =
+        "<infos><info name=\"category_mix\">"
+        "<sound loop=\"simple\" volume=\"100\">simple_mix</sound>"
+        "<sound loop=\"ogg\" volume=\"100\">ogg_mix</sound>"
+        "</info>"
+        "<info name=\"oneshot_zone\"><sound loop=\"none\" volume=\"100\">simple_mix</sound></info>"
+        "</infos>";
+    char *root = resolve_audio_temp_root();
+    if (!root) {
+        fputs("SKIP audio category mix test: /srv/storage/tmp unavailable\n", stderr);
+        return 0;
+    }
+
+    int result = 1;
+    struct inq_audio *audio = NULL;
+    struct inq_audio *live = NULL;
+    size_t dir_cap = strlen(root) + sizeof "/inq-audio-XXXXXX";
+    size_t path_cap = dir_cap + sizeof "/01_audio_environment.dat" - 1u;
+    char *dir = malloc(dir_cap);
+    char *path = malloc(path_cap);
+    bool has_fixture_dir = false;
+    enum { FRAMES = 8, BURST_COUNT = 40 };
+    uint8_t simple_wav[44u + FRAMES * 4u];
+    uint8_t ogg_fallback_wav[sizeof simple_wav];
+    int16_t output[FRAMES * INQ_AUDIO_CHANNELS];
+
+    CHECK(dir != NULL && path != NULL);
+    wav_header(simple_wav, 1u, 2u, INQ_AUDIO_SAMPLE_RATE, 16u, FRAMES * 4u);
+    wav_header(ogg_fallback_wav, 1u, 2u, INQ_AUDIO_SAMPLE_RATE, 16u, FRAMES * 4u);
+    for (size_t i = 0u; i < FRAMES; ++i) {
+        write_le16(simple_wav + 44u + i * 4u, (uint16_t)(1000u + i));
+        write_le16(simple_wav + 46u + i * 4u, (uint16_t)(-1000 - (int)i));
+        write_le16(ogg_fallback_wav + 44u + i * 4u, 2000u);
+        write_le16(ogg_fallback_wav + 46u + i * 4u, (uint16_t)-2000);
+    }
+    char burst_names[BURST_COUNT][16];
+    struct audio_fixture_file files[5u + BURST_COUNT] = {
+        {"simple_mix.wav", simple_wav, sizeof simple_wav, 0u},
+        {"ogg_mix.wav", ogg_fallback_wav, sizeof ogg_fallback_wav, 0u},
+        {"corrupt.wav", corrupt_wav, sizeof corrupt_wav - 1u, 0u},
+        {"corrupt.ogg", corrupt_ogg, sizeof corrupt_ogg - 1u, 0u},
+        {"ambientaudioinfo.txt", ambient, sizeof ambient - 1u, sizeof "audio/environment"},
+    };
+    for (unsigned int i = 0u; i < BURST_COUNT; ++i) {
+        (void)snprintf(burst_names[i], sizeof burst_names[i], "burst_%02u.wav", i);
+        files[5u + i] = (struct audio_fixture_file){
+            burst_names[i], simple_wav, sizeof simple_wav, 0u,
+        };
+    }
+    (void)snprintf(dir, dir_cap, "%s/inq-audio-XXXXXX", root);
+    has_fixture_dir = mkdtemp(dir) != NULL;
+    CHECK(has_fixture_dir);
+    (void)snprintf(path, path_cap, "%s/01_audio_environment.dat", dir);
+    CHECK(write_audio_fixture(path, files, sizeof files / sizeof files[0], NULL));
+    audio = inq_audio_create(dir, 100u, 100u, 100u, true);
+    CHECK(audio != NULL);
+
+    struct inq_audio_mix mix = {
+        .master_vol = UINT32_MAX, .music_vol = 100u, .sfx_vol = UINT32_MAX,
+        .ambient_vol = 100u, .ambient_ogg_vol = 100u, .other_vol = UINT32_MAX,
+    };
+    inq_audio_set_mix(audio, &mix);
+    CHECK(inq_audio_play_sfx_path_cat(audio, "audio/environment/simple_mix.wav",
+                                     100u, INQ_AUDIO_CAT_UI));
+    CHECK(inq_audio_active_voice_count(audio) == 0u);
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == 0 && output[1] == 0);
+    CHECK(!inq_audio_play_sfx_path_cat(audio, "audio/environment/missing.wav",
+                                      100u, INQ_AUDIO_CAT_UI));
+    CHECK(!inq_audio_play_named_sfx_cat(audio, "missing", 100u, INQ_AUDIO_CAT_UI));
+    CHECK(!inq_audio_play_sfx_path_cat(audio, "audio/environment/corrupt.wav",
+                                      100u, INQ_AUDIO_CAT_UI));
+    CHECK(!inq_audio_play_named_sfx_cat(audio, "corrupt", 100u, INQ_AUDIO_CAT_UI));
+    CHECK(!inq_audio_play_sfx_path_cat(audio, "audio/environment/corrupt.ogg",
+                                      100u, INQ_AUDIO_CAT_UI));
+
+    inq_audio_set_volumes(audio, 100u, 100u, 100u);
+    for (size_t i = 0u; i < INQ_AUDIO_MAX_VOICES; ++i)
+        CHECK(inq_audio_play_named_sfx_cat(audio, "ogg_mix", 10u, INQ_AUDIO_CAT_OTHER));
+    CHECK(inq_audio_active_voice_count(audio) == INQ_AUDIO_MAX_VOICES);
+    CHECK(inq_audio_play_sfx_path_cat(audio, "audio/environment/simple_mix.wav",
+                                     100u, INQ_AUDIO_CAT_UI));
+    CHECK(inq_audio_active_voice_count(audio) == INQ_AUDIO_MAX_VOICES);
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == (int16_t)(INQ_AUDIO_MAX_VOICES * 200) &&
+          output[1] == (int16_t)(-(int)INQ_AUDIO_MAX_VOICES * 200));
+    inq_audio_mix_frames(audio, output, FRAMES);
+    CHECK(inq_audio_active_voice_count(audio) == 0u);
+
+    mix.ui_vol = 50u;
+    inq_audio_set_mix(audio, &mix);
+    CHECK(inq_audio_play_sfx_path_cat(audio, "audio/environment/simple_mix.wav",
+                                     100u, INQ_AUDIO_CAT_UI));
+    CHECK(inq_audio_play_named_sfx_cat(audio, "ogg_mix", 100u, INQ_AUDIO_CAT_OTHER));
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == 2500 && output[1] == -2500);
+
+    mix.ui_vol = 0u;
+    inq_audio_set_mix(audio, &mix);
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == 2000 && output[1] == -2000);
+
+    mix.ui_vol = 50u;
+    inq_audio_set_mix(audio, &mix);
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == 2501 && output[1] == -2501);
+    inq_audio_mix_frames(audio, output, FRAMES);
+    CHECK(inq_audio_active_voice_count(audio) == 0u);
+
+    const char *zones[] = {"category_mix"};
+    CHECK(inq_audio_sync_zones(audio, zones, 1u, false));
+    mix.ambient_ogg_vol = 0u;
+    inq_audio_set_mix(audio, &mix);
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == 1000 && output[1] == -1000);
+
+    mix.ambient_vol = 0u;
+    mix.ambient_ogg_vol = 100u;
+    inq_audio_set_mix(audio, &mix);
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == 2000 && output[1] == -2000);
+
+    mix.ambient_vol = 0u;
+    inq_audio_set_mix(audio, &mix);
+    const char *oneshot_zones[] = {"oneshot_zone"};
+    CHECK(inq_audio_sync_zones(audio, oneshot_zones, 1u, false));
+    inq_audio_update(audio, 100u);
+    CHECK(inq_audio_active_voice_count(audio) == 0u);
+
+    mix.ambient_vol = 100u;
+    inq_audio_set_mix(audio, &mix);
+    inq_audio_update(audio, 100u);
+    CHECK(inq_audio_active_voice_count(audio) == 1u);
+    inq_audio_mix_frames(audio, output, 1u);
+    CHECK(output[0] == 1000 && output[1] == -1000);
+    inq_audio_mix_frames(audio, output, FRAMES);
+    CHECK(inq_audio_active_voice_count(audio) == 0u);
+
+    SDL_setenv("SDL_AUDIODRIVER", "dummy", 0);
+    live = inq_audio_create(dir, 100u, 100u, 100u, false);
+    CHECK(live != NULL);
+    inq_audio_set_paused(live, true);
+
+    mix = (struct inq_audio_mix){
+        .master_vol = 100u, .music_vol = 100u, .sfx_vol = 100u,
+        .other_vol = 100u, .ui_vol = 0u,
+    };
+    inq_audio_set_mix(live, &mix);
+    CHECK(inq_audio_play_sfx_path_cat(live, "audio/environment/simple_mix.wav",
+                                     100u, INQ_AUDIO_CAT_UI));
+    CHECK(inq_audio_play_named_sfx_cat(live, "ogg_mix", 100u, INQ_AUDIO_CAT_UI));
+    CHECK(!inq_audio_play_sfx_path_cat(live, "audio/environment/missing.wav",
+                                      100u, INQ_AUDIO_CAT_UI));
+    CHECK(!inq_audio_play_named_sfx_cat(live, "missing", 100u, INQ_AUDIO_CAT_UI));
+
+    /* Queue the named cue before recording the direct path failure. */
+    CHECK(inq_audio_play_named_sfx_cat(live, "corrupt", 100u, INQ_AUDIO_CAT_UI));
+    bool observed_failure = false;
+    for (unsigned int i = 0u; i < 200u; ++i) {
+        inq_audio_update(live, 10u);
+        SDL_Delay(10u);
+        if (!inq_audio_play_named_sfx_cat(live, "corrupt", 100u, INQ_AUDIO_CAT_UI)) {
+            observed_failure = true;
+            break;
+        }
+    }
+    CHECK(observed_failure);
+
+    CHECK(inq_audio_play_sfx_path_cat(live, "audio/environment/corrupt.wav",
+                                     100u, INQ_AUDIO_CAT_UI));
+    observed_failure = false;
+    for (unsigned int i = 0u; i < 200u; ++i) {
+        inq_audio_update(live, 10u);
+        SDL_Delay(10u);
+        if (!inq_audio_play_sfx_path_cat(live, "audio/environment/corrupt.wav",
+                                        100u, INQ_AUDIO_CAT_UI)) {
+            observed_failure = true;
+            break;
+        }
+    }
+    CHECK(observed_failure);
+
+    CHECK(inq_audio_play_sfx_path_cat(live, "audio/environment/corrupt.ogg",
+                                     100u, INQ_AUDIO_CAT_UI) == inq_audio_ogg_supported());
+    observed_failure = false;
+    for (unsigned int i = 0u; i < 200u; ++i) {
+        inq_audio_update(live, 10u);
+        SDL_Delay(10u);
+        if (!inq_audio_play_sfx_path_cat(live, "audio/environment/corrupt.ogg",
+                                        100u, INQ_AUDIO_CAT_UI)) {
+            observed_failure = true;
+            break;
+        }
+    }
+    CHECK(observed_failure);
+
+    for (unsigned int i = 0u; i < BURST_COUNT; ++i) {
+        char vpath[sizeof "audio/environment/" + sizeof burst_names[0] - 1u];
+        (void)snprintf(vpath, sizeof vpath, "audio/environment/%s", burst_names[i]);
+        CHECK(inq_audio_play_sfx_path_cat(live, vpath, 100u, INQ_AUDIO_CAT_UI));
+    }
+    for (unsigned int i = 0u; i < 4u; ++i)
+        CHECK(inq_audio_play_sfx_path_cat(live, "audio/environment/ogg_mix.wav",
+                                         100u, INQ_AUDIO_CAT_OTHER));
+    for (unsigned int i = 0u; i < 200u && inq_audio_active_voice_count(live) != 4u; ++i) {
+        inq_audio_update(live, 10u);
+        SDL_Delay(10u);
+    }
+    CHECK(inq_audio_active_voice_count(live) == 4u);
+    inq_audio_reset_session(live);
+    CHECK(inq_audio_active_voice_count(live) == 0u);
+
+    mix.ui_vol = 100u;
+    inq_audio_set_mix(live, &mix);
+    for (unsigned int i = 0u; i < 5u; ++i) {
+        SDL_Delay(10u);
+        inq_audio_update(live, 10u);
+    }
+    CHECK(inq_audio_active_voice_count(live) == 0u);
+
+    CHECK(inq_audio_play_sfx_path_cat(live, "audio/environment/simple_mix.wav",
+                                     100u, INQ_AUDIO_CAT_UI));
+    for (unsigned int i = 0u; i < 200u; ++i) {
+        SDL_Delay(10u);
+        inq_audio_update(live, 10u);
+        if (inq_audio_active_voice_count(live) == 1u)
+            break;
+    }
+    CHECK(inq_audio_active_voice_count(live) == 1u);
+
+    result = 0;
+cleanup:
+    inq_audio_destroy(live);
+    inq_audio_destroy(audio);
+    if (has_fixture_dir) {
+        (void)remove(path);
+        (void)rmdir(dir);
+    }
+    free(path);
+    free(dir);
+    free(root);
+    return result;
+}
+
 static int test_zone_budget_no_thrash(bool skip_on_unsupported)
 {
     static const uint8_t ambient[] =
@@ -1421,7 +1669,7 @@ cleanup:
 static int run_unit_tests(void)
 {
     if (test_wav() || test_downsample_antialias() || test_ambient() || test_mixer() ||
-        test_sdl_device() || test_world_audio())
+        test_sdl_device() || test_world_audio() || test_category_mix())
         return 1;
     return 0;
 }

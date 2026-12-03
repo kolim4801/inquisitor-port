@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core.h"
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -249,13 +250,325 @@ void inq_settings_defaults(struct inq_settings *out)
     out->master_volume = 80u;
     out->music_volume = 70u;
     out->sfx_volume = 80u;
+    out->ambient_volume = 100u;
+    out->ambient_ogg_volume = 100u;
+    out->player_volume = 100u;
+    out->npc_volume = 100u;
+    out->other_volume = 100u;
+    out->ui_volume = 100u;
+}
+
+bool inq_settings_validate(const struct inq_settings *cfg, char *err_buf, size_t err_cap)
+{
+    const char *msg = NULL;
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!cfg) msg = "missing settings";
+    else if (cfg->width < 640u || cfg->width > 7680u) msg = "invalid video width";
+    else if (cfg->height < 480u || cfg->height > 4320u) msg = "invalid video height";
+    else if ((unsigned int)cfg->lang > INQ_LANG_ES) msg = "invalid language code";
+    else if ((unsigned int)cfg->renderer > INQ_RENDER_SOFTWARE) msg = "invalid renderer backend";
+    else if (cfg->master_volume > 100u || cfg->music_volume > 100u ||
+             cfg->sfx_volume > 100u || cfg->ambient_volume > 100u ||
+             cfg->ambient_ogg_volume > 100u || cfg->player_volume > 100u ||
+             cfg->npc_volume > 100u || cfg->other_volume > 100u ||
+             cfg->ui_volume > 100u) msg = "invalid audio volume";
+    if (!msg) return true;
+    set_err(err_buf, err_cap, msg);
+    return false;
+}
+
+bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t cap,
+                             size_t *out_len, char *err_buf, size_t err_cap)
+{
+    static const char *const renderer_names[] = {
+        [INQ_RENDER_AUTO] = "auto",
+        [INQ_RENDER_GLES2] = "gles2",
+        [INQ_RENDER_SOFTWARE] = "software"
+    };
+    if (out_len) *out_len = 0u;
+    if (!buf || cap == 0u) {
+        set_err(err_buf, err_cap, "missing settings output buffer");
+        return false;
+    }
+    buf[0] = '\0';
+    if (!inq_settings_validate(cfg, err_buf, err_cap)) return false;
+    int n = snprintf(buf, cap,
+                     "[video]\nwidth=%" PRIu32 "\nheight=%" PRIu32 "\n"
+                     "fullscreen=%s\nrenderer=%s\n"
+                     "[locale]\nlanguage=%s\n"
+                     "[audio]\nmaster_volume=%" PRIu32 "\nmusic_volume=%" PRIu32 "\n"
+                     "sfx_volume=%" PRIu32 "\nambient_volume=%" PRIu32 "\n"
+                     "ambient_ogg_volume=%" PRIu32 "\nplayer_volume=%" PRIu32 "\n"
+                     "npc_volume=%" PRIu32 "\nother_volume=%" PRIu32 "\nui_volume=%" PRIu32 "\n",
+                     cfg->width, cfg->height, cfg->fullscreen ? "true" : "false",
+                     renderer_names[cfg->renderer], inq_lang_code(cfg->lang),
+                     cfg->master_volume, cfg->music_volume, cfg->sfx_volume,
+                     cfg->ambient_volume, cfg->ambient_ogg_volume, cfg->player_volume,
+                     cfg->npc_volume, cfg->other_volume, cfg->ui_volume);
+    if (n < 0 || (size_t)n >= cap) {
+        buf[0] = '\0';
+        set_err(err_buf, err_cap, "settings output buffer too small");
+        return false;
+    }
+    if (out_len) *out_len = (size_t)n;
+    return true;
+}
+
+void inq_settings_merge_fields(struct inq_settings *dst,
+                               const struct inq_settings *src,
+                               uint32_t field_mask)
+{
+    if (!dst || !src) return;
+    if (field_mask & INQ_SETTINGS_FIELD_WIDTH) dst->width = src->width;
+    if (field_mask & INQ_SETTINGS_FIELD_HEIGHT) dst->height = src->height;
+    if (field_mask & INQ_SETTINGS_FIELD_FULLSCREEN) dst->fullscreen = src->fullscreen;
+    if (field_mask & INQ_SETTINGS_FIELD_MASTER_VOL) dst->master_volume = src->master_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_MUSIC_VOL) dst->music_volume = src->music_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_SFX_VOL) dst->sfx_volume = src->sfx_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_AMBIENT_VOL) dst->ambient_volume = src->ambient_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_AMB_OGG_VOL) dst->ambient_ogg_volume = src->ambient_ogg_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_PLAYER_VOL) dst->player_volume = src->player_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_NPC_VOL) dst->npc_volume = src->npc_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_OTHER_VOL) dst->other_volume = src->other_volume;
+    if (field_mask & INQ_SETTINGS_FIELD_UI_VOL) dst->ui_volume = src->ui_volume;
+}
+
+enum ini_sec { SEC_NONE = 0, SEC_VIDEO, SEC_LOCALE, SEC_AUDIO };
+
+static enum ini_sec settings_section(const char *buf, size_t start, size_t end)
+{
+    ++start;
+    --end;
+    trim_span(buf, &start, &end);
+    if (ascii_ieq(buf + start, end - start, "video")) return SEC_VIDEO;
+    if (ascii_ieq(buf + start, end - start, "locale")) return SEC_LOCALE;
+    if (ascii_ieq(buf + start, end - start, "audio")) return SEC_AUDIO;
+    return SEC_NONE;
+}
+
+enum {
+    INQ_SETTINGS_VIDEO_MASK = INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT |
+                              INQ_SETTINGS_FIELD_FULLSCREEN,
+    INQ_SETTINGS_AUDIO_MASK = INQ_SETTINGS_FIELD_MASTER_VOL | INQ_SETTINGS_FIELD_MUSIC_VOL |
+                              INQ_SETTINGS_FIELD_SFX_VOL | INQ_SETTINGS_FIELD_AMBIENT_VOL |
+                              INQ_SETTINGS_FIELD_AMB_OGG_VOL | INQ_SETTINGS_FIELD_PLAYER_VOL |
+                              INQ_SETTINGS_FIELD_NPC_VOL | INQ_SETTINGS_FIELD_OTHER_VOL |
+                              INQ_SETTINGS_FIELD_UI_VOL
+};
+
+static const struct settings_field {
+    uint32_t bit;
+    const char *key;
+    size_t offset;
+} settings_fields[] = {
+    { INQ_SETTINGS_FIELD_WIDTH,       "width",              offsetof(struct inq_settings, width) },
+    { INQ_SETTINGS_FIELD_HEIGHT,      "height",             offsetof(struct inq_settings, height) },
+    { INQ_SETTINGS_FIELD_FULLSCREEN,  "fullscreen",         offsetof(struct inq_settings, fullscreen) },
+    { INQ_SETTINGS_FIELD_MASTER_VOL,  "master_volume",      offsetof(struct inq_settings, master_volume) },
+    { INQ_SETTINGS_FIELD_MUSIC_VOL,   "music_volume",       offsetof(struct inq_settings, music_volume) },
+    { INQ_SETTINGS_FIELD_SFX_VOL,     "sfx_volume",         offsetof(struct inq_settings, sfx_volume) },
+    { INQ_SETTINGS_FIELD_AMBIENT_VOL, "ambient_volume",     offsetof(struct inq_settings, ambient_volume) },
+    { INQ_SETTINGS_FIELD_AMB_OGG_VOL,  "ambient_ogg_volume", offsetof(struct inq_settings, ambient_ogg_volume) },
+    { INQ_SETTINGS_FIELD_PLAYER_VOL,  "player_volume",      offsetof(struct inq_settings, player_volume) },
+    { INQ_SETTINGS_FIELD_NPC_VOL,     "npc_volume",         offsetof(struct inq_settings, npc_volume) },
+    { INQ_SETTINGS_FIELD_OTHER_VOL,   "other_volume",       offsetof(struct inq_settings, other_volume) },
+    { INQ_SETTINGS_FIELD_UI_VOL,      "ui_volume",          offsetof(struct inq_settings, ui_volume) }
+};
+
+struct settings_output {
+    char *buf;
+    size_t cap;
+    size_t used;
+    char *err_buf;
+    size_t err_cap;
+};
+
+static bool append_bytes(struct settings_output *out, const char *bytes, size_t n)
+{
+    if (n >= out->cap - out->used) {
+        set_err(out->err_buf, out->err_cap, "settings output buffer too small");
+        return false;
+    }
+    memcpy(out->buf + out->used, bytes, n);
+    out->used += n;
+    return true;
+}
+
+static bool append_str(struct settings_output *out, const char *str)
+{
+    return append_bytes(out, str, strlen(str));
+}
+
+static bool ensure_trailing_nl(struct settings_output *out, const char *eol)
+{
+    if (out->used == 0u || out->buf[out->used - 1u] == '\n') return true;
+    /* A final bare CR already supplies the first byte of CRLF. */
+    if (out->buf[out->used - 1u] == '\r') return append_str(out, "\n");
+    return append_str(out, eol);
+}
+
+static const char *settings_field_value(const struct inq_settings *src,
+                                        const struct settings_field *field,
+                                        char *number, size_t number_cap)
+{
+    if (field->bit == INQ_SETTINGS_FIELD_FULLSCREEN)
+        return src->fullscreen ? "true" : "false";
+
+    uint32_t value;
+    memcpy(&value, (const unsigned char *)src + field->offset, sizeof value);
+    snprintf(number, number_cap, "%" PRIu32, value);
+    return number;
+}
+
+static bool append_section_keys(const struct inq_settings *src, uint32_t pending_mask,
+                                const char *eol, struct settings_output *out)
+{
+    for (size_t i = 0u; i < sizeof settings_fields / sizeof settings_fields[0]; ++i) {
+        const struct settings_field *field = &settings_fields[i];
+        if (!(pending_mask & field->bit)) continue;
+        char number[sizeof "4294967295"];
+        const char *value = settings_field_value(src, field, number, sizeof number);
+        if (!append_str(out, field->key) || !append_str(out, "=") ||
+            !append_str(out, value) || !append_str(out, eol)) return false;
+    }
+    return true;
+}
+
+static bool append_pending_section(const struct inq_settings *src, uint32_t selected_mask,
+                                   const char *eol, const char *header,
+                                   struct settings_output *out, uint32_t *written_mask)
+{
+    uint32_t pending_mask = selected_mask & ~*written_mask;
+    if (pending_mask == 0u) return true;
+    if (!ensure_trailing_nl(out, eol)) return false;
+    if (header && (!append_str(out, header) || !append_str(out, eol))) return false;
+    if (!append_section_keys(src, pending_mask, eol, out)) return false;
+    *written_mask |= pending_mask;
+    return true;
+}
+
+bool inq_settings_patch_buf(const char *existing, size_t existing_len,
+                            const struct inq_settings *src, uint32_t field_mask,
+                            char *out, size_t out_cap, size_t *out_len,
+                            char *err_buf, size_t err_cap)
+{
+    if (out_len) *out_len = 0u;
+    if (!out || out_cap == 0u) {
+        set_err(err_buf, err_cap, "missing settings output buffer");
+        return false;
+    }
+    out[0] = '\0';
+    if (!src || (!existing && existing_len != 0u)) {
+        set_err(err_buf, err_cap, "invalid arguments");
+        return false;
+    }
+    struct inq_settings parsed;
+    if (!inq_settings_validate(src, err_buf, err_cap) ||
+        !inq_settings_parse_buf(existing, existing_len, &parsed, err_buf, err_cap))
+        return false;
+
+    size_t last_video_line = SIZE_MAX, last_audio_line = SIZE_MAX;
+    bool use_crlf = false;
+    for (size_t pos = 0u, line_idx = 0u; pos < existing_len; ++line_idx) {
+        const char *nl = memchr(existing + pos, '\n', existing_len - pos);
+        size_t end = nl ? (size_t)(nl - existing) : existing_len;
+        size_t start = pos;
+        pos = nl ? end + 1u : existing_len;
+        if (end > start && existing[end - 1u] == '\r') {
+            if (nl) use_crlf = true;
+            --end;
+        }
+        trim_span(existing, &start, &end);
+        if (start < end && existing[start] == '[') {
+            enum ini_sec sec = settings_section(existing, start, end);
+            if (sec == SEC_VIDEO) last_video_line = line_idx;
+            if (sec == SEC_AUDIO) last_audio_line = line_idx;
+        }
+    }
+
+    const char *eol = use_crlf ? "\r\n" : "\n";
+    const uint32_t video_mask = field_mask & INQ_SETTINGS_VIDEO_MASK;
+    const uint32_t audio_mask = field_mask & INQ_SETTINGS_AUDIO_MASK;
+    struct settings_output output = { out, out_cap, 0u, err_buf, err_cap };
+    enum ini_sec sec = SEC_NONE;
+    uint32_t written_mask = 0u;
+    bool in_last_video = false, in_last_audio = false;
+    for (size_t pos = 0u, line_idx = 0u; pos < existing_len; ++line_idx) {
+        const size_t line_start = pos;
+        const char *nl = memchr(existing + pos, '\n', existing_len - pos);
+        size_t line_content_end = nl ? (size_t)(nl - existing) : existing_len;
+        const size_t eol_end = nl ? line_content_end + 1u : existing_len;
+        pos = eol_end;
+        if (line_content_end > line_start && existing[line_content_end - 1u] == '\r')
+            --line_content_end;
+        size_t start = line_start, end = line_content_end;
+        trim_span(existing, &start, &end);
+
+        const uint32_t section_mask = sec == SEC_VIDEO ? video_mask :
+                                      sec == SEC_AUDIO ? audio_mask : 0u;
+        if (start < end && existing[start] == '[') {
+            const uint32_t last_mask = in_last_video ? video_mask : in_last_audio ? audio_mask : 0u;
+            if (!append_pending_section(src, last_mask, eol, NULL, &output, &written_mask))
+                goto overflow;
+            sec = settings_section(existing, start, end);
+            in_last_video = sec == SEC_VIDEO && line_idx == last_video_line;
+            in_last_audio = sec == SEC_AUDIO && line_idx == last_audio_line;
+        } else if (section_mask != 0u && start < end && existing[start] != '#' && existing[start] != ';') {
+            /* Validation guarantees an equals sign on each setting line. */
+            const char *eq = memchr(existing + start, '=', end - start);
+            size_t key_end = (size_t)(eq - existing);
+            size_t value_start = key_end + 1u;
+            trim_span(existing, &start, &key_end);
+            const struct settings_field *matched = NULL;
+            for (size_t i = 0u; i < sizeof settings_fields / sizeof settings_fields[0]; ++i) {
+                const struct settings_field *field = &settings_fields[i];
+                if ((section_mask & field->bit) &&
+                    ascii_ieq(existing + start, key_end - start, field->key)) {
+                    matched = field;
+                    break;
+                }
+            }
+            if (matched) {
+                while (value_start < line_content_end &&
+                       (existing[value_start] == ' ' || existing[value_start] == '\t'))
+                    ++value_start;
+                size_t value_end = line_content_end;
+                while (value_end > value_start &&
+                       (existing[value_end - 1u] == ' ' || existing[value_end - 1u] == '\t'))
+                    --value_end;
+                char number[sizeof "4294967295"];
+                const char *value = settings_field_value(src, matched, number, sizeof number);
+                if (!append_bytes(&output, existing + line_start, value_start - line_start) ||
+                    !append_str(&output, value) ||
+                    !append_bytes(&output, existing + value_end, eol_end - value_end))
+                    goto overflow;
+                written_mask |= matched->bit;
+                continue;
+            }
+        }
+        if (!append_bytes(&output, existing + line_start, eol_end - line_start)) goto overflow;
+    }
+
+    const uint32_t last_mask = in_last_video ? video_mask : in_last_audio ? audio_mask : 0u;
+    if (!append_pending_section(src, last_mask, eol, NULL, &output, &written_mask) ||
+        !append_pending_section(src, video_mask, eol, "[video]", &output, &written_mask) ||
+        !append_pending_section(src, audio_mask, eol, "[audio]", &output, &written_mask))
+        goto overflow;
+
+    out[output.used] = '\0';
+    if (out_len) *out_len = output.used;
+    return true;
+
+overflow:
+    out[0] = '\0';
+    return false;
 }
 
 bool inq_settings_parse_buf(const char *buf, size_t len,
                             struct inq_settings *out, char *err_buf,
                             size_t err_cap)
 {
-    enum ini_sec { SEC_NONE = 0, SEC_VIDEO, SEC_LOCALE, SEC_AUDIO } sec = SEC_NONE;
+    enum ini_sec sec = SEC_NONE;
     if (err_buf && err_cap > 0u) err_buf[0] = '\0';
     if (!out || (!buf && len != 0u)) {
         set_err(err_buf, err_cap, "invalid arguments");
@@ -287,12 +600,8 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                     set_err(err_buf, err_cap, "malformed section header");
                     return false;
                 }
-                size_t ss = s + 1u, se = e - 1u;
-                trim_span(buf, &ss, &se);
-                if (ascii_ieq(buf + ss, se - ss, "video")) sec = SEC_VIDEO;
-                else if (ascii_ieq(buf + ss, se - ss, "locale")) sec = SEC_LOCALE;
-                else if (ascii_ieq(buf + ss, se - ss, "audio")) sec = SEC_AUDIO;
-                else { set_err(err_buf, err_cap, "unknown settings section"); return false; }
+                sec = settings_section(buf, s, e);
+                if (sec == SEC_NONE) { set_err(err_buf, err_cap, "unknown settings section"); return false; }
             } else {
                 const char *eq = memchr(buf + s, '=', e - s);
                 if (!eq || sec == SEC_NONE) {
@@ -339,7 +648,14 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                 } else {
                     uint32_t *dst = ascii_ieq(key, kl, "master_volume") ? &tmp.master_volume
                                   : ascii_ieq(key, kl, "music_volume")  ? &tmp.music_volume
-                                  : ascii_ieq(key, kl, "sfx_volume")    ? &tmp.sfx_volume : NULL;
+                                  : ascii_ieq(key, kl, "sfx_volume") ? &tmp.sfx_volume
+                                  : ascii_ieq(key, kl, "ambient_volume") ? &tmp.ambient_volume
+                                  : ascii_ieq(key, kl, "ambient_ogg_volume") ? &tmp.ambient_ogg_volume
+                                  : ascii_ieq(key, kl, "player_volume") ? &tmp.player_volume
+                                  : ascii_ieq(key, kl, "npc_volume") ? &tmp.npc_volume
+                                  : ascii_ieq(key, kl, "other_volume") ? &tmp.other_volume
+                                  : ascii_ieq(key, kl, "ui_volume") ? &tmp.ui_volume
+                                  : NULL;
                     if (!dst) { set_err(err_buf, err_cap, "unknown audio setting"); return false; }
                     if (!parse_u32_range(val, vl, 0u, 100u, dst)) {
                         set_err(err_buf, err_cap, "invalid audio volume"); return false;

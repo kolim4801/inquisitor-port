@@ -30,7 +30,7 @@
     } \
 } while (0)
 
-enum { WIDTH = 800, HEIGHT = 600, MOUNTED_FRAMES = 5 + INQ_CLASS_COUNT * (1 + 4) };
+enum { WIDTH = 800, HEIGHT = 600, MOUNTED_FRAMES = 9 + INQ_CLASS_COUNT * (1 + 4) };
 
 static struct inq_fe_action apply(struct inq_frontend *fe, struct inq_input_cmd cmd)
 {
@@ -100,6 +100,332 @@ static bool frame(struct inq_frontend *fe, struct inq_sw_fb *fb,
     return true;
 }
 
+static struct inq_fe_action options_click(struct inq_frontend *fe, int32_t ctrl)
+{
+    struct inq_rect_i32 fit = inq_fe_calc_menu_fit(WIDTH, HEIGHT);
+    struct inq_rect_i32 rect = fe->screen == INQ_FE_OPTIONS
+        ? inq_fe_options_ctrl_rect(fe, ctrl, fit)
+        : inq_fe_opt_sub_ctrl_rect(fe, fe->screen, ctrl, fit);
+    return point(fe, INQ_CMD_PRIMARY_ACTION, rect);
+}
+
+static bool options_equal(const struct inq_fe_options *a, const struct inq_fe_options *b)
+{
+    if (a->width != b->width || a->height != b->height || a->fullscreen != b->fullscreen)
+        return false;
+    for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row) {
+        if (inq_fe_opt_audio_row_volume(a, row) != inq_fe_opt_audio_row_volume(b, row))
+            return false;
+    }
+    return true;
+}
+
+static bool check_audio_row(struct inq_frontend *fe, struct inq_sw_fb *fb,
+                            int32_t row, uint32_t initial)
+{
+    struct inq_rect_i32 fit = inq_fe_calc_menu_fit(WIDTH, HEIGHT);
+    int32_t vis = row - fe->opt_scroll;
+    struct inq_rect_i32 left = inq_fe_opt_audio_btn_rect(fe, vis, 0, fit);
+    struct inq_rect_i32 right = inq_fe_opt_audio_btn_rect(fe, vis, 1, fit);
+    struct inq_rect_i32 track = inq_fe_opt_audio_btn_rect(fe, vis, 2, fit);
+    struct inq_rect_i32 thumb0 = inq_fe_opt_audio_thumb_rect(fe, vis, 0u, fit);
+    struct inq_rect_i32 thumb100 = inq_fe_opt_audio_thumb_rect(fe, vis, 100u, fit);
+    const struct inq_rect_i32 thumbs[] = {thumb0, thumb100};
+    for (size_t i = 0u; i < sizeof thumbs / sizeof thumbs[0]; ++i) {
+        struct inq_rect_i32 thumb = thumbs[i];
+        CHECK(thumb.w > 0 && thumb.h > 0);
+        CHECK(thumb.x >= track.x && thumb.y >= track.y &&
+              (int64_t)thumb.x + thumb.w <= (int64_t)track.x + track.w &&
+              (int64_t)thumb.y + thumb.h <= (int64_t)track.y + track.h);
+    }
+    int32_t y = track.y + (int32_t)track.h / 2;
+    const struct inq_input_cmd cmds[] = {
+        {.kind = INQ_CMD_PRIMARY_ACTION, .param = 1u,
+         .x = left.x + (int32_t)left.w / 2, .y = left.y + (int32_t)left.h / 2},
+        {.kind = INQ_CMD_PRIMARY_ACTION, .param = 1u,
+         .x = right.x + (int32_t)right.w / 2, .y = right.y + (int32_t)right.h / 2},
+        {.kind = INQ_CMD_PRIMARY_ACTION, .param = 1u, .x = track.x, .y = y},
+        {.kind = INQ_CMD_PRIMARY_ACTION, .param = 1u,
+         .x = track.x + (int32_t)track.w / 2, .y = y},
+        {.kind = INQ_CMD_PRIMARY_ACTION, .param = 1u,
+         .x = track.x + (int32_t)track.w - 1, .y = y},
+        {.kind = INQ_CMD_MENU_NAV, .dx = -1},
+        {.kind = INQ_CMD_MENU_NAV, .dx = 1}
+    };
+    const uint32_t expected[] = {initial - 10u, initial, 0u, 50u, 100u, 90u, 100u};
+    uint64_t digests[2];
+    CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, row) == initial);
+    CHECK(frame(fe, fb, 1u, digests, 0u));
+    for (size_t i = 0; i < sizeof cmds / sizeof cmds[0]; ++i) {
+        uint64_t hash = inq_frontend_visual_hash(fe);
+        struct inq_fe_options previous = fe->opt_draft;
+        struct inq_fe_action action = apply(fe, cmds[i]);
+        CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED);
+        CHECK(inq_fe_opt_audio_row_volume(&action.options, row) == expected[i]);
+        CHECK(options_equal(&action.options, &fe->opt_draft));
+        for (int32_t other = 0; other < FE_OPT_AUDIO_COUNT; ++other) {
+            if (other != row)
+                CHECK(inq_fe_opt_audio_row_volume(&action.options, other) ==
+                      inq_fe_opt_audio_row_volume(&previous, other));
+        }
+        CHECK(inq_frontend_visual_hash(fe) != hash);
+        CHECK(frame(fe, fb, 1u, digests, 1u));
+        digests[0] = digests[1];
+    }
+
+    struct inq_fe_action action = point(fe, INQ_CMD_PRIMARY_ACTION, thumb100);
+    CHECK(action.kind == INQ_FE_ACT_NONE);
+    CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, row) == 100u);
+    action = point(fe, INQ_CMD_PRIMARY_ACTION, thumb0);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED);
+    CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, row) == 0u);
+    struct inq_rect_i32 thumb50 = inq_fe_opt_audio_thumb_rect(fe, vis, 50u, fit);
+    action = point(fe, INQ_CMD_PRIMARY_ACTION, thumb50);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED);
+    CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, row) == 50u);
+    action = point(fe, INQ_CMD_PRIMARY_ACTION, thumb100);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED);
+    CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, row) == 100u);
+    return true;
+
+cleanup:
+    return false;
+}
+
+static bool check_controls_rows(struct inq_frontend *fe, struct inq_rect_i32 fit)
+{
+    static struct inq_scene scene;
+    inq_frontend_render(fe, &scene, WIDTH, HEIGHT, 0, 0);
+    inq_frontend_end_frame(fe);
+    for (int32_t vis = 0; vis < FE_OPT_CONTROLS_VISIBLE; ++vis) {
+        struct inq_rect_i32 row = inq_fe_opt_controls_row_rect(fe, vis, fit);
+        uint32_t i = 0;
+        for (; i < scene.count; ++i) {
+            const struct inq_draw_cmd *cmd = &scene.cmds[i];
+            struct inq_rect_i32 dst = cmd->dst;
+            if ((cmd->kind == INQ_DRAW_RECT || cmd->kind == INQ_DRAW_SPRITE) &&
+                cmd->layer == 1 && cmd->y_sort_key == 2 && dst.w > 0u && dst.h > 0u &&
+                inq_fe_rect_contains(row, dst.x, dst.y) &&
+                (int64_t)dst.x + dst.w <= (int64_t)row.x + row.w &&
+                (int64_t)dst.y + dst.h <= (int64_t)row.y + row.h)
+                break;
+        }
+        CHECK(i < scene.count);
+    }
+    return true;
+
+cleanup:
+    return false;
+}
+
+static bool check_controls_scroll(struct inq_frontend *fe, struct inq_sw_fb *fb)
+{
+    const struct {
+        enum inq_cmd_kind kind;
+        int32_t step;
+        int32_t scroll;
+    } moves[] = {
+        {INQ_CMD_SCROLL, 1, 0}, {INQ_CMD_MENU_NAV, -1, 0},
+        {INQ_CMD_PRIMARY_ACTION, 1, 0},
+        {INQ_CMD_SCROLL, -1, 1}, {INQ_CMD_MENU_NAV, 1, 2},
+        {INQ_CMD_PRIMARY_ACTION, 2, 5}, {INQ_CMD_PRIMARY_ACTION, 1, 2},
+        {INQ_CMD_MENU_NAV, -1, 1}, {INQ_CMD_SCROLL, 1, 0},
+        {INQ_CMD_PRIMARY_ACTION, 2, 3}, {INQ_CMD_PRIMARY_ACTION, 2, 6},
+        {INQ_CMD_PRIMARY_ACTION, 2, 9}, {INQ_CMD_PRIMARY_ACTION, 2, 12},
+        {INQ_CMD_PRIMARY_ACTION, 2, 14}, {INQ_CMD_PRIMARY_ACTION, 2, 14},
+        {INQ_CMD_SCROLL, -1, 14}, {INQ_CMD_MENU_NAV, 1, 14}
+    };
+    uint64_t digests[2];
+    CHECK(fe->opt_scroll == 0);
+    if (fb)
+        CHECK(frame(fe, fb, 1u, digests, 0u));
+    for (size_t i = 0; i < sizeof moves / sizeof moves[0]; ++i) {
+        int32_t previous = fe->opt_scroll;
+        uint64_t hash = inq_frontend_visual_hash(fe);
+        struct inq_fe_action action = moves[i].kind == INQ_CMD_PRIMARY_ACTION
+            ? options_click(fe, moves[i].step)
+            : send(fe, moves[i].kind, moves[i].step, 0u);
+        CHECK(action.kind == INQ_FE_ACT_NONE);
+        CHECK(fe->opt_scroll == moves[i].scroll);
+        if (previous != fe->opt_scroll) {
+            CHECK(inq_frontend_visual_hash(fe) != hash);
+            if (fb) {
+                CHECK(frame(fe, fb, 1u, digests, 1u));
+                digests[0] = digests[1];
+            }
+        }
+    }
+    return true;
+
+cleanup:
+    return false;
+}
+
+static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
+                          struct inq_rect_i32 fit)
+{
+    const struct inq_rect_i32 sidebar = inq_fe_main_btn_rect(fe, 4, fit);
+    struct inq_fe_options opts, committed;
+    inq_fe_options_defaults(&opts);
+    CHECK(opts.master_volume == 80u && opts.music_volume == 70u && opts.sfx_volume == 80u);
+    CHECK(opts.ambient_volume == 100u && opts.ambient_ogg_volume == 100u &&
+          opts.player_volume == 100u && opts.npc_volume == 100u &&
+          opts.other_volume == 100u && opts.ui_volume == 100u);
+    inq_frontend_set_options(fe, &opts);
+
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, sidebar).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS);
+    CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
+    CHECK(send(fe, INQ_CMD_MENU_CANCEL, 0, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_MAIN && fe->focus_index == 4);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, sidebar).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS);
+
+    for (int32_t cancel = 0; cancel < 2; ++cancel) {
+        CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
+        CHECK(fe->screen == INQ_FE_OPTIONS_VIDEO);
+        const struct inq_rect_i32 preset = inq_fe_opt_video_row_rect(fe, 1, fit);
+        const struct inq_rect_i32 fullscreen = inq_fe_opt_video_row_rect(fe, 6, fit);
+        uint64_t digests[4];
+        CHECK(inq_fe_opt_video_row_count(fe) == 7);
+        CHECK(frame(fe, fb, 1u, digests, 0u));
+        CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, preset).kind == INQ_FE_ACT_NONE);
+        CHECK(fe->opt_draft.width == 1024u && fe->opt_draft.height == 768u);
+        CHECK(frame(fe, fb, 1u, digests, 1u));
+        CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, fullscreen).kind == INQ_FE_ACT_NONE);
+        CHECK(fe->opt_draft.fullscreen);
+        CHECK(frame(fe, fb, 1u, digests, 2u));
+        CHECK(point(fe, INQ_CMD_CURSOR_MOVE, preset).kind == INQ_FE_ACT_NONE);
+        CHECK(frame(fe, fb, 1u, digests, 3u));
+        struct inq_fe_action action = cancel == 0 ? options_click(fe, 0)
+            : send(fe, INQ_CMD_MENU_CANCEL, 0, 0u);
+        CHECK(action.kind == INQ_FE_ACT_NONE);
+        CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 0);
+        inq_frontend_get_options(fe, &committed);
+        CHECK(options_equal(&committed, &opts) && options_equal(&fe->opt_draft, &opts));
+    }
+
+    opts.width = 1366u;
+    opts.height = 768u;
+    opts.fullscreen = true;
+    inq_frontend_set_options(fe, &opts);
+    CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS_VIDEO && fe->opt_selected == 6);
+    CHECK(inq_fe_opt_video_row_count(fe) == 8);
+    uint32_t width, height;
+    bool fullscreen;
+    CHECK(inq_fe_opt_video_row_value(fe, 6, &width, &height, &fullscreen));
+    CHECK(width == opts.width && height == opts.height && !fullscreen);
+    CHECK(inq_fe_opt_video_row_value(fe, 7, NULL, NULL, &fullscreen) && fullscreen);
+
+    static struct inq_scene scene;
+    inq_frontend_render(fe, &scene, WIDTH, HEIGHT, 0, 0);
+    inq_frontend_end_frame(fe);
+    struct inq_rect_i32 custom = inq_fe_opt_video_row_rect(fe, 6, fit);
+    unsigned glyphs = 0u;
+    for (uint32_t i = 0; i < scene.count; ++i) {
+        const struct inq_draw_cmd *cmd = &scene.cmds[i];
+        if (cmd->kind == INQ_DRAW_SPRITE && cmd->layer == 1 && cmd->y_sort_key == 2 &&
+            inq_fe_rect_contains(custom, cmd->dst.x, cmd->dst.y)) {
+            CHECK(!cmd->has_clip);
+            CHECK((int64_t)cmd->dst.x + cmd->dst.w <= (int64_t)custom.x + custom.w);
+            CHECK((int64_t)cmd->dst.y + cmd->dst.h <= (int64_t)custom.y + custom.h);
+            ++glyphs;
+        }
+    }
+    CHECK(glyphs == 8u);
+    uint64_t custom_digest;
+    CHECK(frame(fe, fb, 1u, &custom_digest, 0u) && custom_digest != 0u);
+    CHECK(options_click(fe, 2).kind == INQ_FE_ACT_NONE);
+    inq_frontend_get_options(fe, &committed);
+    CHECK(options_equal(&committed, &opts));
+    inq_fe_options_defaults(&opts);
+    CHECK(options_equal(&fe->opt_draft, &opts));
+    struct inq_fe_action action = options_click(fe, 1);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_APPLY && options_equal(&action.options, &opts));
+    CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 0);
+    inq_frontend_get_options(fe, &committed);
+    CHECK(options_equal(&committed, &opts));
+
+    opts.width = 1024u;
+    opts.height = 768u;
+    opts.fullscreen = true;
+    opts.music_volume = 50u;
+    opts.ambient_ogg_volume = 50u;
+    opts.sfx_volume = 50u;
+    opts.master_volume = 50u;
+    inq_frontend_set_options(fe, &opts);
+    const enum inq_cmd_kind audio_exit[] = {
+        INQ_CMD_PRIMARY_ACTION, INQ_CMD_MENU_CANCEL, INQ_CMD_SECONDARY_ACTION
+    };
+    for (size_t i = 0; i < sizeof audio_exit / sizeof audio_exit[0]; ++i) {
+        CHECK(options_click(fe, 1).kind == INQ_FE_ACT_NONE);
+        CHECK(fe->screen == INQ_FE_OPTIONS_AUDIO && fe->opt_scroll == 0);
+        CHECK(check_audio_row(fe, fb, 0, 50u));
+        action = audio_exit[i] == INQ_CMD_PRIMARY_ACTION ? options_click(fe, 0)
+            : send(fe, audio_exit[i], 0, 1u);
+        CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED && options_equal(&action.options, &opts));
+        CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 1);
+        inq_frontend_get_options(fe, &committed);
+        CHECK(options_equal(&committed, &opts) && options_equal(&fe->opt_draft, &opts));
+    }
+
+    CHECK(options_click(fe, 1).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS_AUDIO && fe->opt_scroll == 0);
+    for (int32_t row = 0; row < 6; ++row)
+        CHECK(check_audio_row(fe, fb, row, inq_fe_opt_audio_row_volume(&opts, row)));
+
+    CHECK(send(fe, INQ_CMD_SCROLL, -1, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->opt_scroll == 1);
+    CHECK(check_audio_row(fe, fb, 6, 50u));
+    CHECK(send(fe, INQ_CMD_MENU_NAV, 1, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->opt_scroll == 2 && fe->opt_selected == 7);
+    CHECK(check_audio_row(fe, fb, 7, 50u));
+    CHECK(options_click(fe, 4).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->opt_scroll == 3);
+    CHECK(check_audio_row(fe, fb, 8, 50u));
+    const struct inq_fe_options defaults = {
+        .width = 1024u, .height = 768u, .fullscreen = true,
+        .music_volume = 70u, .ambient_volume = 100u, .player_volume = 100u,
+        .npc_volume = 100u, .other_volume = 100u, .ui_volume = 100u,
+        .ambient_ogg_volume = 100u, .sfx_volume = 80u, .master_volume = 80u
+    };
+    action = options_click(fe, 2);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED);
+    CHECK(options_equal(&action.options, &defaults) && options_equal(&fe->opt_draft, &defaults));
+    inq_frontend_get_options(fe, &committed);
+    CHECK(options_equal(&committed, &opts));
+    action = options_click(fe, 1);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_APPLY && options_equal(&action.options, &defaults));
+    CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 1);
+    inq_frontend_get_options(fe, &committed);
+    CHECK(options_equal(&committed, &defaults));
+
+    const enum inq_cmd_kind controls_exit[] = {
+        INQ_CMD_PRIMARY_ACTION, INQ_CMD_MENU_CONFIRM, INQ_CMD_MENU_CANCEL, INQ_CMD_SECONDARY_ACTION
+    };
+    for (size_t i = 0; i < sizeof controls_exit / sizeof controls_exit[0]; ++i) {
+        CHECK(options_click(fe, 2).kind == INQ_FE_ACT_NONE);
+        CHECK(fe->screen == INQ_FE_OPTIONS_CONTROLS && fe->opt_scroll == 0);
+        if (i == 0u) {
+            CHECK(check_controls_rows(fe, fit));
+            CHECK(check_controls_scroll(fe, fb));
+        }
+        action = controls_exit[i] == INQ_CMD_PRIMARY_ACTION ? options_click(fe, 0)
+            : send(fe, controls_exit[i], 0, 1u);
+        CHECK(action.kind == INQ_FE_ACT_NONE);
+        CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 2);
+    }
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, sidebar).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_MAIN && fe->focus_index == 4);
+    while (inq_frontend_pop_sfx(fe) != INQ_FE_SFX_NONE)
+        ;
+    return true;
+
+cleanup:
+    return false;
+}
+
 static int test_unit_frontend(void)
 {
     struct inq_frontend *fe = inq_frontend_create("");
@@ -153,54 +479,7 @@ static int test_unit_frontend(void)
     fe->has_gfx_main = true;
     CHECK(frame(fe, &fb, 20u, &missing_digest, 0u));
     fe->has_gfx_main = false;
-    inq_frontend_set_options(fe, 5u, 5u, 5u);
-    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_main_btn_rect(fe, 4, fit)).kind == INQ_FE_ACT_NONE);
-    CHECK(inq_frontend_screen(fe) == INQ_FE_OPTIONS);
-    CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
-    for (int32_t row = 0; row < 3; ++row) {
-        struct inq_rect_i32 minus = inq_fe_options_ctrl_rect(fe, row * 2, fit);
-        struct inq_rect_i32 plus = inq_fe_options_ctrl_rect(fe, row * 2 + 1, fit);
-        struct inq_input_cmd left = {.kind = INQ_CMD_MENU_NAV, .dx = -1};
-        struct inq_input_cmd right = {.kind = INQ_CMD_MENU_NAV, .dx = 1};
-        point(fe, INQ_CMD_CURSOR_MOVE, minus);
-        struct inq_fe_action volume = point(fe, INQ_CMD_PRIMARY_ACTION, minus);
-        CHECK(volume.kind == INQ_FE_ACT_OPTIONS_CHANGED);
-        CHECK(volume.options.master_volume == (row == 0 ? 0u : 90u));
-        CHECK(volume.options.music_volume == (row == 0 ? 5u : row == 1 ? 0u : 90u));
-        CHECK(volume.options.sfx_volume == (row == 2 ? 0u : 5u));
-        CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
-        CHECK(apply(fe, left).kind == INQ_FE_ACT_NONE);
-        CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_NONE);
-
-        uint64_t options_digest[2];
-        uint64_t options_hash = inq_frontend_visual_hash(fe);
-        CHECK(frame(fe, &fb, 20u, options_digest, 0u));
-        CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, plus).kind == INQ_FE_ACT_OPTIONS_CHANGED);
-        CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
-        CHECK(inq_frontend_visual_hash(fe) != options_hash);
-        CHECK(frame(fe, &fb, 20u, options_digest, 1u));
-
-        for (unsigned expected = 20u; expected <= 100u; expected += 10u) {
-            volume = apply(fe, right);
-            CHECK(volume.kind == INQ_FE_ACT_OPTIONS_CHANGED);
-            const uint32_t values[] = {volume.options.master_volume, volume.options.music_volume,
-                                       volume.options.sfx_volume};
-            CHECK(values[row] == expected);
-            CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
-        }
-        CHECK(apply(fe, right).kind == INQ_FE_ACT_NONE);
-        CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_NONE);
-        volume = apply(fe, left);
-        CHECK(volume.kind == INQ_FE_ACT_OPTIONS_CHANGED);
-        const uint32_t values[] = {volume.options.master_volume, volume.options.music_volume,
-                                   volume.options.sfx_volume};
-        CHECK(values[row] == 90u);
-        CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
-    }
-    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_options_ctrl_rect(fe, 6, fit)).kind == INQ_FE_ACT_NONE);
-    CHECK(inq_frontend_screen(fe) == INQ_FE_MAIN && fe->focus_index == 4);
-    CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_CLICK);
-    inq_frontend_set_options(fe, 100u, 100u, 100u);
+    CHECK(check_options(fe, &fb, fit));
     inq_frontend_open(fe, INQ_FE_MAIN, false);
     CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, (struct inq_rect_i32){130, 175, 1, 1}).kind == INQ_FE_ACT_NONE);
     CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, (struct inq_rect_i32){130, 175 - 37, 1, 1}).kind == INQ_FE_ACT_NONE);
@@ -1182,10 +1461,41 @@ static int test_mounted_frontend(void)
     inq_frontend_open(fe, INQ_FE_MAIN, true);
     CHECK(frame(fe, &fb, 11u, digests, index++));
     point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_main_btn_rect(fe, 4, fit));
-    CHECK(inq_frontend_screen(fe) == INQ_FE_OPTIONS);
+    CHECK(fe->screen == INQ_FE_OPTIONS && fe->has_gfx_options);
     CHECK(frame(fe, &fb, 11u, digests, index++));
-    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_options_ctrl_rect(fe, 6, fit));
-    CHECK(inq_frontend_screen(fe) == INQ_FE_MAIN);
+    CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS_VIDEO && fe->has_gfx_opt_video && fe->has_gfx_opt_video_row);
+    CHECK(frame(fe, &fb, 11u, digests, index++));
+    CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 0);
+    CHECK(options_click(fe, 1).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS_AUDIO && fe->has_gfx_opt_audio && fe->has_gfx_opt_audio_bar);
+    CHECK(frame(fe, &fb, 11u, digests, index++));
+    struct inq_rect_i32 thumb100 = inq_fe_opt_audio_thumb_rect(fe, 0, 100u, fit);
+    struct inq_fe_action action = point(fe, INQ_CMD_PRIMARY_ACTION, thumb100);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED);
+    CHECK(action.options.music_volume == 100u);
+    action = point(fe, INQ_CMD_PRIMARY_ACTION, thumb100);
+    CHECK(action.kind == INQ_FE_ACT_NONE);
+    CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, 0) == 100u);
+    CHECK(send(fe, INQ_CMD_SCROLL, -1, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->opt_scroll == 1);
+    CHECK(frame(fe, &fb, 11u, digests, index++));
+    action = send(fe, INQ_CMD_MENU_CANCEL, 0, 0u);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_CHANGED && action.options.music_volume == 70u);
+    CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 1);
+    CHECK(options_click(fe, 2).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS_CONTROLS &&
+          fe->has_gfx_opt_controls && fe->has_gfx_opt_controls_row);
+    CHECK(check_controls_rows(fe, fit));
+    CHECK(frame(fe, &fb, 11u, digests, index++));
+    CHECK(check_controls_scroll(fe, &fb));
+    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 2);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_main_btn_rect(fe, 4, fit)).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_MAIN && fe->focus_index == 4);
+    for (size_t i = 1u; i < index; ++i)
+        CHECK(digests[i] != 0u);
     inq_frontend_open(fe, INQ_FE_CREDITS, false);
     CHECK(frame(fe, &fb, 11u, digests, index++));
     int32_t max_scroll = inq_fe_credits_max_scroll(fe, fit);

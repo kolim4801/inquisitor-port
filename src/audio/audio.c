@@ -48,6 +48,7 @@ struct audio_voice {
     size_t offset;
     uint64_t seq;
     uint8_t volume;
+    enum inq_audio_category cat;
     bool active;
     bool finished;
 };
@@ -84,6 +85,7 @@ struct async_sfx_req {
     bool named;
     bool env_first;
     uint8_t volume_pct;
+    enum inq_audio_category cat;
     uint64_t session_gen;
     uint8_t oneshot_slot;
     uint8_t oneshot_idx;
@@ -96,6 +98,7 @@ struct async_sfx_done {
     size_t frame_count;
     size_t alloc_bytes;
     uint8_t volume_pct;
+    enum inq_audio_category cat;
     uint64_t session_gen;
     uint8_t oneshot_slot;
     uint8_t oneshot_idx;
@@ -160,6 +163,8 @@ struct inq_audio {
     bool refill_stop;
     struct async_sfx_req sfx_reqs[ASYNC_SFX_MAX];
     size_t sfx_req_count;
+    struct async_sfx_req val_reqs[ASYNC_SFX_MAX];
+    size_t val_req_count;
     struct async_sfx_done sfx_done[ASYNC_SFX_MAX];
     size_t sfx_done_count;
     size_t sfx_done_bytes;
@@ -180,6 +185,9 @@ struct inq_audio {
     char failed_sfx_keys[FAILED_SFX_MAX][264];
     size_t failed_sfx_count;
     size_t failed_sfx_next;
+    char validated_sfx_keys[FAILED_SFX_MAX][264];
+    size_t validated_sfx_count;
+    size_t validated_sfx_next;
     struct resolved_sfx_entry resolved_sfx[RESOLVED_SFX_MAX];
     size_t resolved_sfx_count;
     size_t resolved_sfx_next;
@@ -189,6 +197,7 @@ struct inq_audio {
     uint32_t master_vol;
     uint32_t music_vol;
     uint32_t sfx_vol;
+    uint32_t cat_vol[INQ_AUDIO_CAT_COUNT];
     struct audio_voice voices[INQ_AUDIO_MAX_VOICES];
     struct audio_loop music;
     struct audio_loop zone_loops[INQ_AUDIO_MAX_ZONE_LOOPS];
@@ -942,9 +951,30 @@ static bool named_sfx_path(char path[256], const char *dir, const char *name,
            inq_vfs_normalize_path(candidate, path, 256u) == INQ_VFS_OK;
 }
 
-static void format_sfx_fail_key(char dst[264], bool named, bool env_first, const char *key)
+static void format_sfx_key(char dst[264], bool named, bool env_first, const char *key)
 {
     (void)snprintf(dst, 264u, "%c:%s", named ? (env_first ? 'e' : 'u') : 'p', key);
+}
+
+static bool sfx_key_in_ring_locked(const char (*keys)[264], size_t count,
+                                   const char *fail_key)
+{
+    for (size_t i = 0u; i < count; ++i) {
+        if (same_name(keys[i], fail_key))
+            return true;
+    }
+    return false;
+}
+
+static void record_sfx_key_ring_locked(char (*keys)[264], size_t *count, size_t *next,
+                                       const char *fail_key)
+{
+    if (sfx_key_in_ring_locked((const char (*)[264])keys, *count, fail_key))
+        return;
+    memcpy(keys[*next], fail_key, strlen(fail_key) + 1u);
+    *next = (*next + 1u) % FAILED_SFX_MAX;
+    if (*count < FAILED_SFX_MAX)
+        ++*count;
 }
 
 static bool decode_async_sfx(struct inq_audio *audio, struct async_sfx_done *done,
@@ -1057,8 +1087,13 @@ static bool load_async_sfx(struct inq_audio *audio, const struct async_sfx_req *
 static void process_one_async_sfx(struct inq_audio *audio)
 {
     SDL_LockMutex(audio->refill_mutex);
-    if (audio->sfx_req_count == 0u || audio->sfx_done_count >= ASYNC_SFX_MAX ||
-        audio->sfx_wait_drain || audio->refill_stop) {
+    if (audio->refill_stop || audio->sfx_wait_drain) {
+        SDL_UnlockMutex(audio->refill_mutex);
+        return;
+    }
+    bool can_sfx = audio->sfx_req_count > 0u && audio->sfx_done_count < ASYNC_SFX_MAX;
+    bool can_val = audio->val_req_count > 0u;
+    if (!can_sfx && !can_val) {
         SDL_UnlockMutex(audio->refill_mutex);
         return;
     }
@@ -1067,13 +1102,15 @@ static void process_one_async_sfx(struct inq_audio *audio)
         SDL_UnlockMutex(audio->refill_mutex);
         return;
     }
-    struct async_sfx_req req = audio->sfx_reqs[0];
+    bool validate_only = !can_sfx;
+    struct async_sfx_req req = validate_only ? audio->val_reqs[0] : audio->sfx_reqs[0];
     size_t budget = INQ_AUDIO_MAX_DECODED_PCM_BYTES - audio->sfx_done_bytes;
     bool had_pending_done = audio->sfx_done_count > 0u;
     SDL_UnlockMutex(audio->refill_mutex);
 
     struct async_sfx_done done = {
         .volume_pct = req.volume_pct,
+        .cat = req.cat,
         .session_gen = req.session_gen,
         .oneshot_slot = req.oneshot_slot,
         .oneshot_idx = req.oneshot_idx,
@@ -1098,22 +1135,37 @@ static void process_one_async_sfx(struct inq_audio *audio)
         free(done.samples);
         return;
     }
-    --audio->sfx_req_count;
-    memmove(audio->sfx_reqs, audio->sfx_reqs + 1u,
-            audio->sfx_req_count * sizeof(audio->sfx_reqs[0]));
-    if (loaded || req.oneshot_slot != 0u) {
+    if (validate_only) {
+        --audio->val_req_count;
+        memmove(audio->val_reqs, audio->val_reqs + 1u,
+                audio->val_req_count * sizeof(audio->val_reqs[0]));
+    } else {
+        --audio->sfx_req_count;
+        memmove(audio->sfx_reqs, audio->sfx_reqs + 1u,
+                audio->sfx_req_count * sizeof(audio->sfx_reqs[0]));
+    }
+    if (validate_only && loaded) {
+        char key[264];
+        format_sfx_key(key, req.named, req.env_first, req.key);
+        record_sfx_key_ring_locked(audio->validated_sfx_keys, &audio->validated_sfx_count,
+                                   &audio->validated_sfx_next, key);
+        if (req.named) {
+            format_sfx_key(key, false, false, done.vpath);
+            record_sfx_key_ring_locked(audio->validated_sfx_keys, &audio->validated_sfx_count,
+                                       &audio->validated_sfx_next, key);
+        }
+    } else if (!loaded && permanent) {
+        char key[264];
+        format_sfx_key(key, req.named, req.env_first, req.key);
+        record_sfx_key_ring_locked(audio->failed_sfx_keys, &audio->failed_sfx_count,
+                                   &audio->failed_sfx_next, key);
+    }
+    if (!validate_only && (loaded || req.oneshot_slot != 0u)) {
         /* The decoder enforces budget and only this worker appends completions. */
         audio->sfx_done[audio->sfx_done_count++] = done;
         if (loaded)
             audio->sfx_done_bytes += done.alloc_bytes;
         done.samples = NULL;
-    }
-    if (!loaded && permanent) {
-        char *key = audio->failed_sfx_keys[audio->failed_sfx_next];
-        format_sfx_fail_key(key, req.named, req.env_first, req.key);
-        audio->failed_sfx_next = (audio->failed_sfx_next + 1u) % FAILED_SFX_MAX;
-        if (audio->failed_sfx_count < FAILED_SFX_MAX)
-            ++audio->failed_sfx_count;
     }
     SDL_UnlockMutex(audio->refill_mutex);
     free(done.samples);
@@ -1129,8 +1181,9 @@ static int SDLCALL refill_worker_main(void *userdata)
         while (!audio->refill_wake && !audio->refill_stop &&
                !(audio->music_req_pending && !audio->music_done_ready) &&
                !(audio->zone_req_pending && !audio->zone_done_ready) &&
-               (audio->sfx_req_count == 0u || audio->sfx_done_count >= ASYNC_SFX_MAX ||
-                audio->sfx_wait_drain))
+               (audio->sfx_wait_drain ||
+                ((audio->sfx_req_count == 0u || audio->sfx_done_count >= ASYNC_SFX_MAX) &&
+                 audio->val_req_count == 0u)))
             SDL_CondWait(audio->refill_cond, audio->refill_mutex);
         bool stop = audio->refill_stop;
         audio->refill_wake = false;
@@ -1635,25 +1688,25 @@ static bool set_loop(struct inq_audio *audio, struct audio_loop *slot, const cha
     return set_loop_ex(audio, slot, name, directory, try_ogg, try_wav, volume, false);
 }
 
-static void mix_samples(int32_t *mix, const int16_t *samples, size_t frames,
-                        uint32_t gain)
+static void mix_samples_cat(int32_t *mix, const int16_t *samples, size_t frames,
+                             int64_t scale_num, int64_t scale_denom)
 {
     for (size_t i = 0u; i < frames * INQ_AUDIO_CHANNELS; ++i)
-        mix[i] += (int32_t)((int64_t)samples[i] * (int64_t)gain / 1000000);
+        mix[i] += (int32_t)(((int64_t)samples[i] * scale_num) / scale_denom);
 }
 
 static void mix_loop(struct audio_loop *loop, int32_t *mix, size_t frames,
-                     uint32_t gain)
+                     int64_t scale_num, int64_t scale_denom)
 {
     if (loop->ogg && loop->ring) {
         size_t count = frames < loop->ring_fill ? frames : loop->ring_fill;
         size_t first = RING_FRAMES - loop->ring_read;
         if (first > count)
             first = count;
-        mix_samples(mix, loop->ring + loop->ring_read * INQ_AUDIO_CHANNELS,
-                    first, gain * loop->volume);
-        mix_samples(mix + first * INQ_AUDIO_CHANNELS, loop->ring,
-                    count - first, gain * loop->volume);
+        mix_samples_cat(mix, loop->ring + loop->ring_read * INQ_AUDIO_CHANNELS,
+                        first, scale_num, scale_denom);
+        mix_samples_cat(mix + first * INQ_AUDIO_CHANNELS, loop->ring,
+                        count - first, scale_num, scale_denom);
         loop->ring_read = (loop->ring_read + count) % RING_FRAMES;
         loop->ring_fill -= count;
         return;
@@ -1667,9 +1720,9 @@ static void mix_loop(struct audio_loop *loop, int32_t *mix, size_t frames,
         if (count > frames - done)
             count = frames - done;
 
-        mix_samples(mix + done * INQ_AUDIO_CHANNELS,
-                    loop->pcm.samples + loop->offset * INQ_AUDIO_CHANNELS,
-                    count, gain * loop->volume);
+        mix_samples_cat(mix + done * INQ_AUDIO_CHANNELS,
+                        loop->pcm.samples + loop->offset * INQ_AUDIO_CHANNELS,
+                        count, scale_num, scale_denom);
         loop->offset += count;
         if (loop->offset == loop->pcm.frame_count)
             loop->offset = 0u;
@@ -1701,9 +1754,15 @@ static void mix_frames_locked(struct inq_audio *audio, int16_t *dst_stereo, size
             frames = MIX_FRAMES;
 
         int32_t mix[MIX_FRAMES * INQ_AUDIO_CHANNELS] = {0};
-        mix_loop(&audio->music, mix, frames, music_gain);
-        for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS; ++i)
-            mix_loop(&audio->zone_loops[i], mix, frames, sfx_gain);
+        mix_loop(&audio->music, mix, frames, (int64_t)music_gain * audio->music.volume,
+                 1000000);
+        for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS; ++i) {
+            struct audio_loop *loop = &audio->zone_loops[i];
+            enum inq_audio_category cat = loop->loop_kind == INQ_AMB_LOOP_OGG
+                                          ? INQ_AUDIO_CAT_AMBIENT_OGG : INQ_AUDIO_CAT_AMBIENT;
+            int64_t scale_num = (int64_t)sfx_gain * audio->cat_vol[cat] * loop->volume;
+            mix_loop(loop, mix, frames, scale_num, 100000000);
+        }
 
         for (size_t i = 0u; i < INQ_AUDIO_MAX_VOICES; ++i) {
             struct audio_voice *v = &audio->voices[i];
@@ -1715,8 +1774,11 @@ static void mix_frames_locked(struct inq_audio *audio, int16_t *dst_stereo, size
             if (count > frames)
                 count = frames;
 
-            mix_samples(mix, pcm->samples + v->offset * INQ_AUDIO_CHANNELS,
-                        count, sfx_gain * v->volume);
+            enum inq_audio_category cat = (unsigned)v->cat < INQ_AUDIO_CAT_COUNT
+                                          ? v->cat : INQ_AUDIO_CAT_OTHER;
+            int64_t scale_num = (int64_t)sfx_gain * audio->cat_vol[cat] * v->volume;
+            mix_samples_cat(mix, pcm->samples + v->offset * INQ_AUDIO_CHANNELS,
+                            count, scale_num, 100000000);
             v->offset += count;
             if (v->offset == pcm->frame_count) {
                 v->active = false;
@@ -1852,6 +1914,8 @@ struct inq_audio *inq_audio_create(const char *gamedata_dir, uint32_t master_vol
     audio->zone_loops_dirty = true;
     audio->zone_loops_ok = true;
     inq_rng_seed_stream(&audio->rng, UINT64_C(0x415544494f34), INQ_RNG_UI);
+    for (size_t i = 0u; i < INQ_AUDIO_CAT_COUNT; ++i)
+        audio->cat_vol[i] = 100u;
     inq_audio_set_volumes(audio, master_vol, music_vol, sfx_vol);
     if (!headless) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
@@ -1946,6 +2010,24 @@ void inq_audio_destroy(struct inq_audio *audio)
     free(audio);
 }
 
+void inq_audio_set_mix(struct inq_audio *audio, const struct inq_audio_mix *mix)
+{
+    if (!audio || !mix)
+        return;
+
+    lock_audio(audio);
+    audio->master_vol = clamp_volume(mix->master_vol);
+    audio->music_vol = clamp_volume(mix->music_vol);
+    audio->sfx_vol = clamp_volume(mix->sfx_vol);
+    audio->cat_vol[INQ_AUDIO_CAT_AMBIENT] = clamp_volume(mix->ambient_vol);
+    audio->cat_vol[INQ_AUDIO_CAT_AMBIENT_OGG] = clamp_volume(mix->ambient_ogg_vol);
+    audio->cat_vol[INQ_AUDIO_CAT_PLAYER] = clamp_volume(mix->player_vol);
+    audio->cat_vol[INQ_AUDIO_CAT_NPC] = clamp_volume(mix->npc_vol);
+    audio->cat_vol[INQ_AUDIO_CAT_OTHER] = clamp_volume(mix->other_vol);
+    audio->cat_vol[INQ_AUDIO_CAT_UI] = clamp_volume(mix->ui_vol);
+    unlock_audio(audio);
+}
+
 void inq_audio_set_volumes(struct inq_audio *audio, uint32_t master_vol,
                            uint32_t music_vol, uint32_t sfx_vol)
 {
@@ -1994,6 +2076,7 @@ void inq_audio_reset_session(struct inq_audio *audio)
         audio->music_done_ready = false;
         audio->zone_done_ready = false;
         audio->sfx_req_count = 0u;
+        audio->val_req_count = 0u;
         size_t count = audio->sfx_done_count;
         for (size_t i = 0u; i < count; ++i)
             discarded[i] = audio->sfx_done[i].samples;
@@ -2071,28 +2154,58 @@ void inq_audio_stop_music(struct inq_audio *audio)
         (void)inq_audio_play_music(audio, "");
 }
 
-static bool start_voice(struct inq_audio *audio, struct audio_clip *clip, uint8_t volume)
+static bool sfx_playback_muted(struct inq_audio *audio, uint8_t volume_pct,
+                               enum inq_audio_category cat)
 {
+    enum inq_audio_category eff_cat =
+        (unsigned)cat < INQ_AUDIO_CAT_COUNT ? cat : INQ_AUDIO_CAT_OTHER;
+    if (volume_pct == 0u)
+        return true;
+    lock_audio(audio);
+    bool muted = audio->master_vol == 0u || audio->sfx_vol == 0u ||
+                 audio->cat_vol[eff_cat] == 0u;
+    unlock_audio(audio);
+    return muted;
+}
+
+static bool start_voice(struct inq_audio *audio, struct audio_clip *clip, uint8_t volume,
+                        enum inq_audio_category cat)
+{
+    enum inq_audio_category eff_cat = (unsigned)cat < INQ_AUDIO_CAT_COUNT ? cat : INQ_AUDIO_CAT_OTHER;
     if (volume == 0u)
         return true;
     reclaim_finished_voices(audio);
     lock_audio(audio);
+    if (audio->master_vol == 0u || audio->sfx_vol == 0u || audio->cat_vol[eff_cat] == 0u) {
+        unlock_audio(audio);
+        return true;
+    }
     struct audio_voice *selected = &audio->voices[0];
+    unsigned selected_tier = 3u;
     for (size_t i = 0u; i < INQ_AUDIO_MAX_VOICES; ++i) {
         struct audio_voice *v = &audio->voices[i];
         if (!v->clip) {
             selected = v;
             break;
         }
-        if ((!v->active && selected->active) ||
-            (v->active == selected->active && v->seq < selected->seq))
+        unsigned tier = 0u;
+        if (v->active) {
+            enum inq_audio_category v_cat =
+                (unsigned)v->cat < INQ_AUDIO_CAT_COUNT ? v->cat : INQ_AUDIO_CAT_OTHER;
+            tier = audio->cat_vol[v_cat] == 0u ? 1u : 2u;
+        }
+        if (tier < selected_tier || (tier == selected_tier && v->seq < selected->seq)) {
             selected = v;
+            selected_tier = tier;
+        }
     }
     struct audio_clip *displaced = selected->clip;
     ++clip->refcount;
     *selected = (struct audio_voice){
         .clip = clip, .seq = ++audio->voice_seq,
-        .volume = (uint8_t)clamp_volume(volume), .active = true
+        .volume = (uint8_t)clamp_volume(volume),
+        .cat = eff_cat,
+        .active = true
     };
     unlock_audio(audio);
     drop_clip_ref(audio, displaced);
@@ -2131,8 +2244,9 @@ static void drain_async_sfx(struct inq_audio *audio)
     size_t count = audio->sfx_done_count;
     memcpy(ready, audio->sfx_done, count * sizeof(ready[0]));
     uint64_t cur_gen = audio->sfx_session_gen;
-    bool wake = (count == ASYNC_SFX_MAX || audio->sfx_wait_drain) &&
-                audio->sfx_req_count > 0u;
+    bool wake = (count == ASYNC_SFX_MAX && audio->sfx_req_count > 0u) ||
+                (audio->sfx_wait_drain &&
+                 (audio->sfx_req_count > 0u || audio->val_req_count > 0u));
     audio->sfx_wait_drain = false;
     audio->sfx_done_count = 0u;
     audio->sfx_done_bytes = 0u;
@@ -2186,10 +2300,18 @@ static void drain_async_sfx(struct inq_audio *audio)
         }
 
         bool delivered = false;
+        bool muted = sfx_playback_muted(audio, ready[i].volume_pct, ready[i].cat);
+        bool deferred_muted = zstate && ready[i].volume_pct > 0u && muted;
+        if (muted) {
+            free(ready[i].samples);
+            if (zstate && !deferred_muted)
+                zstate->oneshot_pending[idx] = false;
+            continue;
+        }
         struct audio_clip *cached = find_cached_clip(audio, ready[i].vpath);
         if (cached) {
             cached->use_seq = ++audio->use_seq;
-            (void)start_voice(audio, cached, ready[i].volume_pct);
+            (void)start_voice(audio, cached, ready[i].volume_pct, ready[i].cat);
             delivered = true;
         } else {
             struct audio_clip *clip = calloc(1u, sizeof(*clip));
@@ -2204,7 +2326,7 @@ static void drain_async_sfx(struct inq_audio *audio)
                 clip->pooled = true;
                 clip->refcount = 1u;
                 cache_clip(audio, clip);
-                (void)start_voice(audio, clip, ready[i].volume_pct);
+                (void)start_voice(audio, clip, ready[i].volume_pct, ready[i].cat);
                 delivered = true;
                 drop_clip_ref(audio, clip);
             } else {
@@ -2221,10 +2343,45 @@ static void drain_async_sfx(struct inq_audio *audio)
     }
 }
 
+static bool sfx_key_in_ring(struct inq_audio *audio, bool validated_ring,
+                            bool named, bool env_first, const char *key)
+{
+    if (!key || strlen(key) >= 256u)
+        return false;
+    char ring_key[264];
+    format_sfx_key(ring_key, named, env_first, key);
+    if (audio->refill_mutex)
+        SDL_LockMutex(audio->refill_mutex);
+    char (*keys)[264] = validated_ring ? audio->validated_sfx_keys : audio->failed_sfx_keys;
+    size_t count = validated_ring ? audio->validated_sfx_count : audio->failed_sfx_count;
+    bool found = sfx_key_in_ring_locked((const char (*)[264])keys, count, ring_key);
+    if (audio->refill_mutex)
+        SDL_UnlockMutex(audio->refill_mutex);
+    return found;
+}
+
+static void record_sfx_key(struct inq_audio *audio, bool validated_ring,
+                           bool named, bool env_first, const char *key)
+{
+    char ring_key[264];
+    format_sfx_key(ring_key, named, env_first, key);
+    if (audio->refill_mutex)
+        SDL_LockMutex(audio->refill_mutex);
+    if (validated_ring)
+        record_sfx_key_ring_locked(audio->validated_sfx_keys, &audio->validated_sfx_count,
+                                   &audio->validated_sfx_next, ring_key);
+    else
+        record_sfx_key_ring_locked(audio->failed_sfx_keys, &audio->failed_sfx_count,
+                                   &audio->failed_sfx_next, ring_key);
+    if (audio->refill_mutex)
+        SDL_UnlockMutex(audio->refill_mutex);
+}
+
 static bool queue_async_sfx(struct inq_audio *audio, const char *key, bool named,
-                            bool env_first, uint8_t volume_pct, bool *out_permanent,
+                            bool env_first, uint8_t volume_pct, enum inq_audio_category cat,
+                            bool *out_permanent,
                             uint8_t oneshot_slot, uint8_t oneshot_idx,
-                            uint64_t oneshot_zone_gen, bool *out_queued)
+                            uint64_t oneshot_zone_gen, bool *out_queued, bool validate_only)
 {
     if (out_queued)
         *out_queued = false;
@@ -2233,32 +2390,53 @@ static bool queue_async_sfx(struct inq_audio *audio, const char *key, bool named
     if (!audio->refill_mutex || !key || strlen(key) >= 256u)
         return false;
 
-    char fail_key[264];
-    format_sfx_fail_key(fail_key, named, env_first, key);
+    char ring_key[264];
+    format_sfx_key(ring_key, named, env_first, key);
     SDL_LockMutex(audio->refill_mutex);
-    for (size_t i = 0u; i < audio->failed_sfx_count; ++i) {
-        if (same_name(audio->failed_sfx_keys[i], fail_key)) {
-            SDL_UnlockMutex(audio->refill_mutex);
-            return false;
-        }
-    }
-    if (audio->sfx_req_count == ASYNC_SFX_MAX) {
+    if (sfx_key_in_ring_locked((const char (*)[264])audio->failed_sfx_keys,
+                               audio->failed_sfx_count, ring_key)) {
         SDL_UnlockMutex(audio->refill_mutex);
-        if (out_permanent)
-            *out_permanent = false;
         return false;
     }
+    struct async_sfx_req *req;
+    if (validate_only) {
+        if (sfx_key_in_ring_locked((const char (*)[264])audio->validated_sfx_keys,
+                                   audio->validated_sfx_count, ring_key)) {
+            SDL_UnlockMutex(audio->refill_mutex);
+            return true;
+        }
+        for (size_t i = 0u; i < audio->val_req_count; ++i) {
+            const struct async_sfx_req *pending = &audio->val_reqs[i];
+            if (pending->named == named && pending->env_first == env_first &&
+                same_name(pending->key, key)) {
+                SDL_UnlockMutex(audio->refill_mutex);
+                return true;
+            }
+        }
+        if (audio->val_req_count == ASYNC_SFX_MAX) {
+            SDL_UnlockMutex(audio->refill_mutex);
+            return true;
+        }
+        req = &audio->val_reqs[audio->val_req_count++];
+    } else {
+        if (audio->sfx_req_count == ASYNC_SFX_MAX) {
+            SDL_UnlockMutex(audio->refill_mutex);
+            if (out_permanent)
+                *out_permanent = false;
+            return false;
+        }
+        req = &audio->sfx_reqs[audio->sfx_req_count++];
+    }
 
-    struct async_sfx_req *req = &audio->sfx_reqs[audio->sfx_req_count];
     memcpy(req->key, key, strlen(key) + 1u);
     req->named = named;
     req->env_first = env_first;
     req->volume_pct = volume_pct;
+    req->cat = cat;
     req->session_gen = audio->sfx_session_gen;
     req->oneshot_slot = oneshot_slot;
     req->oneshot_idx = oneshot_idx;
     req->oneshot_zone_gen = oneshot_zone_gen;
-    ++audio->sfx_req_count;
     if (out_queued)
         *out_queued = true;
     SDL_CondSignal(audio->refill_cond);
@@ -2266,8 +2444,61 @@ static bool queue_async_sfx(struct inq_audio *audio, const char *key, bool named
     return true;
 }
 
+static bool validate_sfx_asset(struct inq_audio *audio, const char *path, bool *out_permanent)
+{
+    if (out_permanent)
+        *out_permanent = true;
+    bool ogg = is_ogg_path(path);
+    if (ogg && !inq_audio_ogg_supported())
+        return false;
+
+    uint8_t *buf;
+    size_t len;
+    enum asset_read_status status = read_asset_status_vfs(audio->vfs, path, &buf, &len);
+    if (status != ASSET_OK) {
+        if (out_permanent)
+            *out_permanent = (status == ASSET_PERMANENT_FAIL);
+        return false;
+    }
+
+    if (ogg) {
+        int16_t *decoded = NULL;
+        size_t frames = 0u;
+        bool permanent = true;
+        bool ok = decode_ogg_pcm_raw(&buf, len, NULL, INQ_AUDIO_MAX_DECODED_PCM_BYTES / FRAME_BYTES,
+                                     NULL, NULL, &decoded, &frames, &permanent);
+        /* decode_ogg_pcm_raw takes ownership of buf and frees it. */
+        if (!ok) {
+            if (out_permanent)
+                *out_permanent = permanent;
+            return false;
+        }
+        free(decoded);
+        return true;
+    }
+
+    size_t pcm_bytes;
+    if (inq_audio_wav_decoded_bytes(buf, len, &pcm_bytes) != INQ_AUDIO_LOAD_OK ||
+        pcm_bytes > INQ_AUDIO_MAX_DECODED_PCM_BYTES) {
+        free(buf);
+        return false;
+    }
+    struct inq_audio_pcm pcm = {0};
+    enum inq_audio_load_err err = inq_audio_decode_wav_ex(buf, len, &pcm);
+    free(buf);
+    if (err != INQ_AUDIO_LOAD_OK) {
+        if (out_permanent)
+            *out_permanent = (err == INQ_AUDIO_LOAD_INVALID);
+        return false;
+    }
+    bool ok = pcm.frame_count > 0u && pcm.frame_count <= INQ_AUDIO_MAX_DECODED_PCM_BYTES / FRAME_BYTES;
+    inq_audio_pcm_free(&pcm);
+    return ok;
+}
+
 static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
-                             uint8_t volume_pct, bool *out_permanent)
+                             uint8_t volume_pct, enum inq_audio_category cat,
+                             bool *out_permanent)
 {
     if (out_permanent)
         *out_permanent = true;
@@ -2278,23 +2509,50 @@ static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
         return false;
 
     drain_async_sfx(audio);
+    bool muted = sfx_playback_muted(audio, volume_pct, cat);
     struct audio_clip *cached = find_cached_clip(audio, path);
     if (cached) {
+        if (muted)
+            return true;
         cached->use_seq = ++audio->use_seq;
-        return start_voice(audio, cached, volume_pct);
+        return start_voice(audio, cached, volume_pct, cat);
     }
     bool use_worker = audio->refill_thread && audio->worker_vfs;
-    if (volume_pct == 0u) {
-        if (use_worker)
+    if (muted) {
+        /* Avoid synchronous full decode on the interactive thread when a worker is available;
+         * fast-fail missing or known-bad assets in memory and validate uncached muted cues once
+         * off-thread without caching PCM or starting voices. */
+        if (sfx_key_in_ring(audio, false, false, false, path))
+            return false;
+        if (sfx_key_in_ring(audio, true, false, false, path))
             return true;
+        if (!use_worker) {
+            bool permanent = true;
+            bool ok = validate_sfx_asset(audio, path, &permanent);
+            if (ok) {
+                record_sfx_key(audio, true, false, false, path);
+                return true;
+            }
+            if (permanent)
+                record_sfx_key(audio, false, false, false, path);
+            if (out_permanent)
+                *out_permanent = permanent;
+            return false;
+        }
+        if (is_ogg_path(path) && !inq_audio_ogg_supported())
+            return false;
         enum asset_read_status status = stat_audio_asset(audio->vfs, path);
-        if (out_permanent)
-            *out_permanent = status == ASSET_PERMANENT_FAIL;
-        return status == ASSET_OK;
+        if (status != ASSET_OK) {
+            if (out_permanent)
+                *out_permanent = (status == ASSET_PERMANENT_FAIL);
+            return false;
+        }
+        return queue_async_sfx(audio, path, false, false, 0u, cat, out_permanent,
+                               0u, 0u, 0u, NULL, true);
     }
     if (use_worker)
-        return queue_async_sfx(audio, path, false, false, volume_pct, out_permanent,
-                               0u, 0u, 0u, NULL);
+        return queue_async_sfx(audio, path, false, false, volume_pct, cat, out_permanent,
+                               0u, 0u, 0u, NULL, false);
 
     struct audio_clip *clip = calloc(1u, sizeof(*clip));
     if (!clip) {
@@ -2321,18 +2579,25 @@ static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
         return false;
     }
     cache_clip(audio, clip);
-    bool started = start_voice(audio, clip, volume_pct);
+    bool started = start_voice(audio, clip, volume_pct, cat);
     drop_clip_ref(audio, clip);
     return started;
 }
 
+bool inq_audio_play_sfx_path_cat(struct inq_audio *audio, const char *vpath,
+                                 uint8_t volume_pct, enum inq_audio_category cat)
+{
+    return play_sfx_path_ex(audio, vpath, volume_pct, cat, NULL);
+}
+
 bool inq_audio_play_sfx_path(struct inq_audio *audio, const char *vpath, uint8_t volume_pct)
 {
-    return play_sfx_path_ex(audio, vpath, volume_pct, NULL);
+    return inq_audio_play_sfx_path_cat(audio, vpath, volume_pct, INQ_AUDIO_CAT_OTHER);
 }
 
 static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short_name,
-                                      uint8_t volume_pct, bool env_first, bool *out_permanent,
+                                      uint8_t volume_pct, enum inq_audio_category cat,
+                                      bool env_first, bool *out_permanent,
                                       uint8_t oneshot_slot, uint8_t oneshot_idx,
                                       uint64_t oneshot_zone_gen, bool *out_queued)
 {
@@ -2344,24 +2609,36 @@ static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short
         return false;
 
     drain_async_sfx(audio);
+    bool muted = sfx_playback_muted(audio, volume_pct, cat);
     bool use_worker = audio->refill_thread && audio->worker_vfs;
     if (use_worker) {
+        if (muted) {
+            if (sfx_key_in_ring(audio, false, true, env_first, short_name))
+                return false;
+            if (sfx_key_in_ring(audio, true, true, env_first, short_name))
+                return true;
+        }
         const struct resolved_sfx_entry *entry = find_resolved_sfx(audio, env_first,
                                                                   short_name);
         if (entry) {
             struct audio_clip *cached = find_cached_clip(audio, entry->vpath);
+            if (muted) {
+                if (cached || sfx_key_in_ring(audio, true, false, false, entry->vpath))
+                    return true;
+                return play_sfx_path_ex(audio, entry->vpath, volume_pct, cat, out_permanent);
+            }
             if (cached) {
                 cached->use_seq = ++audio->use_seq;
-                return start_voice(audio, cached, volume_pct);
+                return start_voice(audio, cached, volume_pct, cat);
             }
+            return queue_async_sfx(audio, entry->vpath, false, false, volume_pct, cat,
+                                   out_permanent, oneshot_slot, oneshot_idx,
+                                   oneshot_zone_gen, out_queued, false);
         }
-        if (volume_pct == 0u)
-            return true;
-        if (entry)
-            return queue_async_sfx(audio, entry->vpath, false, false, volume_pct, out_permanent,
-                                   oneshot_slot, oneshot_idx, oneshot_zone_gen, out_queued);
-        return queue_async_sfx(audio, short_name, true, env_first, volume_pct, out_permanent,
-                               oneshot_slot, oneshot_idx, oneshot_zone_gen, out_queued);
+        if (!muted)
+            return queue_async_sfx(audio, short_name, true, env_first, volume_pct, cat,
+                                   out_permanent, oneshot_slot, oneshot_idx,
+                                   oneshot_zone_gen, out_queued, false);
     }
     const char *const *dirs = sfx_dirs[env_first];
     const char *suffixes[2];
@@ -2372,8 +2649,20 @@ static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short
         for (size_t j = 0u; j < suffix_count; ++j) {
             if (!named_sfx_path(path, dirs[i], short_name, suffixes[j]))
                 continue;
+            if (use_worker) {
+                if (sfx_key_in_ring(audio, false, false, false, path) ||
+                    (is_ogg_path(path) && !inq_audio_ogg_supported()))
+                    continue;
+                enum asset_read_status status = stat_audio_asset(audio->vfs, path);
+                if (status == ASSET_OK)
+                    return queue_async_sfx(audio, short_name, true, env_first, 0u, cat,
+                                           out_permanent, 0u, 0u, 0u, NULL, true);
+                if (status == ASSET_TRANSIENT_FAIL)
+                    saw_transient = true;
+                continue;
+            }
             bool permanent;
-            if (play_sfx_path_ex(audio, path, volume_pct, &permanent))
+            if (play_sfx_path_ex(audio, path, volume_pct, cat, &permanent))
                 return true;
             if (!permanent)
                 saw_transient = true;
@@ -2384,11 +2673,17 @@ static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short
     return false;
 }
 
+bool inq_audio_play_named_sfx_cat(struct inq_audio *audio, const char *short_name,
+                                  uint8_t volume_pct, enum inq_audio_category cat)
+{
+    return play_named_sfx_in_dirs_ex(audio, short_name, volume_pct, cat, false, NULL,
+                                     0u, 0u, 0u, NULL);
+}
+
 bool inq_audio_play_named_sfx(struct inq_audio *audio, const char *short_name,
                               uint8_t volume_pct)
 {
-    return play_named_sfx_in_dirs_ex(audio, short_name, volume_pct, false, NULL,
-                                     0u, 0u, 0u, NULL);
+    return inq_audio_play_named_sfx_cat(audio, short_name, volume_pct, INQ_AUDIO_CAT_OTHER);
 }
 
 bool inq_audio_play_pcm_copy(struct inq_audio *audio, const struct inq_audio_pcm *pcm,
@@ -2397,7 +2692,7 @@ bool inq_audio_play_pcm_copy(struct inq_audio *audio, const struct inq_audio_pcm
     if (!audio || !pcm || !pcm->samples || pcm->frame_count == 0u ||
         pcm->frame_count > INQ_AUDIO_MAX_DECODED_PCM_BYTES / FRAME_BYTES)
         return false;
-    if (volume_pct == 0u)
+    if (sfx_playback_muted(audio, volume_pct, INQ_AUDIO_CAT_OTHER))
         return true;
 
     size_t bytes = pcm->frame_count * FRAME_BYTES;
@@ -2417,7 +2712,7 @@ bool inq_audio_play_pcm_copy(struct inq_audio *audio, const struct inq_audio_pcm
     clip->bytes = bytes;
     clip->pooled = true;
     clip->refcount = 1u;
-    bool started = start_voice(audio, clip, volume_pct);
+    bool started = start_voice(audio, clip, volume_pct, INQ_AUDIO_CAT_OTHER);
     drop_clip_ref(audio, clip);
     return started;
 }
@@ -3250,11 +3545,15 @@ static void update_zone(struct inq_audio *audio, struct audio_zone_state *state,
             if (state->oneshot_inflight[i] || state->oneshot_retry_ms[i] > 0u ||
                 !active_at_hour(sound, audio->hour))
                 continue;
+            if (sound->volume > 0u &&
+                sfx_playback_muted(audio, sound->volume, INQ_AUDIO_CAT_AMBIENT))
+                continue;
             bool permanent = false;
             bool queued;
             uint8_t oneshot_slot = (state == &audio->primary_zone) ? 1u : 2u;
             bool played = play_named_sfx_in_dirs_ex(audio, sound->name, sound->volume,
-                                                    true, &permanent, oneshot_slot,
+                                                    INQ_AUDIO_CAT_AMBIENT, true,
+                                                    &permanent, oneshot_slot,
                                                     (uint8_t)i, state->zone_gen, &queued);
             if (played && !queued) {
                 state->oneshot_pending[i] = false;
@@ -3281,7 +3580,8 @@ static void update_zone(struct inq_audio *audio, struct audio_zone_state *state,
             *countdown = repeat_delay(audio, sound);
             bool permanent = false;
             if (!play_named_sfx_in_dirs_ex(audio, sound->name, sound->volume,
-                                          true, &permanent, 0u, 0u, 0u, NULL)) {
+                                          INQ_AUDIO_CAT_AMBIENT, true,
+                                          &permanent, 0u, 0u, 0u, NULL)) {
                 if (permanent) {
                     state->sound_failed[i] = true;
                     *countdown = 0u;

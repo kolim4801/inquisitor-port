@@ -1,10 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <SDL.h>
 
 #include "core/core.h"
@@ -93,6 +105,656 @@ static void reinit_platform_cb(const void *ev_ptr, void *ctx)
     }
 }
 
+static int check_private_file(const char *root, const char *parent, const char *nested,
+                              const char *file, const char *missing, const char *link_path,
+                              const char *fifo)
+{
+    static const char payload[] = "private settings\n";
+    char buf[64], err[128];
+    char traversal[PATH_MAX + 32], trailing[PATH_MAX + 32];
+    snprintf(traversal, sizeof traversal, "%s/parent/../missing", root);
+    snprintf(trailing, sizeof trailing, "%s/parent/nested/settings.ini/", root);
+
+    size_t len = sizeof buf;
+    bool found = true;
+    CHECK(inq_platform_read_private_file_optional(missing, buf, sizeof buf, &len,
+                                                  &found, err, sizeof err));
+    CHECK(!found && len == 0u);
+    found = true;
+    len = sizeof buf;
+    CHECK(inq_platform_read_private_file_optional(file, buf, sizeof buf, &len,
+                                                  &found, err, sizeof err));
+    CHECK(!found && len == 0u);
+
+    CHECK(inq_platform_write_private_file_atomic(file, payload, sizeof payload - 1u,
+                                                 true, err, sizeof err) == INQ_FILE_WRITE_OK);
+    struct stat st;
+    CHECK(lstat(parent, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+    CHECK(lstat(nested, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+    CHECK(lstat(file, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    CHECK(inq_platform_read_private_file_optional(file, buf, sizeof buf, &len,
+                                                  &found, err, sizeof err));
+    CHECK(found && len == sizeof payload - 1u && memcmp(buf, payload, len) == 0);
+
+    CHECK(symlink(file, link_path) == 0);
+    CHECK(mkfifo(fifo, 0600) == 0);
+    CHECK(!inq_platform_read_private_file_optional(file + 1, buf, sizeof buf, &len,
+                                                   &found, err, sizeof err));
+    CHECK(inq_platform_write_private_file_atomic(file + 1, payload, sizeof payload - 1u,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    const char *const rejected[] = { traversal, trailing, link_path, fifo };
+    for (size_t i = 0u; i < sizeof rejected / sizeof rejected[0]; ++i) {
+        CHECK(!inq_platform_read_private_file_optional(rejected[i], buf, sizeof buf, &len,
+                                                       &found, err, sizeof err));
+        CHECK(inq_platform_write_private_file_atomic(rejected[i], payload, sizeof payload - 1u,
+                                                     true, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    }
+    return 0;
+}
+
+static int check_private_parent_modes(const char *dir_0755, const char *file_0755,
+                                      const char *dir_0775, const char *file_0775,
+                                      const char *hardlink, const char *nested_0700,
+                                      const char *nested_file)
+{
+    const char *const payloads[] = { "private settings\n", "updated settings\n" };
+    char buf[64], err[128];
+    struct stat st;
+    CHECK(mkdir(dir_0755, 0755) == 0 && chmod(dir_0755, 0755) == 0);
+    for (size_t i = 0u; i < sizeof payloads / sizeof payloads[0]; ++i) {
+        size_t payload_len = strlen(payloads[i]);
+        CHECK(inq_platform_write_private_file_atomic(file_0755, payloads[i], payload_len,
+                                                     i == 0u, err, sizeof err) == INQ_FILE_WRITE_OK);
+        CHECK(lstat(file_0755, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+        CHECK(lstat(dir_0755, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+              (st.st_mode & 0777) == 0755);
+        size_t len = sizeof buf;
+        bool found = false;
+        CHECK(inq_platform_read_private_file_optional(file_0755, buf, sizeof buf, &len,
+                                                      &found, err, sizeof err));
+        CHECK(found && len == payload_len && memcmp(buf, payloads[i], len) == 0);
+    }
+
+    size_t payload_len = strlen(payloads[0]);
+    size_t len = sizeof buf;
+    bool found = false;
+    CHECK(chmod(file_0755, 0660) == 0);
+    CHECK(!inq_platform_read_private_file_optional(file_0755, buf, sizeof buf, &len,
+                                                   &found, err, sizeof err));
+    CHECK(inq_platform_write_private_file_atomic(file_0755, payloads[0], payload_len,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    CHECK(chmod(file_0755, 0600) == 0);
+
+    CHECK(link(file_0755, hardlink) == 0);
+    CHECK(lstat(file_0755, &st) == 0 && st.st_nlink == 2);
+    CHECK(!inq_platform_read_private_file_optional(file_0755, buf, sizeof buf, &len,
+                                                   &found, err, sizeof err));
+    CHECK(inq_platform_write_private_file_atomic(file_0755, payloads[0], payload_len,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    CHECK(unlink(hardlink) == 0);
+
+    CHECK(mkdir(dir_0775, 0775) == 0 && chmod(dir_0775, 0775) == 0);
+    CHECK(inq_platform_write_private_file_atomic(file_0775, payloads[0], payload_len,
+                                                 true, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    CHECK(inq_platform_write_private_file_atomic(file_0775, payloads[0], payload_len,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    CHECK(!inq_platform_read_private_file_optional(file_0775, buf, sizeof buf, &len,
+                                                   &found, err, sizeof err));
+    CHECK(lstat(file_0775, &st) == -1 && errno == ENOENT);
+
+    CHECK(mkdir(nested_0700, 0700) == 0 && chmod(nested_0700, 0700) == 0);
+    CHECK(!inq_platform_read_private_file_optional(nested_file, buf, sizeof buf, &len,
+                                                   &found, err, sizeof err));
+    CHECK(inq_platform_write_private_file_atomic(nested_file, payloads[0], payload_len,
+                                                 true, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    CHECK(inq_platform_write_private_file_atomic(nested_file, payloads[0], payload_len,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_FAILED);
+    return 0;
+}
+
+struct canonical_symlink_paths {
+    char real_cfg[PATH_MAX + 32];
+    char canonical_dir[PATH_MAX + 32];
+    char settings_file[PATH_MAX + 48];
+    char cfg_link[PATH_MAX + 32];
+    char chain_link[PATH_MAX + 32];
+    char rel_link[PATH_MAX + 32];
+    char rel_up[PATH_MAX + 32];
+    char unsafe_target_link[PATH_MAX + 32];
+    char dangling_link[PATH_MAX + 32];
+    char file_target[PATH_MAX + 32];
+    char file_link[PATH_MAX + 32];
+};
+
+static int check_private_file_canonical_symlink(const char *root,
+                                                const struct canonical_symlink_paths *paths,
+                                                const char *nested_0700)
+{
+    static const char payload[] = "private settings\n";
+    char missing[PATH_MAX + 32], linked_dir[PATH_MAX + 32];
+    char dangling_dir[PATH_MAX + 32], file_dir[PATH_MAX + 32];
+    char canon[PATH_MAX + 32], settings[PATH_MAX + 48];
+    char buf[64], err[128];
+    snprintf(missing, sizeof missing, "%s/does_not_exist", root);
+    snprintf(linked_dir, sizeof linked_dir, "%s/cfg_link/inquisitorport", root);
+    snprintf(dangling_dir, sizeof dangling_dir, "%s/dangling_link/inquisitorport", root);
+    snprintf(file_dir, sizeof file_dir, "%s/file_link/inquisitorport", root);
+
+    CHECK(mkdir(paths->real_cfg, 0700) == 0 && chmod(paths->real_cfg, 0700) == 0);
+    CHECK(symlink(paths->real_cfg, paths->cfg_link) == 0);
+    CHECK(symlink("cfg_link", paths->chain_link) == 0);
+    CHECK(symlink("./real_cfg", paths->rel_link) == 0);
+    CHECK(symlink("../real_cfg", paths->rel_up) == 0);
+    CHECK(symlink(nested_0700, paths->unsafe_target_link) == 0);
+    CHECK(symlink(missing, paths->dangling_link) == 0);
+    FILE *target = fopen(paths->file_target, "wb");
+    CHECK(target != NULL);
+    CHECK(fclose(target) == 0);
+    CHECK(symlink(paths->file_target, paths->file_link) == 0);
+
+    CHECK(inq_platform_canonicalize_existing_dir(paths->cfg_link, canon, sizeof canon));
+    CHECK(strcmp(canon, paths->real_cfg) == 0);
+    CHECK(inq_platform_canonicalize_existing_dir(linked_dir, canon, sizeof canon));
+    CHECK(strcmp(canon, paths->canonical_dir) == 0);
+
+    int n = snprintf(settings, sizeof settings, "%s/settings.ini", canon);
+    CHECK(n > 0 && (size_t)n < sizeof settings);
+    CHECK(inq_platform_write_private_file_atomic(settings, payload, sizeof payload - 1u,
+                                                 true, err, sizeof err) == INQ_FILE_WRITE_OK);
+    struct stat st;
+    CHECK(lstat(paths->settings_file, &st) == 0 &&
+          S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    size_t len = sizeof buf;
+    bool found = false;
+    CHECK(inq_platform_read_private_file_optional(settings, buf, sizeof buf, &len,
+                                                  &found, err, sizeof err));
+    CHECK(found && len == sizeof payload - 1u && memcmp(buf, payload, len) == 0);
+
+    CHECK(inq_platform_canonicalize_existing_dir(linked_dir, canon, sizeof canon));
+    CHECK(strcmp(canon, paths->canonical_dir) == 0);
+    const char *const symlinks[] = { paths->chain_link, paths->rel_link, paths->rel_up };
+    char symlink_dir[PATH_MAX + 48];
+    for (size_t i = 0u; i < sizeof symlinks / sizeof symlinks[0]; ++i) {
+        n = snprintf(symlink_dir, sizeof symlink_dir, "%s/inquisitorport", symlinks[i]);
+        CHECK(n > 0 && (size_t)n < sizeof symlink_dir);
+        CHECK(inq_platform_canonicalize_existing_dir(symlink_dir, canon, sizeof canon));
+        CHECK(strcmp(canon, paths->canonical_dir) == 0);
+    }
+    CHECK(!inq_platform_canonicalize_existing_dir(paths->dangling_link, canon, sizeof canon) &&
+          canon[0] == '\0');
+    canon[0] = '/';
+    CHECK(!inq_platform_canonicalize_existing_dir(dangling_dir, canon, sizeof canon) &&
+          canon[0] == '\0');
+    CHECK(!inq_platform_canonicalize_existing_dir(paths->file_link, canon, sizeof canon));
+    CHECK(!inq_platform_canonicalize_existing_dir(file_dir, canon, sizeof canon));
+    CHECK(!inq_platform_canonicalize_existing_dir("relative/dir", canon, sizeof canon));
+    CHECK(!inq_platform_canonicalize_existing_dir("/srv/../etc", canon, sizeof canon));
+    CHECK(!inq_platform_canonicalize_existing_dir(nested_0700, canon, sizeof canon));
+    CHECK(!inq_platform_canonicalize_existing_dir(paths->unsafe_target_link, canon, sizeof canon));
+    return 0;
+}
+
+static int check_private_file_restrictive_umask(const char *parent, const char *nested,
+                                                const char *file)
+{
+    const char payload[] = "private settings\n";
+    char buf[64], err[128];
+    size_t len = sizeof buf;
+    bool found = false;
+    struct stat st;
+
+    CHECK(inq_platform_write_private_file_atomic(file, payload, sizeof payload - 1u,
+                                                 true, err, sizeof err) == INQ_FILE_WRITE_OK);
+    CHECK(lstat(parent, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+    CHECK(lstat(nested, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+    CHECK(lstat(file, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    CHECK(inq_platform_read_private_file_optional(file, buf, sizeof buf, &len,
+                                                  &found, err, sizeof err));
+    CHECK(found && len == sizeof payload - 1u && memcmp(buf, payload, len) == 0);
+    return 0;
+}
+
+static int check_private_file_search_only(const char *search_0111, const char *leaf_0700,
+                                          const char *search_file)
+{
+    const char payload[] = "private settings\n";
+    char buf[64], err[128];
+    size_t len = sizeof buf;
+    bool found = false;
+
+    CHECK(mkdir(search_0111, 0700) == 0 && chmod(search_0111, 0700) == 0);
+    CHECK(mkdir(leaf_0700, 0700) == 0 && chmod(leaf_0700, 0700) == 0);
+    CHECK(chmod(search_0111, 0111) == 0);
+    CHECK(inq_platform_write_private_file_atomic(search_file, payload, sizeof payload - 1u,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_OK);
+    CHECK(inq_platform_read_private_file_optional(search_file, buf, sizeof buf, &len,
+                                                  &found, err, sizeof err));
+    CHECK(found && len == sizeof payload - 1u && memcmp(buf, payload, len) == 0);
+    return 0;
+}
+
+static int check_private_file_interrupted_dir(const char *dir_0000, const char *file_0000)
+{
+    const char payload[] = "private settings\n";
+    const size_t payload_len = sizeof payload - 1u;
+    char buf[64], err[128];
+    size_t len = sizeof buf;
+    bool found = false;
+    struct stat st;
+
+    CHECK(mkdir(dir_0000, 0700) == 0);
+    CHECK(chmod(dir_0000, 0000) == 0);
+    enum inq_file_write_status write_status =
+        inq_platform_write_private_file_atomic(file_0000, payload, payload_len,
+                                               true, err, sizeof err);
+    CHECK(lstat(dir_0000, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0000);
+    if (geteuid() != 0) {
+        CHECK(write_status == INQ_FILE_WRITE_FAILED);
+        CHECK(!inq_platform_read_private_file_optional(file_0000, buf, sizeof buf, &len,
+                                                       &found, err, sizeof err));
+    } else if (write_status == INQ_FILE_WRITE_OK) {
+        CHECK(lstat(file_0000, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+        CHECK(inq_platform_read_private_file_optional(file_0000, buf, sizeof buf, &len,
+                                                      &found, err, sizeof err));
+        CHECK(found && len == payload_len && memcmp(buf, payload, len) == 0);
+    } else {
+        CHECK(false);
+    }
+    return 0;
+}
+
+struct concurrent_settings_update {
+    struct inq_settings cfg;
+    uint32_t mask;
+};
+
+static bool patch_concurrent_settings(const char *existing, size_t existing_len, bool found,
+                                      char *out_buf, size_t out_cap, size_t *out_len,
+                                      char *err_buf, size_t err_cap, void *opaque)
+{
+    const struct concurrent_settings_update *update = opaque;
+    return found && inq_settings_patch_buf(existing, existing_len, &update->cfg, update->mask,
+                                           out_buf, out_cap, out_len, err_buf, err_cap);
+}
+
+static bool settings_lock_path(char *path, size_t cap, const char *dir, const char *base)
+{
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    inq_hash64_bytes(&hash, base, strlen(base));
+    int n = snprintf(path, cap, "%s/.inql.%016" PRIx64 ".lock", dir, inq_hash64_finish(&hash));
+    return n > 0 && (size_t)n < cap;
+}
+
+static int check_private_file_concurrent_update(const char *conc_dir)
+{
+    const char initial[] =
+        "# user keep\n[video]\nwidth=800\nheight=600\n[locale]\nlanguage=fr\n"
+        "[audio]\nmusic_volume=70\nui_volume=100\n";
+    char path[PATH_MAX + 48], err[128];
+    int n = snprintf(path, sizeof path, "%s/settings.ini", conc_dir);
+    CHECK(n > 0 && (size_t)n < sizeof path);
+    CHECK(mkdir(conc_dir, 0700) == 0 && chmod(conc_dir, 0700) == 0);
+    CHECK(inq_platform_write_private_file_atomic(path, initial, sizeof initial - 1u,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_OK);
+
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+
+    struct concurrent_settings_update update;
+    inq_settings_defaults(&update.cfg);
+    update.mask = pid == 0 ? (INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT)
+                           : (INQ_SETTINGS_FIELD_MUSIC_VOL | INQ_SETTINGS_FIELD_UI_VOL);
+    bool all_ok = true;
+    for (uint32_t iter = 0u; iter < 15u; ++iter) {
+        if (pid == 0) {
+            update.cfg.width = 1024u + iter * 2u;
+            update.cfg.height = 768u + iter;
+        } else {
+            update.cfg.music_volume = 10u + iter;
+            update.cfg.ui_volume = 85u - iter;
+        }
+        enum inq_file_write_status status = inq_platform_update_private_file_atomic(
+            path, INQ_SETTINGS_MAX_BYTES, INQ_SETTINGS_MAX_BYTES, false, 5000u,
+            patch_concurrent_settings, &update, err, sizeof err);
+        if (status != INQ_FILE_WRITE_OK) {
+            fprintf(stderr, "%s: concurrent settings update failed: %s\n", path, err);
+            all_ok = false;
+            break;
+        }
+    }
+    if (pid == 0)
+        _exit(all_ok ? 0 : 1);
+
+    int wstatus;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &wstatus, 0);
+    } while (waited < 0 && errno == EINTR);
+    CHECK(waited == pid);
+    CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    CHECK(all_ok);
+
+    const char comment[] = "# user keep\n";
+    char buf[512];
+    size_t len;
+    bool found;
+    struct inq_settings parsed;
+    CHECK(inq_platform_read_private_file_optional(path, buf, sizeof buf, &len,
+                                                  &found, err, sizeof err));
+    CHECK(found && inq_settings_parse_buf(buf, len, &parsed, err, sizeof err));
+    CHECK(parsed.width == 1024u + 14u * 2u && parsed.height == 768u + 14u);
+    CHECK(parsed.music_volume == 10u + 14u && parsed.ui_volume == 85u - 14u);
+    CHECK(parsed.lang == INQ_LANG_FR);
+    CHECK(len >= sizeof comment - 1u && memcmp(buf, comment, sizeof comment - 1u) == 0);
+
+    const char umask_base[] = "umask_settings.ini";
+    char lock_path[PATH_MAX + 64];
+    n = snprintf(path, sizeof path, "%s/%s", conc_dir, umask_base);
+    CHECK(n > 0 && (size_t)n < sizeof path);
+    CHECK(settings_lock_path(lock_path, sizeof lock_path, conc_dir, umask_base));
+    CHECK(inq_platform_write_private_file_atomic(path, initial, sizeof initial - 1u,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_OK);
+    update.mask = INQ_SETTINGS_FIELD_WIDTH;
+    mode_t saved_umask = umask(0777);
+    enum inq_file_write_status status = inq_platform_update_private_file_atomic(
+        path, INQ_SETTINGS_MAX_BYTES, INQ_SETTINGS_MAX_BYTES, false, 5000u,
+        patch_concurrent_settings, &update, err, sizeof err);
+    umask(saved_umask);
+    CHECK(status == INQ_FILE_WRITE_OK);
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    CHECK(lstat(lock_path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+
+    const char busy_base[] = "busy_settings.ini";
+    n = snprintf(path, sizeof path, "%s/%s", conc_dir, busy_base);
+    CHECK(n > 0 && (size_t)n < sizeof path);
+    CHECK(settings_lock_path(lock_path, sizeof lock_path, conc_dir, busy_base));
+
+    fflush(stdout);
+    fflush(stderr);
+    int ready_pipe[2], release_pipe[2];
+    CHECK(pipe(ready_pipe) == 0);
+    if (pipe(release_pipe) != 0) {
+        close(ready_pipe[0]);
+        close(ready_pipe[1]);
+        CHECK(false);
+    }
+    pid = fork();
+    if (pid < 0) {
+        close(ready_pipe[0]);
+        close(ready_pipe[1]);
+        close(release_pipe[0]);
+        close(release_pipe[1]);
+        CHECK(pid >= 0);
+    }
+    if (pid == 0) {
+        close(ready_pipe[0]);
+        close(release_pipe[1]);
+        int lfd = open(lock_path, O_RDWR | O_CREAT | O_EXCL, 0600);
+        struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+        if (lfd < 0 || fchmod(lfd, 0600) != 0 || fcntl(lfd, F_SETLK, &lock) != 0 ||
+            write(ready_pipe[1], "r", 1u) != 1)
+            _exit(1);
+        /* Release a regressed blocking updater while keeping the pipe open. */
+        struct pollfd release_fd = { .fd = release_pipe[0], .events = POLLIN };
+        bool release_in_time = poll(&release_fd, 1u, 10000) > 0;
+        if (!release_in_time) close(lfd);
+        char release;
+        bool released = read(release_pipe[0], &release, 1u) == 1 && release == 'q';
+        _exit(release_in_time && released ? 0 : 1);
+    }
+
+    close(ready_pipe[1]);
+    close(release_pipe[0]);
+    char ready;
+    bool child_ready = read(ready_pipe[0], &ready, 1u) == 1 && ready == 'r';
+    close(ready_pipe[0]);
+    int saved_errno = 0;
+    bool child_released = false;
+    if (child_ready) {
+        status = inq_platform_update_private_file_atomic(
+            path, INQ_SETTINGS_MAX_BYTES, INQ_SETTINGS_MAX_BYTES, false, 20u,
+            patch_concurrent_settings, &update, err, sizeof err);
+        saved_errno = errno;
+        child_released = write(release_pipe[1], "q", 1u) == 1;
+    }
+    close(release_pipe[1]);
+    do {
+        waited = waitpid(pid, &wstatus, 0);
+    } while (waited < 0 && errno == EINTR);
+    CHECK(waited == pid);
+    CHECK(child_ready && child_released);
+    CHECK(status == INQ_FILE_WRITE_FAILED && saved_errno == EAGAIN);
+    CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    n = snprintf(path, sizeof path, "%s/fifo_settings.ini", conc_dir);
+    CHECK(n > 0 && (size_t)n < sizeof path);
+    CHECK(inq_platform_write_private_file_atomic(path, initial, sizeof initial - 1u,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_OK);
+    CHECK(settings_lock_path(lock_path, sizeof lock_path, conc_dir, "fifo_settings.ini"));
+    CHECK(mkfifo(lock_path, 0600) == 0);
+    status = inq_platform_update_private_file_atomic(
+        path, INQ_SETTINGS_MAX_BYTES, INQ_SETTINGS_MAX_BYTES, false, 20u,
+        patch_concurrent_settings, &update, err, sizeof err);
+    CHECK(status == INQ_FILE_WRITE_FAILED && errno == EACCES);
+
+    n = snprintf(path, sizeof path, "%s/read_race.ini", conc_dir);
+    CHECK(n > 0 && (size_t)n < sizeof path);
+    CHECK(inq_platform_write_private_file_atomic(path, initial, sizeof initial - 1u,
+                                                 false, err, sizeof err) == INQ_FILE_WRITE_OK);
+
+    fflush(stdout);
+    fflush(stderr);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        for (uint32_t iter = 0u; iter < 64u; ++iter) {
+            update.cfg.width = 1024u + iter;
+            if (!inq_settings_patch_buf(initial, sizeof initial - 1u, &update.cfg,
+                                        INQ_SETTINGS_FIELD_WIDTH, buf, sizeof buf, &len,
+                                        err, sizeof err) ||
+                inq_platform_write_private_file_atomic(path, buf, len, false, err, sizeof err) !=
+                    INQ_FILE_WRITE_OK) {
+                fprintf(stderr, "%s: atomic replacement failed: %s\n", path, err);
+                _exit(1);
+            }
+        }
+        _exit(0);
+    }
+
+    all_ok = true;
+    for (unsigned int iter = 0u; iter < 64u; ++iter) {
+        if (!inq_platform_read_private_file_optional(path, buf, sizeof buf, &len,
+                                                     &found, err, sizeof err) ||
+            !found || !inq_settings_parse_buf(buf, len, &parsed, err, sizeof err)) {
+            fprintf(stderr, "%s: concurrent read failed: %s\n",
+                    path, err[0] != '\0' ? err : "file missing");
+            all_ok = false;
+            break;
+        }
+    }
+    do {
+        waited = waitpid(pid, &wstatus, 0);
+    } while (waited < 0 && errno == EINTR);
+    CHECK(waited == pid);
+    CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    CHECK(all_ok);
+    return 0;
+}
+
+static int clean_private_file_concurrent_dir(const char *conc_dir)
+{
+    DIR *dir = opendir(conc_dir);
+    if (!dir && errno == ENOENT) return 0;
+    CHECK(dir != NULL);
+
+    int result = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno != 0) {
+                perror(conc_dir);
+                result = 1;
+            }
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (unlinkat(dirfd(dir), entry->d_name, 0) != 0) {
+            perror(entry->d_name);
+            result = 1;
+        }
+    }
+    if (closedir(dir) != 0) {
+        perror(conc_dir);
+        result = 1;
+    }
+    return result;
+}
+
+static char *canonical_writable_dir(const char *path)
+{
+    if (!path || !*path) return NULL;
+    char *real = realpath(path, NULL);
+    struct stat st;
+    if (real && stat(real, &st) == 0 && S_ISDIR(st.st_mode) && access(real, W_OK | X_OK) == 0)
+        return real;
+    free(real);
+    return NULL;
+}
+
+static char *resolve_temp_root(void)
+{
+    char *storage = canonical_writable_dir("/srv/storage/tmp");
+    if (!storage || strcmp(storage, "/srv/storage/tmp") != 0) {
+        free(storage);
+        return NULL;
+    }
+    char *env = canonical_writable_dir(getenv("TMPDIR"));
+    if (env && (strcmp(env, storage) == 0 ||
+                strncmp(env, "/srv/storage/tmp/", sizeof "/srv/storage/tmp/" - 1u) == 0)) {
+        free(storage);
+        return env;
+    }
+    free(env);
+    return storage;
+}
+
+static int test_private_file(void)
+{
+    char *tmp = resolve_temp_root();
+    if (!tmp) {
+        fputs("SKIP private_file: /srv/storage/tmp unavailable\n", stderr);
+        return 0;
+    }
+    char root[PATH_MAX];
+    int n = snprintf(root, sizeof root, "%s/inq-core-XXXXXX", tmp);
+    free(tmp);
+    CHECK(n > 0 && (size_t)n < sizeof root && root[0] == '/');
+    CHECK(mkdtemp(root) != NULL);
+
+    char parent[PATH_MAX + 32], nested[PATH_MAX + 32], file[PATH_MAX + 32];
+    char missing[PATH_MAX + 32], link_path[PATH_MAX + 32], fifo[PATH_MAX + 32];
+    char dir_0755[PATH_MAX + 32], file_0755[PATH_MAX + 32];
+    char dir_0775[PATH_MAX + 32], file_0775[PATH_MAX + 32];
+    char hardlink[PATH_MAX + 32], nested_0700[PATH_MAX + 32], nested_file[PATH_MAX + 48];
+    char umask_parent[PATH_MAX + 32], umask_nested[PATH_MAX + 32], umask_file[PATH_MAX + 48];
+    char search_0111[PATH_MAX + 32], leaf_0700[PATH_MAX + 32], search_file[PATH_MAX + 48];
+    char dir_0000[PATH_MAX + 32], file_0000[PATH_MAX + 32], conc_dir[PATH_MAX + 32];
+    struct canonical_symlink_paths canon_paths;
+    snprintf(parent, sizeof parent, "%s/parent", root);
+    snprintf(nested, sizeof nested, "%s/parent/nested", root);
+    snprintf(file, sizeof file, "%s/parent/nested/settings.ini", root);
+    snprintf(missing, sizeof missing, "%s/missing", root);
+    snprintf(link_path, sizeof link_path, "%s/link", root);
+    snprintf(fifo, sizeof fifo, "%s/fifo", root);
+    snprintf(dir_0755, sizeof dir_0755, "%s/mode_0755", root);
+    snprintf(file_0755, sizeof file_0755, "%s/mode_0755/settings.ini", root);
+    snprintf(dir_0775, sizeof dir_0775, "%s/mode_0775", root);
+    snprintf(file_0775, sizeof file_0775, "%s/mode_0775/settings.ini", root);
+    snprintf(hardlink, sizeof hardlink, "%s/hardlink", root);
+    snprintf(nested_0700, sizeof nested_0700, "%s/mode_0775/nested_0700", root);
+    snprintf(nested_file, sizeof nested_file, "%s/mode_0775/nested_0700/settings.ini", root);
+    snprintf(umask_parent, sizeof umask_parent, "%s/umask_parent", root);
+    snprintf(umask_nested, sizeof umask_nested, "%s/umask_parent/nested", root);
+    snprintf(umask_file, sizeof umask_file, "%s/umask_parent/nested/settings.ini", root);
+    snprintf(search_0111, sizeof search_0111, "%s/search_0111", root);
+    snprintf(leaf_0700, sizeof leaf_0700, "%s/search_0111/leaf_0700", root);
+    snprintf(search_file, sizeof search_file, "%s/search_0111/leaf_0700/settings.ini", root);
+    snprintf(dir_0000, sizeof dir_0000, "%s/mode_0000", root);
+    snprintf(file_0000, sizeof file_0000, "%s/mode_0000/settings.ini", root);
+    snprintf(conc_dir, sizeof conc_dir, "%s/concurrent", root);
+    snprintf(canon_paths.real_cfg, sizeof canon_paths.real_cfg, "%s/real_cfg", root);
+    snprintf(canon_paths.canonical_dir, sizeof canon_paths.canonical_dir,
+             "%s/real_cfg/inquisitorport", root);
+    snprintf(canon_paths.settings_file, sizeof canon_paths.settings_file,
+             "%s/real_cfg/inquisitorport/settings.ini", root);
+    snprintf(canon_paths.cfg_link, sizeof canon_paths.cfg_link, "%s/cfg_link", root);
+    snprintf(canon_paths.chain_link, sizeof canon_paths.chain_link, "%s/chain_link", root);
+    snprintf(canon_paths.rel_link, sizeof canon_paths.rel_link, "%s/rel_link", root);
+    snprintf(canon_paths.rel_up, sizeof canon_paths.rel_up, "%s/real_cfg/rel_up", root);
+    snprintf(canon_paths.unsafe_target_link, sizeof canon_paths.unsafe_target_link,
+             "%s/unsafe_target_link", root);
+    snprintf(canon_paths.dangling_link, sizeof canon_paths.dangling_link, "%s/dangling_link", root);
+    snprintf(canon_paths.file_target, sizeof canon_paths.file_target, "%s/file_target", root);
+    snprintf(canon_paths.file_link, sizeof canon_paths.file_link, "%s/file_link", root);
+
+    int result = check_private_file(root, parent, nested, file, missing, link_path, fifo);
+    if (result == 0)
+        result = check_private_parent_modes(dir_0755, file_0755, dir_0775, file_0775,
+                                            hardlink, nested_0700, nested_file);
+    if (result == 0)
+        result = check_private_file_canonical_symlink(root, &canon_paths, nested_0700);
+    if (result == 0) {
+        mode_t saved_umask = umask(0777);
+        result = check_private_file_restrictive_umask(umask_parent, umask_nested, umask_file);
+        umask(saved_umask);
+    }
+    if (result == 0)
+        result = check_private_file_search_only(search_0111, leaf_0700, search_file);
+    if (result == 0)
+        result = check_private_file_interrupted_dir(dir_0000, file_0000);
+    if (result == 0)
+        result = check_private_file_concurrent_update(conc_dir);
+
+    if (clean_private_file_concurrent_dir(conc_dir) != 0)
+        result = 1;
+    (void)chmod(umask_parent, 0700);
+    (void)chmod(umask_nested, 0700);
+    (void)chmod(search_0111, 0700);
+    (void)chmod(dir_0000, 0700);
+    (void)chmod(leaf_0700, 0700);
+    const char *const files[] = {
+        fifo, link_path, file, missing, hardlink, file_0755, file_0775, nested_file,
+        umask_file, search_file, file_0000, canon_paths.settings_file, canon_paths.file_target,
+        canon_paths.cfg_link, canon_paths.dangling_link, canon_paths.file_link,
+        canon_paths.chain_link, canon_paths.rel_link, canon_paths.rel_up,
+        canon_paths.unsafe_target_link
+    };
+    for (size_t i = 0u; i < sizeof files / sizeof files[0]; ++i) {
+        if (unlink(files[i]) != 0 && errno != ENOENT) {
+            perror(files[i]);
+            result = 1;
+        }
+    }
+    const char *const dirs[] = {
+        nested, parent, dir_0755, nested_0700, dir_0775,
+        umask_nested, umask_parent, leaf_0700, search_0111, dir_0000,
+        canon_paths.canonical_dir, canon_paths.real_cfg, conc_dir, root
+    };
+    for (size_t i = 0u; i < sizeof dirs / sizeof dirs[0]; ++i) {
+        if (rmdir(dirs[i]) != 0 && errno != ENOENT) {
+            perror(dirs[i]);
+            result = 1;
+        }
+    }
+    return result;
+}
+
 int main(void)
 {
     int64_t si = 0;
@@ -149,19 +811,139 @@ int main(void)
     char err[128];
     inq_settings_defaults(&cfg);
     CHECK(cfg.width == 800u && cfg.height == 600u && !cfg.fullscreen && cfg.lang == INQ_LANG_EN);
+    CHECK(cfg.master_volume == 80u && cfg.music_volume == 70u && cfg.sfx_volume == 80u);
+    CHECK(cfg.ambient_volume == 100u && cfg.ambient_ogg_volume == 100u &&
+          cfg.player_volume == 100u && cfg.npc_volume == 100u &&
+          cfg.other_volume == 100u && cfg.ui_volume == 100u);
+
+    static const char legacy_ini[] = "[audio]\nmaster_volume=80\nmusic_volume=70\nsfx_volume=80\n";
+    CHECK(inq_settings_parse_buf(legacy_ini, sizeof legacy_ini - 1u, &cfg, err, sizeof err));
+    CHECK(cfg.ambient_volume == 100u && cfg.ambient_ogg_volume == 100u &&
+          cfg.player_volume == 100u && cfg.npc_volume == 100u &&
+          cfg.other_volume == 100u && cfg.ui_volume == 100u);
 
     const char *ini_ok =
         "# sample\n[video]\nwidth=1024\nheight=768\nfullscreen=true\nrenderer=gles2\n"
-        "[locale]\nlanguage=es\n[audio]\nmaster_volume=50\nmusic_volume=40\nsfx_volume=30\n";
+        "[locale]\nlanguage=es\n[audio]\nmaster_volume=50\nmusic_volume=40\nsfx_volume=30\n"
+        "ambient_volume=0\nambient_ogg_volume=100\nplayer_volume=61\n"
+        "npc_volume=62\nother_volume=63\nui_volume=64\n";
     CHECK(inq_settings_parse_buf(ini_ok, strlen(ini_ok), &cfg, err, sizeof err));
     CHECK(cfg.width == 1024u && cfg.height == 768u && cfg.fullscreen);
     CHECK(cfg.renderer == INQ_RENDER_GLES2 && cfg.lang == INQ_LANG_ES);
     CHECK(cfg.master_volume == 50u && cfg.music_volume == 40u && cfg.sfx_volume == 30u);
+    CHECK(cfg.ambient_volume == 0u && cfg.ambient_ogg_volume == 100u &&
+          cfg.player_volume == 61u && cfg.npc_volume == 62u &&
+          cfg.other_volume == 63u && cfg.ui_volume == 64u);
+
+    struct inq_settings disk_cfg = cfg;
+    disk_cfg.width = 1280u;
+    disk_cfg.height = 720u;
+    disk_cfg.fullscreen = true;
+    disk_cfg.lang = INQ_LANG_FR;
+    disk_cfg.renderer = INQ_RENDER_GLES2;
+    disk_cfg.master_volume = 44u;
+    disk_cfg.ui_volume = 77u;
+    struct inq_settings changed = cfg;
+    changed.width = 1920u;
+    changed.height = 1080u;
+    changed.fullscreen = false;
+    changed.renderer = INQ_RENDER_SOFTWARE;
+    changed.master_volume = 10u;
+    changed.ui_volume = 20u;
+    changed.music_volume = 30u;
+    inq_settings_merge_fields(&disk_cfg, &changed,
+                              INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT);
+    CHECK(disk_cfg.width == 1920u && disk_cfg.height == 1080u);
+    CHECK(disk_cfg.fullscreen && disk_cfg.lang == INQ_LANG_FR &&
+          disk_cfg.renderer == INQ_RENDER_GLES2);
+    CHECK(disk_cfg.master_volume == 44u && disk_cfg.ui_volume == 77u);
+
+    changed.width = cfg.width;
+    changed.height = cfg.height;
+    inq_settings_merge_fields(&disk_cfg, &changed,
+                              INQ_SETTINGS_FIELD_MASTER_VOL | INQ_SETTINGS_FIELD_UI_VOL);
+    CHECK(disk_cfg.master_volume == 10u && disk_cfg.ui_volume == 20u);
+    CHECK(disk_cfg.width == 1920u && disk_cfg.height == 1080u &&
+          disk_cfg.fullscreen && disk_cfg.lang == INQ_LANG_FR &&
+          disk_cfg.renderer == INQ_RENDER_GLES2 && disk_cfg.music_volume == 40u);
+
+    static const char commented_ini[] =
+        "# header\n\n[video]\nrenderer=gles2\n\n[locale]\nlanguage=es\n\n"
+        "[audio]\n; audio comment\nmusic_volume = 40  \t";
+    static const char expected_music_patch[] =
+        "# header\n\n[video]\nrenderer=gles2\n\n[locale]\nlanguage=es\n\n"
+        "[audio]\n; audio comment\nmusic_volume = 99  \t";
+    char patched_ini[512];
+    size_t patched_len;
+    struct inq_settings patched_cfg;
+    changed.music_volume = 99u;
+    CHECK(inq_settings_patch_buf(commented_ini, sizeof commented_ini - 1u,
+                                 &changed, INQ_SETTINGS_FIELD_MUSIC_VOL,
+                                 patched_ini, sizeof patched_ini, &patched_len,
+                                 err, sizeof err));
+    CHECK(patched_len == sizeof expected_music_patch - 1u &&
+          memcmp(patched_ini, expected_music_patch, sizeof expected_music_patch) == 0);
+    CHECK(inq_settings_parse_buf(patched_ini, patched_len, &patched_cfg, err, sizeof err));
+    CHECK(patched_cfg.music_volume == 99u && patched_cfg.lang == INQ_LANG_ES &&
+          patched_cfg.renderer == INQ_RENDER_GLES2);
+
+    static const char audio_only_ini[] = "# keep\n[audio]\nmusic_volume=50";
+    static const char expected_video_patch[] =
+        "# keep\n[audio]\nmusic_volume=50\n[video]\nwidth=1280\nheight=720\n";
+    changed.width = 1280u;
+    changed.height = 720u;
+    CHECK(inq_settings_patch_buf(audio_only_ini, sizeof audio_only_ini - 1u,
+                                 &changed, INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT,
+                                 patched_ini, sizeof patched_ini, &patched_len,
+                                 err, sizeof err));
+    CHECK(patched_len == sizeof expected_video_patch - 1u &&
+          memcmp(patched_ini, expected_video_patch, sizeof expected_video_patch) == 0);
+    CHECK(inq_settings_parse_buf(patched_ini, patched_len, &patched_cfg, err, sizeof err));
+    CHECK(patched_cfg.width == 1280u && patched_cfg.height == 720u &&
+          patched_cfg.music_volume == 50u);
+
+    CHECK(inq_settings_validate(&cfg, err, sizeof err));
+    char ini_formatted[512], small[8];
+    size_t ini_len = 0u;
+    memset(ini_formatted, 'x', sizeof ini_formatted);
+    CHECK(inq_settings_format_buf(&cfg, ini_formatted, sizeof ini_formatted, &ini_len,
+                                  err, sizeof err));
+    CHECK(ini_len > 0u && ini_len < sizeof ini_formatted && ini_formatted[ini_len] == '\0');
+    struct inq_settings roundtrip;
+    CHECK(inq_settings_parse_buf(ini_formatted, ini_len, &roundtrip, err, sizeof err));
+    CHECK(roundtrip.width == cfg.width && roundtrip.height == cfg.height &&
+          roundtrip.fullscreen == cfg.fullscreen && roundtrip.lang == cfg.lang &&
+          roundtrip.renderer == cfg.renderer && roundtrip.master_volume == cfg.master_volume &&
+          roundtrip.music_volume == cfg.music_volume && roundtrip.sfx_volume == cfg.sfx_volume &&
+          roundtrip.ambient_volume == cfg.ambient_volume &&
+          roundtrip.ambient_ogg_volume == cfg.ambient_ogg_volume &&
+          roundtrip.player_volume == cfg.player_volume && roundtrip.npc_volume == cfg.npc_volume &&
+          roundtrip.other_volume == cfg.other_volume && roundtrip.ui_volume == cfg.ui_volume);
+    memset(small, 'x', sizeof small);
+    CHECK(!inq_settings_format_buf(&cfg, small, sizeof small, &ini_len, err, sizeof err));
+    CHECK(ini_len == 0u && small[0] == '\0' && err[0] != '\0');
+
+    struct inq_settings invalid = cfg;
+    invalid.width = 0u;
+    CHECK(!inq_settings_validate(&invalid, err, sizeof err) && err[0] != '\0');
+    invalid = cfg;
+    invalid.height = 4321u;
+    CHECK(!inq_settings_validate(&invalid, err, sizeof err) && err[0] != '\0');
+    invalid = cfg;
+    invalid.lang = (enum inq_lang)(INQ_LANG_ES + 1);
+    CHECK(!inq_settings_validate(&invalid, err, sizeof err) && err[0] != '\0');
+    invalid = cfg;
+    invalid.renderer = (enum inq_renderer_backend)(INQ_RENDER_SOFTWARE + 1);
+    CHECK(!inq_settings_validate(&invalid, err, sizeof err) && err[0] != '\0');
+    invalid = cfg;
+    invalid.ui_volume = 101u;
+    CHECK(!inq_settings_validate(&invalid, err, sizeof err) && err[0] != '\0');
 
     CHECK(!inq_settings_parse_buf("[bogus]\nx=1\n", 12u, &cfg, err, sizeof err) && err[0] != '\0');
     CHECK(!inq_settings_parse_buf("[video]\nwidth=100\n", 18u, &cfg, err, sizeof err));
     CHECK(!inq_settings_parse_buf(ini_ok, (size_t)INQ_SETTINGS_MAX_BYTES + 1u, &cfg, err, sizeof err));
     CHECK(!inq_settings_load_file("/nonexistent/inq/settings.ini", &cfg, err, sizeof err));
+    CHECK(test_private_file() == 0);
 
     struct inq_platform_paths paths;
     CHECK(setenv("HOME", "/home/inqtest", 1) == 0);
@@ -177,6 +959,10 @@ int main(void)
     CHECK(inq_platform_resolve_paths(&paths));
     CHECK(strcmp(paths.config_dir, "/opt/inq_cfg/inquisitorport") == 0);
     CHECK(strcmp(paths.data_dir, "/opt/inq_data/inquisitorport") == 0);
+
+    CHECK(setenv("XDG_CONFIG_HOME", "/opt/inq_cfg/./sub//", 1) == 0);
+    CHECK(inq_platform_resolve_paths(&paths));
+    CHECK(strcmp(paths.config_dir, "/opt/inq_cfg/sub/inquisitorport") == 0);
 
     CHECK(unsetenv("XDG_CONFIG_HOME") == 0 && unsetenv("XDG_DATA_HOME") == 0);
     CHECK(setenv("HOME", "relhome", 1) == 0);

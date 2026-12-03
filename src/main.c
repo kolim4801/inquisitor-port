@@ -156,12 +156,18 @@ struct visual_snapshot {
 struct interactive_ctx {
     struct inq_frontend *frontend;
     const char *gamedata_dir;
-    const struct inq_settings *cfg;
+    struct inq_settings *cfg;
+    struct inq_window *win;
+    struct inq_renderer *ren;
+    bool explicit_settings;
+    bool settings_load_failed;
+    bool can_save_settings;
+    uint32_t settings_dirty_mask;
+    char settings_path[768];
     struct inq_input_router *router;
     struct inq_sim_state sim;
     struct inq_world *world;
     struct inq_audio *audio;
-    uint32_t master_volume, music_volume, sfx_volume;
     int32_t prev_audio_screen;
     uint32_t prev_audio_reset_seq;
     bool prev_audio_paused;
@@ -483,6 +489,77 @@ static void set_frontend_action_status(struct interactive_ctx *ctx, const char *
     inq_frontend_set_status(ctx->frontend, msg);
     ctx->slot_scan_status_transient = false;
     ctx->slot_action_status_sticky = (msg != NULL && msg[0] != '\0');
+}
+
+static bool resolve_settings_path(char *path, size_t cap)
+{
+    struct inq_platform_paths paths;
+    char config_dir[768];
+    if (!inq_platform_resolve_paths(&paths) ||
+        !inq_platform_canonicalize_existing_dir(paths.config_dir, config_dir,
+                                                sizeof config_dir))
+        return false;
+    const char *sep = (strcmp(config_dir, "/") == 0) ? "" : "/";
+    int n = snprintf(path, cap, "%s%ssettings.ini", config_dir, sep);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void fe_options_from_settings(const struct inq_settings *s, struct inq_fe_options *out)
+{
+    *out = (struct inq_fe_options){
+        .width = s->width,
+        .height = s->height,
+        .fullscreen = s->fullscreen,
+        .master_volume = s->master_volume,
+        .music_volume = s->music_volume,
+        .sfx_volume = s->sfx_volume,
+        .ambient_volume = s->ambient_volume,
+        .ambient_ogg_volume = s->ambient_ogg_volume,
+        .player_volume = s->player_volume,
+        .npc_volume = s->npc_volume,
+        .other_volume = s->other_volume,
+        .ui_volume = s->ui_volume,
+    };
+}
+
+static void apply_audio_mix(struct interactive_ctx *ctx, const struct inq_fe_options *opts)
+{
+    if (ctx->audio == NULL)
+        return;
+    const struct inq_audio_mix mix = {
+        .master_vol = opts->master_volume,
+        .music_vol = opts->music_volume,
+        .sfx_vol = opts->sfx_volume,
+        .ambient_vol = opts->ambient_volume,
+        .ambient_ogg_vol = opts->ambient_ogg_volume,
+        .player_vol = opts->player_volume,
+        .npc_vol = opts->npc_volume,
+        .other_vol = opts->other_volume,
+        .ui_vol = opts->ui_volume,
+    };
+    inq_audio_set_mix(ctx->audio, &mix);
+}
+
+static void sync_frontend_options(struct interactive_ctx *ctx)
+{
+    if (ctx->frontend != NULL) {
+        struct inq_fe_options opts;
+        fe_options_from_settings(ctx->cfg, &opts);
+        inq_frontend_set_options(ctx->frontend, &opts);
+    }
+}
+
+static void sync_input_viewport(struct interactive_ctx *ctx)
+{
+    uint32_t win_w, win_h;
+    if (!inq_window_get_size(ctx->win, &win_w, &win_h)) {
+        win_w = ctx->cfg->width;
+        win_h = ctx->cfg->height;
+    }
+    struct inq_rect_i32 dst;
+    if (inq_render_calc_aspect_fit(ctx->cfg->width, ctx->cfg->height, win_w, win_h, &dst))
+        inq_input_set_viewport(ctx->router, ctx->cfg->width, ctx->cfg->height,
+                               win_w, win_h, dst.x, dst.y, dst.w, dst.h);
 }
 
 static void reset_frontend_scan_status(struct interactive_ctx *ctx)
@@ -866,7 +943,7 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
             else if (was_panel && is_panel)
                 path = "audio/ui/multipanelchange.wav";
             if (path)
-                inq_audio_play_sfx_path(ctx->audio, path, 100u);
+                inq_audio_play_sfx_path_cat(ctx->audio, path, 100u, INQ_AUDIO_CAT_UI);
         }
         ctx->prev_audio_screen = ctx->ui_screen;
     }
@@ -878,16 +955,20 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
         const char *path = NULL;
         char char_path[128];
         uint8_t volume_pct = 100u;
+        enum inq_audio_category cat = INQ_AUDIO_CAT_OTHER;
         switch (cue.kind) {
         case INQ_SFX_STEP:
+            cat = INQ_AUDIO_CAT_PLAYER;
             path = steps[ctx->audio_step_seq++ % 4u];
             volume_pct = 75u;
             break;
         case INQ_SFX_MELEE_SWING:
+            cat = INQ_AUDIO_CAT_PLAYER;
             path = swings[ctx->audio_swing_seq++ % 3u];
             break;
         case INQ_SFX_MELEE_HIT:
         case INQ_SFX_NPC_DEATH:
+            cat = INQ_AUDIO_CAT_NPC;
             if (cue.name[0] != '\0' && cue.name[0] != '/' && !strstr(cue.name, "..")) {
                 int n = snprintf(char_path, sizeof char_path, "audio/characters/%s.wav", cue.name);
                 if (n > 0 && (size_t)n < sizeof char_path)
@@ -899,10 +980,11 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
                 path = spells[cue.param];
             break;
         case INQ_SFX_SCRIPT_SOUND:
-            inq_audio_play_named_sfx(ctx->audio, cue.name, 100u);
+            inq_audio_play_named_sfx_cat(ctx->audio, cue.name, 100u, INQ_AUDIO_CAT_OTHER);
             break;
         case INQ_SFX_PLAYER_HURT:
         case INQ_SFX_PLAYER_DEATH:
+            cat = INQ_AUDIO_CAT_PLAYER;
             if ((unsigned int)ctx->world->player_class < INQ_CLASS_COUNT)
                 path = cue.kind == INQ_SFX_PLAYER_HURT
                     ? player_hurt_paths[ctx->world->player_class]
@@ -914,7 +996,7 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
             break;
         }
         if (path)
-            inq_audio_play_sfx_path(ctx->audio, path, volume_pct);
+            inq_audio_play_sfx_path_cat(ctx->audio, path, volume_pct, cat);
     }
 
     const char *zones[64];
@@ -1923,7 +2005,8 @@ static void handle_frontend_prompt_save(struct interactive_ctx *ctx)
 
     if (ctx->audio && !ctx->static_menu_mode) {
         inq_audio_set_paused(ctx->audio, false);
-        inq_audio_play_sfx_path(ctx->audio, "audio/ui/dialog_select.wav", 100u);
+        inq_audio_play_sfx_path_cat(ctx->audio, "audio/ui/dialog_select.wav", 100u,
+                                    INQ_AUDIO_CAT_UI);
     }
     if (ctx->save_file_path == NULL)
         handle_frontend_quicksave(ctx);
@@ -1989,9 +2072,11 @@ static void drain_frontend_sfx(struct interactive_ctx *ctx)
         if (ctx->audio && !ctx->static_menu_mode) {
             inq_audio_set_paused(ctx->audio, false);
             if (sfx == INQ_FE_SFX_CLICK)
-                inq_audio_play_sfx_path(ctx->audio, "audio/ui/dialog_select.wav", 100u);
+                inq_audio_play_sfx_path_cat(ctx->audio, "audio/ui/dialog_select.wav", 100u,
+                                            INQ_AUDIO_CAT_UI);
             else if (sfx == INQ_FE_SFX_STAT_POINT)
-                inq_audio_play_sfx_path(ctx->audio, "audio/ui/add_point.wav", 100u);
+                inq_audio_play_sfx_path_cat(ctx->audio, "audio/ui/add_point.wav", 100u,
+                                            INQ_AUDIO_CAT_UI);
         }
     }
 }
@@ -2093,6 +2178,175 @@ static void handle_frontend_save_slot(struct interactive_ctx *ctx,
     set_frontend_action_status(ctx, status);
 }
 
+struct settings_update_ctx {
+    const struct inq_settings *cfg;
+    uint32_t dirty_mask;
+    bool invalid_existing;
+};
+
+static bool settings_update_transform(const char *existing, size_t existing_len,
+                                      bool found, char *out_buf, size_t out_cap,
+                                      size_t *out_len, char *err_buf, size_t err_cap,
+                                      void *opaque)
+{
+    struct settings_update_ctx *u = opaque;
+    if (!found)
+        return inq_settings_format_buf(u->cfg, out_buf, out_cap, out_len, err_buf, err_cap);
+
+    struct inq_settings parsed;
+    if (!inq_settings_parse_buf(existing, existing_len, &parsed, err_buf, err_cap)) {
+        u->invalid_existing = true;
+        return false;
+    }
+    return inq_settings_patch_buf(existing, existing_len, u->cfg, u->dirty_mask,
+                                  out_buf, out_cap, out_len, err_buf, err_cap);
+}
+
+static bool save_interactive_settings(struct interactive_ctx *ctx)
+{
+    char err[128];
+    struct settings_update_ctx uctx = {
+        .cfg = ctx->cfg,
+        .dirty_mask = ctx->settings_dirty_mask,
+    };
+    uint64_t io_start_ns = inq_monotonic_ns();
+    enum inq_file_write_status status = inq_platform_update_private_file_atomic(
+        ctx->settings_path, INQ_SETTINGS_MAX_BYTES, INQ_SETTINGS_MAX_BYTES, true, 100u,
+        settings_update_transform, &uctx, err, sizeof err);
+    int write_err = errno;
+    resync_clock_after_io(ctx, io_start_ns);
+
+    switch (status) {
+    case INQ_FILE_WRITE_OK:
+        set_frontend_action_status(ctx, "Settings saved");
+        return true;
+    case INQ_FILE_WRITE_UNSYNCED:
+        inq_logf(INQ_LOG_WARN, "settings", "sync warning for %s: %s", ctx->settings_path, err);
+        set_frontend_action_status(ctx, "Settings saved (sync warning)");
+        return true;
+    case INQ_FILE_WRITE_FAILED:
+        if (uctx.invalid_existing) {
+            inq_logf(INQ_LOG_WARN, "settings", "refusing to overwrite invalid %s: %s",
+                     ctx->settings_path, err);
+            set_frontend_action_status(ctx,
+                                       "Settings applied (invalid config preserved; not overwritten)");
+        } else if (write_err == EAGAIN || write_err == EWOULDBLOCK) {
+            inq_logf(INQ_LOG_WARN, "settings", "config lock busy for %s: %s",
+                     ctx->settings_path, err);
+            set_frontend_action_status(ctx, "Settings applied (config busy; retry OK to save)");
+        } else {
+            inq_logf(INQ_LOG_WARN, "settings", "failed to save %s: %s", ctx->settings_path, err);
+            set_frontend_action_status(ctx, "Settings applied (failed to save config)");
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static void apply_interactive_options(struct interactive_ctx *ctx, const struct inq_fe_options *opts)
+{
+    struct inq_settings *cfg = ctx->cfg;
+    uint32_t old_w = cfg->width;
+    uint32_t old_h = cfg->height;
+    bool old_fs = cfg->fullscreen;
+    bool dims_changed = opts->width != old_w || opts->height != old_h;
+    uint32_t video_mask = 0u;
+    uint32_t audio_mask = 0u;
+    if (dims_changed)
+        video_mask |= INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT;
+    if (opts->fullscreen != old_fs)
+        video_mask |= INQ_SETTINGS_FIELD_FULLSCREEN;
+    if (opts->master_volume != cfg->master_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_MASTER_VOL;
+    if (opts->music_volume != cfg->music_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_MUSIC_VOL;
+    if (opts->sfx_volume != cfg->sfx_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_SFX_VOL;
+    if (opts->ambient_volume != cfg->ambient_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_AMBIENT_VOL;
+    if (opts->ambient_ogg_volume != cfg->ambient_ogg_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_AMB_OGG_VOL;
+    if (opts->player_volume != cfg->player_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_PLAYER_VOL;
+    if (opts->npc_volume != cfg->npc_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_NPC_VOL;
+    if (opts->other_volume != cfg->other_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_OTHER_VOL;
+    if (opts->ui_volume != cfg->ui_volume)
+        audio_mask |= INQ_SETTINGS_FIELD_UI_VOL;
+    if (video_mask == 0u && audio_mask == 0u && ctx->settings_dirty_mask == 0u)
+        return;
+
+    if (audio_mask != 0u) {
+        cfg->master_volume = opts->master_volume;
+        cfg->music_volume = opts->music_volume;
+        cfg->sfx_volume = opts->sfx_volume;
+        cfg->ambient_volume = opts->ambient_volume;
+        cfg->ambient_ogg_volume = opts->ambient_ogg_volume;
+        cfg->player_volume = opts->player_volume;
+        cfg->npc_volume = opts->npc_volume;
+        cfg->other_volume = opts->other_volume;
+        cfg->ui_volume = opts->ui_volume;
+        apply_audio_mix(ctx, opts);
+        if (ctx->can_save_settings) ctx->settings_dirty_mask |= audio_mask;
+    }
+
+    if (video_mask != 0u) {
+        if (ctx->static_menu_mode) {
+            sync_frontend_options(ctx);
+            set_frontend_action_status(ctx, "Video mode locked in static mode");
+            return;
+        }
+
+        if (!inq_window_set_mode(ctx->win, opts->width, opts->height, opts->fullscreen)) {
+            sync_frontend_options(ctx);
+            set_frontend_action_status(ctx, "Failed to apply video mode");
+            return;
+        }
+        if (dims_changed && !inq_renderer_resize(ctx->ren, opts->width, opts->height)) {
+            if (!inq_window_set_mode(ctx->win, old_w, old_h, old_fs))
+                inq_logf(INQ_LOG_WARN, "settings", "failed to restore window mode %ux%u",
+                         old_w, old_h);
+            sync_input_viewport(ctx);
+            ctx->have_rendered = false;
+            inq_pacer_mark_dirty(&ctx->pacer);
+            sync_frontend_options(ctx);
+            set_frontend_action_status(ctx, "Failed to apply video mode");
+            return;
+        }
+
+        cfg->width = opts->width;
+        cfg->height = opts->height;
+        cfg->fullscreen = opts->fullscreen;
+        sync_input_viewport(ctx);
+        ctx->have_rendered = false;
+        inq_pacer_mark_dirty(&ctx->pacer);
+        if (ctx->can_save_settings) ctx->settings_dirty_mask |= video_mask;
+    }
+
+    if (ctx->can_save_settings) {
+        if (ctx->settings_path[0] != '\0') {
+            if (save_interactive_settings(ctx)) ctx->settings_dirty_mask = 0u;
+        } else {
+            ctx->settings_dirty_mask = 0u;
+            inq_logf(INQ_LOG_WARN, "settings",
+                     "cannot save settings: config directory unavailable (set HOME or XDG_CONFIG_HOME)");
+            set_frontend_action_status(ctx, "Settings applied (config path unavailable; not saved)");
+        }
+    } else if (ctx->settings_load_failed) {
+        ctx->settings_dirty_mask = 0u;
+        inq_logf(INQ_LOG_WARN, "settings", "not overwriting invalid settings file");
+        set_frontend_action_status(ctx, "Settings applied (invalid config preserved; not overwritten)");
+    } else if (ctx->explicit_settings) {
+        ctx->settings_dirty_mask = 0u;
+        set_frontend_action_status(ctx, "Settings applied (override file not modified)");
+    } else {
+        ctx->settings_dirty_mask = 0u;
+        set_frontend_action_status(ctx, "Settings applied (session only)");
+    }
+}
+
 static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd,
                                 uint64_t at_time_ns)
 {
@@ -2133,18 +2387,15 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         reset_frontend_scan_status(ctx);
     if (act.kind != INQ_FE_ACT_QUICKSAVE && !inq_frontend_has_confirm(ctx->frontend))
         clear_pending_save_target(ctx);
-    if (act.kind == INQ_FE_ACT_OPTIONS_CHANGED) {
-        ctx->master_volume = act.options.master_volume;
-        ctx->music_volume = act.options.music_volume;
-        ctx->sfx_volume = act.options.sfx_volume;
-        if (ctx->audio != NULL)
-            inq_audio_set_volumes(ctx->audio, ctx->master_volume, ctx->music_volume,
-                                  ctx->sfx_volume);
-    }
+    if (act.kind == INQ_FE_ACT_OPTIONS_CHANGED)
+        apply_audio_mix(ctx, &act.options);
     drain_frontend_sfx(ctx);
 
     switch (act.kind) {
     case INQ_FE_ACT_OPTIONS_CHANGED:
+        break;
+    case INQ_FE_ACT_OPTIONS_APPLY:
+        apply_interactive_options(ctx, &act.options);
         break;
     case INQ_FE_ACT_RESUME:
         open_frontend_screen(ctx, INQ_FE_NONE, false);
@@ -2481,6 +2732,7 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     if (ev_ns < ctx->last_clock_ns) ev_ns = ctx->last_clock_ns;
     if (ev_ns < ctx->last_event_ns) ev_ns = ctx->last_event_ns;
     uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
+    sync_input_viewport(ctx);
     (void)inq_input_feed_sdl_event(ctx->router, ev_ptr, tick,
                                    ev_ns / UINT64_C(1000000));
     if (ctx->frontend)
@@ -2783,6 +3035,9 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
 
 struct interactive_opts {
     bool start_menu;
+    bool explicit_settings;
+    bool settings_load_failed;
+    char settings_path[768];
     const char *gamedata_dir;
     const char *level_name;
     bool has_class;
@@ -2864,6 +3119,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
     int rc = 1;
     uint64_t frames = 0u;
+    struct inq_settings active_cfg = *cfg;
     struct inq_world_save loaded = {0};
     struct inq_save_meta loaded_meta = {0};
     bool restored_loaded_save = false;
@@ -2879,14 +3135,31 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         goto cleanup;
     }
 
-    ctx->cfg = cfg;
-    ctx->master_volume = cfg->master_volume;
-    ctx->music_volume = cfg->music_volume;
-    ctx->sfx_volume = cfg->sfx_volume;
+    ctx->cfg = &active_cfg;
+    ctx->win = win;
+    ctx->ren = ren;
     ctx->gamedata_dir = iopts ? iopts->gamedata_dir : NULL;
     ctx->dump_frame_path = iopts ? iopts->dump_frame_path : NULL;
     ctx->save_file_path = iopts ? iopts->save_file_path : NULL;
     ctx->static_menu_mode = (pace_mode == INQ_PACE_EVENT_ONLY);
+    ctx->explicit_settings = iopts && iopts->explicit_settings;
+    ctx->settings_load_failed = iopts && iopts->settings_load_failed;
+    ctx->can_save_settings = !ctx->explicit_settings && !ctx->settings_load_failed &&
+                             !ctx->static_menu_mode &&
+                             !has_max_ticks && iopts && iopts->dump_frame_path == NULL;
+    if (ctx->can_save_settings) {
+        if (iopts && iopts->settings_path[0] != '\0') {
+            size_t sp_len = strlen(iopts->settings_path);
+            if (sp_len < sizeof ctx->settings_path)
+                memcpy(ctx->settings_path, iopts->settings_path, sp_len + 1u);
+            else
+                ctx->settings_path[0] = '\0';
+        } else {
+            ctx->settings_path[0] = '\0';
+            inq_logf(INQ_LOG_WARN, "settings",
+                     "cannot save settings: config directory unavailable (set HOME or XDG_CONFIG_HOME)");
+        }
+    }
     ctx->has_tick_limit = has_max_ticks;
     ctx->tick_limit = max_ticks;
     bool boot_to_menu = iopts && iopts->gamedata_dir && iopts->start_menu;
@@ -2899,8 +3172,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             }
             fputs("inquisitorport: warning: frontend creation failed\n", stderr);
         } else {
-            inq_frontend_set_options(ctx->frontend, ctx->master_volume, ctx->music_volume,
-                                     ctx->sfx_volume);
+            sync_frontend_options(ctx);
         }
     }
     if (ctx->frontend != NULL && boot_to_menu)
@@ -2983,6 +3255,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         inq_world_save_free(&loaded);
     }
     inq_input_init(ctx->router, cfg->width, cfg->height);
+    sync_input_viewport(ctx);
     ctx->manual_paused = false;
     ctx->active_mode = pace_mode;
     if (restored_loaded_save)
@@ -2995,8 +3268,11 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     sync_pacer_next_tick(ctx, ctx->last_clock_ns);
 
     if (ctx->gamedata_dir != NULL && ctx->dump_frame_path == NULL) {
-        ctx->audio = inq_audio_create(ctx->gamedata_dir, ctx->master_volume,
-                                      ctx->music_volume, ctx->sfx_volume, false);
+        struct inq_fe_options init_opts;
+        fe_options_from_settings(ctx->cfg, &init_opts);
+        ctx->audio = inq_audio_create(ctx->gamedata_dir, ctx->cfg->master_volume,
+                                      ctx->cfg->music_volume, ctx->cfg->sfx_volume, false);
+        apply_audio_mix(ctx, &init_opts);
         ctx->last_audio_ns = ctx->last_clock_ns;
         ctx->prev_audio_screen = ctx->ui_screen;
         ctx->prev_audio_reset_seq = ctx->world ? ctx->world->audio_reset_seq : 0u;
@@ -3008,7 +3284,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     for (;;) {
         if (inq_pacer_should_render(&ctx->pacer)) {
             struct visual_snapshot vis = compute_visual_snapshot(ctx);
-            render_interactive_scene(scene, cfg, ctx, &vis);
+            render_interactive_scene(scene, &active_cfg, ctx, &vis);
             bool presented = inq_renderer_present(ren, scene);
             if (vis.fe_open && ctx->frontend)
                 inq_frontend_end_frame(ctx->frontend);
@@ -3108,7 +3384,7 @@ cleanup:
                    " seed=0x%016" PRIx64 " digest=0x%016" PRIx64
                    " render_digest=0x%016" PRIx64 " res=%ux%u lang=%s\n",
                    sticks, frames, seed, sdigest, rdigest,
-                   cfg->width, cfg->height, inq_lang_code(cfg->lang));
+                   active_cfg.width, active_cfg.height, inq_lang_code(active_cfg.lang));
         }
         inq_renderer_destroy(ren);
     }
@@ -3345,10 +3621,41 @@ int main(int argc, char *argv[])
 
     struct inq_settings cfg;
     char err[128];
-    if (settings_path) {
+    iopts.explicit_settings = (settings_path != NULL);
+    if (settings_path != NULL) {
         if (!inq_settings_load_file(settings_path, &cfg, err, sizeof err)) {
             fprintf(stderr, "inquisitorport: settings error: %s\n", err);
             return 2;
+        }
+    } else if (interactive && pace_mode != INQ_PACE_EVENT_ONLY &&
+               !have_max_ticks && iopts.dump_frame_path == NULL) {
+        inq_settings_defaults(&cfg);
+        if (resolve_settings_path(iopts.settings_path, sizeof iopts.settings_path)) {
+            char *buf = malloc(INQ_SETTINGS_MAX_BYTES);
+            if (buf == NULL) {
+                iopts.settings_load_failed = true;
+                inq_logf(INQ_LOG_WARN, "settings", "ignoring %s: out of memory",
+                         iopts.settings_path);
+            } else {
+                size_t used;
+                bool found;
+                bool ok = inq_platform_read_private_file_optional(
+                    iopts.settings_path, buf, INQ_SETTINGS_MAX_BYTES,
+                    &used, &found, err, sizeof err);
+                if (!ok) {
+                    iopts.settings_load_failed = true;
+                    inq_logf(INQ_LOG_WARN, "settings", "ignoring %s: %s", iopts.settings_path, err);
+                } else if (found && !inq_settings_parse_buf(buf, used, &cfg, err, sizeof err)) {
+                    iopts.settings_load_failed = true;
+                    inq_logf(INQ_LOG_WARN, "settings", "invalid %s: %s", iopts.settings_path, err);
+                    inq_settings_defaults(&cfg);
+                }
+                free(buf);
+            }
+        } else {
+            iopts.settings_path[0] = '\0';
+            inq_logf(INQ_LOG_WARN, "settings",
+                     "config directory unavailable (set HOME or XDG_CONFIG_HOME); using defaults");
         }
     } else {
         inq_settings_defaults(&cfg);

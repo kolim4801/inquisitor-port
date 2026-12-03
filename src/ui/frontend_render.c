@@ -666,48 +666,308 @@ static void fe_render_load_save(struct inq_scene *scene, const struct inq_fronte
     }
 }
 
+static void fe_draw_options_backdrop(struct inq_scene *scene, struct inq_rect_i32 fit)
+{
+    inq_scene_push_rect(scene, 1, -1,
+        inq_fe_scale_rect(fit, (const int32_t[4]){430, 80, 540, 610}),
+        (struct inq_rgba8){18, 14, 18, 235});
+}
+
+static void fe_draw_options_title(struct inq_scene *scene, const struct inq_frontend *fe,
+                                  const struct inq_lgfx *gfx, struct inq_rect_i32 fit,
+                                  const char *widget, const char *label)
+{
+    const struct inq_ani *title = gfx ? inq_fe_find_widget_anim(gfx, widget) : NULL;
+    const int32_t *box = title && title->box[2] > 0 && title->box[3] > 0 ?
+        title->box : (const int32_t[4]){605, 40, 187, 23};
+    fe_draw_centered_text(scene, fe, 1, 3,
+        inq_fe_scale_rect(fit, (const int32_t[4]){box[0], box[1] - 2, box[2],
+            box[3] < 26 ? 26 : box[3]}),
+        inq_fe_ui_text(fe, label, label), cream, false);
+}
+
 static void fe_render_options(struct inq_scene *scene, const struct inq_frontend *fe,
                               struct inq_rect_i32 fit)
 {
-    static const char *const labels[] = {"-", "+", "-", "+", "-", "+", "Back"};
-    const struct {
-        const char *label;
-        uint32_t volume;
-        int32_t y;
-    } rows[] = {
-        {"Master Volume", fe->opt_master_vol, 220},
-        {"Music Volume", fe->opt_music_vol, 290},
-        {"SFX Volume", fe->opt_sfx_vol, 360}
+    static const char *const names[] = {
+        "menu-options-video_btr", "menu-options-audio_btr", "menu-options-controls_btr"
     };
+    static const char *const labels[] = {"Video", "Audio", "Controls"};
+    const struct inq_lgfx *gfx = fe->has_gfx_options ? &fe->gfx_options : NULL;
+    struct fe_frame_override buttons[3];
+    fe_render_main(scene, fe, fit, false);
+    fe_menu_buttons(scene, fe, gfx, fit, 1, 0, fe->hover_index, fe->focus_index,
+        names, labels, 3, 0, inq_fe_options_ctrl_rect, buttons);
+    if (gfx)
+        fe_draw_lgfx_frames(scene, fe, gfx, 1, 0, fit, 0, 0, buttons, 3);
+    else
+        fe_draw_options_backdrop(scene, fit);
+    fe_draw_options_title(scene, fe, gfx, fit, "menu-options-title_dw", "Options");
+}
+
+static void fe_render_options_chrome(struct inq_scene *scene, const struct inq_frontend *fe,
+                                     const struct inq_lgfx *gfx, struct inq_rect_i32 fit,
+                                     const char *prefix, const char *title)
+{
+    static const char *const suffixes[] = {
+        "-back_btr", "-ok_btr", "-default_btr", "_btnup_sb", "_btndn_sb"
+    };
+    static const char *const labels[] = {"Back", "OK", "Default", "^", "v"};
+    static const char *const gradient_names[] = {"save_gradient_top", "save_gradient_bottom"};
+    const bool controls = fe->screen == INQ_FE_OPTIONS_CONTROLS;
+    const int32_t action_count = controls ? 1 : 3;
+    const int32_t max_scroll = inq_fe_opt_max_scroll(fe, fe->screen);
+    struct fe_frame_override hidden[8] = {0};
+    char widget[64];
 
     fe_render_main(scene, fe, fit, false);
-    inq_scene_push_rect(scene, 1, 0,
-        inq_fe_scale_rect(fit, (const int32_t[4]){430, 80, 540, 610}),
-        (struct inq_rgba8){18, 14, 18, 235});
-    fe_draw_text_box(scene, fe, 1, 3,
-        inq_fe_scale_rect(fit, (const int32_t[4]){605, 40, 187, 23}),
-        inq_fe_ui_text(fe, "Options", "Options"), cream, true, true);
-
-    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; ++i) {
-        int32_t y = rows[i].y;
-        uint32_t volume = rows[i].volume;
-        char value[sizeof "4294967295%"];
-        snprintf(value, sizeof value, "%u%%", (unsigned)volume);
-        fe_draw_text_box(scene, fe, 1, 3,
-            inq_fe_scale_rect(fit, (const int32_t[4]){460, y, 260, 34}),
-            inq_fe_ui_text(fe, rows[i].label, rows[i].label), cream, false, false);
-        fe_draw_text_box(scene, fe, 1, 3,
-            inq_fe_scale_rect(fit, (const int32_t[4]){785, y, 94, 34}),
-            value, cream, false, false);
-        int32_t track[4] = {460, y + 40, 469, 10};
-        inq_scene_push_rect(scene, 1, 1, inq_fe_scale_rect(fit, track), dark);
-        track[2] = (int32_t)(469u * volume / 100u);
-        if (track[2] > 0)
-            inq_scene_push_rect(scene, 1, 2, inq_fe_scale_rect(fit, track), cream);
+    for (int32_t i = 0; i < action_count + 2; ++i) {
+        int32_t button = i < action_count ? i : 3 + i - action_count;
+        snprintf(widget, sizeof widget, "%s%s", prefix, suffixes[button]);
+        const struct inq_ani *ani = gfx ? inq_fe_find_widget_anim(gfx, widget) : NULL;
+        hidden[i].ani = ani;
+        bool disabled = i >= action_count && max_scroll == 0;
+        bool locked = !disabled && (fe->hover_index == i ||
+                                      (i < action_count && fe->focus_index == i + 1));
+        enum fe_button_state state = disabled ? FE_BUTTON_UNUSE :
+                                     locked ? FE_BUTTON_LOCK : FE_BUTTON_NORMAL;
+        bool exact = false;
+        const struct inq_ani_frame *frame = ani && ani->enabled ?
+            inq_fe_pick_button_frame(ani, state, &exact) : NULL;
+        struct inq_rect_i32 rect = inq_fe_opt_sub_ctrl_rect(fe, fe->screen, i, fit);
+        struct inq_surface_view sv;
+        if (frame && fe_load_sprite(fe, frame->path, false, &sv) && sv.w && sv.h) {
+            if (rect.w && rect.h && inq_scene_push_sprite(scene, 1, 1, sv,
+                    (struct inq_rect_i32){0, 0, sv.w, sv.h}, rect,
+                    disabled && !exact ? dim_tint : white, false))
+                inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+        } else {
+            inq_scene_push_rect(scene, 1, 1, rect, locked ? cream : dark);
+            fe_draw_centered_text(scene, fe, 1, 2, rect,
+                inq_fe_ui_text(fe, labels[button], labels[button]),
+                disabled ? dim_tint : locked ? dark : cream, false);
+        }
     }
 
-    fe_menu_buttons(scene, fe, NULL, fit, 1, 2, fe->hover_index, fe->focus_index,
-        NULL, labels, 7, 0, inq_fe_options_ctrl_rect, NULL);
+    if (gfx) {
+        snprintf(widget, sizeof widget, "%s_rider_sb", prefix);
+        const struct inq_ani *rider = inq_fe_find_widget_anim(gfx, widget);
+        hidden[5].ani = rider;
+        for (size_t i = 0; i < 2; ++i)
+            hidden[6 + i].ani = inq_fe_find_widget_anim(gfx, gradient_names[i]);
+        fe_draw_lgfx_frames(scene, fe, gfx, 1, 0, fit, 0, 0, hidden,
+                            sizeof hidden / sizeof hidden[0]);
+
+        if (rider && rider->frame_count) {
+            int32_t y = 160;
+            if (max_scroll > 0)
+                y += (int32_t)((int64_t)(580 - 160) * fe->opt_scroll / max_scroll);
+            fe_push_ani_frame(scene, fe, 1, 1, rider, rider->frames, fit, 0,
+                inq_fe_clamp_i32((int64_t)y - rider->box[1], INT32_MIN, INT32_MAX), NULL, false);
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            const struct inq_ani *ani = hidden[6 + i].ani;
+            if (ani && ani->frame_count)
+                fe_push_ani_frame(scene, fe, 2, 1, ani, ani->frames, fit, 0, 0, NULL, false);
+        }
+    } else {
+        fe_draw_options_backdrop(scene, fit);
+    }
+    snprintf(widget, sizeof widget, "%s-title_dw", prefix);
+    fe_draw_options_title(scene, fe, gfx, fit, widget, title);
+}
+
+static void fe_render_options_video(struct inq_scene *scene, const struct inq_frontend *fe,
+                                     struct inq_rect_i32 fit)
+{
+    fe_render_options_chrome(scene, fe, fe->has_gfx_opt_video ? &fe->gfx_opt_video : NULL,
+                             fit, "menu-options-video", "Video");
+    const struct inq_lgfx *gfx = fe->has_gfx_opt_video_row ? &fe->gfx_opt_video_row : NULL;
+    const struct inq_ani *gem = gfx ? inq_fe_find_widget_anim(gfx, "menu-fb-video_bt2") : NULL;
+    int32_t row_count = inq_fe_opt_video_row_count(fe);
+    for (int32_t vis = 0; vis < row_count && vis < FE_OPT_VIDEO_VISIBLE; ++vis) {
+        const int32_t off_x = 503;
+        int32_t off_y = 114 + vis * 68;
+        uint32_t w, h;
+        bool is_fs;
+        if (!inq_fe_opt_video_row_value(fe, vis, &w, &h, &is_fs))
+            continue;
+
+        bool active = is_fs ? fe->opt_draft.fullscreen :
+                              w == fe->opt_draft.width && h == fe->opt_draft.height;
+        bool focused = (fe->focus_index == 0 && fe->opt_selected == vis) ||
+                       fe->hover_index == 100 + vis;
+        char resolution[sizeof "4294967295 x 4294967295"];
+        const char *label = inq_fe_ui_text(fe, "Fullscreen", "Fullscreen");
+        if (!is_fs) {
+            snprintf(resolution, sizeof resolution, "%u x %u", (unsigned)w, (unsigned)h);
+            label = resolution;
+        }
+
+        if (gfx) {
+            const struct fe_frame_override button = {
+                .ani = gem, .frame = gem ? inq_fe_pick_button_frame(gem,
+                    active ? FE_BUTTON_LOCK : FE_BUTTON_NORMAL, NULL) : NULL
+            };
+            fe_draw_lgfx_frames(scene, fe, gfx, 1, 1, fit, off_x, off_y, &button, 1);
+        } else {
+            inq_scene_push_rect(scene, 1, 1, inq_fe_opt_video_row_rect(fe, vis, fit), dark);
+            inq_scene_push_rect(scene, 1, 2, inq_fe_scale_rect(fit,
+                (const int32_t[4]){off_x + 24, off_y + 19, 18, 18}),
+                active ? cream : dim_tint);
+        }
+        if (focused)
+            inq_scene_push_rect(scene, 1, 2, inq_fe_scale_rect(fit,
+                (const int32_t[4]){off_x - 6, off_y + 12, 3, 32}), cream);
+        fe_draw_centered_text(scene, fe, 1, 2, inq_fe_scale_rect(fit,
+            (const int32_t[4]){off_x + 81, off_y + 15, 237, 26}), label, cream, false);
+    }
+}
+
+static const struct inq_ani_frame *fe_audio_bar_frame(const struct inq_ani *ani, bool locked)
+{
+    if (!ani || !ani->frame_count)
+        return NULL;
+    /* Audio slider frames are stored in normal, lock order. */
+    return &ani->frames[locked && ani->frame_count > 1];
+}
+
+static void fe_render_options_audio(struct inq_scene *scene, const struct inq_frontend *fe,
+                                     struct inq_rect_i32 fit)
+{
+    static const struct {
+        const char *id;
+        const char *fallback;
+    } labels[] = {
+        {"SoundVolume_Music", "Music"},
+        {"SoundVolume_Ambient", "Environmental sounds"},
+        {"SoundVolume_Player", "Player Character sounds"},
+        {"SoundVolume_OtherChar", "NPC sounds"},
+        {"SoundVolume_OtherAction", "Other game sounds"},
+        {"SoundVolume_UI", "User-Interface sounds"},
+        {"SoundVolume_Ambient_OGG", "Background sounds"},
+        {"SFX Volume", "SFX Volume"},
+        {"Master Volume", "Master Volume"}
+    };
+    fe_render_options_chrome(scene, fe, fe->has_gfx_opt_audio ? &fe->gfx_opt_audio : NULL,
+                             fit, "menu-options-audio", "Audio");
+    const struct inq_lgfx *gfx = fe->has_gfx_opt_audio_bar ? &fe->gfx_opt_audio_bar : NULL;
+    const struct inq_ani *left = gfx ?
+        inq_fe_find_widget_anim(gfx, "opt-horiz-slider_btnlft_hsl") : NULL;
+    const struct inq_ani *right = gfx ?
+        inq_fe_find_widget_anim(gfx, "opt-horiz-slider_btnrght_hsl") : NULL;
+    const struct inq_ani *rider = gfx ?
+        inq_fe_find_widget_anim(gfx, "opt-horiz-slider_rider_hsl") : NULL;
+
+    for (int32_t vis = 0; vis < FE_OPT_AUDIO_VISIBLE; ++vis) {
+        int32_t row = fe->opt_scroll + vis;
+        if (row < 0 || (size_t)row >= sizeof labels / sizeof labels[0])
+            continue;
+
+        const int32_t off_x = 515;
+        int32_t off_y = 104 + vis * 94;
+        uint32_t volume = inq_fe_opt_audio_row_volume(&fe->opt_draft, row);
+        int32_t track_x, track_w, thumb_w, travel;
+        inq_fe_opt_audio_slider_metrics(fe, &track_x, &track_w, &thumb_w, &travel);
+        int32_t slider_pos = (int32_t)(((int64_t)travel * volume + 50) / 100);
+        int32_t left_index = 200 + vis * 2;
+        bool left_hovered = fe->hover_index == left_index;
+        bool right_hovered = fe->hover_index == left_index + 1;
+        bool focused = fe->focus_index == 0 && fe->opt_selected == row;
+        bool hovered = fe->hover_index == 100 + vis || left_hovered || right_hovered;
+
+        if (gfx) {
+            const struct fe_frame_override parts[] = {
+                {.ani = left, .frame = fe_audio_bar_frame(left, left_hovered)},
+                {.ani = right, .frame = fe_audio_bar_frame(right, right_hovered)},
+                {.ani = rider}
+            };
+            fe_draw_lgfx_frames(scene, fe, gfx, 1, 1, fit, off_x, off_y, parts, 3);
+            if (rider) {
+                int32_t dx = (int32_t)((int64_t)off_x + track_x + slider_pos - rider->box[0]);
+                fe_push_ani_frame(scene, fe, 1, 2, rider, fe_audio_bar_frame(rider, focused || hovered),
+                                  fit, dx, off_y, NULL, false);
+            }
+        } else {
+            inq_scene_push_rect(scene, 1, 1, inq_fe_opt_audio_row_rect(fe, vis, fit), dark);
+            inq_scene_push_rect(scene, 1, 2, inq_fe_scale_rect(fit,
+                (const int32_t[4]){off_x + track_x, off_y + 34, track_w, 4}), dim_tint);
+            inq_scene_push_rect(scene, 1, 2, inq_fe_opt_audio_thumb_rect(fe, vis, volume, fit),
+                focused || hovered ? white : cream);
+            inq_scene_push_rect(scene, 1, 2, inq_fe_opt_audio_btn_rect(fe, vis, 0, fit),
+                                left_hovered ? cream : dim_tint);
+            inq_scene_push_rect(scene, 1, 2, inq_fe_opt_audio_btn_rect(fe, vis, 1, fit),
+                                right_hovered ? cream : dim_tint);
+            char percent[sizeof "4294967295%"];
+            snprintf(percent, sizeof percent, "%u%%", (unsigned)volume);
+            fe_draw_centered_text(scene, fe, 1, 2, inq_fe_scale_rect(fit,
+                (const int32_t[4]){off_x + 292, off_y + 58, 68, 18}), percent, cream, false);
+        }
+        fe_draw_centered_text(scene, fe, 1, 2, inq_fe_scale_rect(fit,
+            (const int32_t[4]){off_x + 76, off_y + 55, 224, 26}),
+            inq_fe_ui_text(fe, labels[row].id, labels[row].fallback), cream, false);
+    }
+}
+
+static void fe_render_options_controls(struct inq_scene *scene, const struct inq_frontend *fe,
+                                        struct inq_rect_i32 fit)
+{
+    static const struct { const char *action; const char *key; } fallback_controls[FE_OPT_CONTROLS_COUNT] = {
+        {"Primary action", "LMB"},
+        {"Attack in place", "Shift + LMB"},
+        {"Cast spell", "RMB"},
+        {"Swap weapon", "W"},
+        {"Toggle run / walk", "R"},
+        {"Character sheet", "C"},
+        {"Inventory", "I"},
+        {"Quests", "Q"},
+        {"Notes", "N"},
+        {"Evidence", "P"},
+        {"Spellbook", "S"},
+        {"Skillbook", "K"},
+        {"Combat mode", "T"},
+        {"World map", "M"},
+        {"Highlight loot", "Alt"},
+        {"Quickbelt slots", "1 - 8"},
+        {"Quick spells", "F1 - F12"},
+        {"Party attack", "A"},
+        {"Party follow", "F"},
+        {"Party guard", "G"},
+        {"Party hold", "Z"},
+        {"Pause game", "Space"},
+        {"Main menu", "Esc"},
+        {"Quick save", "F5"},
+        {"Quick load", "F9"},
+        {"Zoom camera", "Wheel"},
+        {"Center camera", "Home"},
+        {"Toggle minimap", "Tab"},
+        {"Skip cutscene", "Space"}
+    };
+
+    fe_render_options_chrome(scene, fe, fe->has_gfx_opt_controls ? &fe->gfx_opt_controls : NULL,
+                             fit, "menu-options-controls", "Controls");
+    for (int32_t vis = 0; vis < FE_OPT_CONTROLS_VISIBLE; ++vis) {
+        int32_t row = fe->opt_scroll + vis + 1;
+        if (row < 1 || row > FE_OPT_CONTROLS_COUNT)
+            continue;
+
+        const int32_t off_x = 480;
+        int32_t off_y = 104 + vis * 36;
+        if (fe->has_gfx_opt_controls_row)
+            fe_draw_lgfx_all(scene, fe, &fe->gfx_opt_controls_row, 1, 1, fit, off_x, off_y);
+        else
+            inq_scene_push_rect(scene, 1, 1, inq_fe_opt_controls_row_rect(fe, vis, fit), dark);
+
+        char id[sizeof "GameControlsText_2147483647a"];
+        snprintf(id, sizeof id, "GameControlsText_%02da", (int)row);
+        fe_draw_text_box(scene, fe, 1, 2, inq_fe_scale_rect(fit,
+            (const int32_t[4]){off_x + 16, off_y + 5, 265, 22}),
+            inq_fe_ui_text(fe, id, fallback_controls[row - 1].action), cream, false, false);
+        snprintf(id, sizeof id, "GameControlsText_%02db", (int)row);
+        fe_draw_centered_text(scene, fe, 1, 2, inq_fe_scale_rect(fit,
+            (const int32_t[4]){off_x + 300, off_y + 5, 121, 22}),
+            inq_fe_ui_text(fe, id, fallback_controls[row - 1].key), cream, false);
+    }
 }
 
 static void fe_render_difficulty(struct inq_scene *scene, const struct inq_frontend *fe,
@@ -1111,7 +1371,9 @@ static void fe_render_status(struct inq_scene *scene, const struct inq_frontend 
         box = box_attrib;
     else if (fe->screen == INQ_FE_SELECT_PLAYER)
         box = box_select;
-    else if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME)
+    else if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME ||
+             fe->screen == INQ_FE_OPTIONS ||
+             (fe->screen >= INQ_FE_OPTIONS_VIDEO && fe->screen <= INQ_FE_OPTIONS_CONTROLS))
         box = box_slots;
     struct inq_rect_i32 banner = inq_fe_scale_rect(fit, box);
     inq_scene_push_rect(scene, 3, 20, banner, dark);
@@ -1132,6 +1394,9 @@ void inq_frontend_render(struct inq_frontend *fe, struct inq_scene *scene,
     switch (fe->screen) {
     case INQ_FE_MAIN: fe_render_main(scene, fe, fit, true); break;
     case INQ_FE_OPTIONS: fe_render_options(scene, fe, fit); break;
+    case INQ_FE_OPTIONS_VIDEO: fe_render_options_video(scene, fe, fit); break;
+    case INQ_FE_OPTIONS_AUDIO: fe_render_options_audio(scene, fe, fit); break;
+    case INQ_FE_OPTIONS_CONTROLS: fe_render_options_controls(scene, fe, fit); break;
     case INQ_FE_DIFFICULTY: fe_render_difficulty(scene, fe, fit); break;
     case INQ_FE_CREDITS: fe_render_credits(scene, fe, fit); break;
     case INQ_FE_SELECT_PLAYER: fe_render_select_player(scene, fe, fit); break;

@@ -73,6 +73,34 @@ struct inq_audio;
 struct inq_audio *inq_audio_create(const char *gamedata_dir, uint32_t master_vol,
                                     uint32_t music_vol, uint32_t sfx_vol, bool headless);
 void inq_audio_destroy(struct inq_audio *audio);
+
+enum inq_audio_category {
+    INQ_AUDIO_CAT_AMBIENT = 0,
+    INQ_AUDIO_CAT_AMBIENT_OGG,
+    INQ_AUDIO_CAT_PLAYER,
+    INQ_AUDIO_CAT_NPC,
+    INQ_AUDIO_CAT_OTHER,
+    INQ_AUDIO_CAT_UI,
+    INQ_AUDIO_CAT_COUNT
+};
+
+struct inq_audio_mix {
+    uint32_t master_vol;
+    uint32_t music_vol;
+    uint32_t sfx_vol;
+    uint32_t ambient_vol;
+    uint32_t ambient_ogg_vol;
+    uint32_t player_vol;
+    uint32_t npc_vol;
+    uint32_t other_vol;
+    uint32_t ui_vol;
+};
+
+void inq_audio_set_mix(struct inq_audio *audio, const struct inq_audio_mix *mix);
+bool inq_audio_play_sfx_path_cat(struct inq_audio *audio, const char *vpath,
+                                 uint8_t volume_pct, enum inq_audio_category cat);
+bool inq_audio_play_named_sfx_cat(struct inq_audio *audio, const char *short_name,
+                                  uint8_t volume_pct, enum inq_audio_category cat);
 void inq_audio_set_volumes(struct inq_audio *audio, uint32_t master_vol,
                            uint32_t music_vol, uint32_t sfx_vol);
 void inq_audio_set_paused(struct inq_audio *audio, bool paused);

@@ -107,10 +107,46 @@ struct inq_settings {
     uint32_t master_volume;
     uint32_t music_volume;
     uint32_t sfx_volume;
+    uint32_t ambient_volume;
+    uint32_t ambient_ogg_volume;
+    uint32_t player_volume;
+    uint32_t npc_volume;
+    uint32_t other_volume;
+    uint32_t ui_volume;
 };
 
 /** Fill out with the default settings. */
 void inq_settings_defaults(struct inq_settings *out);
+
+bool inq_settings_validate(const struct inq_settings *cfg, char *err_buf, size_t err_cap);
+bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t cap,
+                             size_t *out_len, char *err_buf, size_t err_cap);
+
+enum {
+    INQ_SETTINGS_FIELD_WIDTH       = 1u << 0,
+    INQ_SETTINGS_FIELD_HEIGHT      = 1u << 1,
+    INQ_SETTINGS_FIELD_FULLSCREEN  = 1u << 2,
+    INQ_SETTINGS_FIELD_MASTER_VOL  = 1u << 3,
+    INQ_SETTINGS_FIELD_MUSIC_VOL   = 1u << 4,
+    INQ_SETTINGS_FIELD_SFX_VOL     = 1u << 5,
+    INQ_SETTINGS_FIELD_AMBIENT_VOL = 1u << 6,
+    INQ_SETTINGS_FIELD_AMB_OGG_VOL  = 1u << 7,
+    INQ_SETTINGS_FIELD_PLAYER_VOL  = 1u << 8,
+    INQ_SETTINGS_FIELD_NPC_VOL     = 1u << 9,
+    INQ_SETTINGS_FIELD_OTHER_VOL   = 1u << 10,
+    INQ_SETTINGS_FIELD_UI_VOL      = 1u << 11
+};
+
+void inq_settings_merge_fields(struct inq_settings *dst,
+                               const struct inq_settings *src,
+                               uint32_t field_mask);
+
+/** Update only the fields selected by field_mask in an existing valid INI buffer,
+ *  preserving comments, blank lines, formatting, and untouched keys. */
+bool inq_settings_patch_buf(const char *existing, size_t existing_len,
+                            const struct inq_settings *src, uint32_t field_mask,
+                            char *out, size_t out_cap, size_t *out_len,
+                            char *err_buf, size_t err_cap);
 
 /** Parse a bounded buffer, returning success and reporting errors in err_buf. */
 bool inq_settings_parse_buf(const char *buf, size_t len,

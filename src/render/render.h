@@ -129,6 +129,7 @@ struct inq_renderer *inq_renderer_create(void *native_sdl_window,
                                          enum inq_renderer_backend requested,
                                          uint32_t logical_w, uint32_t logical_h);
 void inq_renderer_destroy(struct inq_renderer *ren);
+bool inq_renderer_resize(struct inq_renderer *ren, uint32_t logical_w, uint32_t logical_h);
 enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer *ren);
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene);
 uint64_t inq_renderer_last_digest(const struct inq_renderer *ren);

@@ -27,7 +27,13 @@ enum fe_button_state {
 enum {
     FE_CREDITS_LINES = 52u,
     FE_SLOT_VISIBLE_ROWS = 6,
-    FE_ATTRIB_POINTS_INIT = 10
+    FE_ATTRIB_POINTS_INIT = 10,
+    FE_OPT_VIDEO_PRESETS = 6,
+    FE_OPT_VIDEO_VISIBLE = 8,
+    FE_OPT_AUDIO_COUNT = 9,
+    FE_OPT_AUDIO_VISIBLE = 6,
+    FE_OPT_CONTROLS_COUNT = 29,
+    FE_OPT_CONTROLS_VISIBLE = 15
 };
 
 struct inq_frontend {
@@ -43,6 +49,12 @@ struct inq_frontend {
     bool has_gfx_attrib, has_gfx_credits, has_gfx_qbox;
     struct inq_lgfx gfx_load, gfx_save, gfx_slotbox;
     bool has_gfx_load, has_gfx_save, has_gfx_slotbox;
+    struct inq_lgfx gfx_options, gfx_opt_video, gfx_opt_video_row,
+                    gfx_opt_audio, gfx_opt_audio_bar,
+                    gfx_opt_controls, gfx_opt_controls_row;
+    bool has_gfx_options, has_gfx_opt_video, has_gfx_opt_video_row,
+         has_gfx_opt_audio, has_gfx_opt_audio_bar,
+         has_gfx_opt_controls, has_gfx_opt_controls_row;
     enum inq_fe_screen screen;
     bool has_active_world;
     bool has_in_memory_quicksave;
@@ -66,7 +78,9 @@ struct inq_frontend {
     char name_edit[129];
     size_t name_edit_len;
     bool name_edit_overflow;
-    uint32_t opt_master_vol, opt_music_vol, opt_sfx_vol;
+    struct inq_fe_options options;
+    struct inq_fe_options opt_draft;
+    int32_t opt_selected, opt_scroll;
     char ime_preedit[64];
     char status_msg[128];
     enum inq_fe_sfx sfx_q[16];
@@ -106,6 +120,30 @@ int32_t inq_fe_slot_max_scroll(const struct inq_frontend *fe);
 bool inq_fe_slot_ctrl_enabled(const struct inq_frontend *fe, int32_t ctrl);
 struct inq_rect_i32 inq_fe_options_ctrl_rect(const struct inq_frontend *fe,
                                             int32_t ctrl, struct inq_rect_i32 fit);
+struct inq_rect_i32 inq_fe_opt_sub_ctrl_rect(const struct inq_frontend *fe,
+                                            enum inq_fe_screen screen, int32_t ctrl,
+                                            struct inq_rect_i32 fit);
+int32_t inq_fe_opt_video_row_count(const struct inq_frontend *fe);
+bool inq_fe_opt_video_row_value(const struct inq_frontend *fe, int32_t row,
+                               uint32_t *out_w, uint32_t *out_h, bool *out_is_fullscreen);
+struct inq_rect_i32 inq_fe_opt_video_row_rect(const struct inq_frontend *fe,
+                                             int32_t vis_row, struct inq_rect_i32 fit);
+struct inq_rect_i32 inq_fe_opt_audio_row_rect(const struct inq_frontend *fe,
+                                             int32_t vis_row, struct inq_rect_i32 fit);
+/* part: 0 = left pearl, 1 = right pearl, 2 = slider track. */
+struct inq_rect_i32 inq_fe_opt_audio_btn_rect(const struct inq_frontend *fe,
+                                             int32_t vis_row, int32_t part,
+                                             struct inq_rect_i32 fit);
+void inq_fe_opt_audio_slider_metrics(const struct inq_frontend *fe,
+                                     int32_t *out_track_x, int32_t *out_track_w,
+                                     int32_t *out_thumb_w, int32_t *out_travel);
+struct inq_rect_i32 inq_fe_opt_audio_thumb_rect(const struct inq_frontend *fe,
+                                               int32_t vis_row, uint32_t volume,
+                                               struct inq_rect_i32 fit);
+uint32_t inq_fe_opt_audio_row_volume(const struct inq_fe_options *opts, int32_t row);
+struct inq_rect_i32 inq_fe_opt_controls_row_rect(const struct inq_frontend *fe,
+                                                int32_t vis_row, struct inq_rect_i32 fit);
+int32_t inq_fe_opt_max_scroll(const struct inq_frontend *fe, enum inq_fe_screen screen);
 struct inq_rect_i32 inq_fe_main_btn_rect(const struct inq_frontend *fe,
                                         int32_t idx,
                                         struct inq_rect_i32 fit);

@@ -21,7 +21,10 @@ enum inq_fe_screen {
     INQ_FE_CREDITS,
     INQ_FE_OPTIONS,
     INQ_FE_LOAD_GAME,
-    INQ_FE_SAVE_GAME
+    INQ_FE_SAVE_GAME,
+    INQ_FE_OPTIONS_VIDEO,
+    INQ_FE_OPTIONS_AUDIO,
+    INQ_FE_OPTIONS_CONTROLS
 };
 
 enum inq_fe_action_kind {
@@ -38,7 +41,8 @@ enum inq_fe_action_kind {
     INQ_FE_ACT_OPEN_SAVE,
     INQ_FE_ACT_LOAD_SLOT,
     INQ_FE_ACT_SAVE_SLOT,
-    INQ_FE_ACT_DELETE_SLOT
+    INQ_FE_ACT_DELETE_SLOT,
+    INQ_FE_ACT_OPTIONS_APPLY
 };
 
 enum inq_fe_sfx {
@@ -56,9 +60,18 @@ struct inq_fe_new_game {
 };
 
 struct inq_fe_options {
+    uint32_t width;
+    uint32_t height;
+    bool fullscreen;
     uint32_t master_volume;
     uint32_t music_volume;
     uint32_t sfx_volume;
+    uint32_t ambient_volume;
+    uint32_t ambient_ogg_volume;
+    uint32_t player_volume;
+    uint32_t npc_volume;
+    uint32_t other_volume;
+    uint32_t ui_volume;
 };
 
 struct inq_fe_slot_action {
@@ -88,10 +101,9 @@ bool inq_frontend_is_open(const struct inq_frontend *fe);
 enum inq_fe_screen inq_frontend_screen(const struct inq_frontend *fe);
 bool inq_frontend_wants_text_input(const struct inq_frontend *fe);
 void inq_frontend_set_status(struct inq_frontend *fe, const char *msg);
-void inq_frontend_set_options(struct inq_frontend *fe, uint32_t master_vol,
-                              uint32_t music_vol, uint32_t sfx_vol);
-void inq_frontend_get_options(const struct inq_frontend *fe, uint32_t *out_master,
-                              uint32_t *out_music, uint32_t *out_sfx);
+void inq_fe_options_defaults(struct inq_fe_options *out);
+void inq_frontend_set_options(struct inq_frontend *fe, const struct inq_fe_options *opts);
+void inq_frontend_get_options(const struct inq_frontend *fe, struct inq_fe_options *out);
 void inq_frontend_set_has_quicksave(struct inq_frontend *fe, bool has_quicksave);
 void inq_frontend_set_has_disk_save(struct inq_frontend *fe, bool has_disk_save);
 void inq_frontend_set_slot_mode(struct inq_frontend *fe, bool enabled);

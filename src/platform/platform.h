@@ -3,7 +3,34 @@
 #define INQ_PLATFORM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+enum inq_file_write_status {
+    INQ_FILE_WRITE_OK = 0,
+    INQ_FILE_WRITE_UNSYNCED,
+    INQ_FILE_WRITE_FAILED
+};
+
+bool inq_platform_read_private_file_optional(const char *path, char *buf, size_t cap,
+                                             size_t *out_len, bool *out_found,
+                                             char *err_buf, size_t err_cap);
+enum inq_file_write_status inq_platform_write_private_file_atomic(
+    const char *path, const void *data, size_t len, bool create_parent_dirs,
+    char *err_buf, size_t err_cap);
+
+typedef bool (*inq_private_file_transform_fn)(const char *existing, size_t existing_len,
+                                             bool found, char *out_buf, size_t out_cap,
+                                             size_t *out_len, char *err_buf, size_t err_cap,
+                                             void *opaque);
+
+/** Atomically read, transform, and replace a private file while holding an
+ *  exclusive lock (bounded by lock_timeout_ms) on a sibling private lockfile. */
+enum inq_file_write_status inq_platform_update_private_file_atomic(
+    const char *path, size_t max_read_bytes, size_t max_write_bytes,
+    bool create_parent_dirs, uint32_t lock_timeout_ms,
+    inq_private_file_transform_fn transform, void *opaque,
+    char *err_buf, size_t err_cap);
 
 /** Return the platform name. */
 const char *inq_platform_name(void);
@@ -20,6 +47,11 @@ struct inq_platform_paths {
 
 /** Resolve config, data, and save paths using XDG base vars or $HOME. */
 bool inq_platform_resolve_paths(struct inq_platform_paths *out);
+
+/** Resolve trusted symlinks in the existing prefix of an absolute directory path
+ *  while preserving any uncreated tail components (rejects relative paths, "..",
+ *  untrusted symlinks/ancestors, dangling symlinks, and non-directory targets). */
+bool inq_platform_canonicalize_existing_dir(const char *dir, char *out, size_t cap);
 
 /** Return monotonic clock time in nanoseconds. */
 uint64_t inq_monotonic_ns(void);
@@ -41,6 +73,8 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
 
 /** Destroy a window created by inq_window_create. */
 void inq_window_destroy(struct inq_window *win);
+bool inq_window_set_mode(struct inq_window *win, uint32_t width, uint32_t height, bool fullscreen);
+bool inq_window_get_size(const struct inq_window *win, uint32_t *out_w, uint32_t *out_h);
 
 uint32_t inq_window_id(const struct inq_window *win);
 

@@ -724,6 +724,33 @@ void inq_renderer_destroy(struct inq_renderer *ren)
     free(ren);
 }
 
+bool inq_renderer_resize(struct inq_renderer *ren, uint32_t logical_w, uint32_t logical_h)
+{
+    if (!ren || logical_w == 0u || logical_h == 0u ||
+        logical_w > INQ_RENDER_MAX_DIM || logical_h > INQ_RENDER_MAX_DIM) return false;
+    if (logical_w == ren->fb.w && logical_h == ren->fb.h) return true;
+
+    struct inq_sw_fb fb;
+    if (!inq_sw_fb_create(&fb, logical_w, logical_h)) return false;
+    SDL_Texture *tex = NULL;
+    if (ren->sdl_ren) {
+        tex = SDL_CreateTexture(ren->sdl_ren, SDL_PIXELFORMAT_RGBA32,
+                                SDL_TEXTUREACCESS_STREAMING, (int)logical_w, (int)logical_h);
+        if (!tex) {
+            inq_sw_fb_destroy(&fb);
+            return false;
+        }
+    }
+    struct inq_sw_fb old_fb = ren->fb;
+    SDL_Texture *old_tex = ren->sdl_tex;
+    ren->fb = fb;
+    ren->sdl_tex = tex;
+    if (old_tex) SDL_DestroyTexture(old_tex);
+    inq_sw_fb_destroy(&old_fb);
+    ren->last_digest = 0u;
+    return true;
+}
+
 enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer *ren)
 {
     return ren ? ren->active : INQ_RENDER_SOFTWARE;

@@ -1669,6 +1669,26 @@ int main(void)
     CHECK(d_ren == inq_sw_fb_digest(&ref_800));
 
     inq_sw_fb_destroy(&ref_800);
+
+    CHECK(inq_renderer_resize(ren, 1024u, 768u));
+    CHECK(inq_renderer_present(ren, s1));
+    const uint64_t resized_digest = inq_renderer_last_digest(ren);
+    CHECK(resized_digest != 0u);
+    struct inq_sw_fb ref_1024;
+    CHECK(inq_sw_fb_create(&ref_1024, 1024u, 768u));
+    CHECK(inq_sw_fb_render_scene(&ref_1024, s1));
+    CHECK(resized_digest == inq_sw_fb_digest(&ref_1024));
+    inq_sw_fb_destroy(&ref_1024);
+
+    CHECK(!inq_renderer_resize(ren, 0u, 600u));
+    CHECK(inq_renderer_last_digest(ren) == resized_digest);
+    CHECK(inq_renderer_present(ren, s1));
+    CHECK(inq_renderer_last_digest(ren) == resized_digest);
+    CHECK(!inq_renderer_resize(ren, INQ_RENDER_MAX_DIM + 1u, 600u));
+    CHECK(inq_renderer_last_digest(ren) == resized_digest);
+    CHECK(inq_renderer_present(ren, s1));
+    CHECK(inq_renderer_last_digest(ren) == resized_digest);
+    CHECK(inq_renderer_resize(ren, 1024u, 768u));
     inq_renderer_destroy(ren);
     free(s1);
     free(s2);
