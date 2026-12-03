@@ -376,6 +376,7 @@ static int test_world_gamedata_combat_and_lp2(void);
 
 static int test_world_script_engine_and_inquisition(void);
 static int test_world_round7_mounted_scripts(void);
+static int test_world_7b1_merchants(void);
 
 int main(void)
 {
@@ -852,6 +853,7 @@ int main(void)
     CHECK(test_world_gamedata_combat_and_lp2() == 0);
     CHECK(test_world_script_engine_and_inquisition() == 0);
     CHECK(test_world_round7_mounted_scripts() == 0);
+    CHECK(test_world_7b1_merchants() == 0);
     return 0;
 }
 
@@ -1501,6 +1503,7 @@ enum dialogue_archive_dir {
     DIALOGUE_LOCAL,
     DIALOGUE_DLG,
     DIALOGUE_GRAPHICS,
+    DIALOGUE_DATA,
 };
 
 struct dialogue_archive_file {
@@ -1513,11 +1516,12 @@ struct dialogue_archive_file {
 static bool write_dialogue_archive(const char *path, const struct dialogue_archive_file *files,
                                    size_t file_count)
 {
-    static const char dirs[] = "local\0local/dlg\0graphics";
+    static const char dirs[] = "local\0local/dlg\0graphics\0data";
     static const uint32_t dir_offsets[] = {
         [DIALOGUE_LOCAL] = 0u,
         [DIALOGUE_DLG] = sizeof "local",
         [DIALOGUE_GRAPHICS] = sizeof "local" + sizeof "local/dlg",
+        [DIALOGUE_DATA] = sizeof "local" + sizeof "local/dlg" + sizeof "graphics",
     };
     size_t records = 6u, names_size = 0u;
     for (size_t i = 0u; i < file_count; ++i) {
@@ -3808,6 +3812,1614 @@ static bool eq_ci(const char *left, const char *right)
             return false;
     }
     return *left == *right;
+}
+
+static int test_world_7b1_merchants(void)
+{
+    int result = 1;
+    struct inq_world_save save = {0};
+    struct inq_world_save pool_baseline = {0};
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *pool_w = NULL;
+    struct dialogue_archive_paths *paths = NULL;
+    CHECK(w != NULL);
+
+    w->active_npc_index = -1;
+    w->pending_index = -1;
+    strcpy(w->level_name, "testarea");
+    w->itm_db.items = calloc(4u, sizeof *w->itm_db.items);
+    CHECK(w->itm_db.items != NULL);
+    w->itm_db.count = 4u;
+    w->has_itm_db = true;
+    w->itm_db.items[0] = (struct inq_item_def){
+        .name = "SwordA", .type = 2u, .price = 100, .max_durability = 40,
+        .dif_of_repair = 1, .dif_of_ident = 2,
+    };
+    w->itm_db.items[1] = (struct inq_item_def){
+        .name = "PotionA", .type = 3u, .price = 20,
+    };
+    w->itm_db.items[2] = (struct inq_item_def){
+        .name = "Relikvie_Foo", .type = 2u, .price = 500,
+    };
+    w->itm_db.items[3] = (struct inq_item_def){
+        .name = "SpecialRing", .type = 11u, .price = 200, .dif_of_ident = 3,
+    };
+    inq_world_combat_reset_player(w);
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .id = "SmithNpc", .shop_type_mask = 1u << 2,
+        .skill_smith = 30u, .skill_identify = 25u,
+        .shop_items = { "SpecialRing" }, .shop_item_count = 1u,
+    };
+    w->trade_npc_index = 0;
+    w->gold = 500;
+    w->cha = 15;
+
+    CHECK(inq_world_trade_can_repair(w));
+    CHECK(inq_world_trade_can_identify(w));
+    CHECK(inq_world_trade_stock_count(w) == 2u);
+    CHECK(inq_world_trade_stock_item(w, 0u, NULL) == &w->itm_db.items[3]);
+    CHECK(inq_world_trade_stock_qty(w, 0u) == 1u);
+    CHECK(inq_world_trade_stock_item(w, 1u, NULL) == &w->itm_db.items[0]);
+    CHECK(inq_world_trade_stock_qty(w, 1u) == 2u);
+
+    CHECK(inq_world_trade_buy(w, 0u));
+    CHECK(w->gold < 500);
+    CHECK(inq_world_trade_stock_count(w) == 1u);
+    CHECK(inq_world_trade_stock_item(w, 0u, NULL) == &w->itm_db.items[0]);
+    CHECK(inq_world_trade_stock_qty(w, 0u) == 2u);
+    CHECK(inq_world_trade_buy(w, 0u));
+    CHECK(inq_world_trade_stock_count(w) == 1u);
+    CHECK(inq_world_trade_stock_item(w, 0u, NULL) == &w->itm_db.items[0]);
+    CHECK(inq_world_trade_stock_qty(w, 0u) == 1u);
+
+    const size_t ring_idx = 0u;
+    const size_t sword_idx = 1u;
+    CHECK(w->inventory_count == 2u);
+    CHECK(eq_ci(w->inventory[ring_idx].item_id, "SpecialRing"));
+    CHECK(eq_ci(w->inventory[sword_idx].item_id, "SwordA"));
+    const size_t potion_idx = w->inventory_count;
+    CHECK(inq_world_add_inventory(w, "PotionA", NULL, 1u));
+    CHECK(inq_world_trade_sell(w, potion_idx));
+    CHECK(inq_world_trade_stock_count(w) == 2u);
+    const struct inq_item_def *entry = inq_world_trade_stock_item(w, 0u, NULL);
+    CHECK(entry && eq_ci(entry->name, "SwordA") && !eq_ci(entry->name, "PotionA"));
+    CHECK(inq_world_trade_stock_qty(w, 0u) == 1u);
+    CHECK(inq_world_trade_stock_item(w, 1u, NULL) == &w->itm_db.items[1]);
+    CHECK(inq_world_trade_stock_qty(w, 1u) == 1u);
+
+    CHECK(inq_world_set_inv_unidentified(w, ring_idx, true));
+    CHECK(inq_world_trade_sell_price(w, ring_idx) == 0);
+    CHECK(!inq_world_trade_sell(w, ring_idx));
+    const int64_t identify_cost = inq_world_trade_identify_cost(w, ring_idx);
+    const int32_t gold_before_identify = w->gold;
+    CHECK(identify_cost > 0);
+    CHECK(inq_world_trade_identify(w, ring_idx));
+    CHECK(w->gold == gold_before_identify - identify_cost);
+    CHECK(!w->inventory[ring_idx].unidentified);
+    CHECK(inq_world_trade_sell_price(w, ring_idx) > 0);
+
+    const int32_t full_sell_price = inq_world_trade_sell_price(w, sword_idx);
+    CHECK(inq_world_set_inv_durability(w, sword_idx, 10));
+    CHECK(inq_world_trade_sell_price(w, sword_idx) < full_sell_price);
+    const int64_t repair_cost = inq_world_trade_repair_cost(w, sword_idx);
+    const int32_t gold_before_repair = w->gold;
+    CHECK(repair_cost > 0);
+    CHECK(inq_world_trade_repair(w, sword_idx));
+    CHECK(w->gold == gold_before_repair - repair_cost);
+    CHECK(w->inventory[sword_idx].durability == 40);
+
+    int32_t pristine_price;
+    CHECK(inq_world_trade_stock_item(w, 0u, &pristine_price) == &w->itm_db.items[0]);
+    CHECK(inq_world_set_inv_durability(w, sword_idx, 10));
+    const int32_t sell_price = inq_world_trade_sell_price(w, sword_idx);
+    CHECK(inq_world_trade_sell(w, sword_idx));
+    CHECK(w->inventory_count == sword_idx);
+    CHECK(eq_ci(w->inventory[ring_idx].item_id, "SpecialRing"));
+    CHECK(inq_world_trade_stock_item(w, 0u, NULL) == &w->itm_db.items[0]);
+    int32_t dur, max_dur, buyback_price;
+    uint32_t worn_qty = 0u;
+    CHECK(inq_world_trade_stock_qty(w, 0u) == 2u);
+    CHECK(inq_world_trade_stock_condition(w, 0u, &dur, &max_dur, &worn_qty));
+    CHECK(dur == 10 && max_dur == 40);
+    CHECK(worn_qty == 1u);
+    CHECK(inq_world_trade_stock_item(w, 0u, &buyback_price) == &w->itm_db.items[0]);
+    CHECK(buyback_price > sell_price && buyback_price < pristine_price);
+    CHECK(inq_world_trade_buy(w, 0u));
+    CHECK(w->inventory_count == potion_idx);
+    CHECK(eq_ci(w->inventory[sword_idx].item_id, "SwordA"));
+    CHECK(w->inventory[sword_idx].durability == 10);
+    CHECK(inq_world_trade_stock_qty(w, 0u) == 1u);
+    CHECK(!inq_world_trade_stock_condition(w, 0u, &dur, &max_dur, &worn_qty));
+    CHECK(worn_qty == 0u);
+    CHECK(inq_world_trade_stock_item(w, 1u, NULL) == &w->itm_db.items[1]);
+    CHECK(inq_world_set_inv_unidentified(w, ring_idx, true));
+    CHECK(inq_world_trade_buy(w, 1u));
+    CHECK(inq_world_trade_stock_count(w) == 1u);
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_set_inv_durability(w, sword_idx, 40));
+    CHECK(inq_world_set_inv_unidentified(w, ring_idx, false));
+    CHECK(inq_world_trade_sell(w, potion_idx));
+    CHECK(inq_world_trade_stock_count(w) == 2u);
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    w->trade_npc_index = 0;
+    CHECK(inq_world_trade_stock_count(w) == 1u);
+    CHECK(inq_world_trade_stock_item(w, 0u, NULL) == &w->itm_db.items[0]);
+    CHECK(inq_world_trade_stock_qty(w, 0u) == 1u);
+    CHECK(w->inventory_count == 3u);
+    CHECK(eq_ci(w->inventory[sword_idx].item_id, "SwordA"));
+    CHECK(w->inventory[sword_idx].durability == 10);
+    CHECK(eq_ci(w->inventory[ring_idx].item_id, "SpecialRing"));
+    CHECK(w->inventory[ring_idx].unidentified);
+
+    {
+        pool_w = calloc(1u, sizeof *pool_w);
+        CHECK(pool_w != NULL);
+        pool_w->itm_db.items = calloc(2u, sizeof *pool_w->itm_db.items);
+        CHECK(pool_w->itm_db.items != NULL);
+        pool_w->itm_db.count = 2u;
+        pool_w->has_itm_db = true;
+        pool_w->itm_db.items[0] = w->itm_db.items[0];
+        pool_w->itm_db.items[1] = w->itm_db.items[3];
+        inq_world_combat_reset_player(pool_w);
+        strcpy(pool_w->level_name, "testarea");
+        pool_w->npc_count = 1u;
+        pool_w->npcs[0] = (struct inq_world_npc){
+            .id = "SmithNpc", .skill_smith = 30u, .skill_identify = 25u,
+            .shop_items = { "SwordA" }, .shop_item_count = 1u,
+        };
+        pool_w->trade_npc_index = 0;
+        pool_w->gold = 1000;
+        pool_w->cha = 15;
+
+        const size_t pool_sword = 0u;
+        const size_t pool_ring = 1u;
+        const struct inq_item_def *sword = &pool_w->itm_db.items[0];
+
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(pool_w->inventory[pool_sword].count == 1u);
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 10));
+        const int64_t single_repair = inq_world_trade_repair_cost(pool_w, pool_sword);
+        CHECK(single_repair > 0);
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(pool_w->inventory[pool_sword].count == 2u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[pool_sword]) == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 10);
+        CHECK(inq_world_trade_repair_cost(pool_w, pool_sword) == single_repair);
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 10));
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[pool_sword]) == 2u);
+        CHECK(inq_world_trade_repair_cost(pool_w, pool_sword) == (int64_t)single_repair * 2);
+
+        CHECK(inq_world_add_inventory(pool_w, "SpecialRing", NULL, 1u));
+        CHECK(pool_w->inventory[pool_ring].count == 1u);
+        CHECK(inq_world_set_inv_unidentified(pool_w, pool_ring, true));
+        const int64_t single_ident = inq_world_trade_identify_cost(pool_w, pool_ring);
+        CHECK(single_ident > 0);
+        CHECK(inq_world_add_inventory(pool_w, "SpecialRing", NULL, 1u));
+        CHECK(pool_w->inventory[pool_ring].count == 2u);
+        CHECK(inq_world_set_inv_unidentified(pool_w, pool_ring, true));
+        CHECK(inq_world_trade_identify_cost(pool_w, pool_ring) == (int64_t)single_ident * 2);
+
+        /* Discard the fee fixtures and clear their inventory metadata. */
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 40));
+        CHECK(inq_world_set_inv_unidentified(pool_w, pool_ring, false));
+        pool_w->inventory_count = 0u;
+
+        /* Buy the shop's pristine copy so the catalog contains only the two sales. */
+        CHECK(inq_world_trade_stock_item(pool_w, 0u, NULL) == sword);
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) == 1u);
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(inq_world_trade_stock_count(pool_w) == 0u);
+
+        /* Preserve the pristine single-copy fixture and empty shop stock. */
+        CHECK(pool_w->inventory[pool_sword].count == 1u);
+        const int32_t pristine_price = inq_world_trade_sell_price(pool_w, pool_sword);
+        CHECK(inq_world_save_capture(pool_w, &pool_baseline));
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 39));
+        const int64_t repair_39 = inq_world_trade_repair_cost(pool_w, pool_sword);
+        const int32_t worn_price = inq_world_trade_sell_price(pool_w, pool_sword);
+        CHECK(repair_39 > 0);
+        CHECK(worn_price > 0 && pristine_price > worn_price);
+        for (size_t j = 0u; j < 10u; ++j)
+            CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(pool_w->inventory[pool_sword].count == 11u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[pool_sword]) == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 39);
+        CHECK(inq_world_trade_repair_cost(pool_w, pool_sword) == repair_39);
+
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 40));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        pool_w->trade_npc_index = 0;
+        CHECK(pool_w->inventory[pool_sword].count == 11u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[pool_sword]) == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 39);
+        CHECK(inq_world_trade_repair_cost(pool_w, pool_sword) == repair_39);
+        CHECK(inq_world_trade_sell_price(pool_w, pool_sword) == worn_price);
+        const int32_t gold_before_worn_sale = pool_w->gold;
+        CHECK(inq_world_trade_sell(pool_w, pool_sword));
+        CHECK(pool_w->gold == gold_before_worn_sale + worn_price);
+        CHECK(pool_w->inventory[pool_sword].count == 10u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[pool_sword]) == 0u);
+        CHECK(pool_w->inventory[pool_sword].durability == 40);
+        CHECK(inq_world_trade_repair_cost(pool_w, pool_sword) == 0);
+        CHECK(inq_world_trade_sell_price(pool_w, pool_sword) == pristine_price);
+
+        CHECK(inq_world_save_restore(pool_w, &pool_baseline, 800u, 600u));
+        inq_world_save_free(&pool_baseline);
+        pool_w->trade_npc_index = 0;
+        CHECK(pool_w->inventory[pool_sword].count == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 40);
+        CHECK(inq_world_trade_stock_count(pool_w) == 0u);
+
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 10));
+        CHECK(inq_world_trade_sell(pool_w, pool_sword));
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 20));
+        CHECK(inq_world_trade_sell(pool_w, pool_sword));
+        CHECK(pool_w->inventory_count == 0u);
+        CHECK(inq_world_trade_stock_count(pool_w) == 1u);
+        CHECK(inq_world_trade_stock_item(pool_w, 0u, NULL) == sword);
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) == 2u);
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, &dur, &max_dur, &worn_qty));
+        CHECK(dur == 15 && max_dur == 40 && worn_qty == 2u);
+        int32_t worn_buy_price;
+        CHECK(inq_world_trade_stock_item(pool_w, 0u, &worn_buy_price) == sword);
+        struct inq_world_trade_row worn_row;
+        CHECK(inq_world_trade_list_stock(pool_w, &worn_row, 1u) == 1u);
+        CHECK(worn_row.item == sword && worn_row.qty == 2u);
+        CHECK(worn_row.buy_price == worn_buy_price && worn_row.worn);
+        CHECK(worn_row.durability == dur && worn_row.max_durability == max_dur);
+        CHECK(worn_row.worn_qty == worn_qty);
+
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[pool_sword].count == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 15);
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) == 1u);
+
+        /* Discard the first copy so the second buy measures durability directly. */
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 40));
+        pool_w->inventory_count = 0u;
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[pool_sword].count == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 15);
+        CHECK(inq_world_trade_stock_count(pool_w) == 0u);
+
+        /* Sell a worn copy, then add a pristine copy before buying it back. */
+        CHECK(inq_world_set_inv_durability(pool_w, pool_sword, 10));
+        CHECK(inq_world_trade_sell(pool_w, pool_sword));
+        CHECK(inq_world_trade_stock_item(pool_w, 0u, NULL) == sword);
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) == 1u);
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, &dur, &max_dur, &worn_qty));
+        CHECK(dur == 10 && max_dur == 40 && worn_qty == 1u);
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(pool_w->inventory[pool_sword].count == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 40);
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(pool_w->inventory[pool_sword].count == 2u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[pool_sword]) == 1u);
+        CHECK(pool_w->inventory[pool_sword].durability == 10);
+        CHECK(inq_world_trade_repair_cost(pool_w, pool_sword) == single_repair);
+    }
+
+    {
+        static const char merchant_xml[] =
+            "<CharType>"
+            "<CharAttribs><name>CommentSmith</name><Abilities>"
+            "0 0 0 0 0 0 0 0 "
+            "0 0 0 0 0 0 0 0 "
+            "0 0 0 0 0 0 0 0 "
+            "3<!-- mid -->0 0 0 0 0 0 0 0 "
+            "2<!-- mid -->5"
+            "</Abilities></CharAttribs>"
+            "<ShopItems>0 0 0 0<!-- mid -->1 0 0 0 0 <!-- remaining types -->"
+            "0 0 0 1 0 0 0 0 0</ShopItems>"
+            "<items><item><name>Sw<!-- mid -->ordA</name></item></items>"
+            "</CharType>"
+            "<CharType><CharAttribs><name>LargeSmith</name></CharAttribs><items>"
+            "<item><name>LargeItem01</name></item>"
+            "<item><name>LargeItem02</name></item>"
+            "<item><name>LargeItem03</name></item>"
+            "<item><name>LargeItem04</name></item>"
+            "<item><name>LargeItem05</name></item>"
+            "<item><name>LargeItem06</name></item>"
+            "<item><name>LargeItem07</name></item>"
+            "<item><name>LargeItem08</name></item>"
+            "<item><name>LargeItem09</name></item>"
+            "<item><name>LargeItem10</name></item>"
+            "<item><name>LargeItem11</name></item>"
+            "<item><name>LargeItem12</name></item>"
+            "<item><name>LargeItem13</name></item>"
+            "<item><name>LargeItem14</name></item>"
+            "<item><name>LargeItem15</name></item>"
+            "<item><name>LargeItem16</name></item>"
+            "<item><name>LargeItem17</name></item>"
+            "<item><name>LargeItem18</name></item>"
+            "<item><name>LargeItem19</name></item>"
+            "<item><name>LargeItem20</name></item>"
+            "<item><name>LargeItem21</name></item>"
+            "<item><name>LargeItem22</name></item>"
+            "<item><name>LargeItem23</name></item>"
+            "<item><name>LargeItem24</name></item>"
+            "<item><name>LargeItem25</name></item>"
+            "</items></CharType>"
+            "<CharType><CharAttribs><name>OverflowSmith</name></CharAttribs><items>"
+            "<item><name>OvItem01</name></item>"
+            "<item><name>OvItem02</name></item>"
+            "<item><name>OvItem03</name></item>"
+            "<item><name>OvItem04</name></item>"
+            "<item><name>OvItem05</name></item>"
+            "<item><name>OvItem06</name></item>"
+            "<item><name>OvItem07</name></item>"
+            "<item><name>OvItem08</name></item>"
+            "<item><name>OvItem09</name></item>"
+            "<item><name>OvItem10</name></item>"
+            "<item><name>OvItem11</name></item>"
+            "<item><name>OvItem12</name></item>"
+            "<item><name>OvItem13</name></item>"
+            "<item><name>OvItem14</name></item>"
+            "<item><name>OvItem15</name></item>"
+            "<item><name>OvItem16</name></item>"
+            "<item><name>OvItem17</name></item>"
+            "<item><name>OvItem18</name></item>"
+            "<item><name>OvItem19</name></item>"
+            "<item><name>OvItem20</name></item>"
+            "<item><name>OvItem21</name></item>"
+            "<item><name>OvItem22</name></item>"
+            "<item><name>OvItem23</name></item>"
+            "<item><name>OvItem24</name></item>"
+            "<item><name>OvItem25</name></item>"
+            "<item><name>OvItem26</name></item>"
+            "<item><name>OvItem27</name></item>"
+            "<item><name>OvItem28</name></item>"
+            "<item><name>OvItem29</name></item>"
+            "<item><name>OvItem30</name></item>"
+            "<item><name>OvItem31</name></item>"
+            "<item><name>OvItem32</name></item>"
+            "<item><name>OvItem33</name></item>"
+            "</items></CharType>";
+        static const char padded_smith_xml[] =
+            "<CharType><CharAttribs><name>PaddedSmith</name><Abilities>"
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000030 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000025"
+            "</Abilities></CharAttribs><ShopItems>"
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000001 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000001 "
+            "00000000000000000000000000000000 00000000000000000000000000000000 00000000000000000000000000000000 "
+            "00000000000000000000000000000000 00000000000000000000000000000000"
+            "</ShopItems></CharType>";
+        static const char bad_shop_smith_xml[] =
+            "<CharType><CharAttribs><name>BadShopSmith</name><Abilities>"
+            "0 0 0 0 0 0 0 0 "
+            "0 0 0 0 0 0 0 0 "
+            "0 0 0 0 0 0 0 0 "
+            "30 bad</Abilities></CharAttribs>"
+            "<ShopItems>0 0 0 1 bad</ShopItems></CharType>";
+        char main_cht_buf[8192];
+        _Static_assert(sizeof merchant_xml - 1u + sizeof padded_smith_xml - 1u +
+                       sizeof bad_shop_smith_xml <= sizeof main_cht_buf,
+                       "main.cht fixture must fit in main_cht_buf");
+        memcpy(main_cht_buf, merchant_xml, sizeof merchant_xml - 1u);
+        memcpy(main_cht_buf + sizeof merchant_xml - 1u, padded_smith_xml,
+               sizeof padded_smith_xml - 1u);
+        memcpy(main_cht_buf + sizeof merchant_xml - 1u + sizeof padded_smith_xml - 1u,
+               bad_shop_smith_xml, sizeof bad_shop_smith_xml);
+        static const char dlt[] =
+            "<strings><string id=\"001\">Hi</string><string id=\"002\">Do</string></strings>";
+        static const char destroy_one_dlg[] =
+            "<P><N><text id=\"001\"/><P><text id=\"002\"/>"
+            "<action>destroyitem SwordA; eod</action></P></N></P>";
+        static const char destroy_all_dlg[] =
+            "<P><N><text id=\"001\"/><P><text id=\"002\"/>"
+            "<action>destroyallplayeritems; eod</action></P></N></P>";
+        static const char random_item_dlg[] =
+            "<P><N><text id=\"001\"/><P><text id=\"002\"/>"
+            "<action>giverandomitem 1; eod</action></P></N></P>";
+        const struct dialogue_archive_file files[] = {
+            { "main.cht", main_cht_buf, strlen(main_cht_buf), DIALOGUE_DATA },
+            { "destroy_one_pal.dlg", destroy_one_dlg, sizeof destroy_one_dlg - 1u, DIALOGUE_DLG },
+            { "destroy_one_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+            { "destroy_all_pal.dlg", destroy_all_dlg, sizeof destroy_all_dlg - 1u, DIALOGUE_DLG },
+            { "destroy_all_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+            { "random_item_pal.dlg", random_item_dlg, sizeof random_item_dlg - 1u, DIALOGUE_DLG },
+            { "random_item_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+        };
+        paths = calloc(1u, sizeof *paths);
+        CHECK(paths != NULL);
+        strcpy(pool_w->level_name, "testarea");
+        CHECK(mount_dialogue_archive(pool_w, paths, files, sizeof files / sizeof files[0]));
+        CHECK(step_test_map_script(pool_w, "SpawnCommentSmith",
+                                   "addbeing_afriend CommentSmith 0 0;"));
+        CHECK(pool_w->npc_count == 2u);
+        const struct inq_world_npc *npc = &pool_w->npcs[1];
+        CHECK(strcmp(npc->id, "CommentSmith") == 0);
+        CHECK(npc->shop_item_count == 1u);
+        CHECK(strcmp(npc->shop_items[0], "SwordA") == 0);
+        CHECK(npc->shop_type_mask == ((1u << 3) | (1u << 11)));
+        CHECK(npc->skill_smith == 30u && npc->skill_identify == 25u);
+        pool_w->trade_npc_index = 1;
+        CHECK(inq_world_trade_can_repair(pool_w));
+        CHECK(inq_world_trade_can_identify(pool_w));
+        CHECK(step_test_map_script(pool_w, "SpawnOverflowSmith",
+                                   "addbeing_afriend OverflowSmith 0 0;"));
+        CHECK(pool_w->npc_count == 2u);
+        CHECK(step_test_map_script(pool_w, "SpawnLargeSmith",
+                                   "addbeing_afriend LargeSmith 0 0;"));
+        CHECK(pool_w->npc_count == 3u && strcmp(pool_w->npcs[2].id, "LargeSmith") == 0 &&
+              pool_w->npcs[2].shop_item_count == 25u);
+        CHECK(strcmp(pool_w->npcs[2].shop_items[0], "LargeItem01") == 0);
+        CHECK(strcmp(pool_w->npcs[2].shop_items[24], "LargeItem25") == 0);
+        pool_w->npc_count = 2u;
+        CHECK(step_test_map_script(pool_w, "SpawnPaddedSmith",
+                                   "addbeing_afriend PaddedSmith 0 0;"));
+        CHECK(pool_w->npc_count == 3u && strcmp(pool_w->npcs[2].id, "PaddedSmith") == 0);
+        CHECK(pool_w->npcs[2].shop_type_mask == ((1u << 3) | (1u << 11)));
+        CHECK(pool_w->npcs[2].skill_smith == 30u && pool_w->npcs[2].skill_identify == 25u);
+        pool_w->npc_count = 2u;
+        CHECK(step_test_map_script(pool_w, "SpawnBadShopSmith",
+                                   "addbeing_afriend BadShopSmith 0 0;"));
+        CHECK(pool_w->npc_count == 3u && strcmp(pool_w->npcs[2].id, "BadShopSmith") == 0);
+        CHECK(pool_w->npcs[2].shop_type_mask == 0u && pool_w->npcs[2].skill_smith == 0u &&
+              pool_w->npcs[2].skill_identify == 0u);
+        pool_w->npc_count = 2u;
+    }
+
+    {
+        const size_t sword_index = 0u;
+        /* Remove the two buyback copies before testing a single fresh sword. */
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_trade_sell(pool_w, sword_index));
+        CHECK(inq_world_trade_sell(pool_w, sword_index));
+        inq_world_trade_close(pool_w);
+        CHECK(pool_w->inventory_count == 0u);
+        pool_w->hp = pool_w->max_hp = 1;
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, sword_index, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, sword_index, true));
+        CHECK(!inq_world_use_or_equip_inv(pool_w, sword_index));
+
+        char original_dialogue[sizeof pool_w->npcs[0].dialogue];
+        memcpy(original_dialogue, pool_w->npcs[0].dialogue, sizeof original_dialogue);
+        strcpy(pool_w->npcs[0].dialogue, "destroy_one");
+        CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+        CHECK(pool_w->inventory_count == 0u);
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(pool_w->inventory[sword_index].durability == 40);
+        CHECK(!pool_w->inventory[sword_index].unidentified);
+
+        CHECK(inq_world_set_inv_durability(pool_w, sword_index, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, sword_index, true));
+        CHECK(inq_world_add_inventory(pool_w, "SpecialRing", NULL, 1u));
+        strcpy(pool_w->npcs[0].dialogue, "destroy_all");
+        CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+        memcpy(pool_w->npcs[0].dialogue, original_dialogue, sizeof original_dialogue);
+        CHECK(pool_w->inventory_count == 0u);
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(pool_w->inventory[sword_index].durability == 40);
+        CHECK(!pool_w->inventory[sword_index].unidentified);
+
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_set_inv_durability(pool_w, sword_index, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, sword_index, true));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(strcmp(pool_w->inventory[sword_index].item_id, "SwordA") == 0);
+        CHECK(pool_w->inventory[sword_index].durability == 40);
+        CHECK(!pool_w->inventory[sword_index].unidentified);
+
+        CHECK(inq_world_set_inv_durability(pool_w, sword_index, 10));
+        CHECK(inq_world_use_or_equip_inv(pool_w, sword_index));
+        CHECK(strcmp(pool_w->equip[INQ_EQUIP_WEAPON], "SwordA") == 0);
+        CHECK(pool_w->inventory_count == 0u);
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        CHECK(inq_world_unequip_slot(pool_w, INQ_EQUIP_WEAPON));
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(strcmp(pool_w->inventory[0].item_id, "SwordA") == 0);
+        CHECK(pool_w->inventory[0].durability == 10);
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) > 0);
+
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, true));
+        const size_t logs_before_repair = pool_w->log_count;
+        const uint32_t log_seq_before_repair = pool_w->log_seq;
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == 0);
+        CHECK(!inq_world_trade_repair(pool_w, 0u));
+        CHECK(pool_w->log_count == logs_before_repair &&
+              pool_w->log_seq == log_seq_before_repair);
+        CHECK(inq_world_trade_identify(pool_w, 0u));
+        CHECK(!pool_w->inventory[0].unidentified);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) > 0);
+        CHECK(inq_world_trade_repair(pool_w, 0u));
+        CHECK(pool_w->inventory[0].durability == 40);
+
+        strcpy(pool_w->npcs[0].dialogue, "destroy_all");
+        pool_w->trade_npc_index = -1;
+        CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+        CHECK(pool_w->inventory_count == 0u);
+        const size_t loot_object_index = pool_w->object_count;
+        CHECK(step_test_map_script(pool_w, "RandomLoot", "giverandomitem 1;"));
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[0].unidentified);
+        CHECK(pool_w->log_count > 0u);
+        CHECK(strcmp(pool_w->log_lines[pool_w->log_count - 1u], "RandomLoot") == 0);
+
+        CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+        CHECK(pool_w->inventory_count == 0u);
+        pool_w->ground_items = calloc(1u, sizeof *pool_w->ground_items);
+        CHECK(pool_w->ground_items != NULL);
+        pool_w->ground_item_count = 1u;
+        pool_w->ground_items[0] = (struct inq_world_item){
+            .kind = 0u, .x = pool_w->player_x, .y = pool_w->player_y,
+            .count = 1u, .item_id = "SwordA", .vis_name = "Sword A",
+        };
+        pool_w->pending_kind = INQ_INTERACT_ITEM;
+        pool_w->pending_index = 0;
+        inq_world_step(pool_w, 800u, 600u);
+        CHECK(pool_w->ground_items[0].collected);
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[0].unidentified);
+        CHECK(pool_w->log_count > 0u);
+        CHECK(strcmp(pool_w->log_lines[pool_w->log_count - 1u],
+                     "Picked up Unidentified Weapon") == 0);
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_trade_identify(pool_w, 0u));
+        CHECK(!pool_w->inventory[0].unidentified);
+
+        pool_w->trade_npc_index = -1;
+        CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+        CHECK(pool_w->inventory_count == 0u);
+        memcpy(pool_w->npcs[0].dialogue, original_dialogue, sizeof original_dialogue);
+
+        /* Reuse the spent script object and ground item for container loot. */
+        struct inq_world_object *container = &pool_w->objects[loot_object_index];
+        *container = (struct inq_world_object){
+            .kind = INQ_OBJ_CONTAINER, .x = pool_w->player_x, .y = pool_w->player_y,
+            .interact_x = pool_w->player_x, .interact_y = pool_w->player_y,
+            .map_index = SIZE_MAX - loot_object_index,
+        };
+        struct inq_world_item *loot = &pool_w->ground_items[0];
+        loot->kind = 1u;
+        loot->collected = false;
+        loot->map_index = 1u;
+        pool_w->pending_kind = INQ_INTERACT_OBJECT;
+        pool_w->pending_index = (int32_t)loot_object_index;
+        inq_world_step(pool_w, 800u, 600u);
+        CHECK(container->looted);
+        CHECK(loot->collected);
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[0].unidentified);
+        CHECK(pool_w->log_count > 0u);
+        CHECK(strcmp(pool_w->log_lines[pool_w->log_count - 1u], "Unidentified Weapon") == 0);
+
+        /* Picking up unidentified loot leaves only the known copy repairable and sellable. */
+        CHECK(strcmp(pool_w->inventory[0].item_id, "SwordA") == 0);
+        CHECK(pool_w->inventory[0].count == 1u);
+        CHECK(pool_w->equip[INQ_EQUIP_WEAPON][0] == '\0');
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, false));
+        pool_w->gold = 1000;
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        const int64_t single_rep = inq_world_trade_repair_cost(pool_w, 0u);
+        CHECK(single_rep > 0);
+        pool_w->trade_npc_index = -1;
+        *loot = (struct inq_world_item){
+            .collected = false, .kind = 0u, .x = pool_w->player_x, .y = pool_w->player_y,
+            .count = 1u, .item_id = "SwordA", .vis_name = "Sword A",
+        };
+        pool_w->pending_kind = INQ_INTERACT_ITEM;
+        pool_w->pending_index = 0;
+        inq_world_step(pool_w, 800u, 600u);
+        CHECK(loot->collected);
+        CHECK(pool_w->inventory[0].count == 2u);
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == 1u);
+        CHECK(pool_w->log_count > 0u);
+        CHECK(strcmp(pool_w->log_lines[pool_w->log_count - 1u],
+                     "Picked up Unidentified Weapon") == 0);
+
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[0]) == 1u);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == single_rep);
+        CHECK(inq_world_trade_repair(pool_w, 0u));
+        CHECK(pool_w->inventory[0].count == 2u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[0]) == 0u);
+        CHECK(pool_w->inventory[0].durability == 40);
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == 1u);
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) > 0);
+        CHECK(inq_world_trade_sell(pool_w, 0u));
+        CHECK(pool_w->inventory[0].count == 1u);
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == 1u);
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) == 0);
+        CHECK(!inq_world_trade_sell(pool_w, 0u));
+        CHECK(!inq_world_use_or_equip_inv(pool_w, 0u));
+        CHECK(inq_world_trade_identify(pool_w, 0u));
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == 0u);
+
+        /* A merchant purchase adds a usable copy without increasing the identify fee. */
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, true));
+        CHECK(inq_world_trade_stock_item(pool_w, 0u, NULL) == &pool_w->itm_db.items[0]);
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) >= 1u);
+        const int64_t ident_before = inq_world_trade_identify_cost(pool_w, 0u);
+        CHECK(ident_before > 0);
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(pool_w->inventory[0].count == 2u);
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == 1u);
+        CHECK(inq_world_trade_identify_cost(pool_w, 0u) == ident_before);
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        pool_w->trade_npc_index = 0;
+        CHECK(pool_w->inventory[0].count == 2u);
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == 1u);
+        CHECK(inq_world_trade_identify_cost(pool_w, 0u) == ident_before);
+        CHECK(inq_world_use_or_equip_inv(pool_w, 0u));
+        CHECK(strcmp(pool_w->equip[INQ_EQUIP_WEAPON], "SwordA") == 0);
+        CHECK(pool_w->inventory[0].count == 1u);
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == 1u);
+        CHECK(!inq_world_use_or_equip_inv(pool_w, 0u));
+
+        /* A sale at the gold cap preserves both inventory and stock. */
+        CHECK(inq_world_trade_identify(pool_w, 0u));
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) > 0);
+        pool_w->gold = INT32_MAX;
+        const uint32_t stock_before = inq_world_trade_stock_qty(pool_w, 0u);
+        CHECK(!inq_world_trade_sell(pool_w, 0u));
+        CHECK(pool_w->gold == INT32_MAX);
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[0].count == 1u);
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) == stock_before);
+
+        /* A sale at the stock cap preserves gold, inventory, and stock. */
+        char sh_scope[48];
+        CHECK(inq_world_trade_npc_scope(pool_w, &pool_w->npcs[0], "$sh:", sh_scope, sizeof sh_scope));
+        size_t stock_flag = 0u;
+        while (stock_flag < pool_w->script_flag_count &&
+               (!eq_ci(pool_w->script_flags[stock_flag].scope, sh_scope) ||
+                !eq_ci(pool_w->script_flags[stock_flag].name, "sworda")))
+            ++stock_flag;
+        CHECK(stock_flag < pool_w->script_flag_count);
+        const int32_t saved_stock = pool_w->script_flags[stock_flag].value;
+        pool_w->script_flags[stock_flag].value = INT32_MAX;
+        pool_w->gold = 100;
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) == (uint32_t)INT32_MAX);
+        CHECK(!inq_world_trade_sell(pool_w, 0u));
+        CHECK(pool_w->gold == 100);
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[0].count == 1u);
+        CHECK(inq_world_trade_stock_qty(pool_w, 0u) == (uint32_t)INT32_MAX);
+        pool_w->script_flags[stock_flag].value = saved_stock;
+        pool_w->gold = INT32_MAX;
+
+        CHECK(!pool_w->inventory[0].unidentified && pool_w->inventory[0].unidentified_count == 0u);
+        pool_w->inventory[0].count = (uint32_t)INT32_MAX + 1u;
+        CHECK(!inq_world_set_inv_unidentified(pool_w, 0u, true));
+        CHECK(!pool_w->inventory[0].unidentified && pool_w->inventory[0].unidentified_count == 0u);
+        pool_w->inventory[0].count = 1u;
+    }
+
+    /* Consuming the worn potion leaves the pristine copy at full value. */
+    {
+        const struct inq_item_def orig_item1 = pool_w->itm_db.items[1];
+        const int32_t orig_hp = pool_w->hp;
+        const int32_t orig_max_hp = pool_w->max_hp;
+        pool_w->itm_db.items[1] = (struct inq_item_def){
+            .name = "PotionD", .type = 3u,
+            .price = 60, .max_durability = 10, .potion_type = 0,
+        };
+        pool_w->inventory_count = 0u;
+        pool_w->max_hp = 50;
+        pool_w->hp = 10;
+        CHECK(inq_world_add_inventory(pool_w, "PotionD", "Durable Flask", 1u));
+        CHECK(inq_world_set_inv_worn(pool_w, 0u, 1u, 4));
+        const int32_t worn_sell = inq_world_trade_sell_price(pool_w, 0u);
+        CHECK(worn_sell > 0);
+        CHECK(inq_world_add_inventory(pool_w, "PotionD", "Durable Flask", 1u));
+        CHECK(pool_w->inventory[0].count == 2u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[0]) == 1u);
+        CHECK(inq_world_use_or_equip_inv(pool_w, 0u));
+        CHECK(pool_w->inventory_count == 1u);
+        CHECK(pool_w->inventory[0].count == 1u);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[0]) == 0u);
+        CHECK(pool_w->inventory[0].durability == 10);
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) > worn_sell);
+        pool_w->itm_db.items[1] = orig_item1;
+        pool_w->hp = orig_hp;
+        pool_w->max_hp = orig_max_hp;
+    }
+
+    {
+        if (pool_w->equip[INQ_EQUIP_WEAPON][0])
+            CHECK(inq_world_unequip_slot(pool_w, INQ_EQUIP_WEAPON));
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+        inq_world_clear_inv_item_meta(pool_w, "PotionD");
+        pool_w->trade_npc_index = 0;
+        pool_w->gold = 10000;
+
+        /* Make the duplicate eligible for CommentSmith's catalog fallback. */
+        const struct inq_item_def orig_item1 = pool_w->itm_db.items[1];
+        const uint32_t orig_shop_mask = pool_w->npcs[1].shop_type_mask;
+        pool_w->itm_db.items[1] = pool_w->itm_db.items[0];
+        memcpy(pool_w->itm_db.items[1].name, "sworda", 7u);
+        pool_w->npcs[1].shop_type_mask |= 1u << pool_w->itm_db.items[1].type;
+        pool_w->trade_npc_index = 1;
+        struct inq_world_trade_row rows[INQ_WORLD_TRADE_MAX_STOCK];
+        const size_t row_count = inq_world_trade_list_stock(pool_w, rows,
+                                                            INQ_WORLD_TRADE_MAX_STOCK);
+        size_t count = 0u;
+        for (size_t r = 0u; r < row_count; ++r) {
+            if (eq_ci(rows[r].item->name, "SwordA"))
+                ++count;
+        }
+        pool_w->npcs[1].shop_type_mask = orig_shop_mask;
+        pool_w->itm_db.items[1] = orig_item1;
+        pool_w->trade_npc_index = 0;
+        CHECK(count == 1u);
+
+        /* Only the pristine, identified copy can be equipped or sold. */
+        while (inq_world_trade_stock_count(pool_w) > 0u)
+            CHECK(inq_world_trade_buy(pool_w, 0u));
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        const int32_t pristine_sell = inq_world_trade_sell_price(pool_w, 0u);
+        CHECK(pristine_sell > 0);
+        pool_w->inventory_count = 0u;
+
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, true));
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        const struct inq_world_inv_item *sword = &pool_w->inventory[0];
+        CHECK(sword->count == 2u);
+        CHECK(inq_world_inv_worn_count(sword) == 1u);
+        CHECK(inq_world_inv_unidentified_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == 0);
+        CHECK(!inq_world_trade_repair(pool_w, 0u));
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) == pristine_sell);
+
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == 0);
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) == pristine_sell);
+
+        CHECK(inq_world_use_or_equip_inv(pool_w, 0u));
+        CHECK(strcmp(pool_w->equip[INQ_EQUIP_WEAPON], "SwordA") == 0);
+        int32_t eq_dur = 0, eq_max = 0;
+        CHECK(!inq_world_get_equip_durability(pool_w, INQ_EQUIP_WEAPON, &eq_dur, &eq_max) &&
+              eq_dur == eq_max);
+        CHECK(sword->count == 1u && sword->durability == 10);
+        CHECK(inq_world_inv_worn_count(sword) == 1u);
+        CHECK(inq_world_inv_unidentified_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+
+        CHECK(inq_world_unequip_slot(pool_w, INQ_EQUIP_WEAPON));
+        CHECK(sword->count == 2u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+
+        const int32_t gold_before = pool_w->gold;
+        CHECK(inq_world_trade_sell(pool_w, 0u));
+        CHECK(pool_w->gold == gold_before + pristine_sell);
+        CHECK(sword->count == 1u && sword->durability == 10);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        uint32_t wq = 0u;
+        CHECK(!inq_world_trade_stock_condition(pool_w, 0u, NULL, NULL, &wq) && wq == 0u);
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(inq_world_trade_identify(pool_w, 0u));
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+        CHECK(inq_world_trade_stock_count(pool_w) == 0u);
+
+        /* Unequal worn copies retain their exact combined durability. */
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        const int64_t c10 = inq_world_trade_repair_cost(pool_w, 0u);
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 11));
+        const int64_t c11 = inq_world_trade_repair_cost(pool_w, 0u);
+        CHECK(c10 > 0 && c11 > 0);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        CHECK(inq_world_trade_sell(pool_w, 0u));
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 11));
+        CHECK(inq_world_trade_sell(pool_w, 0u));
+        int32_t d = 0, md = 0;
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, &d, &md, &wq));
+        CHECK(d == 11 && md == 40 && wq == 2u);
+
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(sword->durability == 11);
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, &d, &md, &wq));
+        CHECK(d == 10 && wq == 1u && inq_world_trade_stock_qty(pool_w, 0u) == 1u);
+        CHECK(inq_world_trade_buy(pool_w, 0u));
+        CHECK(sword->count == 2u && inq_world_inv_worn_count(sword) == 2u);
+        CHECK(sword->durability == 10 && sword->durability_rem == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 11);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == c10 + c11);
+
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        pool_w->trade_npc_index = 0;
+        CHECK(sword->durability == 10 && sword->durability_rem == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 11);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == c10 + c11);
+
+        CHECK(inq_world_use_or_equip_inv(pool_w, 0u));
+        CHECK(inq_world_get_equip_durability(pool_w, INQ_EQUIP_WEAPON, &eq_dur, &eq_max));
+        CHECK(eq_dur == 11);
+        CHECK(sword->count == 1u && sword->durability == 10 && sword->durability_rem == 0u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 10);
+
+        CHECK(inq_world_unequip_slot(pool_w, INQ_EQUIP_WEAPON));
+        CHECK(sword->count == 2u && sword->durability == 10 && sword->durability_rem == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 11);
+        CHECK(inq_world_trade_sell(pool_w, 0u));
+        CHECK(sword->durability == 10);
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, &d, &md, &wq));
+        CHECK(d == 11 && wq == 1u);
+        struct inq_world_trade_row single_row;
+        CHECK(inq_world_trade_list_stock(pool_w, &single_row, 1u) == 1u &&
+              single_row.durability == 11 && single_row.min_durability == 11 &&
+              single_row.worn_qty == 1u);
+        CHECK(inq_world_trade_sell(pool_w, 0u));
+        CHECK(pool_w->inventory_count == 0u);
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, &d, &md, &wq));
+        CHECK(d == 11 && wq == 2u);
+        struct inq_world_trade_row mixed_row;
+        CHECK(inq_world_trade_list_stock(pool_w, &mixed_row, 1u) == 1u &&
+              mixed_row.durability == 11 && mixed_row.min_durability == 10 &&
+              mixed_row.worn_qty == 2u);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+
+        /* Failed equipment swaps preserve the unidentified worn copy. */
+        inq_world_trade_close(pool_w);
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, true));
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        for (size_t i = 1u; i < INQ_WORLD_MAX_INVENTORY; ++i) {
+            char id[sizeof pool_w->inventory[0].item_id];
+            snprintf(id, sizeof id, "RbFill%02zu", i);
+            CHECK(inq_world_add_inventory(pool_w, id, NULL, 1u));
+        }
+        CHECK(pool_w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+        if (pool_w->hp <= 0)
+            pool_w->hp = pool_w->max_hp = 50;
+        const struct inq_item_def orig_rb_item1 = pool_w->itm_db.items[1];
+        pool_w->itm_db.items[1] = pool_w->itm_db.items[0];
+        strcpy(pool_w->itm_db.items[1].name, "OtherSword");
+        strcpy(pool_w->equip[INQ_EQUIP_WEAPON], "OtherSword");
+        CHECK(!inq_world_use_or_equip_inv(pool_w, 0u));
+        CHECK(strcmp(pool_w->equip[INQ_EQUIP_WEAPON], "OtherSword") == 0);
+        CHECK(sword->count == 2u && sword->durability == 10);
+        CHECK(inq_world_inv_worn_count(sword) == 1u);
+        CHECK(inq_world_inv_unidentified_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        CHECK(sword->durability == 10);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+        memset(pool_w->equip[INQ_EQUIP_WEAPON], 0, sizeof pool_w->equip[INQ_EQUIP_WEAPON]);
+        pool_w->itm_db.items[1] = orig_rb_item1;
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+
+        /* Consuming the worn copy leaves the pristine unidentified copy. */
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        CHECK(pool_w->ground_item_count >= 1u && pool_w->ground_items != NULL);
+        pool_w->ground_items[0] = (struct inq_world_item){
+            .kind = 0u, .x = pool_w->player_x, .y = pool_w->player_y,
+            .count = 1u, .item_id = "SwordA", .vis_name = "Sword A",
+        };
+        pool_w->pending_kind = INQ_INTERACT_ITEM;
+        pool_w->pending_index = 0;
+        inq_world_step(pool_w, 800u, 600u);
+        CHECK(sword->count == 2u && sword->durability == 10);
+        CHECK(inq_world_inv_worn_count(sword) == 1u);
+        CHECK(inq_world_inv_unidentified_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 0u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 1u);
+
+        char orig_dlg[sizeof pool_w->npcs[0].dialogue];
+        memcpy(orig_dlg, pool_w->npcs[0].dialogue, sizeof orig_dlg);
+        strcpy(pool_w->npcs[0].dialogue, "destroy_one");
+        CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+        memcpy(pool_w->npcs[0].dialogue, orig_dlg, sizeof orig_dlg);
+        CHECK(pool_w->inventory_count == 1u && sword->count == 1u && sword->durability == 40);
+        CHECK(inq_world_inv_worn_count(sword) == 0u);
+        CHECK(inq_world_inv_unidentified_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 0u);
+
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        CHECK(pool_w->inventory_count == 1u && sword->count == 1u && sword->durability == 40);
+        CHECK(inq_world_inv_worn_count(sword) == 0u);
+        CHECK(inq_world_inv_unidentified_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 0u);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+
+        /* Buyback stock belongs to a single merchant on a single map. */
+        CHECK(pool_w->npc_count == 2u);
+        pool_w->npcs[2] = pool_w->npcs[0];
+        pool_w->npcs[2].map_index = 1u;
+        pool_w->npc_count = 3u;
+        pool_w->trade_npc_index = 0;
+        uint32_t wq0 = 0u;
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, NULL, NULL, &wq0) && wq0 > 0u);
+
+        pool_w->trade_npc_index = 2;
+        CHECK(inq_world_trade_stock_count(pool_w) == 1u && inq_world_trade_stock_qty(pool_w, 0u) == 1u);
+        CHECK(!inq_world_trade_stock_condition(pool_w, 0u, NULL, NULL, &wq0) && wq0 == 0u);
+
+        pool_w->trade_npc_index = 0;
+        strcpy(pool_w->level_name, "otherarea");
+        CHECK(inq_world_trade_stock_count(pool_w) == 1u && inq_world_trade_stock_qty(pool_w, 0u) == 1u);
+        CHECK(!inq_world_trade_stock_condition(pool_w, 0u, NULL, NULL, &wq0) && wq0 == 0u);
+
+        strcpy(pool_w->level_name, "testarea");
+        pool_w->npc_count = 2u;
+        CHECK(inq_world_trade_stock_condition(pool_w, 0u, NULL, NULL, &wq0) && wq0 > 0u);
+
+        /* Reject batch fees above the maximum gold balance. */
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        pool_w->inventory[0].count = (uint32_t)INT32_MAX;
+        pool_w->inventory[0].worn_count = (uint32_t)INT32_MAX;
+        pool_w->inventory[0].durability = 10;
+        pool_w->inventory[0].unidentified = false;
+        pool_w->inventory[0].unidentified_count = 0u;
+        pool_w->inventory[0].worn_unid_count = 0u;
+        pool_w->gold = INT32_MAX;
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) > (int64_t)INT32_MAX);
+        CHECK(!inq_world_trade_repair(pool_w, 0u));
+        CHECK(pool_w->gold == INT32_MAX);
+        CHECK(inq_world_inv_worn_count(&pool_w->inventory[0]) == (uint32_t)INT32_MAX);
+
+        pool_w->inventory[0].unidentified = true;
+        pool_w->inventory[0].unidentified_count = (uint32_t)INT32_MAX;
+        CHECK(inq_world_trade_identify_cost(pool_w, 0u) > (int64_t)INT32_MAX);
+        CHECK(!inq_world_trade_identify(pool_w, 0u));
+        CHECK(pool_w->gold == INT32_MAX);
+        CHECK(inq_world_inv_unidentified_count(&pool_w->inventory[0]) == (uint32_t)INT32_MAX);
+
+        /* Identified and unidentified copies maintain independent worn pools. */
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+        if (pool_w->hp <= 0)
+            pool_w->hp = pool_w->max_hp = 50;
+        pool_w->trade_npc_index = 0;
+        pool_w->gold = 10000;
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 30));
+        const int64_t rep30 = inq_world_trade_repair_cost(pool_w, 0u);
+        const int32_t sell30 = inq_world_trade_sell_price(pool_w, 0u);
+        CHECK(rep30 > 0 && sell30 > 0);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, true));
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_push_inv_worn(pool_w, 0u, 30));
+        CHECK(inq_world_inv_worn_count(sword) == 2u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 30);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == rep30);
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) == sell30);
+
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 30);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == rep30);
+        CHECK(inq_world_trade_sell_price(pool_w, 0u) == sell30);
+
+        CHECK(inq_world_use_or_equip_inv(pool_w, 0u));
+        int32_t d_eq = 0, d_max = 0;
+        CHECK(inq_world_get_equip_durability(pool_w, INQ_EQUIP_WEAPON, &d_eq, &d_max) &&
+              d_eq == 30);
+        CHECK(sword->count == 1u && sword->durability == 10);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+
+        CHECK(inq_world_unequip_slot(pool_w, INQ_EQUIP_WEAPON));
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 30);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == rep30);
+
+        CHECK(inq_world_trade_repair(pool_w, 0u));
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == 0);
+
+        CHECK(inq_world_trade_identify(pool_w, 0u));
+        CHECK(inq_world_inv_worn_unid_count(sword) == 0u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 10);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+    }
+
+    {
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, true));
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 2u));
+        CHECK(inq_world_push_inv_worn(pool_w, 0u, 10));
+        CHECK(inq_world_push_inv_worn(pool_w, 0u, 11));
+        CHECK(inq_world_save_capture(pool_w, &save));
+
+        /* Legacy metadata stores both worn pools under the same quotient and remainder. */
+        enum { UID, DUR, W, DR, WU, WUD, WUR, KEY_COUNT };
+        static const char *const keys[KEY_COUNT] = {
+            [UID] = "$inv_uid", [DUR] = "$inv_dur", [W] = "$inv_w", [DR] = "$inv_dr",
+            [WU] = "$inv_wu", [WUD] = "$inv_wud", [WUR] = "$inv_wur",
+        };
+        static const int32_t mixed_values[KEY_COUNT] = {
+            [UID] = 1, [DUR] = 11, [W] = 2, [DR] = 1, [WU] = 1, [WUD] = 0, [WUR] = 0,
+        };
+        struct inq_world_script_var *flags[KEY_COUNT] = {0};
+        for (size_t i = 0u; i < save.script_flag_count; ++i) {
+            struct inq_world_script_var *flag = &save.script_flags[i];
+            if (strcmp(flag->name, "sworda") != 0)
+                continue;
+            for (size_t k = 0u; k < KEY_COUNT; ++k) {
+                if (strcmp(flag->scope, keys[k]) == 0) {
+                    flags[k] = flag;
+                    break;
+                }
+            }
+        }
+        for (size_t k = 0u; k < KEY_COUNT; ++k) {
+            CHECK(k == WUR || flags[k] != NULL);
+            if (flags[k])
+                flags[k]->value = mixed_values[k];
+        }
+
+        save.inventory[0].count = 2u;
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        const struct inq_world_inv_item *sword = &pool_w->inventory[0];
+        CHECK(sword->count == 2u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 11);
+        CHECK(sword->durability_rem == 0u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(sword->worn_unid_durability == 10 && sword->worn_unid_rem == 0u);
+
+        pool_w->trade_npc_index = 0;
+        pool_w->gold = 10000;
+        CHECK(inq_world_trade_identify(pool_w, 0u));
+        CHECK(inq_world_inv_worn_id_count(sword) == 2u);
+        CHECK(sword->durability == 10 && sword->durability_rem == 1u);
+
+        flags[UID]->value = 2;
+        flags[WU]->value = 2;
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        CHECK(sword->count == 2u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 0u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 2u);
+        CHECK(sword->worn_unid_durability == 10 && sword->worn_unid_rem == 1u);
+
+        inq_world_trade_close(pool_w);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+    }
+
+    {
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        pool_w->trade_npc_index = 0;
+        pool_w->gold = 10000;
+        const int64_t rep_one = inq_world_trade_repair_cost(pool_w, 0u);
+        CHECK(rep_one > 0);
+        inq_world_trade_close(pool_w);
+        CHECK(inq_world_save_capture(pool_w, &save));
+
+        bool found_worn = false;
+        bool found_durability = false;
+        for (size_t i = 0u; i < save.script_flag_count; ++i) {
+            struct inq_world_script_var *flag = &save.script_flags[i];
+            if (strcmp(flag->name, "sworda") != 0)
+                continue;
+            if (strcmp(flag->scope, "$inv_dur") == 0) {
+                CHECK(flag->value == 11);
+                found_durability = true;
+            } else if (strcmp(flag->scope, "$inv_w") == 0) {
+                found_worn = true;
+                flag->value = 0;
+            } else if (strcmp(flag->scope, "$inv_dr") == 0 ||
+                       strcmp(flag->scope, "$inv_wu") == 0 ||
+                       strcmp(flag->scope, "$inv_uid") == 0 ||
+                       strcmp(flag->scope, "$inv_wud") == 0 ||
+                       strcmp(flag->scope, "$inv_wur") == 0) {
+                flag->value = 0;
+            }
+        }
+        CHECK(found_worn && found_durability);
+
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        const struct inq_world_inv_item *sword = &pool_w->inventory[0];
+        CHECK(sword->count == 1u && inq_world_inv_worn_id_count(sword) == 1u &&
+              sword->durability == 10);
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_save_capture(pool_w, &save));
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+        CHECK(sword->count == 2u);
+        CHECK(inq_world_inv_worn_id_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_count(sword) == 1u);
+        CHECK(inq_world_inv_next_worn_durability(sword) == 10);
+        pool_w->trade_npc_index = 0;
+        CHECK(inq_world_trade_repair_cost(pool_w, 0u) == rep_one);
+
+        inq_world_trade_close(pool_w);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+    }
+
+    {
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 1u));
+        CHECK(inq_world_set_inv_durability(pool_w, 0u, 10));
+        CHECK(inq_world_set_inv_unidentified(pool_w, 0u, true));
+        CHECK(inq_world_add_inventory(pool_w, "SwordA", NULL, 2u));
+        CHECK(inq_world_push_inv_worn(pool_w, 0u, 10));
+        CHECK(inq_world_push_inv_worn(pool_w, 0u, 11));
+        CHECK(inq_world_save_capture(pool_w, &save));
+
+        save.inventory[0].count = 2u;
+        for (size_t i = 0u; i < save.script_flag_count; ++i) {
+            struct inq_world_script_var *flag = &save.script_flags[i];
+            if (strcmp(flag->name, "sworda") != 0)
+                continue;
+            if (strcmp(flag->scope, "$inv_uid") == 0 ||
+                strcmp(flag->scope, "$inv_dr") == 0 ||
+                strcmp(flag->scope, "$inv_wu") == 0)
+                flag->value = 1;
+            else if (strcmp(flag->scope, "$inv_dur") == 0)
+                flag->value = 11;
+            else if (strcmp(flag->scope, "$inv_w") == 0)
+                flag->value = 2;
+            else if (strcmp(flag->scope, "$inv_wud") == 0 ||
+                     strcmp(flag->scope, "$inv_wur") == 0)
+                flag->value = 0;
+        }
+        CHECK(inq_world_save_restore(pool_w, &save, 800u, 600u));
+
+        char orig_dlg[sizeof pool_w->npcs[0].dialogue];
+        strcpy(orig_dlg, pool_w->npcs[0].dialogue);
+        strcpy(pool_w->npcs[0].dialogue, "destroy_one");
+        CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u) &&
+              inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+        strcpy(pool_w->npcs[0].dialogue, orig_dlg);
+        CHECK(inq_world_save_capture(pool_w, &save) &&
+              inq_world_save_restore(pool_w, &save, 800u, 600u));
+
+        const struct inq_world_inv_item *sword = &pool_w->inventory[0];
+        CHECK(sword->count == 1u);
+        CHECK(inq_world_inv_unidentified_count(sword) == 1u);
+        CHECK(inq_world_inv_worn_unid_count(sword) == 1u);
+        CHECK(sword->worn_unid_durability == 10);
+
+        inq_world_trade_close(pool_w);
+        pool_w->inventory_count = 0u;
+        inq_world_clear_inv_item_meta(pool_w, "SwordA");
+    }
+
+    /* Leave no stacks that could absorb either random reward. */
+    pool_w->inventory_count = 0u;
+    for (size_t i = 0u; i < INQ_WORLD_MAX_INVENTORY; ++i) {
+        char id[sizeof pool_w->inventory[0].item_id];
+        snprintf(id, sizeof id, "Filler%02zu", i);
+        CHECK(inq_world_add_inventory(pool_w, id, NULL, 1u));
+    }
+    CHECK(pool_w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+    inq_world_trade_close(pool_w);
+    /* The failure diagnostic replaces the oldest entry in a full log. */
+    while (pool_w->log_count < INQ_WORLD_LOG_MAX)
+        inq_world_push_log(pool_w, "Inventory fixture");
+    const size_t logs_before_rand = pool_w->log_count;
+    strcpy(pool_w->npcs[0].dialogue, "random_item");
+    CHECK(inq_world_start_dialogue(pool_w, 0u, 800u, 600u));
+    const uint32_t log_seq_before_rand = pool_w->log_seq;
+    const uint32_t dlg_rng_before = pool_w->dlg.rng_state;
+    CHECK(!inq_world_dialogue_choose(pool_w, 0u, 800u, 600u));
+    CHECK(pool_w->dlg.rng_state == dlg_rng_before);
+    CHECK(pool_w->log_count == logs_before_rand);
+    CHECK(pool_w->log_seq == log_seq_before_rand + 1u);
+    CHECK(strcmp(pool_w->log_lines[logs_before_rand - 1u], "Cannot apply dialogue action") == 0);
+
+    CHECK(pool_w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+    const uint64_t combat_rng_before = pool_w->combat_rng;
+    CHECK(step_test_map_script(pool_w, "FullRandomLoot", "giverandomitem 1;"));
+    CHECK(pool_w->combat_rng == combat_rng_before);
+    CHECK(pool_w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+
+    const char *gamedata = getenv("INQ_GAMEDATA");
+    if (gamedata && *gamedata) {
+        inq_world_destroy(w);
+        CHECK(inq_world_init(w, gamedata, "hillbrandt", false, 0, 0, 800u, 600u));
+        const char *const merchant_ids[] = { "VictorHammerhand", "Wurtenrodt" };
+        for (size_t m = 0u; m < sizeof merchant_ids / sizeof merchant_ids[0]; ++m) {
+            size_t i = 0u;
+            while (i < w->npc_count && !eq_ci(w->npcs[i].id, merchant_ids[m]))
+                ++i;
+            CHECK(i < w->npc_count);
+            w->trade_npc_index = (int32_t)i;
+            const struct inq_world_npc *npc = &w->npcs[i];
+            const bool smith = m == 0u;
+            if (smith) {
+                CHECK(npc->shop_type_mask != 0u);
+                for (size_t j = 0u; j < npc->shop_item_count; ++j) {
+                    entry = inq_itm_find(&w->itm_db, npc->shop_items[j]);
+                    CHECK(entry && entry->type != 3u);
+                }
+            } else {
+                CHECK(npc->shop_type_mask == (1u << 3));
+            }
+            CHECK(inq_world_trade_can_repair(w) == smith);
+            CHECK(inq_world_trade_can_identify(w));
+            const size_t count = inq_world_trade_stock_count(w);
+            CHECK(count > 0u);
+            for (size_t j = 0u; j < count; ++j) {
+                entry = inq_world_trade_stock_item(w, j, NULL);
+                CHECK(entry != NULL);
+                size_t k = 0u;
+                while (k < npc->shop_item_count && !eq_ci(npc->shop_items[k], entry->name))
+                    ++k;
+                if (smith)
+                    CHECK(entry->type != 3u);
+                if (k == npc->shop_item_count)
+                    CHECK(entry->type < 17u && ((npc->shop_type_mask >> entry->type) & 1u) != 0u);
+            }
+            if (smith) {
+                CHECK((npc->shop_type_mask & (1u << 14)) == 0u);
+                const struct inq_item_def *untouched_fnv = NULL;
+                for (size_t j = count; j > 0u; --j) {
+                    entry = inq_world_trade_stock_item(w, j - 1u, NULL);
+                    size_t k = 0u;
+                    while (k < npc->shop_item_count && !eq_ci(npc->shop_items[k], entry->name))
+                        ++k;
+                    if (k == npc->shop_item_count) {
+                        untouched_fnv = entry;
+                        break;
+                    }
+                }
+                CHECK(untouched_fnv != NULL);
+                const struct inq_item_def *sold_gems[32];
+                size_t sold_count = 0u;
+                bool sale_refused = false;
+                for (size_t k = 0u; k < w->itm_db.count; ++k) {
+                    const struct inq_item_def *gem = &w->itm_db.items[k];
+                    if (gem->type >= 17u ||
+                        ((npc->shop_type_mask >> gem->type) & 1u) != 0u ||
+                        gem->price <= 0 ||
+                        inq_itm_find(&w->itm_db, gem->name) != gem)
+                        continue;
+
+                    size_t shop_idx = 0u;
+                    while (shop_idx < npc->shop_item_count &&
+                           !eq_ci(npc->shop_items[shop_idx], gem->name))
+                        ++shop_idx;
+                    if (shop_idx < npc->shop_item_count)
+                        continue;
+
+                    size_t inv_idx = 0u;
+                    while (inv_idx < w->inventory_count &&
+                           !eq_ci(w->inventory[inv_idx].item_id, gem->name))
+                        ++inv_idx;
+                    if (inv_idx == w->inventory_count) {
+                        CHECK(w->inventory_count < INQ_WORLD_MAX_INVENTORY);
+                        CHECK(inq_world_add_inventory(w, gem->name, NULL, 1u));
+                    }
+                    CHECK(inv_idx < w->inventory_count);
+                    CHECK(eq_ci(w->inventory[inv_idx].item_id, gem->name));
+                    const size_t inventory_count = w->inventory_count;
+                    const uint32_t quantity = w->inventory[inv_idx].count;
+                    sale_refused = !inq_world_trade_sell(w, inv_idx);
+                    if (sale_refused) {
+                        CHECK(w->inventory_count == inventory_count);
+                        CHECK(eq_ci(w->inventory[inv_idx].item_id, gem->name));
+                        CHECK(w->inventory[inv_idx].count == quantity);
+                    } else {
+                        CHECK(sold_count < sizeof sold_gems / sizeof sold_gems[0]);
+                        sold_gems[sold_count++] = gem;
+                    }
+
+                    if (sold_count == 10u || sale_refused) {
+                        CHECK(inq_world_trade_stock_count(w) == 32u);
+                        for (size_t n = 0u; n < sold_count; ++n) {
+                            size_t j = 0u;
+                            while (j < 32u &&
+                                   inq_world_trade_stock_item(w, j, NULL) != sold_gems[n])
+                                ++j;
+                            CHECK(j < 32u);
+                            CHECK(inq_world_trade_stock_qty(w, j) > 0u);
+                        }
+                    }
+                    if (sale_refused)
+                        break;
+                }
+                CHECK(sold_count >= 10u);
+                CHECK(sale_refused);
+                /* Retain the sale candidates across world reinitialization. */
+                size_t displacement_sales[INQ_WORLD_TRADE_MAX_STOCK];
+                for (size_t j = 0u; j < sold_count; ++j)
+                    displacement_sales[j] = (size_t)(sold_gems[j] - w->itm_db.items);
+
+                const struct inq_item_def *committed[32];
+                uint32_t committed_qty[32];
+                CHECK(inq_world_trade_stock_count(w) == 32u);
+                for (size_t j = 0u; j < 32u; ++j) {
+                    committed[j] = inq_world_trade_stock_item(w, j, NULL);
+                    CHECK(committed[j] != NULL && committed[j] != untouched_fnv);
+                    committed_qty[j] = inq_world_trade_stock_qty(w, j);
+                    CHECK(committed_qty[j] > 0u);
+                    size_t k = 0u;
+                    while (k < npc->shop_item_count &&
+                           !eq_ci(npc->shop_items[k], committed[j]->name))
+                        ++k;
+                    if (k == npc->shop_item_count) {
+                        size_t n = 0u;
+                        while (n < sold_count && sold_gems[n] != committed[j])
+                            ++n;
+                        CHECK(n < sold_count);
+                    }
+                }
+                char victor_sh_scope[48];
+                CHECK(inq_world_trade_npc_scope(w, npc, "$sh:", victor_sh_scope, sizeof victor_sh_scope));
+                for (size_t j = 0u; j < w->script_flag_count; ++j) {
+                    const struct inq_world_script_var *var = &w->script_flags[j];
+                    CHECK(!eq_ci(var->scope, victor_sh_scope) ||
+                          !eq_ci(var->name, untouched_fnv->name));
+                }
+                CHECK(inq_world_add_inventory(w, untouched_fnv->name, NULL, 1u));
+                const size_t inv_idx = combat_inventory_index(w, untouched_fnv->name);
+                CHECK(inv_idx < w->inventory_count);
+                const size_t inventory_count = w->inventory_count;
+                const uint32_t quantity = w->inventory[inv_idx].count;
+                const int32_t sell_price = inq_world_trade_sell_price(w, inv_idx);
+                CHECK(sell_price > 0 && w->gold <= INT32_MAX - sell_price);
+                CHECK(!inq_world_trade_sell(w, inv_idx));
+                CHECK(w->inventory_count == inventory_count);
+                CHECK(eq_ci(w->inventory[inv_idx].item_id, untouched_fnv->name));
+                CHECK(w->inventory[inv_idx].count == quantity);
+                CHECK(inq_world_trade_stock_count(w) == 32u);
+                for (size_t j = 0u; j < 32u; ++j) {
+                    CHECK(inq_world_trade_stock_item(w, j, NULL) == committed[j]);
+                    CHECK(inq_world_trade_stock_qty(w, j) == committed_qty[j]);
+                }
+
+                /* Start from fresh stock after the buyback capacity checks. */
+                inq_world_destroy(w);
+                CHECK(inq_world_init(w, gamedata, "hillbrandt", false, 0, 0, 800u, 600u));
+                CHECK(i < w->npc_count && eq_ci(w->npcs[i].id, merchant_ids[m]));
+                w->trade_npc_index = (int32_t)i;
+
+                /* Depleting a generated row must not add another catalog item. */
+                const size_t fresh_count = inq_world_trade_stock_count(w);
+                const struct inq_item_def *fresh_items[INQ_WORLD_TRADE_MAX_STOCK];
+                size_t fnv_row = fresh_count;
+                uint32_t row_qty = 0u;
+                CHECK(fresh_count <= INQ_WORLD_TRADE_MAX_STOCK);
+                for (size_t j = 0u; j < fresh_count; ++j) {
+                    fresh_items[j] = inq_world_trade_stock_item(w, j, NULL);
+                    CHECK(fresh_items[j] != NULL);
+                    if (fnv_row != fresh_count)
+                        continue;
+                    size_t k = 0u;
+                    while (k < npc->shop_item_count &&
+                           !eq_ci(npc->shop_items[k], fresh_items[j]->name))
+                        ++k;
+                    const uint32_t qty = inq_world_trade_stock_qty(w, j);
+                    if (k == npc->shop_item_count && qty > 0u) {
+                        fnv_row = j;
+                        row_qty = qty;
+                    }
+                }
+                CHECK(fnv_row < fresh_count);
+                const struct inq_item_def *dropped_item = fresh_items[fnv_row];
+                w->gold = 1000000;
+                CHECK(row_qty == inq_world_trade_stock_qty(w, fnv_row));
+                for (uint32_t q = 0u; q < row_qty; ++q) {
+                    CHECK(inq_world_trade_stock_item(w, fnv_row, NULL) == dropped_item);
+                    CHECK(inq_world_trade_buy(w, fnv_row));
+                }
+                CHECK(inq_world_trade_stock_count(w) == fresh_count - 1u);
+                for (size_t k = 0u; k < fresh_count - 1u; ++k) {
+                    entry = inq_world_trade_stock_item(w, k, NULL);
+                    CHECK(entry != dropped_item);
+                    size_t j = 0u;
+                    while (j < fresh_count && fresh_items[j] != entry)
+                        ++j;
+                    CHECK(j < fresh_count);
+                }
+
+                inq_world_destroy(w);
+                CHECK(inq_world_init(w, gamedata, "hillbrandt", false, 0, 0, 800u, 600u));
+                CHECK(i < w->npc_count && eq_ci(w->npcs[i].id, merchant_ids[m]));
+                w->trade_npc_index = (int32_t)i;
+                const size_t initial_count = inq_world_trade_stock_count(w);
+                const struct inq_item_def *initial_items[INQ_WORLD_TRADE_MAX_STOCK];
+                size_t buy_rows[10];
+                size_t buy_count = 0u;
+                CHECK(initial_count <= INQ_WORLD_TRADE_MAX_STOCK);
+                for (size_t j = 0u; j < initial_count; ++j) {
+                    entry = inq_world_trade_stock_item(w, j, NULL);
+                    CHECK(entry != NULL);
+                    initial_items[j] = entry;
+                    size_t k = 0u;
+                    while (k < npc->shop_item_count && !eq_ci(npc->shop_items[k], entry->name))
+                        ++k;
+                    if (k == npc->shop_item_count &&
+                        buy_count < sizeof buy_rows / sizeof buy_rows[0] &&
+                        inq_world_trade_stock_qty(w, j) >= 2u)
+                        buy_rows[buy_count++] = j;
+                }
+                CHECK(buy_count == sizeof buy_rows / sizeof buy_rows[0]);
+                CHECK(buy_rows[buy_count - 1u] + 1u < initial_count);
+                w->gold = INT32_MAX;
+                for (size_t j = 0u; j < buy_count; ++j) {
+                    const size_t idx = buy_rows[j];
+                    CHECK(inq_world_trade_stock_item(w, idx, NULL) == initial_items[idx]);
+                    const uint32_t qty = inq_world_trade_stock_qty(w, idx);
+                    CHECK(qty >= 2u);
+                    CHECK(inq_world_trade_buy(w, idx));
+                    CHECK(inq_world_trade_stock_qty(w, idx) == qty - 1u);
+                }
+                CHECK(inq_world_trade_stock_count(w) == initial_count);
+                for (size_t j = 0u; j < initial_count; ++j)
+                    CHECK(inq_world_trade_stock_item(w, j, NULL) == initial_items[j]);
+
+                /* Replay ten sales against fresh stock to displace the last FNV row. */
+                inq_world_destroy(w);
+                CHECK(inq_world_init(w, gamedata, "hillbrandt", false, 0, 0, 800u, 600u));
+                CHECK(i < w->npc_count && eq_ci(w->npcs[i].id, merchant_ids[m]));
+                w->trade_npc_index = (int32_t)i;
+                struct inq_world_trade_row list_rows[INQ_WORLD_TRADE_MAX_STOCK];
+                const size_t list_count = inq_world_trade_list_stock(
+                    w, list_rows, INQ_WORLD_TRADE_MAX_STOCK);
+                CHECK(list_count == inq_world_trade_stock_count(w));
+                CHECK(list_count == 24u);
+                size_t shop_count = 0u;
+                size_t tail_row = list_count;
+                for (size_t j = 0u; j < list_count; ++j) {
+                    int32_t buy_price;
+                    entry = inq_world_trade_stock_item(w, j, &buy_price);
+                    CHECK(entry && list_rows[j].item == entry);
+                    CHECK(list_rows[j].qty == inq_world_trade_stock_qty(w, j));
+                    CHECK(list_rows[j].buy_price == buy_price);
+                    dur = max_dur = entry->max_durability;
+                    const bool worn = inq_world_trade_stock_condition(
+                        w, j, &dur, &max_dur, &worn_qty);
+                    CHECK(!worn && list_rows[j].worn == worn);
+                    CHECK(list_rows[j].durability == dur);
+                    CHECK(list_rows[j].max_durability == max_dur);
+                    CHECK(list_rows[j].worn_qty == worn_qty);
+
+                    size_t k = 0u;
+                    while (k < npc->shop_item_count && !eq_ci(npc->shop_items[k], entry->name))
+                        ++k;
+                    if (k == npc->shop_item_count)
+                        tail_row = j;
+                    else
+                        ++shop_count;
+                }
+                CHECK(tail_row < list_count);
+                const struct inq_item_def *tail_item = list_rows[tail_row].item;
+                const uint32_t tail_qty = list_rows[tail_row].qty;
+                CHECK(tail_qty > 0u);
+
+                const size_t sale_count = 10u;
+                CHECK(shop_count + sale_count < INQ_WORLD_TRADE_MAX_STOCK);
+                CHECK(list_count + sale_count > INQ_WORLD_TRADE_MAX_STOCK);
+                for (size_t j = 0u; j < sale_count; ++j) {
+                    CHECK(displacement_sales[j] < w->itm_db.count);
+                    const struct inq_item_def *item = &w->itm_db.items[displacement_sales[j]];
+                    CHECK(inq_world_add_inventory(w, item->name, NULL, 1u));
+                    const size_t idx = combat_inventory_index(w, item->name);
+                    CHECK(idx < w->inventory_count);
+                    CHECK(inq_world_trade_sell_price(w, idx) > 0);
+                    CHECK(inq_world_trade_sell(w, idx));
+                }
+                size_t visible_count = inq_world_trade_list_stock(
+                    w, list_rows, INQ_WORLD_TRADE_MAX_STOCK);
+                CHECK(visible_count == INQ_WORLD_TRADE_MAX_STOCK);
+                for (size_t j = 0u; j < visible_count; ++j)
+                    CHECK(list_rows[j].item != tail_item);
+
+                CHECK(inq_world_add_inventory(w, tail_item->name, NULL, 1u));
+                const size_t idx = combat_inventory_index(w, tail_item->name);
+                CHECK(idx < w->inventory_count);
+                CHECK(inq_world_trade_sell(w, idx));
+                visible_count = inq_world_trade_list_stock(w, list_rows, INQ_WORLD_TRADE_MAX_STOCK);
+                CHECK(visible_count == INQ_WORLD_TRADE_MAX_STOCK);
+                tail_row = 0u;
+                while (tail_row < visible_count && list_rows[tail_row].item != tail_item)
+                    ++tail_row;
+                CHECK(tail_row < visible_count);
+                CHECK(list_rows[tail_row].qty == tail_qty + 1u);
+
+                /* Fill the remaining slots with buybacks while retaining the recorded FNV row. */
+                const size_t max_extras = INQ_WORLD_TRADE_MAX_STOCK - shop_count - 1u;
+                CHECK(max_extras > sale_count && max_extras <= sold_count);
+                CHECK(list_count + max_extras > INQ_WORLD_TRADE_MAX_STOCK);
+                for (size_t j = sale_count; j < max_extras; ++j) {
+                    CHECK(displacement_sales[j] < w->itm_db.count);
+                    const struct inq_item_def *item = &w->itm_db.items[displacement_sales[j]];
+                    CHECK(inq_world_add_inventory(w, item->name, NULL, 1u));
+                    const size_t extra_idx = combat_inventory_index(w, item->name);
+                    CHECK(extra_idx < w->inventory_count);
+                    CHECK(inq_world_trade_sell(w, extra_idx));
+                    visible_count = inq_world_trade_list_stock(
+                        w, list_rows, INQ_WORLD_TRADE_MAX_STOCK);
+                    CHECK(visible_count == INQ_WORLD_TRADE_MAX_STOCK);
+                    tail_row = 0u;
+                    while (tail_row < visible_count && list_rows[tail_row].item != tail_item)
+                        ++tail_row;
+                    CHECK(tail_row < visible_count);
+                    CHECK(list_rows[tail_row].qty == tail_qty + 1u);
+                }
+
+                inq_world_destroy(w);
+                CHECK(inq_world_init(w, gamedata, "hillbrandt", false, 0, 0, 800u, 600u));
+            }
+        }
+    }
+
+    result = 0;
+cleanup:
+    if (paths) {
+        result = cleanup_dialogue_archive(pool_w, paths, result);
+        free(paths);
+    } else {
+        inq_world_destroy(pool_w);
+        free(pool_w);
+    }
+    inq_world_save_free(&pool_baseline);
+    inq_world_save_free(&save);
+    inq_world_destroy(w);
+    free(w);
+    return result;
 }
 
 static int test_world_round7_mounted_scripts(void)

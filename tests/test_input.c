@@ -244,6 +244,24 @@ int main(void)
     CHECK(inq_input_queue_len(&r) == 1u);
     CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_PAUSE_TOGGLE);
 
+    raw = (struct inq_raw_event){.kind = INQ_RAW_KEY_DOWN, .code = INQ_KEY_R};
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_REPAIR);
+
+    ev.key.keysym.sym = SDLK_r;
+    ev.key.repeat = 0;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 122u, 4030u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_REPAIR);
+
+    raw = (struct inq_raw_event){.kind = INQ_RAW_KEY_DOWN, .code = INQ_KEY_D};
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_IDENTIFY);
+
+    ev.key.keysym.sym = SDLK_d;
+    ev.key.repeat = 0;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 122u, 4035u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_IDENTIFY);
+
     memset(&ev, 0, sizeof ev);
     ev.type = SDL_MOUSEWHEEL; ev.wheel.y = 3; ev.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
     CHECK(inq_input_feed_sdl_event(&r, &ev, 122u, 4040u));

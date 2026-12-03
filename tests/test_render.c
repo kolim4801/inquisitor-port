@@ -831,6 +831,163 @@ static int test_world_render_npc_and_panels(void)
         .line_gap = DIALOGUE_ROW_HEIGHT, .default_char = 'A',
     };
     w->has_font_main = true;
+
+    CHECK_PIPELINE(inq_world_trade_action_btn_at(NULL, 800u, 600u, 150, 450) ==
+                   INQ_TRADE_BTN_NONE);
+    CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 182, 455) ==
+                   INQ_TRADE_BTN_REPAIR);
+    CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 374, 455) ==
+                   INQ_TRADE_BTN_IDENTIFY);
+    CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 592, 455) ==
+                   INQ_TRADE_BTN_EXIT);
+    CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 400, 300) ==
+                   INQ_TRADE_BTN_NONE);
+    {
+        const struct inq_world_inv_item saved_item = w->inventory[0];
+        const size_t saved_count = w->inventory_count;
+        const int32_t saved_trade_npc_index = w->trade_npc_index;
+        const uint8_t saved_trade_mode = w->trade_mode;
+        const uint32_t saved_shop_type_mask = w->npcs[0].shop_type_mask;
+        enum { IDENTIFY, SELL, INVENTORY, VIEW_COUNT };
+        enum { MASKED_A, MASKED_B, IDENTIFIED, REMASKED, PASS_COUNT };
+        uint64_t digests[PASS_COUNT][VIEW_COUNT];
+
+        w->inventory[0] = (struct inq_world_inv_item){
+            .item_id = "secret_relic", .vis_name = "SecretRelicAlpha",
+            .count = 1u, .unidentified = true, .unidentified_count = 1u,
+        };
+        w->inventory_count = 1u;
+        w->trade_npc_index = 0;
+        w->npcs[0].shop_type_mask = 1u;
+
+        for (size_t pass = 0u; pass < PASS_COUNT; ++pass) {
+            if (pass == MASKED_B)
+                strcpy(w->inventory[0].vis_name, "TotallyOtherNameOmega");
+            w->inventory[0].unidentified = pass != IDENTIFIED;
+            w->inventory[0].unidentified_count = pass != IDENTIFIED ? 1u : 0u;
+
+            for (size_t view = 0u; view < VIEW_COUNT; ++view) {
+                const bool trade_active = view != INVENTORY;
+                const int32_t active_screen = view == INVENTORY ? 1 : 0;
+                const int32_t ui_screen = trade_active ? 7 : active_screen;
+                w->trade_mode = view == IDENTIFY ? 2u : 0u;
+                inq_world_render_scene(scene, w, 800u, 600u, 100, 100, ui_screen,
+                                       false, 0, NULL, NULL);
+                CHECK_PIPELINE(scene->overflow_count == 0u);
+                CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+                digests[pass][view] = inq_sw_fb_digest(&fb);
+            }
+        }
+
+        w->npcs[0].shop_type_mask = saved_shop_type_mask;
+        w->trade_mode = saved_trade_mode;
+        w->trade_npc_index = saved_trade_npc_index;
+        w->inventory_count = saved_count;
+        w->inventory[0] = saved_item;
+
+        for (size_t view = 0u; view < VIEW_COUNT; ++view)
+            CHECK_PIPELINE(digests[REMASKED][view] == digests[MASKED_B][view]);
+        CHECK_PIPELINE(digests[MASKED_B][IDENTIFY] == digests[MASKED_A][IDENTIFY]);
+        CHECK_PIPELINE(digests[MASKED_B][SELL] == digests[MASKED_A][SELL]);
+        CHECK_PIPELINE(digests[MASKED_B][INVENTORY] == digests[MASKED_A][INVENTORY]);
+        CHECK_PIPELINE(digests[IDENTIFIED][IDENTIFY] != digests[MASKED_A][IDENTIFY]);
+        CHECK_PIPELINE(digests[IDENTIFIED][SELL] != digests[MASKED_A][SELL]);
+        CHECK_PIPELINE(digests[IDENTIFIED][INVENTORY] != digests[MASKED_A][INVENTORY]);
+
+        struct inq_item_def stock_item = {
+            .name = "sword", .type = 1u, .price = 40, .max_durability = 10,
+        };
+        struct inq_world_script_var stock_flags[] = {
+            { .scope = "$sh:merchant", .name = "sword", .value = 2 },
+            { .scope = "$sw:merchant", .name = "sword", .value = 1 },
+            { .scope = "$sd:merchant", .name = "sword", .value = 6 },
+            { .scope = "$sr:merchant", .name = "sword", .value = 0 },
+        };
+        const struct inq_itm_db saved_itm_db = w->itm_db;
+        const bool saved_has_itm_db = w->has_itm_db;
+        struct inq_world_script_var *const saved_flags = w->script_flags;
+        const size_t saved_flag_count = w->script_flag_count;
+        const size_t saved_flag_cap = w->script_flag_cap;
+        char saved_npc_id[sizeof w->npcs[0].id];
+        memcpy(saved_npc_id, w->npcs[0].id, sizeof saved_npc_id);
+
+        strcpy(w->npcs[0].id, "merchant");
+        static const char *const prefixes[] = { "$sh:", "$sw:", "$sd:", "$sr:" };
+        for (size_t k = 0u; k < 4u; ++k) {
+            CHECK_PIPELINE(inq_world_trade_npc_scope(w, &w->npcs[0], prefixes[k],
+                stock_flags[k].scope, sizeof stock_flags[k].scope));
+        }
+        w->npcs[0].shop_type_mask = 1u << stock_item.type;
+        w->trade_npc_index = 0;
+        w->trade_mode = 0u;
+        w->itm_db = (struct inq_itm_db){ .items = &stock_item, .count = 1u };
+        w->has_itm_db = true;
+        w->script_flags = stock_flags;
+        w->script_flag_count = sizeof stock_flags / sizeof stock_flags[0];
+        w->script_flag_cap = w->script_flag_count;
+
+        uint64_t stock_digests[4];
+        bool stock_rendered[4];
+        for (size_t pass = 0u; pass < 4u; ++pass) {
+            stock_flags[1].value = pass == 0u ? 1 : 2;
+            stock_flags[2].value = pass == 3u ? 7 : 6;
+            stock_flags[3].value = pass == 2u ? 1 : 0;
+            inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 7,
+                                   false, 0, NULL, NULL);
+            stock_rendered[pass] = scene->overflow_count == 0u &&
+                                   inq_sw_fb_render_scene(&fb, scene);
+            stock_digests[pass] = inq_sw_fb_digest(&fb);
+        }
+
+        w->script_flag_cap = saved_flag_cap;
+        w->script_flag_count = saved_flag_count;
+        w->script_flags = saved_flags;
+        w->has_itm_db = saved_has_itm_db;
+        w->itm_db = saved_itm_db;
+        w->trade_mode = saved_trade_mode;
+        w->trade_npc_index = saved_trade_npc_index;
+        w->npcs[0].shop_type_mask = saved_shop_type_mask;
+        memcpy(w->npcs[0].id, saved_npc_id, sizeof saved_npc_id);
+
+        CHECK_PIPELINE(stock_rendered[0] && stock_rendered[1]);
+        CHECK_PIPELINE(stock_digests[0] != stock_digests[1]);
+        CHECK_PIPELINE(stock_rendered[2] && stock_rendered[3]);
+        CHECK_PIPELINE(stock_digests[2] != stock_digests[3]);
+
+        const struct inq_world_inv_item saved_second_item = w->inventory[1];
+        w->trade_npc_index = 0;
+        w->trade_mode = 0u;
+        w->npcs[0].shop_type_mask = 1u << stock_item.type;
+        w->itm_db = (struct inq_itm_db){ .items = &stock_item, .count = 1u };
+        w->has_itm_db = true;
+        w->inventory[0] = (struct inq_world_inv_item){ .item_id = "SwordA", .count = 1u };
+        w->inventory[1] = (struct inq_world_inv_item){ .item_id = "PotionA", .count = 1u };
+        w->inventory_count = 2u;
+
+        CHECK_PIPELINE(inq_world_trade_stock_count(w) == 1u);
+        CHECK_PIPELINE(inq_world_trade_buy_start(w, 5) == 0u);
+        CHECK_PIPELINE(inq_world_trade_buy_row_at(w, 800u, 600u, 5, 150, 182) == 0);
+        CHECK_PIPELINE(inq_world_trade_sell_row_at(w, 800u, 600u, 5, 450, 182) == 1);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 7, false, 5, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t digest_5 = inq_sw_fb_digest(&fb);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 7, false, 1, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t digest_1 = inq_sw_fb_digest(&fb);
+
+        w->inventory[0] = saved_item;
+        w->inventory[1] = saved_second_item;
+        w->inventory_count = saved_count;
+        w->trade_npc_index = saved_trade_npc_index;
+        w->trade_mode = saved_trade_mode;
+        w->npcs[0].shop_type_mask = saved_shop_type_mask;
+        w->itm_db = saved_itm_db;
+        w->has_itm_db = saved_has_itm_db;
+        CHECK_PIPELINE(digest_5 == digest_1);
+    }
+
     w->quest_db = (struct inq_quest_db){ .items = &quest_def, .count = 1u };
     w->note_db = (struct inq_note_db){ .items = &note_def, .count = 1u };
     w->has_quest_db = true;

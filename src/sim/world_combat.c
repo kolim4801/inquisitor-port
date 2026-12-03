@@ -329,6 +329,8 @@ void inq_world_combat_reset_player(struct inq_world *w)
     w->selected_spell = 0u;
     w->combat_rng = 1u;
     inq_world_combat_default_equip(w, w->equip);
+    for (size_t s = 0u; s < INQ_EQUIP_COUNT; ++s)
+        (void)inq_world_set_equip_durability(w, (enum inq_equip_slot)s, 0, 0);
     memset(w->projs, 0, sizeof w->projs);
 }
 
@@ -602,6 +604,30 @@ static void log_item(struct inq_world *w, const char *action, const char *name)
     inq_world_push_log(w, line);
 }
 
+static size_t find_inv_idx(const struct inq_world *w, const char *id)
+{
+    for (size_t i = 0u; i < w->inventory_count; ++i) {
+        const char *item_id = w->inventory[i].item_id;
+        size_t j = 0u;
+        while (id[j] && ascii_lower(id[j]) == ascii_lower(item_id[j]))
+            ++j;
+        if (!id[j] && !item_id[j])
+            return i;
+    }
+    return w->inventory_count;
+}
+
+static void restore_unequipped_durability(struct inq_world *w, const char *item_id,
+                                         bool worn, int32_t dur, int32_t max_dur)
+{
+    if (!worn)
+        return;
+    size_t idx = find_inv_idx(w, item_id);
+    if (idx >= w->inventory_count || max_dur <= 0)
+        return;
+    (void)inq_world_push_inv_worn(w, idx, dur);
+}
+
 /* Index equal to inventory_count represents unequipping without an incoming item. */
 static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size_t index)
 {
@@ -640,8 +666,50 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
     if (conflict_slot != INQ_EQUIP_COUNT &&
         !has_nul_str(saved_equip[conflict_slot], sizeof saved_equip[conflict_slot]))
         return false;
+
+    const uint32_t inc_w_id = incoming ? inq_world_inv_worn_id_count(&saved[index]) : 0u;
+    const uint32_t inc_wu = incoming ? inq_world_inv_worn_unid_count(&saved[index]) : 0u;
+    const bool incoming_worn = inc_w_id > 0u;
+    const int32_t incoming_max = incoming ? saved[index].max_durability : 0;
+    const int32_t inc_q_id = incoming_worn ?
+        (saved[index].durability < 0 ? 0 :
+         (saved[index].durability >= incoming_max ? incoming_max - 1 : saved[index].durability))
+        : incoming_max;
+    const uint32_t inc_r_id = (incoming_worn && inc_q_id < incoming_max - 1 &&
+                               saved[index].durability_rem < inc_w_id)
+        ? saved[index].durability_rem : 0u;
+    const int32_t incoming_dur = incoming_worn
+        ? inq_world_inv_next_worn_durability(&saved[index]) : incoming_max;
+    int32_t prev_dur = 0, prev_max = 0;
+    bool prev_worn = previous[0] && inq_world_get_equip_durability(w, slot, &prev_dur, &prev_max);
+    int32_t conf_dur = 0, conf_max = 0;
+    bool conf_worn = conflict_slot != INQ_EQUIP_COUNT &&
+                     inq_world_get_equip_durability(w, conflict_slot, &conf_dur, &conf_max);
+    if (inc_w_id > 0u || inc_wu > 0u || prev_worn || conf_worn) {
+        if (!inq_world_equip_durability_reserve(w))
+            return false;
+    }
+
+    if (prev_worn &&
+        !(incoming && strcmp(previous, saved[index].item_id) == 0 && saved[index].count == 1u)) {
+        size_t prev_idx = find_inv_idx(w, previous);
+        if (prev_idx < w->inventory_count &&
+            inq_world_inv_worn_count(&w->inventory[prev_idx]) >= (uint32_t)INT32_MAX)
+            return false;
+    }
+    if (conf_worn) {
+        const char *conflict = saved_equip[conflict_slot];
+        if (!(incoming && strcmp(conflict, saved[index].item_id) == 0 && saved[index].count == 1u)) {
+            size_t conf_idx = find_inv_idx(w, conflict);
+            if (conf_idx < w->inventory_count &&
+                inq_world_inv_worn_count(&w->inventory[conf_idx]) >= (uint32_t)INT32_MAX)
+                return false;
+        }
+    }
+
     if (incoming)
         consume_item(w, index);
+
     if (previous[0] && !inq_world_add_inventory(w, previous, item_label(w, previous), 1u))
         goto rollback;
     if (conflict_slot != INQ_EQUIP_COUNT) {
@@ -656,6 +724,28 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
     if ((slot <= INQ_EQUIP_SHIELD || conflict_slot <= INQ_EQUIP_SHIELD) &&
         !inq_world_combat_reload_player_lp2(w))
         goto rollback;
+    if (incoming) {
+        size_t rem_idx = find_inv_idx(w, saved[index].item_id);
+        if (saved[index].count == 1u) {
+            if (rem_idx == w->inventory_count)
+                inq_world_clear_inv_item_meta(w, saved[index].item_id);
+        } else if (incoming_worn && rem_idx < w->inventory_count) {
+            const uint32_t next_w_id = inc_w_id - 1u;
+            const uint32_t next_r_id = next_w_id > 0u && inc_r_id > 0u ? inc_r_id - 1u : 0u;
+            (void)inq_world_set_inv_id_worn_pool(w, rem_idx, next_w_id, inc_q_id, next_r_id);
+        }
+    }
+    if (conflict_slot != INQ_EQUIP_COUNT) {
+        (void)inq_world_set_equip_durability(w, conflict_slot, 0, 0);
+        restore_unequipped_durability(w, saved_equip[conflict_slot], conf_worn,
+                                     conf_dur, conf_max);
+    }
+    if (previous[0])
+        restore_unequipped_durability(w, previous, prev_worn, prev_dur, prev_max);
+    if (incoming)
+        (void)inq_world_set_equip_durability(w, slot, incoming_dur, incoming_max);
+    else
+        (void)inq_world_set_equip_durability(w, slot, 0, 0);
 
     if (incoming) {
         const struct inq_world_inv_item *item = &saved[index];
@@ -670,6 +760,8 @@ rollback:
     memcpy(w->equip, saved_equip, sizeof saved_equip);
     memcpy(w->inventory, saved, sizeof saved);
     w->inventory_count = saved_count;
+    if (incoming && (inc_w_id > 0u || inc_wu > 0u))
+        (void)inq_world_restore_inv_worn_pools(w, index, &saved[index]);
     return false;
 }
 
@@ -682,9 +774,14 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
         !has_nul_str(item->vis_name, sizeof item->vis_name) ||
         !item->count || !item->item_id[0])
         return false;
+    if (item->count <= inq_world_inv_unidentified_count(item)) return false;
 
     const struct inq_item_def *def = find_item(w, item->item_id);
     if (def ? def->type == 3u : !w->has_itm_db && potion_prefix(item->item_id)) {
+        const bool consumed_last = (item->count == 1u);
+        const uint32_t worn_id = inq_world_inv_worn_id_count(item);
+        if (!consumed_last && worn_id > 0u && !inq_world_equip_durability_reserve(w))
+            return false;
         int32_t type = def ? def->potion_type : 0;
         if (type == 0) {
             restore_vital(&w->hp, w->max_hp, 35);
@@ -696,7 +793,14 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
             restore_vital(&w->stamina, w->max_stamina, 25);
         }
         log_item(w, "Used", item->vis_name[0] ? item->vis_name : item->item_id);
+        char consumed_id[sizeof(item->item_id)];
+        if (consumed_last)
+            memcpy(consumed_id, item->item_id, sizeof consumed_id);
+        if (!consumed_last && worn_id > 0u)
+            (void)inq_world_pop_inv_worn(w, inv_idx);
         consume_item(w, inv_idx);
+        if (consumed_last)
+            inq_world_clear_inv_item_meta(w, consumed_id);
         inq_world_push_audio_cue(w, INQ_SFX_POTION, 0u, NULL);
         return true;
     }

@@ -18,7 +18,8 @@
 #define XML(text) (const uint8_t *)(text), sizeof(text) - 1u
 
 #define ITEM_XML \
-    "<item type=\"0\"><name>Armor</name><price>12</price></item>" \
+    "<item type=\"0\"><name>Armor</name><price>12</price>" \
+    "<DifOfIdent>4</DifOfIdent><DifOfRepair>3</DifOfRepair></item>" \
     "<item type=\"1\"><name>Shield</name></item>" \
     "<item type=\"2\"><name>Sword</name></item>" \
     "<item type=\"3\"><name>Potion</name></item>"
@@ -61,6 +62,8 @@ static int test_valid(void)
         CHECK(item && item->type == i);
     }
     CHECK(items.items[0].price == 12);
+    const struct inq_item_def *item = inq_itm_find(&items, "Armor");
+    CHECK(item && item->dif_of_ident == 4 && item->dif_of_repair == 3);
     CHECK(inq_itm_apply_descs(&items, XML("<items>" DESC_XML
           "<item><name>Shield</name><visname>Round shield</visname>"
           "<desc>A wooden shield.</desc></item></items>")) == INQ_FMT_OK);
@@ -273,10 +276,13 @@ static int test_mounted(void)
     const struct inq_item_def *shield = inq_itm_find(&items, "PestniStit");
     const struct inq_item_def *sword = inq_itm_find(&items, "Tesak");
     const struct inq_item_def *potion = inq_itm_find(&items, "Lektvar");
+    const struct inq_item_def *boty = inq_itm_find(&items, "Boty");
     CHECK(armor && armor->type == 0u);
     CHECK(shield && shield->type == 1u);
     CHECK(sword && sword->type == 2u);
     CHECK(potion && potion->type == 3u);
+    CHECK(boty && boty->max_durability == 30 &&
+          boty->dif_of_ident == 1 && boty->dif_of_repair == 1);
     free(buf);
     buf = NULL;
 

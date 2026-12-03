@@ -31,6 +31,8 @@ static const struct field item_fields[] = {
     ITEM("picture1", FIXED_TEXT, picture1),
     ITEM("picture2", FIXED_TEXT, picture2),
     ITEM("MaxDurability", SIGNED, max_durability),
+    ITEM("DifOfIdent", SIGNED, dif_of_ident),
+    ITEM("DifOfRepair", SIGNED, dif_of_repair),
     ITEM("price", SIGNED, price),
     ITEM("flags", FLAGS, flags),
 };

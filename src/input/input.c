@@ -339,6 +339,8 @@ static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_ev
     case INQ_KEY_I: kind = INQ_CMD_SCREEN_INVENTORY; break;
     case INQ_KEY_J: kind = INQ_CMD_SCREEN_JOURNAL; break;
     case INQ_KEY_M: kind = INQ_CMD_SCREEN_MAP; break;
+    case INQ_KEY_R: kind = INQ_CMD_REPAIR; break;
+    case INQ_KEY_D: kind = INQ_CMD_IDENTIFY; break;
     case INQ_KEY_C: kind = INQ_CMD_SCREEN_CHARACTER; break;
     case INQ_KEY_B: kind = INQ_CMD_SCREEN_SPELLS; break;
     case INQ_KEY_ESCAPE: kind = INQ_CMD_PAUSE_TOGGLE; break;
@@ -1188,9 +1190,11 @@ static enum inq_key_code map_sdl_key(SDL_Keycode sym)
     case SDLK_7: return INQ_KEY_7; case SDLK_8: return INQ_KEY_8;
     case SDLK_9: return INQ_KEY_9; case SDLK_0: return INQ_KEY_0;
     case SDLK_a: return INQ_KEY_A; case SDLK_b: return INQ_KEY_B;
-    case SDLK_c: return INQ_KEY_C; case SDLK_f: return INQ_KEY_F;
+    case SDLK_c: return INQ_KEY_C; case SDLK_d: return INQ_KEY_D;
+    case SDLK_f: return INQ_KEY_F;
     case SDLK_g: return INQ_KEY_G; case SDLK_i: return INQ_KEY_I;
     case SDLK_j: return INQ_KEY_J; case SDLK_m: return INQ_KEY_M;
+    case SDLK_r: return INQ_KEY_R;
     case SDLK_z: return INQ_KEY_Z;
     case SDLK_ESCAPE: return INQ_KEY_ESCAPE;
     case SDLK_SPACE: return INQ_KEY_SPACE;

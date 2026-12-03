@@ -255,6 +255,8 @@ static bool is_ui_cmd(enum inq_cmd_kind kind)
     case INQ_CMD_MENU_CANCEL:
     case INQ_CMD_MENU_NAV:
     case INQ_CMD_SCREEN_INVENTORY:
+    case INQ_CMD_REPAIR:
+    case INQ_CMD_IDENTIFY:
     case INQ_CMD_SCREEN_JOURNAL:
     case INQ_CMD_SCREEN_MAP:
     case INQ_CMD_SCREEN_CHARACTER:
@@ -1234,6 +1236,14 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
     return idx > (size_t)limit / 8u ? limit : (int32_t)(idx * 8u);
 }
 
+static void clamp_trade_scroll(struct interactive_ctx *ctx)
+{
+    if (!ctx || !ctx->world || ctx->ui_screen != 7)
+        return;
+    int32_t max_scroll = world_panel_max_scroll(ctx);
+    ctx->scroll_offset = clamp_i32_local(ctx->scroll_offset, 0, max_scroll);
+}
+
 static void scroll_world_journal(struct interactive_ctx *ctx, int64_t delta_lines,
                                  int64_t entry_step)
 {
@@ -1765,9 +1775,11 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 ctx->world, ctx->cfg->width, ctx->cfg->height);
             if (visible > 8u)
                 visible = 8u;
-            size_t start = ctx->scroll_offset >= 0 ? (size_t)ctx->scroll_offset : 0u;
-            if (cmd->param < visible)
+            size_t start = inq_world_trade_buy_start(ctx->world, ctx->scroll_offset);
+            if (cmd->param < visible) {
                 (void)inq_world_trade_buy(ctx->world, start + cmd->param);
+                clamp_trade_scroll(ctx);
+            }
         } else if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
             size_t win_start, win_count;
             inq_world_dialogue_choice_window(ctx->world, ctx->cfg->width, ctx->cfg->height,
@@ -1779,6 +1791,14 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 if (!ctx->world->dlg.active) ctx->ui_screen = 0;
             }
         }
+        break;
+    case INQ_CMD_REPAIR:
+        if (ctx->world && ctx->ui_screen == 7 && inq_world_trade_can_repair(ctx->world))
+            ctx->world->trade_mode = (ctx->world->trade_mode == 1u) ? 0u : 1u;
+        break;
+    case INQ_CMD_IDENTIFY:
+        if (ctx->world && ctx->ui_screen == 7 && inq_world_trade_can_identify(ctx->world))
+            ctx->world->trade_mode = (ctx->world->trade_mode == 2u) ? 0u : 2u;
         break;
     case INQ_CMD_SCREEN_INVENTORY: toggle_screen(ctx, 1); break;
     case INQ_CMD_SCREEN_JOURNAL: toggle_screen(ctx, 2); break;
@@ -1847,18 +1867,43 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 break;
             }
             if (ctx->world && ctx->ui_screen == 7) {
+                int32_t btn = inq_world_trade_action_btn_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                if (btn == INQ_TRADE_BTN_REPAIR) {
+                    if (inq_world_trade_can_repair(ctx->world))
+                        ctx->world->trade_mode = (ctx->world->trade_mode == 1u) ? 0u : 1u;
+                    break;
+                }
+                if (btn == INQ_TRADE_BTN_IDENTIFY) {
+                    if (inq_world_trade_can_identify(ctx->world))
+                        ctx->world->trade_mode = (ctx->world->trade_mode == 2u) ? 0u : 2u;
+                    break;
+                }
+                if (btn == INQ_TRADE_BTN_EXIT) {
+                    dismiss_world_overlay(ctx);
+                    break;
+                }
                 int32_t buy_idx = inq_world_trade_buy_row_at(
                     ctx->world, ctx->cfg->width, ctx->cfg->height,
                     ctx->scroll_offset, cmd->x, cmd->y);
                 if (buy_idx >= 0) {
                     (void)inq_world_trade_buy(ctx->world, (size_t)buy_idx);
+                    clamp_trade_scroll(ctx);
                     break;
                 }
                 int32_t sell_idx = inq_world_trade_sell_row_at(
                     ctx->world, ctx->cfg->width, ctx->cfg->height,
                     ctx->scroll_offset, cmd->x, cmd->y);
-                if (sell_idx >= 0)
-                    (void)inq_world_trade_sell(ctx->world, (size_t)sell_idx);
+                if (sell_idx >= 0) {
+                    if (ctx->world->trade_mode == 1u)
+                        (void)inq_world_trade_repair(ctx->world, (size_t)sell_idx);
+                    else if (ctx->world->trade_mode == 2u)
+                        (void)inq_world_trade_identify(ctx->world, (size_t)sell_idx);
+                    else {
+                        (void)inq_world_trade_sell(ctx->world, (size_t)sell_idx);
+                        clamp_trade_scroll(ctx);
+                    }
+                }
                 break;
             }
             if (ctx->ui_screen == 6 && ctx->world) {

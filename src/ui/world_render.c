@@ -1640,9 +1640,44 @@ static struct trade_layout trade_layout(const struct inq_world *world, uint32_t 
     };
 }
 
-static size_t trade_start(int32_t scroll_offset)
+static struct inq_rect_i32 trade_action_rect(uint32_t vw, uint32_t vh, int btn)
 {
-    return scroll_offset >= 0 ? (size_t)scroll_offset : 0u;
+    switch (btn) {
+    case INQ_TRADE_BTN_REPAIR:
+        return scale_ui_rect((const int32_t[4]){ 118, 564, 230, 38 }, vw, vh);
+    case INQ_TRADE_BTN_IDENTIFY:
+        return scale_ui_rect((const int32_t[4]){ 364, 564, 230, 38 }, vw, vh);
+    case INQ_TRADE_BTN_EXIT:
+        return scale_ui_rect((const int32_t[4]){ 610, 564, 296, 38 }, vw, vh);
+    default:
+        return (struct inq_rect_i32){ 0 };
+    }
+}
+
+int32_t inq_world_trade_action_btn_at(const struct inq_world *world,
+                                      uint32_t vw, uint32_t vh,
+                                      int32_t x, int32_t y)
+{
+    if (!world)
+        return INQ_TRADE_BTN_NONE;
+    for (int btn = INQ_TRADE_BTN_REPAIR; btn <= INQ_TRADE_BTN_EXIT; ++btn) {
+        if (ui_rect_contains(trade_action_rect(vw ? vw : 800u, vh ? vh : 600u, btn), x, y))
+            return (int32_t)btn;
+    }
+    return INQ_TRADE_BTN_NONE;
+}
+
+static size_t trade_start(int32_t scroll_offset, size_t count)
+{
+    if (count == 0u || scroll_offset <= 0)
+        return 0u;
+    size_t start = (size_t)scroll_offset;
+    return start < count ? start : count - 1u;
+}
+
+size_t inq_world_trade_buy_start(const struct inq_world *world, int32_t scroll_offset)
+{
+    return world ? trade_start(scroll_offset, inq_world_trade_stock_count(world)) : 0u;
 }
 
 static int32_t trade_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
@@ -1655,8 +1690,8 @@ static int32_t trade_row_at(const struct inq_world *world, uint32_t vw, uint32_t
     column.h -= column.h % layout.row_height;
     if (!ui_rect_contains(column, x, y))
         return -1;
-    size_t index = trade_start(scroll_offset) + (size_t)((int64_t)y - column.y) / layout.row_height;
     size_t count = sell ? world->inventory_count : inq_world_trade_stock_count(world);
+    size_t index = trade_start(scroll_offset, count) + (size_t)((int64_t)y - column.y) / layout.row_height;
     return index < count && index <= INT32_MAX ? (int32_t)index : -1;
 }
 
@@ -1868,6 +1903,14 @@ static const char *panel_item_name(const struct inq_world *world, const char *it
     return def && def->vis_name && def->vis_name[0] ? def->vis_name : item_id;
 }
 
+static const char *panel_inv_item_label(const struct inq_world *world,
+                                       const struct inq_world_inv_item *item)
+{
+    if (inq_world_inv_unidentified_count(item) >= item->count)
+        return inq_world_item_unidentified_label(world, item->item_id);
+    return item->vis_name[0] ? item->vis_name : panel_item_name(world, item->item_id);
+}
+
 static void push_combat_stats(struct panel_text *col, const struct inq_world *world,
                               int32_t step)
 {
@@ -1896,10 +1939,14 @@ static void push_inventory_panel(struct panel_text *left, struct panel_text *rig
     size_t inv_start = panel_clamped_scroll(scroll, world->inventory_count, inv_visible);
     for (size_t i = inv_start; i < world->inventory_count && left->y < left->bottom; ++i) {
         const struct inq_world_inv_item *item = &world->inventory[i];
-        const char *name = item->vis_name[0] ? item->vis_name
-                                            : panel_item_name(world, item->item_id);
-        if (item->count > 1u) {
-            snprintf(line, sizeof line, "%s x%" PRIu32, name, item->count);
+        const char *name = panel_inv_item_label(world, item);
+        const uint32_t unid = inq_world_inv_unidentified_count(item);
+        const uint32_t id_count = item->count - unid;
+        if (unid > 0u && id_count > 0u) {
+            snprintf(line, sizeof line, "%.100s x%" PRIu32 " (+%" PRIu32 "?)", name, id_count, unid);
+            name = line;
+        } else if (item->count > 1u) {
+            snprintf(line, sizeof line, "%.115s x%" PRIu32, name, item->count);
             name = line;
         }
         push_panel_row(left, step, name, panel_cream);
@@ -2394,9 +2441,22 @@ static void push_modal_line(struct panel_text text, struct inq_rect_i32 rect,
     push_panel_line(&text, line, color);
 }
 
+static void format_dur_tag(char *buf, size_t cap,
+                           int32_t min_dur, int32_t next_dur, int32_t max_dur)
+{
+    if (min_dur < next_dur)
+        snprintf(buf, cap, "[%" PRId32 "-%" PRId32 "/%" PRId32 "]",
+                 min_dur, next_dur, max_dur);
+    else
+        snprintf(buf, cap, "[%" PRId32 "/%" PRId32 "]", next_dur, max_dur);
+}
+
 static void push_trade_panel(struct inq_scene *scene, struct inq_world *world,
                              uint32_t vw, uint32_t vh, int32_t scroll_offset)
 {
+    struct inq_world_trade_row stock_rows[INQ_WORLD_TRADE_MAX_STOCK];
+    const size_t stock_count =
+        inq_world_trade_list_stock(world, stock_rows, INQ_WORLD_TRADE_MAX_STOCK);
     struct trade_layout layout = trade_layout(world, vw, vh);
     struct inq_rect_i32 backdrop = scale_ui_rect((const int32_t[4]){ 96, 128, 832, 496 }, vw, vh);
     const struct inq_rgba8 dark = { 20u, 18u, 24u, 255u };
@@ -2423,42 +2483,136 @@ static void push_trade_panel(struct inq_scene *scene, struct inq_world *world,
                     line, panel_gold);
     push_modal_line(text, scale_ui_rect((const int32_t[4]){ 118, 192, 382, 36 }, vw, vh),
                     "MERCHANT (Buy)", panel_gold);
+    const char *inventory_header = "INVENTORY (Sell)";
+    if (world->trade_mode == 1u)
+        inventory_header = "INVENTORY (Click to Repair)";
+    else if (world->trade_mode == 2u)
+        inventory_header = "INVENTORY (Click to Identify)";
     push_modal_line(text, scale_ui_rect((const int32_t[4]){ 524, 192, 382, 36 }, vw, vh),
-                    "INVENTORY (Sell)", panel_gold);
+                    inventory_header, panel_gold);
 
-    size_t start = trade_start(scroll_offset);
-    size_t counts[] = { inq_world_trade_stock_count(world), world->inventory_count };
+    size_t counts[] = { stock_count, world->inventory_count };
     for (size_t side = 0u; side < 2u; ++side) {
+        size_t start = trade_start(scroll_offset, counts[side]);
         struct inq_rect_i32 column = layout.columns[side];
         size_t visible = column.h / layout.row_height;
         struct inq_rect_i32 row = column;
         row.h = layout.row_height;
         for (size_t i = start; i < counts[side] && i - start < visible; ++i) {
+            char dur_tag[40] = "";
             if (side == 0u) {
-                int32_t price = 0;
-                const struct inq_item_def *entry = inq_world_trade_stock_item(world, i, &price);
+                const struct inq_world_trade_row *row_info = &stock_rows[i];
+                const struct inq_item_def *entry = row_info->item;
                 if (!entry)
                     continue;
                 const char *name = (entry->vis_name && entry->vis_name[0])
                     ? entry->vis_name : entry->name;
+                const uint32_t qty = row_info->qty;
+                const int32_t price = row_info->buy_price;
                 size_t rel = i - start;
-                if (rel < 8u)
-                    snprintf(line, sizeof line, "%zu. %s  %" PRId32 "g", rel + 1u, name, price);
+                const int32_t dur = row_info->durability;
+                const int32_t max_dur = row_info->max_durability;
+                const uint32_t worn_qty = row_info->worn_qty;
+                if (row_info->worn)
+                    format_dur_tag(dur_tag, sizeof dur_tag, row_info->min_durability, dur, max_dur);
+                if (row_info->worn && worn_qty < qty) {
+                    if (rel < 8u)
+                        snprintf(line, sizeof line, "%zu. %.32s %s x%" PRIu32 " (+%" PRIu32 ")  %" PRId32 "g",
+                                 rel + 1u, name, dur_tag, worn_qty, qty - worn_qty, price);
+                    else
+                        snprintf(line, sizeof line, "%.32s %s x%" PRIu32 " (+%" PRIu32 ")  %" PRId32 "g",
+                                 name, dur_tag, worn_qty, qty - worn_qty, price);
+                } else if (row_info->worn) {
+                    if (rel < 8u)
+                        snprintf(line, sizeof line, "%zu. %.38s %s x%" PRIu32 "  %" PRId32 "g",
+                                 rel + 1u, name, dur_tag, qty, price);
+                    else
+                        snprintf(line, sizeof line, "%.38s %s x%" PRIu32 "  %" PRId32 "g",
+                                 name, dur_tag, qty, price);
+                } else if (rel < 8u)
+                    snprintf(line, sizeof line, "%zu. %.48s x%" PRIu32 "  %" PRId32 "g",
+                             rel + 1u, name, qty, price);
                 else
-                    snprintf(line, sizeof line, "%s  %" PRId32 "g", name, price);
+                    snprintf(line, sizeof line, "%.48s x%" PRIu32 "  %" PRId32 "g",
+                             name, qty, price);
             } else {
                 const struct inq_world_inv_item *item = &world->inventory[i];
-                const char *name = item->vis_name[0] ? item->vis_name
-                    : panel_item_name(world, item->item_id);
-                snprintf(line, sizeof line, "%s  x%" PRIu32 "  %" PRId32 "g",
-                         name, item->count, (int32_t)inq_world_trade_sell_price(world, i));
+                const char *name = panel_inv_item_label(world, item);
+                const uint32_t unid = inq_world_inv_unidentified_count(item);
+                const uint32_t id_count = item->count - unid;
+                const uint32_t worn_id = inq_world_inv_worn_id_count(item);
+                const int32_t next_dur = inq_world_inv_next_worn_durability(item);
+                const char *prefix = (id_count == 0u) ? "[?] " : "";
+                if (worn_id > 0u) {
+                    const int32_t min_dur = inq_world_inv_min_worn_durability(item, worn_id);
+                    format_dur_tag(dur_tag, sizeof dur_tag, min_dur, next_dur, item->max_durability);
+                }
+                if (world->trade_mode == 1u) {
+                    int64_t repair_cost = inq_world_trade_repair_cost(world, i);
+                    const uint32_t repair_n = worn_id;
+                    if (repair_cost > 0 && repair_n < item->count)
+                        snprintf(line, sizeof line, "%.34s %s x%" PRIu32 " (+%" PRIu32 ")  %" PRId64 "g",
+                                 name, dur_tag, repair_n,
+                                 item->count - repair_n, repair_cost);
+                    else if (repair_cost > 0)
+                        snprintf(line, sizeof line, "%s%.44s %s  %" PRId64 "g",
+                                 prefix, name, dur_tag, repair_cost);
+                    else
+                        snprintf(line, sizeof line, "%s%.48s  x%" PRIu32 "  -",
+                                 prefix, name, item->count);
+                } else if (world->trade_mode == 2u) {
+                    int64_t ident_cost = inq_world_trade_identify_cost(world, i);
+                    if (unid > 0u && ident_cost > 0)
+                        snprintf(line, sizeof line, "[?] %.48s  x%" PRIu32 "  %" PRId64 "g",
+                                 name, unid, ident_cost);
+                    else
+                        snprintf(line, sizeof line, "%s%.48s  x%" PRIu32 "  -",
+                                 prefix, name, item->count);
+                } else if (id_count == 0u) {
+                    snprintf(line, sizeof line, "[?] %.48s  x%" PRIu32 "  Unid",
+                             name, item->count);
+                } else if (unid > 0u) {
+                    snprintf(line, sizeof line, "%.40s x%" PRIu32 " (+%" PRIu32 "?)  %" PRId32 "g",
+                             name, id_count, unid, inq_world_trade_sell_price(world, i));
+                } else if (world->trade_mode == 0u && worn_id > 0u) {
+                    if (worn_id < item->count)
+                        snprintf(line, sizeof line, "%.34s %s x%" PRIu32 " (+%" PRIu32 ")  %" PRId32 "g",
+                                 name, dur_tag, worn_id,
+                                 item->count - worn_id, inq_world_trade_sell_price(world, i));
+                    else
+                        snprintf(line, sizeof line, "%.44s %s  %" PRId32 "g",
+                                 name, dur_tag,
+                                 inq_world_trade_sell_price(world, i));
+                } else {
+                    snprintf(line, sizeof line, "%.48s  x%" PRIu32 "  %" PRId32 "g",
+                             name, item->count, inq_world_trade_sell_price(world, i));
+                }
             }
             row.y = clamp_i32((int64_t)column.y + (int64_t)(i - start) * layout.row_height);
             push_modal_line(text, row, line, panel_cream);
         }
     }
-    push_modal_line(text, scale_ui_rect((const int32_t[4]){ 118, 566, 788, 44 }, vw, vh),
-                    "Click item to Buy/Sell  |  1-8 Buy  |  Esc Close", panel_cream);
+    const char *labels[] = { "[R] Repair", "[D] Identify", "[Esc] Close" };
+    const bool active[] = { world->trade_mode == 1u, world->trade_mode == 2u, false };
+    const bool available[] = {
+        inq_world_trade_can_repair(world), inq_world_trade_can_identify(world), true
+    };
+    const struct inq_rgba8 muted = { 136u, 132u, 128u, 255u };
+    for (int btn = INQ_TRADE_BTN_REPAIR; btn <= INQ_TRADE_BTN_EXIT; ++btn) {
+        struct inq_rect_i32 rect = trade_action_rect(vw, vh, btn);
+        (void)inq_scene_push_rect(scene, 3u, 28, rect, active[btn]
+                                  ? (struct inq_rgba8){ 75u, 58u, 30u, 255u }
+                                  : (struct inq_rgba8){ 30u, 26u, 24u, 255u });
+        uint32_t inset = rect.w / 12u;
+        int64_t spare_h = (int64_t)rect.h - inq_render_measure_bfi_height(text.font, 0, labels[btn]);
+        uint32_t top = spare_h > 0 ? (uint32_t)(spare_h / 2) : 0u;
+        rect.x = clamp_i32((int64_t)rect.x + inset);
+        rect.y = clamp_i32((int64_t)rect.y + top);
+        rect.w -= 2u * inset;
+        rect.h -= top;
+        push_modal_line(text, rect, labels[btn],
+                        active[btn] ? panel_gold : (available[btn] ? panel_cream : muted));
+    }
 }
 
 static void push_cutscene_panel(struct inq_scene *scene, struct inq_world *world,

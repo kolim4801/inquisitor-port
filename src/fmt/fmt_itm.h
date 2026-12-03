@@ -17,6 +17,7 @@ struct inq_item_def {
     uint8_t type;
     int32_t price, max_durability, quality, hit_min, hit_max, accuracy;
     int32_t req_level, potion_type, magic_type, rest_time;
+    int32_t dif_of_ident, dif_of_repair;
     uint32_t flags;
     bool two_handed;
 };

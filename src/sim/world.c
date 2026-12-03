@@ -19,6 +19,10 @@
 enum world_asset { ASSET_GFX, ASSET_MAP, ASSET_MPS, ASSET_FONT, ASSET_CHR };
 
 static int32_t get_script_var(const struct inq_world *w, const char *scope, const char *name);
+static bool has_script_var(const struct inq_world *w, const char *scope, const char *name);
+static bool reserve_script_vars(struct inq_world *w, size_t extra);
+static void set_script_var(struct inq_world *w, const char *scope, const char *name,
+                           int32_t value);
 static bool write_dlg_var(struct inq_world *w, const char *scope, const char *name,
                           int32_t value);
 static void snap_spawn_walkable(const struct inq_world *w, int32_t *x, int32_t *y);
@@ -594,10 +598,13 @@ struct npc_xml {
     const char *target_id;
     bool active, in_char_attribs, in_default_weapon, in_default_armour;
     bool in_sounds;
+    bool in_items, in_item;
+    size_t depth;
     enum {
         NPC_NO_FIELD, NPC_NAME, NPC_LAYER, NPC_DIALOGUE, NPC_LEVEL, NPC_AIFLAGS,
         NPC_ATTS, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_MIN_MONEY,
-        NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR, NPC_SFX_HIT, NPC_SFX_DEATH
+        NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR, NPC_SFX_HIT, NPC_SFX_DEATH,
+        NPC_SHOP_ITEMS, NPC_ABILITIES, NPC_SHOP_ITEM_NAME
     } field;
     char id[41];
     char layer[64];
@@ -612,6 +619,20 @@ struct npc_xml {
     int32_t str, dex, con, intel, cha;
     int32_t alignment, exp_gain, vis_range, min_money, max_money;
     uint32_t ai_flags;
+    uint32_t shop_type_mask;
+    uint8_t skill_smith, skill_identify;
+    uint32_t pending_shop_type_mask;
+    uint8_t pending_skill_smith, pending_skill_identify;
+    size_t shop_num_idx;
+    unsigned shop_num_val;
+    bool shop_num_active, shop_num_digits, shop_num_neg, shop_num_bad;
+    char shop_items[INQ_WORLD_NPC_MAX_SHOP_ITEMS][51];
+    size_t shop_item_count;
+    char raw_shop[512];
+    size_t raw_shop_len;
+    bool raw_shop_overflow;
+    bool shop_items_overflow;
+    bool *failed;
 };
 
 static void normalize_char_sfx(const char *raw, size_t len, char *out, size_t cap)
@@ -685,6 +706,113 @@ static void finalize_npc_sfx(struct npc_xml *ctx)
     ctx->raw_sfx_comment = false;
 }
 
+static void commit_npc_shop_number(struct npc_xml *ctx)
+{
+    if (!ctx->shop_num_active)
+        return;
+    if (!ctx->shop_num_digits) {
+        ctx->shop_num_bad = true;
+        ctx->shop_num_active = false;
+        return;
+    }
+    if (!ctx->shop_num_bad) {
+        const bool abilities = ctx->field == NPC_ABILITIES;
+        const size_t limit = abilities ? 33u : 17u;
+        if (ctx->shop_num_idx < limit) {
+            if (!abilities) {
+                if (ctx->shop_num_val != 0u)
+                    ctx->pending_shop_type_mask |= UINT32_C(1) << ctx->shop_num_idx;
+            } else if (ctx->shop_num_idx == 24u || ctx->shop_num_idx == 32u) {
+                uint8_t skill = ctx->shop_num_neg ? 0u
+                    : (uint8_t)(ctx->shop_num_val > 100u ? 100u : ctx->shop_num_val);
+                if (ctx->shop_num_idx == 24u)
+                    ctx->pending_skill_smith = skill;
+                else
+                    ctx->pending_skill_identify = skill;
+            }
+            ++ctx->shop_num_idx;
+        }
+    }
+    ctx->shop_num_active = false;
+    ctx->shop_num_digits = false;
+    ctx->shop_num_neg = false;
+    ctx->shop_num_val = 0u;
+}
+
+static void feed_npc_shop_numbers(struct npc_xml *ctx, const char *text, size_t len)
+{
+    for (size_t i = 0u; i < len && !ctx->shop_num_bad; ++i) {
+        char c = text[i];
+        if (isspace((unsigned char)c)) {
+            commit_npc_shop_number(ctx);
+        } else if (!ctx->shop_num_active && (c == '-' || c == '+')) {
+            ctx->shop_num_active = true;
+            ctx->shop_num_digits = false;
+            ctx->shop_num_neg = (c == '-');
+            ctx->shop_num_val = 0u;
+        } else if (c >= '0' && c <= '9') {
+            ctx->shop_num_active = true;
+            ctx->shop_num_digits = true;
+            if (ctx->shop_num_val < 100u)
+                ctx->shop_num_val = ctx->shop_num_val * 10u + (unsigned)(c - '0');
+        } else {
+            ctx->shop_num_bad = true;
+            ctx->shop_num_active = false;
+        }
+    }
+}
+
+static void finalize_npc_shop(struct npc_xml *ctx)
+{
+    if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES) {
+        commit_npc_shop_number(ctx);
+        if (!ctx->shop_num_bad) {
+            if (ctx->field == NPC_SHOP_ITEMS) {
+                ctx->shop_type_mask = ctx->pending_shop_type_mask;
+            } else {
+                ctx->skill_smith = ctx->pending_skill_smith;
+                ctx->skill_identify = ctx->pending_skill_identify;
+            }
+        }
+        ctx->pending_shop_type_mask = 0u;
+        ctx->pending_skill_smith = 0u;
+        ctx->pending_skill_identify = 0u;
+        ctx->shop_num_idx = 0u;
+        ctx->shop_num_val = 0u;
+        ctx->shop_num_active = ctx->shop_num_digits = ctx->shop_num_neg = ctx->shop_num_bad = false;
+    } else if (ctx->field == NPC_SHOP_ITEM_NAME) {
+        if (ctx->raw_shop_overflow) {
+            ctx->shop_items_overflow = true;
+        } else {
+            const char *text = ctx->raw_shop;
+            size_t len = ctx->raw_shop_len;
+            trim_slice(&text, &len);
+            if (len >= sizeof(ctx->shop_items[0])) {
+                ctx->shop_items_overflow = true;
+            } else if (len > 0u) {
+                char name[sizeof(ctx->shop_items[0])];
+                copy_slice(name, sizeof(name), text, len);
+                size_t i = 0u;
+                for (; i < ctx->shop_item_count; ++i) {
+                    if (eq_ascii_ci(ctx->shop_items[i], name))
+                        break;
+                }
+                if (i == ctx->shop_item_count) {
+                    if (i < INQ_WORLD_NPC_MAX_SHOP_ITEMS)
+                        copy_slice(ctx->shop_items[ctx->shop_item_count++],
+                                   sizeof(ctx->shop_items[0]), text, len);
+                    else
+                        ctx->shop_items_overflow = true;
+                }
+            }
+        }
+    } else {
+        return;
+    }
+    ctx->raw_shop_len = 0u;
+    ctx->raw_shop_overflow = false;
+}
+
 static bool scan_npc(const struct inq_xml_tok *tok, void *user)
 {
     struct npc_xml *ctx = user;
@@ -706,6 +834,22 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                     ctx->raw_sfx[ctx->raw_sfx_len++] = c;
                 else if (!isspace((unsigned char)c))
                     ctx->raw_sfx_overflow = true;
+            }
+            return true;
+        }
+        if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES) {
+            feed_npc_shop_numbers(ctx, tok->text, tok->text_len);
+            return true;
+        }
+        if (ctx->field == NPC_SHOP_ITEM_NAME) {
+            for (size_t i = 0u; i < tok->text_len; ++i) {
+                char c = tok->text[i];
+                if (ctx->raw_shop_len == 0u && isspace((unsigned char)c))
+                    continue;
+                if (ctx->raw_shop_len < sizeof(ctx->raw_shop))
+                    ctx->raw_shop[ctx->raw_shop_len++] = c;
+                else if (!isspace((unsigned char)c))
+                    ctx->raw_shop_overflow = true;
             }
             return true;
         }
@@ -753,6 +897,13 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
     }
 
     finalize_npc_sfx(ctx);
+    finalize_npc_shop(ctx);
+    if (ctx->active && !tag_is(tok, "CharType")) {
+        if (tok->kind == INQ_XML_TOK_OPEN)
+            ++ctx->depth;
+        else if (tok->kind == INQ_XML_TOK_CLOSE && ctx->depth)
+            --ctx->depth;
+    }
     if (tag_is(tok, "CharType")) {
         if (tok->kind == INQ_XML_TOK_CLOSE && ctx->active && ctx->id[0] &&
             (!ctx->target_id || eq_ascii_ci(ctx->id, ctx->target_id) ||
@@ -769,13 +920,24 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                     if (!eq_ascii_ci(ctx->id, npc->id) &&
                         !(ctx->dialogue[0] && eq_ascii_ci(ctx->dialogue, npc->id)))
                         continue;
-                    copy_slice(npc->id, sizeof(npc->id), ctx->id, strlen(ctx->id));
                 } else if (!slice_equal(ctx->id, strlen(ctx->id), npc->id)) {
                     continue;
                 }
+                if (ctx->shop_items_overflow) {
+                    if (ctx->failed)
+                        *ctx->failed = true;
+                    return false;
+                }
+                if (npc->map_index == SIZE_MAX)
+                    copy_slice(npc->id, sizeof(npc->id), ctx->id, strlen(ctx->id));
                 memcpy(npc->dialogue, ctx->dialogue, sizeof(npc->dialogue));
                 memcpy(npc->sfx_hit, ctx->sfx_hit, sizeof(npc->sfx_hit));
                 memcpy(npc->sfx_death, ctx->sfx_death, sizeof(npc->sfx_death));
+                npc->shop_type_mask = ctx->shop_type_mask;
+                npc->skill_smith = ctx->skill_smith;
+                npc->skill_identify = ctx->skill_identify;
+                memcpy(npc->shop_items, ctx->shop_items, sizeof(npc->shop_items));
+                npc->shop_item_count = ctx->shop_item_count;
                 npc->level = ctx->level;
                 npc->ai_flags = ctx->ai_flags;
                 npc->max_hp = clamp_coord(20 + (int64_t)ctx->con * 4 + (int64_t)level * 8,
@@ -803,8 +965,16 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             }
         }
         *ctx = (struct npc_xml){ .w = ctx->w, .target_id = ctx->target_id,
+                                 .failed = ctx->failed,
                                  .active = tok->kind == INQ_XML_TOK_OPEN,
                                  .level = 1 };
+    } else if (tag_is(tok, "items")) {
+        ctx->in_items = tok->kind == INQ_XML_TOK_OPEN;
+        ctx->in_item = false;
+        ctx->field = NPC_NO_FIELD;
+    } else if (ctx->in_items && tag_is(tok, "item")) {
+        ctx->in_item = tok->kind == INQ_XML_TOK_OPEN;
+        ctx->field = NPC_NO_FIELD;
     } else if (tag_is(tok, "CharAttribs")) {
         ctx->in_char_attribs = tok->kind == INQ_XML_TOK_OPEN;
         ctx->field = NPC_NO_FIELD;
@@ -821,7 +991,10 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
         ctx->field = NPC_NO_FIELD;
         if (!ctx->active || tok->kind != INQ_XML_TOK_OPEN)
             return true;
-        if (ctx->in_sounds) {
+        if (ctx->in_items) {
+            if (ctx->in_item && tag_is(tok, "name"))
+                ctx->field = NPC_SHOP_ITEM_NAME;
+        } else if (ctx->in_sounds) {
             if (tag_is(tok, "hit"))
                 ctx->field = NPC_SFX_HIT;
             else if (tag_is(tok, "death"))
@@ -855,8 +1028,26 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 ctx->field = NPC_LEVEL;
             else if (tag_is(tok, "AIFlags"))
                 ctx->field = NPC_AIFLAGS;
+            else if (tag_is(tok, "Abilities"))
+                ctx->field = NPC_ABILITIES;
+        } else if (ctx->depth == 1u && tag_is(tok, "ShopItems")) {
+            ctx->field = NPC_SHOP_ITEMS;
         } else if (tag_is(tok, "MainLayer"))
             ctx->field = NPC_LAYER;
+        if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES ||
+            ctx->field == NPC_SHOP_ITEM_NAME) {
+            ctx->pending_shop_type_mask = 0u;
+            ctx->pending_skill_smith = 0u;
+            ctx->pending_skill_identify = 0u;
+            ctx->raw_shop_len = 0u;
+            ctx->raw_shop_overflow = false;
+            ctx->shop_num_idx = 0u;
+            ctx->shop_num_val = 0u;
+            ctx->shop_num_active = false;
+            ctx->shop_num_digits = false;
+            ctx->shop_num_neg = false;
+            ctx->shop_num_bad = false;
+        }
     }
     return true;
 }
@@ -923,15 +1114,17 @@ static void load_desc(struct inq_world *w, const char *path, const char *entry_t
     }
 }
 
-static void load_npc_types(struct inq_world *w, const char *target_id)
+static bool load_npc_types(struct inq_world *w, const char *target_id)
 {
+    bool failed = false;
     size_t len;
     char *xml = load_xml(w, "data/main.cht", &len);
     if (xml) {
-        struct npc_xml ctx = { .w = w, .target_id = target_id };
+        struct npc_xml ctx = { .w = w, .target_id = target_id, .failed = &failed };
         inq_textxml_scan(xml, len, scan_npc, &ctx);
         free(xml);
     }
+    return !failed;
 }
 
 static void remove_live_npc_at(struct inq_world *w, size_t idx)
@@ -944,7 +1137,7 @@ static void remove_live_npc_at(struct inq_world *w, size_t idx)
     else if (w->active_npc_index > index)
         --w->active_npc_index;
     if (w->trade_npc_index == index)
-        w->trade_npc_index = -1;
+        inq_world_trade_close(w);
     else if (w->trade_npc_index > index)
         --w->trade_npc_index;
     if (w->pending_kind == INQ_INTERACT_NPC) {
@@ -994,10 +1187,12 @@ static struct inq_world_npc *spawn_script_npc(struct inq_world *w, const char *n
         return NULL;
     struct inq_world_npc *npc = &w->npcs[w->npc_count++];
     init_synthetic_npc(w, npc, npc_id, x, y, SIZE_MAX);
-    if (w->vfs) {
-        load_npc_types(w, npc_id);
-        load_desc(w, "local/chtdesc.txt", "chtype", true, npc_id);
+    if (w->vfs && !load_npc_types(w, npc_id)) {
+        --w->npc_count;
+        return NULL;
     }
+    if (w->vfs)
+        load_desc(w, "local/chtdesc.txt", "chtype", true, npc_id);
     if (force_friendly)
         npc->hostile = false;
     return npc;
@@ -1019,7 +1214,7 @@ static int32_t script_npc_var(const struct inq_world *w, const char *scope,
     return 0;
 }
 
-static void apply_script_npc_positions(struct inq_world *w, const char *nh_scope,
+static bool apply_script_npc_positions(struct inq_world *w, const char *nh_scope,
                                        const char *nx_scope, const char *ny_scope)
 {
     for (size_t i = 0u; i < w->npc_count;) {
@@ -1038,7 +1233,7 @@ static void apply_script_npc_positions(struct inq_world *w, const char *nh_scope
     }
 
     if (!nx_scope || !ny_scope || !nh_scope)
-        return;
+        return true;
     for (size_t i = 0u; i < w->script_flag_count && w->npc_count < INQ_WORLD_MAX_NPCS; ++i) {
         const struct inq_world_script_var *var = &w->script_flags[i];
         if (var->value <= 0 || strcmp(var->scope, nx_scope) != 0 || !var->name[0] ||
@@ -1055,10 +1250,13 @@ static void apply_script_npc_positions(struct inq_world *w, const char *nh_scope
         if (j == w->npc_count) {
             struct inq_world_npc *npc = &w->npcs[w->npc_count++];
             init_synthetic_npc(w, npc, var->name, var->value - 1, ny - 1, SIZE_MAX);
-            if (w->vfs)
-                load_npc_types(w, npc->id);
+            if (w->vfs && !load_npc_types(w, npc->id)) {
+                --w->npc_count;
+                return false;
+            }
         }
     }
+    return true;
 }
 
 static bool script_npc_is_friendly(const struct inq_world *w, const char *lf_scope,
@@ -1070,7 +1268,7 @@ static bool script_npc_is_friendly(const struct inq_world *w, const char *lf_sco
             (lf_scope && get_script_var(w, lf_scope, id_lower) != 0));
 }
 
-static void load_npcs(struct inq_world *w)
+static bool load_npcs(struct inq_world *w)
 {
     w->npc_count = w->level_map.npc_count;
     if (w->npc_count > INQ_WORLD_MAX_NPCS)
@@ -1095,8 +1293,8 @@ static void load_npcs(struct inq_world *w)
         }
     }
 
-    if (w->npc_count > 0u)
-        load_npc_types(w, NULL);
+    if (w->npc_count > 0u && !load_npc_types(w, NULL))
+        return false;
 
     char nh_scope[48], nx_scope[48], ny_scope[48], lf_scope[48];
     bool has_level_scopes = false;
@@ -1109,9 +1307,10 @@ static void load_npcs(struct inq_world *w)
                            nx_len >= 0 && (size_t)nx_len < sizeof(nx_scope) &&
                            ny_len >= 0 && (size_t)ny_len < sizeof(ny_scope) &&
                            lf_len >= 0 && (size_t)lf_len < sizeof(lf_scope);
-        apply_script_npc_positions(w, has_level_scopes ? nh_scope : NULL,
-                                   has_level_scopes ? nx_scope : NULL,
-                                   has_level_scopes ? ny_scope : NULL);
+        if (!apply_script_npc_positions(w, has_level_scopes ? nh_scope : NULL,
+                                        has_level_scopes ? nx_scope : NULL,
+                                        has_level_scopes ? ny_scope : NULL))
+            return false;
     }
 
     if (w->npc_count > 0u) {
@@ -1143,6 +1342,7 @@ static void load_npcs(struct inq_world *w)
                 npc->hostile = false;
         }
     }
+    return true;
 }
 
 static size_t find_level_delta(const struct inq_world *w, const char *level_lower,
@@ -1484,7 +1684,7 @@ static void clear_pending_movie(struct inq_world *w)
 
 static void reset_runtime_ui_extras(struct inq_world *w)
 {
-    w->trade_npc_index = -1;
+    inq_world_trade_close(w);
     clear_pending_movie(w);
     w->active_movie[0] = '\0';
     w->active_movie_quit_after = false;
@@ -1515,7 +1715,7 @@ static void free_level_content(struct inq_world *w)
     w->move_dir_x = w->move_dir_y = 0;
     w->pending_kind = INQ_INTERACT_NONE;
     w->pending_index = w->active_npc_index = -1;
-    w->trade_npc_index = -1;
+    inq_world_trade_close(w);
 }
 
 static bool level_gfx_exists(struct inq_vfs *vfs, const char *level_name)
@@ -1635,7 +1835,8 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
     w->player_x_q16 = (int64_t)spawn_x * WORLD_Q16;
     w->player_y_q16 = (int64_t)spawn_y * WORLD_Q16;
 
-    load_npcs(w);
+    if (!load_npcs(w))
+        return false;
     if (w->ground_item_count > 0u)
         load_desc(w, "local/itdesc.txt", "item", false, NULL);
     inq_world_update_camera(w, vw, vh);
@@ -2035,6 +2236,339 @@ void inq_world_destroy(struct inq_world *w)
     memset(w, 0, sizeof(*w));
 }
 
+static const struct inq_item_def *inv_item_def(const struct inq_world *w,
+                                              const struct inq_world_inv_item *item)
+{
+    return w->has_itm_db ? inq_itm_find(&w->itm_db, item->item_id) : NULL;
+}
+
+uint32_t inq_world_inv_unidentified_count(const struct inq_world_inv_item *item)
+{
+    if (!item || item->count == 0u)
+        return 0u;
+    uint32_t u = item->unidentified_count;
+    if (u == 0u && item->unidentified)
+        u = item->count;
+    return u > item->count ? item->count : u;
+}
+
+uint32_t inq_world_inv_worn_unid_count(const struct inq_world_inv_item *item)
+{
+    if (!item || item->count == 0u || item->max_durability <= 0)
+        return 0u;
+    const uint32_t u = inq_world_inv_unidentified_count(item);
+    if (u == 0u)
+        return 0u;
+    if (item->worn_unid_count > 0u)
+        return item->worn_unid_durability < item->max_durability
+            ? (item->worn_unid_count > u ? u : item->worn_unid_count) : 0u;
+    if (item->worn_count == 0u && item->durability < item->max_durability)
+        return u;
+    return 0u;
+}
+
+uint32_t inq_world_inv_worn_id_count(const struct inq_world_inv_item *item)
+{
+    if (!item || item->count == 0u || item->max_durability <= 0)
+        return 0u;
+    const uint32_t id_cap = item->count - inq_world_inv_unidentified_count(item);
+    const uint32_t wu = inq_world_inv_worn_unid_count(item);
+    if (id_cap == 0u || item->durability >= item->max_durability)
+        return 0u;
+    if (item->worn_count == 0u && wu == 0u)
+        return id_cap;
+    if (item->worn_count <= wu)
+        return 0u;
+    const uint32_t wid = item->worn_count - wu;
+    return wid > id_cap ? id_cap : wid;
+}
+
+uint32_t inq_world_inv_worn_count(const struct inq_world_inv_item *item)
+{
+    return inq_world_inv_worn_id_count(item) + inq_world_inv_worn_unid_count(item);
+}
+
+static uint32_t worn_pool_remainder(uint32_t n, int32_t q, uint32_t r, int32_t max_dur)
+{
+    return q < max_dur - 1 && r < n ? r : 0u;
+}
+
+int32_t inq_world_inv_next_worn_durability(const struct inq_world_inv_item *item)
+{
+    if (!item || item->max_durability <= 0)
+        return 0;
+    const uint32_t worn = inq_world_inv_worn_id_count(item);
+    if (worn == 0u)
+        return item->max_durability;
+    const int32_t q = clamp_coord(item->durability, 0, item->max_durability - 1);
+    return q + (worn_pool_remainder(worn, q, item->durability_rem,
+                                    item->max_durability) > 0u ? 1 : 0);
+}
+
+int32_t inq_world_inv_min_worn_durability(const struct inq_world_inv_item *item, uint32_t count)
+{
+    if (!item || item->max_durability <= 0)
+        return 0;
+    const uint32_t worn = inq_world_inv_worn_id_count(item);
+    if (worn == 0u || count == 0u)
+        return item->max_durability;
+    const uint32_t take = count < worn ? count : worn;
+    const int32_t q = clamp_coord(item->durability, 0, item->max_durability - 1);
+    const uint32_t rem = worn_pool_remainder(worn, q, item->durability_rem,
+                                             item->max_durability);
+    return (rem > 0u && take <= rem) ? q + 1 : q;
+}
+
+static void worn_pool_push(uint32_t cur_n, int32_t cur_q, uint32_t cur_r,
+                           int32_t add_dur, int32_t max_dur,
+                           uint32_t *out_n, int32_t *out_q, uint32_t *out_r)
+{
+    add_dur = clamp_coord(add_dur, 0, max_dur - 1);
+    if (cur_n == 0u) {
+        *out_n = 1u;
+        *out_q = add_dur;
+        *out_r = 0u;
+        return;
+    }
+    cur_q = clamp_coord(cur_q, 0, max_dur - 1);
+    cur_r = worn_pool_remainder(cur_n, cur_q, cur_r, max_dur);
+
+    const uint64_t next_n = (uint64_t)cur_n + 1u;
+    const uint64_t sum = (uint64_t)(uint32_t)cur_q * cur_n + cur_r + (uint32_t)add_dur;
+    *out_n = (uint32_t)next_n;
+    *out_q = (int32_t)(sum / next_n);
+    *out_r = (uint32_t)(sum % next_n);
+}
+
+static void worn_pool_merge(uint32_t n1, int32_t q1, uint32_t r1,
+                            uint32_t n2, int32_t q2, uint32_t r2, int32_t max_dur,
+                            uint32_t *out_n, int32_t *out_q, uint32_t *out_r)
+{
+    q1 = clamp_coord(q1, 0, max_dur - 1);
+    q2 = clamp_coord(q2, 0, max_dur - 1);
+    r1 = worn_pool_remainder(n1, q1, r1, max_dur);
+    r2 = worn_pool_remainder(n2, q2, r2, max_dur);
+    if (n1 == 0u) {
+        *out_n = n2;
+        *out_q = q2;
+        *out_r = r2;
+    } else if (n2 == 0u) {
+        *out_n = n1;
+        *out_q = q1;
+        *out_r = r1;
+    } else {
+        const uint64_t total_n = (uint64_t)n1 + n2;
+        const uint64_t sum = (uint64_t)(uint32_t)q1 * n1 + r1 +
+                             (uint64_t)(uint32_t)q2 * n2 + r2;
+        *out_n = (uint32_t)total_n;
+        *out_q = (int32_t)(sum / total_n);
+        *out_r = (uint32_t)(sum % total_n);
+    }
+}
+
+static uint32_t inv_identified_count(const struct inq_world_inv_item *item)
+{
+    return item->count - inq_world_inv_unidentified_count(item);
+}
+
+static void sync_inv_item_meta(const struct inq_world *w, struct inq_world_inv_item *item)
+{
+    const struct inq_item_def *def = inv_item_def(w, item);
+    if (def)
+        item->max_durability = def->max_durability;
+
+    char item_lower[sizeof(w->script_flags[0].name)];
+    const bool has_key = lower_copy_token(item->item_id, item_lower, sizeof item_lower);
+    int32_t uid = has_key && has_script_var(w, "$inv_uid", item_lower)
+        ? get_script_var(w, "$inv_uid", item_lower) : 0;
+    item->unidentified_count = uid > 0
+        ? ((uint32_t)uid > item->count ? item->count : (uint32_t)uid) : 0u;
+    item->unidentified = item->unidentified_count > 0u;
+    const uint32_t u = item->unidentified_count;
+    const uint32_t id_cap = item->count - u;
+    const int32_t max_dur = item->max_durability;
+    if (max_dur <= 0) {
+        item->worn_count = 0u;
+        item->durability = 0;
+        item->durability_rem = 0u;
+        item->worn_unid_count = 0u;
+        item->worn_unid_durability = 0;
+        item->worn_unid_rem = 0u;
+        return;
+    }
+
+    const int32_t v_id = has_key ? get_script_var(w, "$inv_dur", item_lower) : 0;
+    const int32_t wu_var = u > 0u && has_key ? get_script_var(w, "$inv_wu", item_lower) : 0;
+    uint32_t w_unid = wu_var > 0 ? ((uint32_t)wu_var > u ? u : (uint32_t)wu_var) : 0u;
+    const int32_t v_unid = w_unid > 0u && has_key ? get_script_var(w, "$inv_wud", item_lower) : 0;
+    /* Legacy saves stored the combined worn count in $inv_w. */
+    const bool legacy_shared_pool = v_unid <= 0 && wu_var > 0;
+    uint32_t w_id = 0u;
+    int32_t q_id = max_dur;
+    uint32_t r_id = 0u;
+    int32_t q_unid = max_dur;
+    uint32_t r_unid = 0u;
+    if (legacy_shared_pool) {
+        if (v_id <= 0) {
+            w_unid = 0u;
+        } else {
+            const int32_t q = clamp_coord(v_id - 1, 0, max_dur - 1);
+            const int32_t w_var = id_cap > 0u && has_key ? get_script_var(w, "$inv_w", item_lower) : 0;
+            if (id_cap > 0u && w_var > 0) {
+                w_id = (uint32_t)w_var > w_unid ? (uint32_t)w_var - w_unid : 0u;
+                if (w_id > id_cap)
+                    w_id = id_cap;
+            }
+            const uint32_t w_total = w_id + w_unid;
+            const int32_t dr = has_key ? get_script_var(w, "$inv_dr", item_lower) : 0;
+            const uint32_t rem = worn_pool_remainder(w_total, q, dr > 0 ? (uint32_t)dr : 0u, max_dur);
+            const uint32_t give_id = rem < w_id ? rem : w_id;
+            const uint32_t give_unid = rem - give_id;
+            if (w_id > 0u) {
+                if (give_id == w_id) {
+                    q_id = q + 1;
+                    r_id = 0u;
+                } else {
+                    q_id = q;
+                    r_id = give_id;
+                }
+            }
+            if (w_unid > 0u) {
+                q_unid = q;
+                r_unid = give_unid;
+            }
+        }
+    } else {
+        if (w_unid > 0u && v_unid > 0) {
+            q_unid = clamp_coord(v_unid - 1, 0, max_dur - 1);
+            const int32_t wur = get_script_var(w, "$inv_wur", item_lower);
+            r_unid = worn_pool_remainder(w_unid, q_unid, wur > 0 ? (uint32_t)wur : 0u, max_dur);
+        } else {
+            w_unid = 0u;
+        }
+
+        const int32_t w_var = id_cap > 0u && has_key ? get_script_var(w, "$inv_w", item_lower) : 0;
+        if (v_id > 0 && id_cap > 0u) {
+            if (w_var > 0) {
+                w_id = (uint32_t)w_var;
+            } else if (w_unid == 0u) {
+                w_id = id_cap;
+            }
+            if (w_id > id_cap)
+                w_id = id_cap;
+        }
+        if (w_id > 0u) {
+            q_id = clamp_coord(v_id - 1, 0, max_dur - 1);
+            const int32_t dr = get_script_var(w, "$inv_dr", item_lower);
+            r_id = worn_pool_remainder(w_id, q_id, dr > 0 ? (uint32_t)dr : 0u, max_dur);
+        }
+    }
+
+    item->worn_count = w_id + w_unid;
+    item->durability = w_id > 0u ? q_id : q_unid;
+    item->durability_rem = r_id;
+    item->worn_unid_count = w_unid;
+    item->worn_unid_durability = q_unid;
+    item->worn_unid_rem = r_unid;
+}
+
+void inq_world_clear_inv_item_meta(struct inq_world *w, const char *item_id)
+{
+    if (!w || !item_id || !item_id[0])
+        return;
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (!lower_copy_token(item_id, item_lower, sizeof item_lower))
+        return;
+    if (has_script_var(w, "$inv_dur", item_lower))
+        set_script_var(w, "$inv_dur", item_lower, 0);
+    if (has_script_var(w, "$inv_w", item_lower))
+        set_script_var(w, "$inv_w", item_lower, 0);
+    if (has_script_var(w, "$inv_dr", item_lower))
+        set_script_var(w, "$inv_dr", item_lower, 0);
+    if (has_script_var(w, "$inv_wu", item_lower))
+        set_script_var(w, "$inv_wu", item_lower, 0);
+    if (has_script_var(w, "$inv_uid", item_lower))
+        set_script_var(w, "$inv_uid", item_lower, 0);
+    if (has_script_var(w, "$inv_wud", item_lower))
+        set_script_var(w, "$inv_wud", item_lower, 0);
+    if (has_script_var(w, "$inv_wur", item_lower))
+        set_script_var(w, "$inv_wur", item_lower, 0);
+}
+
+bool inq_world_equip_durability_reserve(struct inq_world *w)
+{
+    return w && reserve_script_vars(w, 10u);
+}
+
+bool inq_world_get_equip_durability(const struct inq_world *w, enum inq_equip_slot slot,
+                                    int32_t *out_durability, int32_t *out_max_durability)
+{
+    if (out_durability)
+        *out_durability = 0;
+    if (out_max_durability)
+        *out_max_durability = 0;
+    if (!w || (unsigned)slot >= INQ_EQUIP_COUNT || !w->equip[slot][0])
+        return false;
+    const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, w->equip[slot]) : NULL;
+    const int32_t max_dur = def ? def->max_durability : 0;
+    if (out_max_durability)
+        *out_max_durability = max_dur;
+    if (out_durability)
+        *out_durability = max_dur;
+    if (max_dur <= 0)
+        return false;
+    char slot_key[2] = { (char)('0' + (int)slot), '\0' };
+    int32_t v = has_script_var(w, "$eq_dur", slot_key) ? get_script_var(w, "$eq_dur", slot_key) : 0;
+    if (v <= 0)
+        return false;
+    int32_t dur = clamp_coord(v - 1, 0, max_dur - 1);
+    if (out_durability)
+        *out_durability = dur;
+    return true;
+}
+
+bool inq_world_set_equip_durability(struct inq_world *w, enum inq_equip_slot slot,
+                                    int32_t durability, int32_t max_durability)
+{
+    if (!w || (unsigned)slot >= INQ_EQUIP_COUNT)
+        return false;
+    char slot_key[2] = { (char)('0' + (int)slot), '\0' };
+    if (max_durability <= 0 || durability >= max_durability) {
+        if (has_script_var(w, "$eq_dur", slot_key))
+            set_script_var(w, "$eq_dur", slot_key, 0);
+        return true;
+    }
+    durability = clamp_coord(durability, 0, max_durability - 1);
+    return write_dlg_var(w, "$eq_dur", slot_key, durability + 1);
+}
+
+const char *inq_world_item_unidentified_label(const struct inq_world *w, const char *item_id)
+{
+    static const char *const unid_by_type[] = {
+        "Unidentified Armor",  "Unidentified Shield", "Unidentified Weapon",
+        "Unidentified Potion", "Unidentified Seal",   "Unidentified Ammo",
+        "Unidentified Key",    "Unidentified Helm",   "Unidentified Boots",
+        "Unidentified Gloves", "Unidentified Amulet", "Unidentified Ring",
+        "Unidentified Belt",   "Unidentified Gold",   "Unidentified Item",
+        "Unidentified Tome",   "Unidentified Scroll"
+    };
+    if (w && w->has_itm_db && item_id && item_id[0]) {
+        const struct inq_item_def *def = inq_itm_find(&w->itm_db, item_id);
+        if (def && def->type < sizeof unid_by_type / sizeof unid_by_type[0])
+            return unid_by_type[def->type];
+    }
+    return "Unidentified Item";
+}
+
+static int32_t inv_max_durability(const struct inq_world *w,
+                                  const struct inq_world_inv_item *item);
+static bool set_inv_worn_pools(struct inq_world *w, size_t inv_idx,
+                               uint32_t w_id, int32_t q_id, uint32_t r_id,
+                               uint32_t w_unid, int32_t q_unid, uint32_t r_unid);
+static void extract_inv_pools(const struct inq_world_inv_item *item, int32_t max_dur,
+                              uint32_t *out_wid, int32_t *out_qid, uint32_t *out_rid,
+                              uint32_t *out_wu, int32_t *out_qu, uint32_t *out_ru);
+
 bool inq_world_add_inventory(struct inq_world *w, const char *item_id,
                              const char *vis_name, uint32_t count)
 {
@@ -2049,6 +2583,16 @@ bool inq_world_add_inventory(struct inq_world *w, const char *item_id,
         if (slice_equal(item_id, len, item->item_id)) {
             if (count > UINT32_MAX - item->count)
                 return false;
+            const int32_t max_dur = inv_max_durability(w, item);
+            uint32_t wid = 0u, rid = 0u, wu = 0u, ru = 0u;
+            int32_t qid = max_dur, qu = max_dur;
+            if (max_dur > 0)
+                extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+            if (wid > 0u || wu > 0u) {
+                if (!set_inv_worn_pools(w, i, wid, qid, rid, wu, qu, ru))
+                    return false;
+            }
+            item->unidentified_count = inq_world_inv_unidentified_count(item);
             item->count += count;
             return true;
         }
@@ -2056,11 +2600,263 @@ bool inq_world_add_inventory(struct inq_world *w, const char *item_id,
     if (w->inventory_count >= INQ_WORLD_MAX_INVENTORY)
         return false;
     struct inq_world_inv_item *item = &w->inventory[w->inventory_count++];
+    *item = (struct inq_world_inv_item){ 0 };
     if (!vis_name || !vis_name[0])
         vis_name = item_id;
     copy_slice(item->item_id, sizeof(item->item_id), item_id, len);
     copy_slice(item->vis_name, sizeof(item->vis_name), vis_name, strlen(vis_name));
     item->count = count;
+    const struct inq_item_def *def = inv_item_def(w, item);
+    if (def) {
+        item->max_durability = def->max_durability;
+        item->durability = def->max_durability;
+        item->worn_unid_durability = def->max_durability;
+    }
+    inq_world_clear_inv_item_meta(w, item->item_id);
+    return true;
+}
+
+static int32_t inv_max_durability(const struct inq_world *w,
+                                  const struct inq_world_inv_item *item)
+{
+    if (item->max_durability > 0)
+        return item->max_durability;
+    const struct inq_item_def *def = inv_item_def(w, item);
+    return def ? def->max_durability : 0;
+}
+
+static const char *const inv_id_pool_keys[] = { "$inv_w", "$inv_dur", "$inv_dr" };
+static const char *const inv_unid_pool_keys[] = { "$inv_wu", "$inv_wud", "$inv_wur" };
+
+static size_t inv_pool_missing_keys(const struct inq_world *w, const char *item_lower,
+                                    const char *const keys[], uint32_t n, uint32_t r)
+{
+    size_t need = 0u;
+    if (n > 0u) {
+        const size_t key_count = r > 0u ? 3u : 2u;
+        for (size_t i = 0u; i < key_count; ++i)
+            if (!has_script_var(w, keys[i], item_lower))
+                ++need;
+    }
+    return need;
+}
+
+static void write_inv_pool_meta(struct inq_world *w, const char *item_lower,
+                                const char *const keys[], uint32_t n, int32_t q,
+                                uint32_t r, bool existing_only)
+{
+    const int32_t values[] = { (int32_t)n, n > 0u ? q + 1 : 0, (int32_t)r };
+    for (size_t i = 0u; i < sizeof values / sizeof values[0]; ++i) {
+        if ((!existing_only && values[i] > 0) || has_script_var(w, keys[i], item_lower))
+            set_script_var(w, keys[i], item_lower, values[i]);
+    }
+}
+
+static bool set_inv_worn_pools(struct inq_world *w, size_t inv_idx,
+                               uint32_t w_id, int32_t q_id, uint32_t r_id,
+                               uint32_t w_unid, int32_t q_unid, uint32_t r_unid)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    const int32_t max_dur = inv_max_durability(w, item);
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (max_dur <= 0 || !lower_copy_token(item->item_id, item_lower, sizeof item_lower))
+        return false;
+
+    const uint32_t u = inq_world_inv_unidentified_count(item);
+    const uint32_t id_cap = item->count - u;
+    if (w_id == 0u || q_id >= max_dur) {
+        w_id = 0u;
+        q_id = max_dur;
+        r_id = 0u;
+    } else {
+        if (w_id > id_cap)
+            return false;
+        q_id = clamp_coord(q_id, 0, max_dur - 1);
+        r_id = worn_pool_remainder(w_id, q_id, r_id, max_dur);
+    }
+    if (w_unid == 0u || q_unid >= max_dur) {
+        w_unid = 0u;
+        q_unid = max_dur;
+        r_unid = 0u;
+    } else {
+        if (w_unid > u)
+            return false;
+        q_unid = clamp_coord(q_unid, 0, max_dur - 1);
+        r_unid = worn_pool_remainder(w_unid, q_unid, r_unid, max_dur);
+    }
+    if ((uint64_t)w_id + w_unid > (uint64_t)INT32_MAX)
+        return false;
+
+    const size_t need = inv_pool_missing_keys(w, item_lower, inv_id_pool_keys, w_id, r_id) +
+                        inv_pool_missing_keys(w, item_lower, inv_unid_pool_keys, w_unid, r_unid);
+    if (need > 0u && !reserve_script_vars(w, need))
+        return false;
+    write_inv_pool_meta(w, item_lower, inv_id_pool_keys, w_id, q_id, r_id, false);
+    write_inv_pool_meta(w, item_lower, inv_unid_pool_keys, w_unid, q_unid, r_unid, false);
+
+    item->max_durability = max_dur;
+    item->worn_count = w_id + w_unid;
+    item->durability = w_id > 0u ? q_id : q_unid;
+    item->durability_rem = r_id;
+    item->worn_unid_count = w_unid;
+    item->worn_unid_durability = q_unid;
+    item->worn_unid_rem = r_unid;
+    return true;
+}
+
+static void extract_inv_pools(const struct inq_world_inv_item *item, int32_t max_dur,
+                              uint32_t *out_wid, int32_t *out_qid, uint32_t *out_rid,
+                              uint32_t *out_wu, int32_t *out_qu, uint32_t *out_ru)
+{
+    *out_wid = inq_world_inv_worn_id_count(item);
+    *out_wu = inq_world_inv_worn_unid_count(item);
+    *out_qid = *out_wid > 0u ? item->durability : max_dur;
+    *out_rid = *out_wid > 0u ? item->durability_rem : 0u;
+    *out_qu = max_dur;
+    *out_ru = 0u;
+    if (*out_wu > 0u) {
+        if (item->worn_unid_count > 0u) {
+            *out_qu = item->worn_unid_durability;
+            *out_ru = item->worn_unid_rem;
+        } else {
+            *out_qu = item->durability;
+        }
+    }
+}
+
+bool inq_world_set_inv_id_worn_pool(struct inq_world *w, size_t inv_idx,
+                                     uint32_t worn_id_count, int32_t durability,
+                                     uint32_t durability_rem)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    uint32_t wid, rid, wu, ru;
+    int32_t qid, qu;
+    extract_inv_pools(item, inv_max_durability(w, item), &wid, &qid, &rid, &wu, &qu, &ru);
+    return set_inv_worn_pools(w, inv_idx, worn_id_count, durability, durability_rem, wu, qu, ru);
+}
+
+bool inq_world_restore_inv_worn_pools(struct inq_world *w, size_t inv_idx,
+                                       const struct inq_world_inv_item *saved)
+{
+    if (!w || inv_idx >= w->inventory_count || !saved)
+        return false;
+    uint32_t wid, rid, wu, ru;
+    int32_t qid, qu;
+    extract_inv_pools(saved, saved->max_durability, &wid, &qid, &rid, &wu, &qu, &ru);
+    return set_inv_worn_pools(w, inv_idx, wid, qid, rid, wu, qu, ru);
+}
+
+bool inq_world_set_inv_worn(struct inq_world *w, size_t inv_idx,
+                            uint32_t worn_count, int32_t durability)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    const int32_t max_dur = inv_max_durability(w, item);
+    if (worn_count == 0u || durability >= max_dur)
+        return set_inv_worn_pools(w, inv_idx, 0u, max_dur, 0u, 0u, max_dur, 0u);
+
+    uint32_t wid, rid, wu, ru;
+    int32_t qid, qu;
+    extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+    if (wu > worn_count)
+        wu = worn_count;
+    return set_inv_worn_pools(w, inv_idx, worn_count - wu, durability, 0u, wu, qu, ru);
+}
+
+bool inq_world_push_inv_worn(struct inq_world *w, size_t inv_idx, int32_t durability)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    const int32_t max_dur = inv_max_durability(w, item);
+    uint32_t wid, rid, wu, ru;
+    int32_t qid, qu;
+    extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+    if (max_dur <= 0 || wid >= inv_identified_count(item) ||
+        wid + wu >= (uint32_t)INT32_MAX)
+        return false;
+
+    worn_pool_push(wid, qid, rid, durability, max_dur, &wid, &qid, &rid);
+    return set_inv_worn_pools(w, inv_idx, wid, qid, rid, wu, qu, ru);
+}
+
+bool inq_world_pop_inv_worn(struct inq_world *w, size_t inv_idx)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    const int32_t max_dur = inv_max_durability(w, item);
+    uint32_t wid, rid, wu, ru;
+    int32_t qid, qu;
+    extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+    if (wid == 0u)
+        return false;
+
+    qid = clamp_coord(qid, 0, max_dur - 1);
+    rid = worn_pool_remainder(wid, qid, rid, max_dur);
+    --wid;
+    rid = wid > 0u && rid > 0u ? rid - 1u : 0u;
+    return set_inv_worn_pools(w, inv_idx, wid, qid, rid, wu, qu, ru);
+}
+
+bool inq_world_set_inv_durability(struct inq_world *w, size_t inv_idx, int32_t durability)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    const int32_t max_dur = inv_max_durability(w, item);
+    if (durability >= max_dur)
+        return set_inv_worn_pools(w, inv_idx, 0u, max_dur, 0u, 0u, max_dur, 0u);
+    if (item->count == 0u)
+        return false;
+
+    const uint32_t u = inq_world_inv_unidentified_count(item);
+    return set_inv_worn_pools(w, inv_idx, item->count - u, durability, 0u, u, durability, 0u);
+}
+
+bool inq_world_set_inv_unidentified(struct inq_world *w, size_t inv_idx, bool unidentified)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (unidentified && (item->count == 0u || item->count > (uint32_t)INT32_MAX))
+        return false;
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (!lower_copy_token(item->item_id, item_lower, sizeof item_lower))
+        return false;
+
+    const int32_t max_dur = inv_max_durability(w, item);
+    uint32_t m_n = 0u, m_r = 0u;
+    int32_t m_q = max_dur;
+    if (max_dur > 0) {
+        uint32_t wid, rid, wu, ru;
+        int32_t qid, qu;
+        extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+        worn_pool_merge(wid, qid, rid, wu, qu, ru, max_dur, &m_n, &m_q, &m_r);
+        if (m_n > (uint32_t)INT32_MAX)
+            return false;
+    }
+
+    const bool has_uid = has_script_var(w, "$inv_uid", item_lower);
+    const size_t need = (unidentified && !has_uid ? 1u : 0u) +
+        inv_pool_missing_keys(w, item_lower, unidentified ? inv_unid_pool_keys : inv_id_pool_keys,
+                              m_n, m_r);
+    if (need > 0u && !reserve_script_vars(w, need))
+        return false;
+
+    const uint32_t target = unidentified ? item->count : 0u;
+    if (unidentified || has_uid)
+        set_script_var(w, "$inv_uid", item_lower, (int32_t)target);
+    item->unidentified_count = target;
+    item->unidentified = unidentified;
+    if (max_dur > 0)
+        (void)set_inv_worn_pools(w, inv_idx, unidentified ? 0u : m_n, m_q, m_r,
+                                 unidentified ? m_n : 0u, m_q, m_r);
     return true;
 }
 
@@ -2127,86 +2923,551 @@ static int32_t trade_item_base_price(const struct inq_item_def *item)
                        1, INT32_MAX);
 }
 
-static size_t trade_build_catalog(const struct inq_world *w, size_t out_indices[16])
+static const struct inq_world_npc *trade_npc(const struct inq_world *w)
 {
-    if (!w || !w->has_itm_db || w->itm_db.count == 0u ||
-        w->trade_npc_index < 0 || (size_t)w->trade_npc_index >= w->npc_count)
-        return 0u;
+    if (!w || w->trade_npc_index < 0 || (size_t)w->trade_npc_index >= w->npc_count)
+        return NULL;
+    return &w->npcs[w->trade_npc_index];
+}
 
-    uint64_t h = UINT64_C(14695981039346656037);
-    const unsigned char *id = (const unsigned char *)w->npcs[w->trade_npc_index].id;
-    for (; *id; ++id) {
-        h ^= *id;
-        h *= UINT64_C(1099511628211);
+bool inq_world_trade_can_repair(const struct inq_world *w)
+{
+    const struct inq_world_npc *npc = trade_npc(w);
+    return npc && (npc->skill_smith > 0u || (npc->shop_type_mask & 0x7u) != 0u);
+}
+
+bool inq_world_trade_can_identify(const struct inq_world *w)
+{
+    const struct inq_world_npc *npc = trade_npc(w);
+    return npc && (npc->skill_identify > 0u || npc->shop_type_mask != 0u);
+}
+
+static int32_t trade_repair_unit_cost(int32_t base, int32_t dur, int32_t max_dur, int32_t factor)
+{
+    const int64_t weighted = (int64_t)base * (max_dur - clamp_coord(dur, 0, max_dur));
+    const int64_t scaled = (weighted / max_dur) * factor +
+                           (weighted % max_dur) * factor / max_dur;
+    return clamp_coord(scaled / 100, 1, INT32_MAX);
+}
+
+int64_t inq_world_trade_repair_cost(const struct inq_world *w, size_t inv_idx)
+{
+    if (!inq_world_trade_can_repair(w) || inv_idx >= w->inventory_count)
+        return 0;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    const uint32_t repair_n = inq_world_inv_worn_id_count(item);
+    if (repair_n == 0u)
+        return 0;
+    const struct inq_item_def *def = inv_item_def(w, item);
+    if (def && def->dif_of_repair <= 0 &&
+        def->type != 0u && def->type != 1u && def->type != 2u &&
+        def->type != 7u && def->type != 8u && def->type != 9u)
+        return 0;
+
+    const int32_t base = def ? trade_item_base_price(def) : 20;
+    const int32_t max_dur = item->max_durability;
+    const int32_t factor = 60 - clamp_coord(w->cha / 2, 0, 20);
+    const int32_t q = clamp_coord(item->durability, 0, max_dur - 1);
+    const uint32_t rem = worn_pool_remainder(repair_n, q, item->durability_rem, max_dur);
+    const uint32_t q_take = repair_n - rem;
+    const uint64_t total =
+        (uint64_t)(uint32_t)trade_repair_unit_cost(base, q, max_dur, factor) * (uint64_t)q_take +
+        (uint64_t)(uint32_t)trade_repair_unit_cost(base, q + 1, max_dur, factor) * (uint64_t)rem;
+    return total == 0u ? 1 : (int64_t)total;
+}
+
+int64_t inq_world_trade_identify_cost(const struct inq_world *w, size_t inv_idx)
+{
+    if (!inq_world_trade_can_identify(w) || inv_idx >= w->inventory_count)
+        return 0;
+    const uint32_t unid_count = inq_world_inv_unidentified_count(&w->inventory[inv_idx]);
+    if (unid_count == 0u)
+        return 0;
+    const struct inq_item_def *def = inv_item_def(w, &w->inventory[inv_idx]);
+    const int32_t base = def ? trade_item_base_price(def) : 20;
+    const int32_t dif = def && def->dif_of_ident > 0 ? def->dif_of_ident : 1;
+    int64_t unit_cost = (int64_t)base * 15 / 100 + (int64_t)dif * 10;
+    if (unit_cost < 10)
+        unit_cost = 10;
+    if ((uint64_t)unit_cost > (uint64_t)INT64_MAX / (uint64_t)unid_count)
+        return INT64_MAX;
+    return unit_cost * (int64_t)unid_count;
+}
+
+struct trade_entry {
+    size_t itm_idx;
+    uint32_t qty;
+};
+
+static bool trade_has_entry(const struct trade_entry *entries, size_t count, size_t idx)
+{
+    for (size_t i = 0u; i < count; ++i) {
+        if (entries[i].itm_idx == idx)
+            return true;
     }
+    return false;
+}
 
+static void trade_append_entry(struct trade_entry *out, size_t *count, size_t idx, uint32_t qty)
+{
+    if (qty && !trade_has_entry(out, *count, idx))
+        out[(*count)++] = (struct trade_entry){ .itm_idx = idx, .qty = qty };
+}
+
+static bool trade_typed_item(const struct inq_world_npc *npc,
+                             const struct inq_item_def *item)
+{
+    if (item->type >= 17u || ((npc->shop_type_mask >> item->type) & 1u) == 0u ||
+        item->price <= 0 || item->type == 6u || item->type == 13u ||
+        eq_ascii_ci(item->name, "NoWeapon") || eq_ascii_ci(item->name, "NoArmour") ||
+        eq_ascii_ci(item->name, "Gold") || eq_ascii_ci(item->name, "Zlato"))
+        return false;
+    const char prefix[] = "relikvie_";
+    for (size_t i = 0u; i < sizeof(prefix) - 1u; ++i) {
+        if (ascii_lower(item->name[i]) != prefix[i])
+            return true;
+    }
+    return false;
+}
+
+static uint32_t trade_default_qty(const struct inq_world_npc *npc,
+                                  const struct inq_item_def *item)
+{
+    for (size_t i = 0u; i < npc->shop_item_count; ++i) {
+        if (eq_ascii_ci(npc->shop_items[i], item->name))
+            return 1u;
+    }
+    if (npc->shop_type_mask == 0u && npc->shop_item_count == 0u)
+        return 3u;
+    if (!trade_typed_item(npc, item))
+        return 0u;
+    return item->type == 3u || item->type == 5u || item->type == 16u ? 5u : 2u;
+}
+
+static void hash_lower_cstr(struct inq_hash64 *h, const char *s)
+{
+    for (; *s != '\0'; ++s) {
+        uint8_t c = (uint8_t)ascii_lower(*s);
+        inq_hash64_bytes(h, &c, 1u);
+    }
+    uint8_t nul = 0u;
+    inq_hash64_bytes(h, &nul, 1u);
+}
+
+bool inq_world_trade_npc_scope(const struct inq_world *w,
+                               const struct inq_world_npc *npc,
+                               const char *prefix, char *scope, size_t cap)
+{
+    if (!w || !npc || !npc->id[0] || !prefix || !scope || cap == 0u)
+        return false;
+    struct inq_hash64 h;
+    inq_hash64_init(&h);
+    hash_lower_cstr(&h, w->level_name);
+    hash_lower_cstr(&h, npc->id);
+    uint8_t kind = npc->map_index == SIZE_MAX ? (uint8_t)'s' : (uint8_t)'m';
+    inq_hash64_bytes(&h, &kind, 1u);
+    if (npc->map_index != SIZE_MAX)
+        inq_hash64_u64_le(&h, (uint64_t)npc->map_index);
+    int n = snprintf(scope, cap, "%s%016" PRIx64, prefix, inq_hash64_finish(&h));
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool trade_shop_scope(const struct inq_world *w, const struct inq_world_npc *npc,
+                             char *scope, size_t cap)
+{
+    return inq_world_trade_npc_scope(w, npc, "$sh:", scope, cap);
+}
+
+static bool trade_worn_count_scope(const struct inq_world *w, const struct inq_world_npc *npc,
+                                   char *scope, size_t cap)
+{
+    return inq_world_trade_npc_scope(w, npc, "$sw:", scope, cap);
+}
+
+static bool trade_dur_scope(const struct inq_world *w, const struct inq_world_npc *npc,
+                            char *scope, size_t cap)
+{
+    return inq_world_trade_npc_scope(w, npc, "$sd:", scope, cap);
+}
+
+static bool trade_rem_scope(const struct inq_world *w, const struct inq_world_npc *npc,
+                            char *scope, size_t cap)
+{
+    return inq_world_trade_npc_scope(w, npc, "$sr:", scope, cap);
+}
+
+static uint32_t trade_effective_qty(const struct inq_world *w, const char *sh_scope,
+                                    const char *item_name, uint32_t def_qty)
+{
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (sh_scope && lower_copy_token(item_name, item_lower, sizeof item_lower) &&
+        has_script_var(w, sh_scope, item_lower)) {
+        int32_t v = get_script_var(w, sh_scope, item_lower);
+        return v > 0 ? (uint32_t)v : 0u;
+    }
+    return def_qty;
+}
+
+static size_t trade_collect_buybacks(const struct inq_world *w, const char *scope,
+                                     const struct trade_entry *shop, size_t shop_count,
+                                     const struct trade_entry *fnv, size_t fnv_count,
+                                     struct trade_entry *extras, size_t cap)
+{
+    size_t extra_count = 0u;
+    for (size_t k = 0u; scope && k < w->script_flag_count && extra_count < cap; ++k) {
+        const struct inq_world_script_var *var = &w->script_flags[k];
+        if (var->value <= 0 || strcmp(var->scope, scope) != 0)
+            continue;
+        const struct inq_item_def *item = inq_itm_find(&w->itm_db, var->name);
+        if (!item)
+            continue;
+        const size_t idx = (size_t)(item - w->itm_db.items);
+        if (!trade_has_entry(shop, shop_count, idx) && !trade_has_entry(fnv, fnv_count, idx))
+            trade_append_entry(extras, &extra_count, idx, (uint32_t)var->value);
+    }
+    return extra_count;
+}
+
+static bool trade_has_idx(const size_t *idxs, size_t count, size_t idx)
+{
+    for (size_t i = 0u; i < count; ++i) {
+        if (idxs[i] == idx)
+            return true;
+    }
+    return false;
+}
+
+static void trade_build_base_stock(const struct inq_world *w, const struct inq_world_npc *npc,
+                                   const char *scope,
+                                   struct trade_entry shop_out[INQ_WORLD_TRADE_MAX_STOCK],
+                                   size_t *out_shop_count,
+                                   struct trade_entry fnv_out[24], size_t *out_fnv_count)
+{
+    const bool typed = npc->shop_type_mask != 0u || npc->shop_item_count > 0u;
+    size_t explicit_idxs[INQ_WORLD_TRADE_MAX_STOCK];
+    size_t explicit_total = 0u;
+    size_t shop_count = 0u;
+    for (size_t k = 0u; k < npc->shop_item_count &&
+                        explicit_total < INQ_WORLD_TRADE_MAX_STOCK; ++k) {
+        const struct inq_item_def *item = inq_itm_find(&w->itm_db, npc->shop_items[k]);
+        if (!item)
+            continue;
+        const size_t idx = (size_t)(item - w->itm_db.items);
+        if (trade_has_idx(explicit_idxs, explicit_total, idx))
+            continue;
+        explicit_idxs[explicit_total++] = idx;
+        trade_append_entry(shop_out, &shop_count, idx,
+                           trade_effective_qty(w, scope, item->name, 1u));
+    }
+    const size_t base_cap = typed ? 24u : 16u;
+    const size_t fnv_cap = base_cap > explicit_total ? base_cap - explicit_total : 0u;
+    size_t fnv_idxs[24];
+    size_t fnv_slots = 0u;
+    size_t fnv_count = 0u;
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    inq_hash64_bytes(&hash, npc->id, strlen(npc->id));
     const size_t count = w->itm_db.count;
-    const size_t start = (size_t)(h % count);
-    size_t stock_count = 0u;
-    for (unsigned pass = 0u; pass < 2u && stock_count < 16u; ++pass) {
+    const size_t start = (size_t)(inq_hash64_finish(&hash) % count);
+    const unsigned passes = typed ? 1u : 2u;
+    for (unsigned pass = 0u; pass < passes && fnv_slots < fnv_cap; ++pass) {
         size_t idx = start;
-        for (size_t visited = 0u; visited < count && stock_count < 16u; ++visited) {
+        for (size_t visited = 0u; visited < count && fnv_slots < fnv_cap; ++visited) {
             const struct inq_item_def *item = &w->itm_db.items[idx];
             const bool preferred = item->price > 0 ||
                                    (item->type >= 1u && item->type <= 14u);
-            if (item->name[0] != '\0' && preferred == (pass == 0u))
-                out_indices[stock_count++] = idx;
+            if ((typed ? trade_typed_item(npc, item)
+                       : item->name[0] != '\0' && preferred == (pass == 0u)) &&
+                !trade_has_idx(explicit_idxs, explicit_total, idx) &&
+                !trade_has_idx(fnv_idxs, fnv_slots, idx) &&
+                inq_itm_find(&w->itm_db, item->name) == item) {
+                fnv_idxs[fnv_slots++] = idx;
+                uint32_t def_qty = typed ? trade_default_qty(npc, item) : 3u;
+                trade_append_entry(fnv_out, &fnv_count, idx,
+                                   trade_effective_qty(w, scope, item->name, def_qty));
+            }
             if (++idx == count)
                 idx = 0u;
         }
     }
-    return stock_count;
+    *out_shop_count = shop_count;
+    *out_fnv_count = fnv_count;
+}
+
+static size_t trade_build_catalog(const struct inq_world *w,
+                                  struct trade_entry out[INQ_WORLD_TRADE_MAX_STOCK])
+{
+    const struct inq_world_npc *npc = trade_npc(w);
+    if (!npc || !w->has_itm_db || w->itm_db.count == 0u)
+        return 0u;
+
+    char sh_scope[sizeof(w->script_flags[0].scope)];
+    const char *scope = trade_shop_scope(w, npc, sh_scope, sizeof sh_scope) ? sh_scope : NULL;
+    struct trade_entry fnv[24];
+    size_t shop_count, fnv_count;
+    trade_build_base_stock(w, npc, scope, out, &shop_count, fnv, &fnv_count);
+    struct trade_entry extras[INQ_WORLD_TRADE_MAX_STOCK];
+    size_t extra_count = trade_collect_buybacks(w, scope, out, shop_count, fnv, fnv_count,
+                                               extras, INQ_WORLD_TRADE_MAX_STOCK);
+    for (size_t i = fnv_count; i > 0u &&
+         shop_count + fnv_count + extra_count > INQ_WORLD_TRADE_MAX_STOCK; --i) {
+        const char *name = w->itm_db.items[fnv[i - 1u].itm_idx].name;
+        if (trade_effective_qty(w, scope, name, 0u) > 0u)
+            continue;
+        memmove(fnv + i - 1u, fnv + i, (fnv_count - i) * sizeof fnv[0]);
+        --fnv_count;
+    }
+    if (shop_count + fnv_count > INQ_WORLD_TRADE_MAX_STOCK)
+        fnv_count = INQ_WORLD_TRADE_MAX_STOCK - shop_count;
+    if (shop_count + fnv_count + extra_count > INQ_WORLD_TRADE_MAX_STOCK)
+        extra_count = INQ_WORLD_TRADE_MAX_STOCK - shop_count - fnv_count;
+
+    memcpy(out + shop_count, fnv, fnv_count * sizeof fnv[0]);
+    memcpy(out + shop_count + fnv_count, extras, extra_count * sizeof extras[0]);
+    return shop_count + fnv_count + extra_count;
 }
 
 size_t inq_world_trade_stock_count(const struct inq_world *w)
 {
-    size_t indices[16];
-    return trade_build_catalog(w, indices);
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    return trade_build_catalog(w, entries);
+}
+
+uint32_t inq_world_trade_stock_qty(const struct inq_world *w, size_t stock_idx)
+{
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    return stock_idx < trade_build_catalog(w, entries) ? entries[stock_idx].qty : 0u;
+}
+
+static bool trade_next_copy_durability(const struct inq_world *w, const struct inq_world_npc *npc,
+                                      const struct inq_item_def *item, int32_t *out_dur,
+                                      uint32_t *out_worn_count, uint32_t *out_rem)
+{
+    if (out_rem)
+        *out_rem = 0u;
+    const int32_t max_dur = item->max_durability;
+    if (out_dur)
+        *out_dur = max_dur;
+    if (out_worn_count)
+        *out_worn_count = 0u;
+    if (max_dur <= 0)
+        return false;
+
+    char sw_scope[sizeof(w->script_flags[0].scope)];
+    char sd_scope[sizeof(w->script_flags[0].scope)];
+    char sr_scope[sizeof(w->script_flags[0].scope)];
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (!lower_copy_token(item->name, item_lower, sizeof item_lower) ||
+        !trade_worn_count_scope(w, npc, sw_scope, sizeof sw_scope) ||
+        !trade_dur_scope(w, npc, sd_scope, sizeof sd_scope) ||
+        !trade_rem_scope(w, npc, sr_scope, sizeof sr_scope))
+        return false;
+    const int32_t worn = get_script_var(w, sw_scope, item_lower);
+    const int32_t sd = get_script_var(w, sd_scope, item_lower);
+    if (worn <= 0 || sd <= 0)
+        return false;
+
+    const int32_t q = clamp_coord(sd - 1, 0, max_dur - 1);
+    const int32_t sr = has_script_var(w, sr_scope, item_lower)
+        ? get_script_var(w, sr_scope, item_lower) : 0;
+    const uint32_t rem = worn_pool_remainder((uint32_t)worn, q,
+                                              sr > 0 ? (uint32_t)sr : 0u, max_dur);
+    if (out_dur)
+        *out_dur = rem > 0u ? q + 1 : q;
+    if (out_worn_count)
+        *out_worn_count = (uint32_t)worn;
+    if (out_rem)
+        *out_rem = rem;
+    return true;
+}
+
+static int32_t trade_buy_price(const struct inq_world *w, const struct inq_item_def *item,
+                              bool worn, int32_t dur)
+{
+    int32_t base = trade_item_base_price(item);
+    int32_t min_price = 5;
+    if (worn) {
+        const int64_t percent = 25 + (int64_t)75 * dur / item->max_durability;
+        base = (int32_t)((int64_t)base * percent / 100);
+        /* Integer rounding can tie the worn sell price at maximum charisma. */
+        min_price = clamp_coord((int64_t)base * 70 / 100 + 1, 5, INT32_MAX);
+    }
+    const int32_t cha_bonus = clamp_coord(w->cha, 0, 40);
+    return clamp_coord((int64_t)base * (115 - cha_bonus) / 100, min_price, INT32_MAX);
 }
 
 const struct inq_item_def *inq_world_trade_stock_item(const struct inq_world *w,
                                                      size_t stock_idx,
                                                      int32_t *out_buy_price)
 {
-    size_t indices[16];
-    if (stock_idx >= trade_build_catalog(w, indices))
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    if (stock_idx >= trade_build_catalog(w, entries))
         return NULL;
 
-    const struct inq_item_def *entry = &w->itm_db.items[indices[stock_idx]];
+    const struct inq_item_def *entry = &w->itm_db.items[entries[stock_idx].itm_idx];
     if (out_buy_price) {
-        const int32_t base = trade_item_base_price(entry);
-        const int32_t cha_bonus = clamp_coord(w->cha, 0, 40);
-        *out_buy_price = clamp_coord(((int64_t)base * (115 - cha_bonus)) / 100,
-                                     5, INT32_MAX);
+        int32_t dur;
+        const bool worn = trade_next_copy_durability(w, trade_npc(w), entry, &dur, NULL, NULL);
+        *out_buy_price = trade_buy_price(w, entry, worn, dur);
     }
     return entry;
 }
 
+static bool trade_stock_condition(const struct inq_world *w, const struct inq_world_npc *npc,
+                                  const struct inq_item_def *item, uint32_t qty,
+                                  int32_t *out_dur, int32_t *out_min_dur,
+                                  uint32_t *out_worn_qty)
+{
+    uint32_t worn_qty;
+    uint32_t rem;
+    const bool worn = trade_next_copy_durability(w, npc, item, out_dur, &worn_qty, &rem);
+    *out_worn_qty = worn_qty > qty ? qty : worn_qty;
+    const bool result = worn && *out_worn_qty > 0u;
+    if (out_min_dur)
+        *out_min_dur = result ? *out_dur - (rem > 0u && *out_worn_qty > rem ? 1 : 0)
+                              : item->max_durability;
+    return result;
+}
+
+size_t inq_world_trade_list_stock(const struct inq_world *w,
+                                  struct inq_world_trade_row *out,
+                                  size_t cap)
+{
+    if (!out || cap == 0u)
+        return 0u;
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    const size_t count = trade_build_catalog(w, entries);
+    const size_t written = count < cap ? count : cap;
+    const struct inq_world_npc *npc = trade_npc(w);
+    for (size_t i = 0u; i < written; ++i) {
+        struct inq_world_trade_row *row = &out[i];
+        row->item = &w->itm_db.items[entries[i].itm_idx];
+        row->qty = entries[i].qty;
+        row->max_durability = row->item->max_durability;
+        row->worn = trade_stock_condition(w, npc, row->item, row->qty,
+                                          &row->durability, &row->min_durability, &row->worn_qty);
+        row->buy_price = trade_buy_price(w, row->item, row->worn, row->durability);
+    }
+    return written;
+}
+
+bool inq_world_trade_stock_condition(const struct inq_world *w, size_t stock_idx,
+                                     int32_t *out_durability,
+                                     int32_t *out_max_durability,
+                                     uint32_t *out_worn_qty)
+{
+    if (out_worn_qty)
+        *out_worn_qty = 0u;
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    const size_t count = trade_build_catalog(w, entries);
+    if (stock_idx >= count)
+        return false;
+    const struct inq_world_npc *npc = trade_npc(w);
+    const struct inq_item_def *item = &w->itm_db.items[entries[stock_idx].itm_idx];
+    const uint32_t qty = entries[stock_idx].qty;
+    int32_t dur;
+    uint32_t worn_qty;
+    if (!trade_stock_condition(w, npc, item, qty, &dur, NULL, &worn_qty))
+        return false;
+
+    if (out_durability)
+        *out_durability = dur;
+    if (out_max_durability)
+        *out_max_durability = item->max_durability;
+    if (out_worn_qty)
+        *out_worn_qty = worn_qty;
+    return true;
+}
+
 int32_t inq_world_trade_sell_price(const struct inq_world *w, size_t inv_idx)
 {
-    if (!w || w->trade_npc_index < 0 || (size_t)w->trade_npc_index >= w->npc_count ||
-        inv_idx >= w->inventory_count)
+    if (!trade_npc(w) || inv_idx >= w->inventory_count ||
+        inv_identified_count(&w->inventory[inv_idx]) == 0u)
         return 0;
 
-    const struct inq_item_def *entry = w->has_itm_db ?
-        inq_itm_find(&w->itm_db, w->inventory[inv_idx].item_id) : NULL;
-    const int32_t base = entry ? trade_item_base_price(entry) : 20;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    const struct inq_item_def *entry = inv_item_def(w, item);
+    int32_t base = entry ? trade_item_base_price(entry) : 20;
+    if (inq_world_inv_worn_id_count(item) > 0u) {
+        const int32_t dur = clamp_coord(inq_world_inv_next_worn_durability(item),
+                                        0, item->max_durability);
+        const int64_t percent = 25 + (int64_t)75 * dur / item->max_durability;
+        base = clamp_coord((int64_t)base * percent / 100, 1, INT32_MAX);
+    }
     const int32_t cha_bonus = clamp_coord(w->cha, 0, 30);
     return clamp_coord(((int64_t)base * (40 + cha_bonus)) / 100, 1, INT32_MAX);
 }
 
 bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx)
 {
-    int32_t buy_price;
-    const struct inq_item_def *entry = inq_world_trade_stock_item(w, stock_idx, &buy_price);
-    if (!entry || w->gold < buy_price)
+    const struct inq_world_npc *npc = trade_npc(w);
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    if (!npc || stock_idx >= trade_build_catalog(w, entries))
+        return false;
+    const struct trade_entry stock = entries[stock_idx];
+    const struct inq_item_def *entry = &w->itm_db.items[stock.itm_idx];
+    int32_t bought_dur;
+    const bool bought_worn = trade_next_copy_durability(w, npc, entry, &bought_dur, NULL, NULL);
+    const int32_t buy_price = trade_buy_price(w, entry, bought_worn, bought_dur);
+    if (stock.qty == 0u || w->gold < buy_price)
         return false;
 
+    char sh_scope[sizeof(w->script_flags[0].scope)];
+    char sw_scope[sizeof(w->script_flags[0].scope)];
+    char sd_scope[sizeof(w->script_flags[0].scope)];
+    char sr_scope[sizeof(w->script_flags[0].scope)];
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (!trade_shop_scope(w, npc, sh_scope, sizeof sh_scope) ||
+        !lower_copy_token(entry->name, item_lower, sizeof item_lower) ||
+        !reserve_script_vars(w, 8u))
+        return false;
+
+    const bool has_sw = trade_worn_count_scope(w, npc, sw_scope, sizeof sw_scope);
+    const bool has_sd = trade_dur_scope(w, npc, sd_scope, sizeof sd_scope);
+    const bool has_sr = trade_rem_scope(w, npc, sr_scope, sizeof sr_scope);
+    const int32_t worn_n = has_sw && has_script_var(w, sw_scope, item_lower)
+        ? get_script_var(w, sw_scope, item_lower) : 0;
+
+    size_t existing_idx = SIZE_MAX;
+    const size_t name_len = strlen(entry->name);
+    for (size_t i = 0u; i < w->inventory_count; ++i) {
+        if (slice_equal(entry->name, name_len, w->inventory[i].item_id)) {
+            existing_idx = i;
+            break;
+        }
+    }
+    const uint32_t old_worn = existing_idx == SIZE_MAX ? 0u
+        : inq_world_inv_worn_count(&w->inventory[existing_idx]);
+    if (bought_worn && old_worn >= (uint32_t)INT32_MAX)
+        return false;
     const char *label = entry->vis_name && entry->vis_name[0] ? entry->vis_name : entry->name;
     if (!inq_world_add_inventory(w, entry->name, label, 1u))
         return false;
+    if (bought_worn) {
+        const size_t slot = existing_idx == SIZE_MAX ? w->inventory_count - 1u : existing_idx;
+        (void)inq_world_push_inv_worn(w, slot, bought_dur);
+    }
 
     w->gold -= buy_price;
+    set_script_var(w, sh_scope, item_lower, stock.qty > 1u ? (int32_t)(stock.qty - 1u) : -1);
+    if (worn_n > 0 && has_sw) {
+        const int32_t next_worn = stock.qty == 1u ? 0 : worn_n - 1;
+        set_script_var(w, sw_scope, item_lower, next_worn);
+        if (next_worn == 0) {
+            if (has_sd && has_script_var(w, sd_scope, item_lower))
+                set_script_var(w, sd_scope, item_lower, 0);
+            if (has_sr && has_script_var(w, sr_scope, item_lower))
+                set_script_var(w, sr_scope, item_lower, 0);
+        } else if (has_sr && has_script_var(w, sr_scope, item_lower)) {
+            const int32_t sr = get_script_var(w, sr_scope, item_lower);
+            set_script_var(w, sr_scope, item_lower,
+                           clamp_coord(sr > 0 ? sr - 1 : 0, 0, next_worn - 1));
+        }
+    }
+    if (!bought_worn && stock.qty == 1u && has_sd && has_script_var(w, sd_scope, item_lower))
+        set_script_var(w, sd_scope, item_lower, 0);
+    if (!bought_worn && stock.qty == 1u && has_sr && has_script_var(w, sr_scope, item_lower))
+        set_script_var(w, sr_scope, item_lower, 0);
     inq_world_push_audio_cue(w, INQ_SFX_GOLD_GAIN, 0u, NULL);
     char line[INQ_WORLD_LOG_LINE_MAX];
     snprintf(line, sizeof line, "Bought %.48s", label);
@@ -2216,29 +3477,174 @@ bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx)
 
 bool inq_world_trade_sell(struct inq_world *w, size_t inv_idx)
 {
+    const struct inq_world_npc *npc = trade_npc(w);
+    if (!npc || inv_idx >= w->inventory_count || w->inventory[inv_idx].count == 0u)
+        return false;
+    struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (inv_identified_count(item) == 0u) {
+        inq_world_push_log(w, "Item cannot be sold, it is not identified.");
+        return false;
+    }
     const int32_t sell_price = inq_world_trade_sell_price(w, inv_idx);
-    if (sell_price <= 0 || w->inventory[inv_idx].count == 0u)
+    if (sell_price <= 0)
+        return false;
+    if (w->gold > INT32_MAX - sell_price) {
+        inq_world_push_log(w, "Cannot carry more gold.");
+        return false;
+    }
+
+    const struct inq_item_def *def = inv_item_def(w, item);
+    char sh_scope[sizeof(w->script_flags[0].scope)];
+    char sw_scope[sizeof(w->script_flags[0].scope)];
+    char sd_scope[sizeof(w->script_flags[0].scope)];
+    char sr_scope[sizeof(w->script_flags[0].scope)];
+    char item_lower[sizeof(w->script_flags[0].name)];
+    const bool has_key = lower_copy_token(item->item_id, item_lower, sizeof item_lower);
+    const bool track_stock = def && has_key && trade_shop_scope(w, npc, sh_scope, sizeof sh_scope);
+    const bool has_sw = trade_worn_count_scope(w, npc, sw_scope, sizeof sw_scope);
+    const bool has_sd = trade_dur_scope(w, npc, sd_scope, sizeof sd_scope);
+    const bool has_sr = trade_rem_scope(w, npc, sr_scope, sizeof sr_scope);
+    const int32_t max_dur = item->max_durability;
+    const uint32_t worn_id = inq_world_inv_worn_id_count(item);
+    uint32_t cur_qty = 0u;
+    const bool save_dur = worn_id > 0u;
+    const int32_t sold_dur = save_dur ? inq_world_inv_next_worn_durability(item) : 0;
+    if (track_stock) {
+        const uint32_t sh_qty = trade_effective_qty(w, sh_scope, item->item_id, 0u);
+        cur_qty = sh_qty;
+        struct trade_entry committed[INQ_WORLD_TRADE_MAX_STOCK];
+        struct trade_entry fnv[24];
+        size_t shop_count, fnv_count;
+        trade_build_base_stock(w, npc, sh_scope, committed, &shop_count, fnv, &fnv_count);
+        const size_t itm_idx = (size_t)(def - w->itm_db.items);
+        size_t i;
+        for (i = 0u; i < shop_count; ++i) {
+            if (committed[i].itm_idx == itm_idx) {
+                cur_qty = committed[i].qty;
+                break;
+            }
+        }
+        if (i == shop_count) {
+            for (size_t j = 0u; j < fnv_count; ++j) {
+                if (fnv[j].itm_idx == itm_idx) {
+                    cur_qty = fnv[j].qty;
+                    break;
+                }
+            }
+        }
+        if (cur_qty >= (uint32_t)INT32_MAX) {
+            inq_world_push_log(w, "Merchant cannot carry more of this item.");
+            return false;
+        }
+        const bool in_shop = trade_has_entry(committed, shop_count, itm_idx);
+        if (!in_shop && sh_qty == 0u) {
+            const size_t remaining = INQ_WORLD_TRADE_MAX_STOCK - shop_count;
+            if (trade_collect_buybacks(w, sh_scope, committed, shop_count, NULL, 0u,
+                                       committed + shop_count, remaining) == remaining) {
+                inq_world_push_log(w, "Merchant cannot carry more item types.");
+                return false;
+            }
+        }
+        if (save_dur && has_sw && has_sd && has_script_var(w, sw_scope, item_lower) &&
+            get_script_var(w, sw_scope, item_lower) >= INT32_MAX) {
+            inq_world_push_log(w, "Merchant cannot carry more of this item.");
+            return false;
+        }
+    }
+    if ((track_stock || save_dur) && !reserve_script_vars(w, 8u))
         return false;
 
-    struct inq_world_inv_item *item = &w->inventory[inv_idx];
     const char *label = item->vis_name[0] ? item->vis_name : item->item_id;
     char line[INQ_WORLD_LOG_LINE_MAX];
     snprintf(line, sizeof line, "Sold %.48s", label);
-    if (--item->count == 0u) {
+    if (item->count == 1u) {
+        item->count = 0u;
+        inq_world_clear_inv_item_meta(w, item->item_id);
         --w->inventory_count;
         if (inv_idx < w->inventory_count)
             memmove(item, item + 1, (w->inventory_count - inv_idx) * sizeof *item);
+    } else {
+        if (save_dur)
+            (void)inq_world_pop_inv_worn(w, inv_idx);
+        --item->count;
+        item->unidentified = inq_world_inv_unidentified_count(item) > 0u;
     }
     w->gold = clamp_dlg_value((int64_t)w->gold + sell_price);
+    if (track_stock) {
+        set_script_var(w, sh_scope, item_lower,
+                       cur_qty < INT32_MAX ? (int32_t)cur_qty + 1 : INT32_MAX);
+        if (save_dur && has_sw && has_sd) {
+            int32_t worn_n = has_script_var(w, sw_scope, item_lower)
+                ? get_script_var(w, sw_scope, item_lower) : 0;
+            if (worn_n < 0)
+                worn_n = 0;
+            const int32_t prev_sd = worn_n > 0 && has_script_var(w, sd_scope, item_lower)
+                ? get_script_var(w, sd_scope, item_lower) : 0;
+            const int32_t prev_sr = worn_n > 0 && prev_sd > 0 && has_sr &&
+                has_script_var(w, sr_scope, item_lower)
+                ? get_script_var(w, sr_scope, item_lower) : 0;
+            uint32_t next_n, next_r;
+            int32_t next_q;
+            worn_pool_push((uint32_t)worn_n, worn_n > 0 && prev_sd > 0 ? prev_sd - 1 : 0,
+                           prev_sr > 0 ? (uint32_t)prev_sr : 0u, sold_dur, max_dur,
+                           &next_n, &next_q, &next_r);
+            set_script_var(w, sw_scope, item_lower, (int32_t)next_n);
+            set_script_var(w, sd_scope, item_lower, next_q + 1);
+            if (has_sr && (next_r > 0u || has_script_var(w, sr_scope, item_lower)))
+                set_script_var(w, sr_scope, item_lower, (int32_t)next_r);
+        }
+    }
     inq_world_push_audio_cue(w, INQ_SFX_GOLD_GAIN, 0u, NULL);
+    inq_world_push_log(w, line);
+    return true;
+}
+
+bool inq_world_trade_repair(struct inq_world *w, size_t inv_idx)
+{
+    const int64_t cost = inq_world_trade_repair_cost(w, inv_idx);
+    if (cost <= 0)
+        return false;
+    if ((int64_t)w->gold < cost) {
+        inq_world_push_log(w, "Not enough money.");
+        return false;
+    }
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (!inq_world_set_inv_id_worn_pool(w, inv_idx, 0u, item->max_durability, 0u))
+        return false;
+    w->gold -= (int32_t)cost;
+    inq_world_push_audio_cue(w, INQ_SFX_GOLD_GAIN, 0u, NULL);
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof line, "Repaired %.48s", item->vis_name[0] ? item->vis_name : item->item_id);
+    inq_world_push_log(w, line);
+    return true;
+}
+
+bool inq_world_trade_identify(struct inq_world *w, size_t inv_idx)
+{
+    const int64_t cost = inq_world_trade_identify_cost(w, inv_idx);
+    if (cost <= 0)
+        return false;
+    if ((int64_t)w->gold < cost) {
+        inq_world_push_log(w, "Not enough money.");
+        return false;
+    }
+    if (!inq_world_set_inv_unidentified(w, inv_idx, false))
+        return false;
+    w->gold -= (int32_t)cost;
+    inq_world_push_audio_cue(w, INQ_SFX_GOLD_GAIN, 0u, NULL);
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof line, "Identified %.48s", item->vis_name[0] ? item->vis_name : item->item_id);
     inq_world_push_log(w, line);
     return true;
 }
 
 void inq_world_trade_close(struct inq_world *w)
 {
-    if (w)
+    if (w) {
         w->trade_npc_index = -1;
+        w->trade_mode = 0u;
+    }
 }
 
 uint64_t inq_world_visible_npc_hash(const struct inq_world *w, uint32_t vw, uint32_t vh)
@@ -4073,6 +5479,41 @@ static size_t find_inventory_item(const struct inq_world *w, const char *id)
     return w->inventory_count;
 }
 
+static bool item_loot_unidentified(const struct inq_item_def *def)
+{
+    return def && def->dif_of_ident > 0 && (def->flags & 4u) == 0u;
+}
+
+static bool add_loot_inventory(struct inq_world *w, const char *item_id,
+                               const char *vis_name, uint32_t count, bool *out_unidentified)
+{
+    const uint32_t add_count = count ? count : 1u;
+    const size_t existing = find_inventory_item(w, item_id);
+    const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, item_id) : NULL;
+    const bool loot_unid = item_loot_unidentified(def);
+    const uint32_t cur_unid = existing < w->inventory_count
+        ? inq_world_inv_unidentified_count(&w->inventory[existing]) : 0u;
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (loot_unid &&
+        (cur_unid > (uint32_t)INT32_MAX || add_count > (uint32_t)INT32_MAX - cur_unid ||
+         !lower_copy_token(item_id, item_lower, sizeof item_lower)))
+        return false;
+    if (loot_unid && !reserve_script_vars(w, existing < w->inventory_count ? 7u : 1u))
+        return false;
+    if (!inq_world_add_inventory(w, item_id, vis_name, add_count))
+        return false;
+    if (loot_unid) {
+        const size_t idx = existing < w->inventory_count ? existing : w->inventory_count - 1u;
+        if (!write_dlg_var(w, "$inv_uid", item_lower, (int32_t)(cur_unid + add_count)))
+            return false;
+        w->inventory[idx].unidentified_count = cur_unid + add_count;
+        w->inventory[idx].unidentified = true;
+    }
+    if (out_unidentified)
+        *out_unidentified = loot_unid;
+    return true;
+}
+
 static bool has_inventory_item(const struct inq_world *w, const char *id)
 {
     return find_inventory_item(w, id) < w->inventory_count;
@@ -4083,11 +5524,74 @@ static bool consume_inventory_item(struct inq_world *w, const char *id)
     size_t i = find_inventory_item(w, id);
     if (i == w->inventory_count)
         return false;
-    if (--w->inventory[i].count == 0u) {
+    struct inq_world_inv_item *item = &w->inventory[i];
+    if (item->count == 1u) {
+        item->count = 0u;
+        inq_world_clear_inv_item_meta(w, item->item_id);
         --w->inventory_count;
         memmove(&w->inventory[i], &w->inventory[i + 1u],
                 (w->inventory_count - i) * sizeof(*w->inventory));
+        return true;
     }
+
+    const int32_t max_dur = item->max_durability;
+    uint32_t wid, rid, wu, ru;
+    int32_t qid, qu;
+    extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+    uint32_t u = inq_world_inv_unidentified_count(item);
+    const uint32_t pristine_id = item->count - u - wid;
+    const uint32_t pristine_unid = u - wu;
+    --item->count;
+    if (pristine_id > 0u)
+        return true;
+
+    char item_lower[sizeof(w->script_flags[0].name)];
+    const bool has_key = lower_copy_token(item->item_id, item_lower, sizeof item_lower);
+    if (wid > 0u) {
+        qid = clamp_coord(qid, 0, max_dur - 1);
+        rid = worn_pool_remainder(wid, qid, rid, max_dur);
+        const uint32_t next_wid = wid - 1u;
+        const uint32_t next_rid = next_wid > 0u && rid > 0u ? rid - 1u : 0u;
+        if (has_key) {
+            if (wu > 0u && get_script_var(w, "$inv_wud", item_lower) <= 0) {
+                uint32_t m_n, m_r;
+                int32_t m_q;
+                worn_pool_merge(next_wid, qid, next_rid, wu, qu, ru, max_dur,
+                                &m_n, &m_q, &m_r);
+                write_inv_pool_meta(w, item_lower, inv_id_pool_keys, m_n, m_q, m_r, true);
+            } else {
+                write_inv_pool_meta(w, item_lower, inv_id_pool_keys, next_wid, qid, next_rid, true);
+            }
+        }
+        item->worn_count = next_wid + wu;
+        item->durability = next_wid > 0u ? qid : qu;
+        item->durability_rem = next_rid;
+        return true;
+    }
+
+    --u;
+    item->unidentified_count = u;
+    item->unidentified = u > 0u;
+    if (has_key && has_script_var(w, "$inv_uid", item_lower))
+        set_script_var(w, "$inv_uid", item_lower, (int32_t)u);
+    if (pristine_unid > 0u)
+        return true;
+
+    qu = clamp_coord(qu, 0, max_dur - 1);
+    ru = worn_pool_remainder(wu, qu, ru, max_dur);
+    const uint32_t next_wu = wu - 1u;
+    const uint32_t next_ru = next_wu > 0u && ru > 0u ? ru - 1u : 0u;
+    if (has_key) {
+        write_inv_pool_meta(w, item_lower, inv_unid_pool_keys, next_wu, qu, next_ru, true);
+        if (get_script_var(w, "$inv_wud", item_lower) <= 0)
+            write_inv_pool_meta(w, item_lower, inv_id_pool_keys, next_wu, qu, next_ru, true);
+    }
+    item->worn_unid_count = next_wu;
+    item->worn_unid_durability = next_wu > 0u ? qu : max_dur;
+    item->worn_unid_rem = next_ru;
+    item->worn_count = next_wu;
+    item->durability = item->worn_unid_durability;
+    item->durability_rem = 0u;
     return true;
 }
 
@@ -5114,6 +6618,7 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
         if (*args && !stop)
             return false;
         w->trade_npc_index = w->active_npc_index;
+        w->trade_mode = 0u;
         w->pending_ui_action = INQ_WORLD_UI_TRADE;
         *out_end = true;
         if (stop)
@@ -5130,13 +6635,18 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
     } else if (slice_equal(verb, len, "giverandomitem")) {
         if (!dlg_integer(&args, &n) || *skip_dlg_space(args))
             return false;
-        w->dlg.rng_state = w->dlg.rng_state * UINT32_C(1664525) + UINT32_C(1013904223);
+        const uint32_t next_rng =
+            w->dlg.rng_state * UINT32_C(1664525) + UINT32_C(1013904223);
         if (w->has_itm_db && w->itm_db.count > 0u) {
-            size_t idx = (size_t)((w->dlg.rng_state >> 16) % w->itm_db.count);
-            (void)inq_world_add_inventory(w, w->itm_db.items[idx].name,
-                                          w->itm_db.items[idx].vis_name, 1u);
+            size_t idx = (size_t)((next_rng >> 16) % w->itm_db.count);
+            if (!add_loot_inventory(w, w->itm_db.items[idx].name,
+                                    w->itm_db.items[idx].vis_name, 1u, NULL))
+                return false;
+            w->dlg.rng_state = next_rng;
+            inq_world_push_log(w, "Received item");
+        } else {
+            w->dlg.rng_state = next_rng;
         }
-        inq_world_push_log(w, "Received item");
     } else if (slice_equal(verb, len, "giveallitems")) {
         if (*args)
             return false;
@@ -5266,6 +6776,8 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
     } else if (slice_equal(verb, len, "destroyallplayeritems")) {
         if (*args)
             return false;
+        for (size_t i = 0u; i < w->inventory_count; ++i)
+            inq_world_clear_inv_item_meta(w, w->inventory[i].item_id);
         w->inventory_count = 0u;
     } else if (slice_equal(verb, len, "givemoney500")) {
         if (*args)
@@ -6460,6 +7972,8 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     w->log_count = save->log_count;
     w->log_seq = save->log_seq;
     memcpy(w->inventory, save->inventory, sizeof(w->inventory));
+    for (size_t i = 0u; i < w->inventory_count; ++i)
+        sync_inv_item_meta(w, &w->inventory[i]);
     memcpy(w->log_lines, save->log_lines, sizeof(w->log_lines));
 
     w->player_moving = save->player_moving;
@@ -7170,13 +8684,19 @@ static const char *execute_script_block(struct inq_world *w, const char *p,
         } else if (strcmp(verb, "giverandomitem") == 0) {
             if (!dlg_integer(&args, &value) || !(tail = script_stmt_end(args)))
                 return NULL;
-            if (execute) {
-                w->combat_rng = w->combat_rng * UINT64_C(6364136223846793005) + UINT64_C(1);
+            if (!execute) {
+                if (assign_count)
+                    ++*assign_count;
+            } else {
+                const uint64_t next_rng =
+                    w->combat_rng * UINT64_C(6364136223846793005) + UINT64_C(1);
                 if (w->has_itm_db && w->itm_db.count > 0u) {
-                    size_t idx = (size_t)((w->combat_rng >> 32) % w->itm_db.count);
-                    (void)inq_world_add_inventory(w, w->itm_db.items[idx].name,
-                                                  w->itm_db.items[idx].vis_name, 1u);
+                    size_t idx = (size_t)((next_rng >> 32) % w->itm_db.count);
+                    if (!add_loot_inventory(w, w->itm_db.items[idx].name,
+                                            w->itm_db.items[idx].vis_name, 1u, NULL))
+                        return NULL;
                 }
+                w->combat_rng = next_rng;
             }
         } else if (strcmp(verb, "grpattack") == 0) {
             char group[64] = "";
@@ -7291,16 +8811,19 @@ static bool execute_map_script(struct inq_world *w, const char *script, int32_t 
     return true;
 }
 
-static int award_ground_item(struct inq_world *w, struct inq_world_item *item)
+static int award_ground_item(struct inq_world *w, struct inq_world_item *item,
+                             bool *out_unidentified)
 {
+    if (out_unidentified)
+        *out_unidentified = false;
     if (!ensure_level_delta_slot(w, 0u, item->map_index))
         return -1;
     bool gold = slice_equal(item->item_id, strlen(item->item_id), "Zlato");
     if (gold) {
         int32_t amount = (int32_t)(item->count ? (uint32_t)item->count * 10u : 25u);
         w->gold = clamp_coord((int64_t)w->gold + amount, INT32_MIN, INT32_MAX);
-    } else if (!inq_world_add_inventory(w, item->item_id, item->vis_name,
-                                        item->count ? item->count : 1u))
+    } else if (!add_loot_inventory(w, item->item_id, item->vis_name,
+                                   item->count ? item->count : 1u, out_unidentified))
         return 0;
     item->collected = true;
     record_level_delta(w, 0u, item->map_index, 1u);
@@ -7369,13 +8892,15 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
             if (item->collected || item->kind != 1u ||
                 find_item_owner_container(w, item) != self_idx)
                 continue;
-            int res = award_ground_item(w, item);
+            bool unid = false;
+            int res = award_ground_item(w, item, &unid);
             if (res <= 0) {
                 blocked = true;
                 if (res == 0)
                     inq_world_push_log(w, "Inventory full");
             } else {
-                inq_world_push_log(w, item->vis_name);
+                inq_world_push_log(w, unid ? inq_world_item_unidentified_label(w, item->item_id)
+                                           : item->vis_name);
             }
             found = true;
         }
@@ -7522,14 +9047,16 @@ static bool step_pending_interaction(struct inq_world *w, uint32_t vw, uint32_t 
         if (!inq_world_start_dialogue(w, idx, vw, vh))
             inq_world_push_log(w, npc->vis_name[0] ? npc->vis_name : npc->id);
     } else if (item) {
-        int result = award_ground_item(w, item);
+        bool unid = false;
+        int result = award_ground_item(w, item, &unid);
         if (result == 0) {
             inq_world_push_log(w, "Inventory full");
         } else if (result == 2) {
             inq_world_push_log(w, "Picked up Gold");
-        } else if (result > 0) {
+        } else if (result == 1) {
             char line[INQ_WORLD_LOG_LINE_MAX];
-            snprintf(line, sizeof(line), "Picked up %s", item->vis_name);
+            snprintf(line, sizeof(line), "Picked up %s",
+                     unid ? inq_world_item_unidentified_label(w, item->item_id) : item->vis_name);
             inq_world_push_log(w, line);
         }
     } else {

@@ -157,6 +157,8 @@ struct inq_world_chr_entry {
     bool loaded;
 };
 
+enum { INQ_WORLD_NPC_MAX_SHOP_ITEMS = 32u, INQ_WORLD_TRADE_MAX_STOCK = 32u };
+
 struct inq_world_npc {
     int32_t x;
     int32_t y;
@@ -181,6 +183,11 @@ struct inq_world_npc {
     /* Runtime-only presentation state. */
     char sfx_hit[64];
     char sfx_death[64];
+    uint32_t shop_type_mask;
+    uint8_t skill_smith;
+    uint8_t skill_identify;
+    char shop_items[INQ_WORLD_NPC_MAX_SHOP_ITEMS][51];
+    size_t shop_item_count;
 };
 
 struct inq_world_projectile {
@@ -234,6 +241,15 @@ struct inq_world_inv_item {
     char item_id[51];
     char vis_name[64];
     uint32_t count;
+    int32_t durability;
+    int32_t max_durability;
+    uint32_t worn_count;
+    bool unidentified;
+    uint32_t unidentified_count;
+    uint32_t durability_rem;
+    uint32_t worn_unid_count;
+    int32_t worn_unid_durability;
+    uint32_t worn_unid_rem;
 };
 
 struct inq_world_dim_entry {
@@ -431,6 +447,7 @@ struct inq_world {
     uint32_t audio_reset_seq;
     uint8_t step_sfx_ticks;
     int32_t trade_npc_index;
+    uint8_t trade_mode; /* 0=buy/sell, 1=repair, 2=identify */
     char pending_movie[64];
     uint32_t pending_movie_timer_sec;
     uint32_t pending_movie_delay_ticks;
@@ -588,16 +605,68 @@ size_t inq_world_list_travel_targets(const struct inq_world *w,
 bool inq_world_take_pending_movie(struct inq_world *w,
                                   char *out_movie, size_t movie_cap,
                                   uint32_t *out_timer_sec);
+struct inq_world_trade_row {
+    const struct inq_item_def *item;
+    uint32_t qty;
+    int32_t buy_price;
+    bool worn;
+    int32_t durability;
+    int32_t max_durability;
+    uint32_t worn_qty;
+    int32_t min_durability;
+};
+
+size_t inq_world_trade_list_stock(const struct inq_world *w,
+                                  struct inq_world_trade_row *out,
+                                  size_t cap);
 size_t inq_world_trade_stock_count(const struct inq_world *w);
+uint32_t inq_world_trade_stock_qty(const struct inq_world *w, size_t stock_idx);
+bool inq_world_trade_stock_condition(const struct inq_world *w, size_t stock_idx,
+                                     int32_t *out_durability,
+                                     int32_t *out_max_durability,
+                                     uint32_t *out_worn_qty);
 const struct inq_item_def *inq_world_trade_stock_item(const struct inq_world *w,
                                                      size_t stock_idx,
                                                      int32_t *out_buy_price);
 int32_t inq_world_trade_sell_price(const struct inq_world *w, size_t inv_idx);
 bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx);
 bool inq_world_trade_sell(struct inq_world *w, size_t inv_idx);
+bool inq_world_trade_can_repair(const struct inq_world *w);
+bool inq_world_trade_can_identify(const struct inq_world *w);
+int64_t inq_world_trade_repair_cost(const struct inq_world *w, size_t inv_idx);
+int64_t inq_world_trade_identify_cost(const struct inq_world *w, size_t inv_idx);
+bool inq_world_trade_repair(struct inq_world *w, size_t inv_idx);
+bool inq_world_trade_identify(struct inq_world *w, size_t inv_idx);
+bool inq_world_set_inv_durability(struct inq_world *w, size_t inv_idx, int32_t durability);
+uint32_t inq_world_inv_worn_count(const struct inq_world_inv_item *item);
+uint32_t inq_world_inv_worn_unid_count(const struct inq_world_inv_item *item);
+uint32_t inq_world_inv_worn_id_count(const struct inq_world_inv_item *item);
+int32_t inq_world_inv_next_worn_durability(const struct inq_world_inv_item *item);
+int32_t inq_world_inv_min_worn_durability(const struct inq_world_inv_item *item, uint32_t count);
+bool inq_world_set_inv_id_worn_pool(struct inq_world *w, size_t inv_idx,
+                                     uint32_t worn_id_count, int32_t durability,
+                                     uint32_t durability_rem);
+bool inq_world_restore_inv_worn_pools(struct inq_world *w, size_t inv_idx,
+                                       const struct inq_world_inv_item *saved);
+bool inq_world_push_inv_worn(struct inq_world *w, size_t inv_idx, int32_t durability);
+bool inq_world_pop_inv_worn(struct inq_world *w, size_t inv_idx);
+bool inq_world_set_inv_worn(struct inq_world *w, size_t inv_idx,
+                            uint32_t worn_count, int32_t durability);
+bool inq_world_set_inv_unidentified(struct inq_world *w, size_t inv_idx, bool unidentified);
+uint32_t inq_world_inv_unidentified_count(const struct inq_world_inv_item *item);
 void inq_world_trade_close(struct inq_world *w);
 
 /* Internal world/combat hooks. */
+bool inq_world_trade_npc_scope(const struct inq_world *w,
+                               const struct inq_world_npc *npc,
+                               const char *prefix, char *scope, size_t cap);
+void inq_world_clear_inv_item_meta(struct inq_world *w, const char *item_id);
+bool inq_world_equip_durability_reserve(struct inq_world *w);
+bool inq_world_get_equip_durability(const struct inq_world *w, enum inq_equip_slot slot,
+                                    int32_t *out_durability, int32_t *out_max_durability);
+bool inq_world_set_equip_durability(struct inq_world *w, enum inq_equip_slot slot,
+                                    int32_t durability, int32_t max_durability);
+const char *inq_world_item_unidentified_label(const struct inq_world *w, const char *item_id);
 bool inq_world_combat_valid_asset_segment(const char *s);
 bool inq_world_combat_valid_proj_for_class_slot(enum inq_player_class cls,
                                                uint8_t slot, const char *proj_name);
