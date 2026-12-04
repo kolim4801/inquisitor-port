@@ -26,6 +26,7 @@ static void set_script_var(struct inq_world *w, const char *scope, const char *n
 static bool write_dlg_var(struct inq_world *w, const char *scope, const char *name,
                           int32_t value);
 static void snap_spawn_walkable(const struct inq_world *w, int32_t *x, int32_t *y);
+static bool format_level_scope(char out[48], const char *prefix, const char *lvl_lower);
 
 static bool load_asset(struct inq_vfs *vfs, const char *path,
                        enum world_asset type, void *out)
@@ -1406,6 +1407,16 @@ static bool lookup_level_delta_for_level(const struct inq_world *w, const char *
     return true;
 }
 
+enum {
+    INQ_DOOR_DELTA_OPEN = 0x01u,
+    INQ_DOOR_DELTA_UNLOCKED = 0x02u,
+    INQ_DOOR_DELTA_TRAP_CLEARED = 0x04u,
+    INQ_CONT_DELTA_LOOTED = 0x01u,
+    INQ_CONT_DELTA_UNLOCKED = 0x02u,
+    INQ_CONT_DELTA_TRAP_CLEARED = 0x04u,
+    INQ_CONT_DELTA_MATERIALIZED = 0x08u
+};
+
 static enum inq_world_obj_kind classify_map_object(const struct inq_map_object *o)
 {
     bool travel = (o->f0 & 0x18u) == 0x18u;
@@ -1417,12 +1428,112 @@ static enum inq_world_obj_kind classify_map_object(const struct inq_map_object *
     if (o->pos.x >= 0) {
         if (strstr_ci(o->anim_open, "door") || strstr_ci(o->anim_open, "gate"))
             return INQ_OBJ_DOOR;
-        if (o->f0 == 4u || o->f0 == 36u)
+        if (o->f0 == 4u || o->f0 == 36u || o->f0 == 0x40000004u)
             return INQ_OBJ_CONTAINER;
         if ((o->f0 & 0x10u) != 0u)
             return INQ_OBJ_SCRIPT;
     }
     return INQ_OBJ_OTHER;
+}
+
+static void decode_object_lock(struct inq_world_object *obj, uint32_t f4)
+{
+    obj->lock_f4 = f4;
+    obj->locked = false;
+    obj->key_id = 0u;
+    obj->lock_difficulty = 0u;
+    obj->script_locked = false;
+    if (f4 <= 1u)
+        return;
+
+    obj->locked = true;
+    if (f4 == 0x4000u) {
+        obj->script_locked = true;
+    } else if ((f4 & 0xffffu) == 666u) {
+        uint32_t hi = f4 >> 16;
+        obj->lock_difficulty = (uint8_t)(hi > 100u ? 100u : (hi > 0u ? hi : 1u));
+    } else if (f4 >= 2u && f4 <= 999u) {
+        obj->key_id = (uint16_t)f4;
+    } else {
+        obj->script_locked = true;
+    }
+}
+
+static void hydrate_object_trap(struct inq_world_object *obj, const struct inq_map *map,
+                                int32_t tail_i2)
+{
+    obj->trap_id = tail_i2;
+    obj->trapped = (tail_i2 >= 0);
+    obj->trap_difficulty = 0u;
+    obj->trap_damage = 0;
+    obj->trap_kind = 0u;
+    obj->trap_alarm = false;
+    if (tail_i2 < 0)
+        return;
+
+    obj->trap_difficulty = 10u;
+    obj->trap_damage = 25;
+    for (size_t i = 0; i < map->trap_count; ++i) {
+        const struct inq_map_trap *t = &map->traps[i];
+        if (t->flags != (uint32_t)tail_i2)
+            continue;
+        uint32_t f8 = (uint32_t)t->raw[8] | ((uint32_t)t->raw[9] << 8) |
+                      ((uint32_t)t->raw[10] << 16) | ((uint32_t)t->raw[11] << 24);
+        uint32_t td = f8 >> 16;
+        uint32_t dmg = f8 & 0xffffu;
+        obj->trap_difficulty = (uint8_t)(td > 100u ? 100u : (td > 0u ? td : 10u));
+        obj->trap_damage = dmg > 0u ? (int32_t)dmg : 25;
+        obj->trap_kind = t->kind;
+        const char *script = (const char *)t->raw + 40;
+        const size_t alarm_len = sizeof("trap_alarm") - 1u;
+        for (size_t j = 0; j + alarm_len <= 128u; ++j) {
+            if (slice_equal(script + j, alarm_len, "trap_alarm")) {
+                obj->trap_alarm = true;
+                break;
+            }
+        }
+        break;
+    }
+}
+
+static void apply_persisted_object_deltas(const struct inq_world *w, const char *level_lower,
+                                          struct inq_world_object *obj)
+{
+    uint8_t val;
+    if (obj->kind == INQ_OBJ_DOOR) {
+        if (lookup_level_delta_for_level(w, level_lower, 1u, obj->map_index, &val)) {
+            obj->opened = (val & INQ_DOOR_DELTA_OPEN) != 0u;
+            if (val & (INQ_DOOR_DELTA_OPEN | INQ_DOOR_DELTA_UNLOCKED))
+                obj->locked = false;
+            if (val & INQ_DOOR_DELTA_TRAP_CLEARED)
+                obj->trapped = false;
+        }
+    } else if (obj->kind == INQ_OBJ_CONTAINER) {
+        if (lookup_level_delta_for_level(w, level_lower, 2u, obj->map_index, &val)) {
+            obj->looted = (val & INQ_CONT_DELTA_LOOTED) != 0u;
+            if (val & INQ_CONT_DELTA_UNLOCKED)
+                obj->locked = false;
+            if (val & INQ_CONT_DELTA_TRAP_CLEARED)
+                obj->trapped = false;
+        }
+    } else {
+        return;
+    }
+
+    char scope[sizeof(w->script_flags[0].scope)], key[sizeof(w->script_flags[0].name)];
+    if (format_level_scope(scope, "$trap:", level_lower) &&
+        lower_copy_token(obj->name, key, sizeof(key)) &&
+        has_script_var(w, scope, key) && get_script_var(w, scope, key) <= 0)
+        obj->trapped = false;
+}
+
+static bool merge_level_delta_bits(struct inq_world *w, uint8_t kind, size_t map_index,
+                                   uint8_t set_bits, uint8_t clear_bits)
+{
+    uint8_t val = 0u;
+    (void)lookup_level_delta_for_level(w, w->level_name, kind, map_index, &val);
+    uint8_t next = (uint8_t)((val | set_bits) & ~clear_bits);
+    return record_level_delta(w, kind, map_index, next);
 }
 
 static bool build_objects_and_items(const struct inq_world *w, const char *level_lower,
@@ -1451,25 +1562,28 @@ static bool build_objects_and_items(const struct inq_world *w, const char *level
             point = o->sub_points[0];
         *obj = (struct inq_world_object){ .kind = kind, .x = o->pos.x, .y = o->pos.y,
                                          .interact_x = point.x, .interact_y = point.y,
-                                         .trapped = (o->tail_i2 >= 0), .map_index = i };
+                                         .map_index = i };
         copy_slice(obj->name, sizeof(obj->name), o->name, strlen(o->name));
         if (kind == INQ_OBJ_PORTAL) {
             copy_slice(obj->dst_level, sizeof(obj->dst_level), o->extra, strlen(o->extra));
             lower_string(obj->dst_level);
             obj->dst_x = (int32_t)(o->f8 & 0xffffu);
             obj->dst_y = (int32_t)(o->f8 >> 16);
-        } else if (kind == INQ_OBJ_DOOR) {
-            obj->locked = o->f4 > 1u;
         }
         uint8_t val;
-        if (obj->kind == INQ_OBJ_DOOR && lookup_level_delta_for_level(w, level_lower, 1u, i, &val))
-            obj->opened = val != 0u;
-        else if (obj->kind == INQ_OBJ_CONTAINER &&
-                 lookup_level_delta_for_level(w, level_lower, 2u, i, &val))
-            obj->looted = val != 0u;
-        else if (obj->kind == INQ_OBJ_SCRIPT &&
-                 lookup_level_delta_for_level(w, level_lower, 3u, i, &val) && val != 0u)
-            obj->triggered = true;
+        if (kind == INQ_OBJ_DOOR || kind == INQ_OBJ_CONTAINER) {
+            decode_object_lock(obj, o->f4);
+            obj->search_radius_x = o->tail_u0;
+            obj->search_radius_y = o->tail_u1;
+            hydrate_object_trap(obj, map, o->tail_i2);
+            apply_persisted_object_deltas(w, level_lower, obj);
+        } else {
+            obj->trap_id = o->tail_i2;
+            obj->trapped = (o->tail_i2 >= 0);
+            if (kind == INQ_OBJ_SCRIPT &&
+                lookup_level_delta_for_level(w, level_lower, 3u, i, &val) && val != 0u)
+                obj->triggered = true;
+        }
     }
     count = 0u;
     for (size_t i = 0; i < map->item_count; ++i) {
@@ -1685,6 +1799,7 @@ static void clear_pending_movie(struct inq_world *w)
 static void reset_runtime_ui_extras(struct inq_world *w)
 {
     inq_world_trade_close(w);
+    w->container_obj_index = -1;
     clear_pending_movie(w);
     w->active_movie[0] = '\0';
     w->active_movie_quit_after = false;
@@ -1692,6 +1807,7 @@ static void reset_runtime_ui_extras(struct inq_world *w)
 
 static void free_level_content(struct inq_world *w)
 {
+    inq_world_container_close(w);
     inq_lgfx_free(&w->automap_gfx);
     inq_lgfx_free(&w->level_gfx);
     inq_map_free(&w->level_map);
@@ -3645,6 +3761,498 @@ void inq_world_trade_close(struct inq_world *w)
         w->trade_npc_index = -1;
         w->trade_mode = 0u;
     }
+}
+
+static int32_t find_item_owner_container_xy(const struct inq_world *w, int32_t ix, int32_t iy);
+static int32_t find_item_owner_container(const struct inq_world *w,
+                                         const struct inq_world_item *item);
+static bool item_loot_unidentified(const struct inq_item_def *def);
+static size_t find_inventory_item(const struct inq_world *w, const char *id);
+static int award_ground_item(struct inq_world *w, struct inq_world_item *item,
+                             bool *out_unidentified);
+
+bool inq_world_container_scope(const struct inq_world *w, const struct inq_world_object *obj,
+                               const char *prefix, char *out, size_t cap)
+{
+    if (!w || !obj || !prefix || !out || cap < 21u || !w->level_name[0])
+        return false;
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    hash_lower_cstr(&hash, w->level_name);
+    hash_lower_cstr(&hash, obj->name);
+    inq_hash64_u64_le(&hash, (uint64_t)obj->map_index);
+    int n = snprintf(out, cap, "%s%016" PRIx64, prefix, inq_hash64_finish(&hash));
+    return n > 0 && (size_t)n < cap;
+}
+
+static const struct inq_world_object *container_obj(const struct inq_world *w)
+{
+    if (!w || w->container_obj_index < 0 || (size_t)w->container_obj_index >= w->object_count)
+        return NULL;
+    const struct inq_world_object *obj = &w->objects[w->container_obj_index];
+    return obj->kind == INQ_OBJ_CONTAINER ? obj : NULL;
+}
+
+static struct inq_world_object *container_obj_mut(struct inq_world *w)
+{
+    return container_obj(w) ? &w->objects[w->container_obj_index] : NULL;
+}
+
+bool inq_world_container_is_open(const struct inq_world *w)
+{
+    return container_obj(w) != NULL;
+}
+
+void inq_world_container_close(struct inq_world *w)
+{
+    if (w)
+        w->container_obj_index = -1;
+}
+
+enum container_scope_key {
+    CONT_COUNT, CONT_WORN, CONT_DUR, CONT_REM,
+    CONT_UNID, CONT_UNID_WORN, CONT_UNID_DUR, CONT_UNID_REM, CONT_SCOPE_COUNT
+};
+
+struct container_scopes {
+    char keys[CONT_SCOPE_COUNT][22];
+};
+
+static bool container_scopes_init(const struct inq_world *w, const struct inq_world_object *obj,
+                                   struct container_scopes *scopes)
+{
+    static const char *const prefixes[CONT_SCOPE_COUNT] = {
+        "$ci:", "$cw:", "$cd:", "$cr:", "$cu:", "$cuw:", "$cud:", "$cur:"
+    };
+    for (size_t i = 0u; i < CONT_SCOPE_COUNT; ++i)
+        if (!inq_world_container_scope(w, obj, prefixes[i], scopes->keys[i],
+                                       sizeof(scopes->keys[i])))
+            return false;
+    return true;
+}
+
+static bool is_container_random_slot(const struct inq_world *w, const struct inq_map_item *mi,
+                                     int32_t owner)
+{
+    return mi->kind == 1u && !mi->item_id[0] && mi->sub < 7u &&
+           find_item_owner_container_xy(w, mi->x, mi->y) == owner;
+}
+
+static size_t container_candidate_rank(const struct inq_item_def *def, uint8_t category,
+                                       uint8_t tier)
+{
+    static const uint32_t types[] = {
+        (1u << 0) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 12),
+        (1u << 1) | (1u << 2),
+        1u << 2,
+        1u << 3,
+        (1u << 4) | (1u << 10) | (1u << 11),
+        (1u << 5) | (1u << 15) | (1u << 16),
+        (1u << 13) | (1u << 14)
+    };
+    if (def->type >= 32u || !(types[category] & (UINT32_C(1) << def->type)))
+        return 2u;
+    return tier <= 5u && def->price <= (int32_t)tier * 250 ? 0u : 1u;
+}
+
+static bool materialize_container_random_slots(struct inq_world *w, const struct inq_world_object *obj)
+{
+    if (!w || !obj || !w->has_level_map || !w->has_itm_db || w->itm_db.count == 0u)
+        return true;
+    uint8_t val;
+    if (lookup_level_delta_for_level(w, w->level_name, 2u, obj->map_index, &val) &&
+        (val & INQ_CONT_DELTA_MATERIALIZED) != 0u)
+        return true;
+
+    const int32_t owner = (int32_t)(obj - w->objects);
+    size_t match_count = 0u;
+    for (size_t m = 0u; m < w->level_map.item_count; ++m)
+        if (is_container_random_slot(w, &w->level_map.items[m], owner))
+            ++match_count;
+    if (match_count == 0u)
+        return true;
+
+    char count_scope[21], unid_scope[21];
+    if (!inq_world_container_scope(w, obj, "$ci:", count_scope, sizeof(count_scope)) ||
+        !inq_world_container_scope(w, obj, "$cu:", unid_scope, sizeof(unid_scope)) ||
+        match_count > SIZE_MAX / 2u ||
+        !ensure_level_delta_slot(w, 2u, obj->map_index) ||
+        !reserve_script_vars(w, match_count * 2u))
+        return false;
+
+    struct inq_hash64 base_hash;
+    inq_hash64_init(&base_hash);
+    hash_lower_cstr(&base_hash, w->level_name);
+    inq_hash64_u64_le(&base_hash, (uint64_t)obj->map_index);
+    for (size_t m = 0u; m < w->level_map.item_count; ++m) {
+        const struct inq_map_item *mi = &w->level_map.items[m];
+        if (!is_container_random_slot(w, mi, owner))
+            continue;
+        struct inq_hash64 hash = base_hash;
+        inq_hash64_u64_le(&hash, (uint64_t)m);
+
+        char item_lower[sizeof(((struct inq_world_container_row *)0)->item_id)];
+        size_t counts[3] = { 0u };
+        for (size_t i = 0u; i < w->itm_db.count; ++i) {
+            const struct inq_item_def *def = &w->itm_db.items[i];
+            if (lower_copy_token(def->name, item_lower, sizeof(item_lower)))
+                ++counts[container_candidate_rank(def, mi->sub, mi->count)];
+        }
+        size_t rank = counts[0] ? 0u : counts[1] ? 1u : 2u;
+        if (counts[rank] == 0u)
+            continue;
+        size_t pick = (size_t)(inq_hash64_finish(&hash) % counts[rank]);
+        for (size_t i = 0u; i < w->itm_db.count; ++i) {
+            const struct inq_item_def *def = &w->itm_db.items[i];
+            if (container_candidate_rank(def, mi->sub, mi->count) != rank ||
+                !lower_copy_token(def->name, item_lower, sizeof(item_lower)))
+                continue;
+            if (pick > 0u) {
+                --pick;
+                continue;
+            }
+            int32_t count = clamp_coord((int64_t)get_script_var(w, count_scope, item_lower) + 1,
+                                        1, INT32_MAX);
+            set_script_var(w, count_scope, item_lower, count);
+            if (item_loot_unidentified(def)) {
+                int32_t unid = clamp_coord((int64_t)get_script_var(w, unid_scope, item_lower) + 1,
+                                           1, count);
+                set_script_var(w, unid_scope, item_lower, unid);
+            }
+            break;
+        }
+    }
+    return merge_level_delta_bits(w, 2u, obj->map_index, INQ_CONT_DELTA_MATERIALIZED, 0u);
+}
+
+struct container_worn_pool {
+    uint32_t count, rem;
+    int32_t dur;
+};
+
+static struct container_worn_pool container_read_pool(const struct inq_world *w,
+    const struct container_scopes *scopes, size_t key, const char *id, uint32_t cap,
+    int32_t max_dur)
+{
+    struct container_worn_pool pool = { .dur = max_dur };
+    if (cap == 0u || max_dur <= 0)
+        return pool;
+    int32_t dur = get_script_var(w, scopes->keys[key + 1u], id);
+    if (dur <= 0)
+        return pool;
+    pool.count = (uint32_t)clamp_coord(get_script_var(w, scopes->keys[key], id), 0, (int32_t)cap);
+    if (pool.count > 0u) {
+        pool.dur = clamp_coord(dur - 1, 0, max_dur - 1);
+        int32_t rem = get_script_var(w, scopes->keys[key + 2u], id);
+        pool.rem = worn_pool_remainder(pool.count, pool.dur, rem > 0 ? (uint32_t)rem : 0u,
+                                       max_dur);
+    }
+    return pool;
+}
+
+static void container_write_pool(struct inq_world *w, const struct container_scopes *scopes,
+                                 size_t key, const char *id, struct container_worn_pool pool)
+{
+    const char *keys[] = { scopes->keys[key], scopes->keys[key + 1u], scopes->keys[key + 2u] };
+    write_inv_pool_meta(w, id, keys, pool.count, pool.dur, pool.rem, false);
+}
+
+static void container_row_label(struct inq_world_container_row *row, const struct inq_item_def *def,
+                                const char *id, const char *fallback)
+{
+    const char *label = def && def->vis_name && def->vis_name[0] ? def->vis_name : fallback;
+    copy_slice(row->item_id, sizeof(row->item_id), id, strlen(id));
+    copy_slice(row->vis_name, sizeof(row->vis_name), label, strlen(label));
+    row->max_durability = def ? def->max_durability : 0;
+}
+
+size_t inq_world_container_list(const struct inq_world *w, struct inq_world_container_row *out,
+                                size_t cap)
+{
+    const struct inq_world_object *obj = container_obj(w);
+    if (!obj)
+        return 0u;
+    size_t count = 0u;
+    for (size_t j = 0u; j < w->ground_item_count && count < INQ_WORLD_CONTAINER_MAX_ROWS; ++j) {
+        const struct inq_world_item *item = &w->ground_items[j];
+        if (item->collected || item->kind != 1u || !item->item_id[0] ||
+            find_item_owner_container(w, item) != w->container_obj_index)
+            continue;
+        if (out && count < cap) {
+            const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, item->item_id) : NULL;
+            struct inq_world_container_row *row = &out[count];
+            *row = (struct inq_world_container_row){
+                .is_map_item = true, .map_item_idx = j, .count = item->count ? item->count : 1u
+            };
+            container_row_label(row, def, item->item_id, item->vis_name[0] ? item->vis_name : item->item_id);
+            row->unidentified_count = item_loot_unidentified(def) ? row->count : 0u;
+            row->durability = row->min_durability = row->max_durability;
+        }
+        ++count;
+    }
+
+    struct container_scopes scopes;
+    if (count == INQ_WORLD_CONTAINER_MAX_ROWS || !container_scopes_init(w, obj, &scopes))
+        return count;
+    for (size_t j = 0u; j < w->script_flag_count && count < INQ_WORLD_CONTAINER_MAX_ROWS; ++j) {
+        const struct inq_world_script_var *var = &w->script_flags[j];
+        if (var->value <= 0 || strcmp(var->scope, scopes.keys[CONT_COUNT]) != 0)
+            continue;
+        if (out && count < cap) {
+            const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, var->name) : NULL;
+            struct inq_world_container_row *row = &out[count];
+            *row = (struct inq_world_container_row){ .count = (uint32_t)var->value };
+            container_row_label(row, def, def ? def->name : var->name, var->name);
+            row->unidentified_count = (uint32_t)clamp_coord(
+                get_script_var(w, scopes.keys[CONT_UNID], var->name), 0, var->value);
+            const struct container_worn_pool pool = container_read_pool(
+                w, &scopes, CONT_WORN, var->name, row->count - row->unidentified_count,
+                row->max_durability);
+            row->worn_id_count = pool.count;
+            row->min_durability = pool.dur;
+            row->durability = pool.dur + (pool.rem > 0u ? 1 : 0);
+        }
+        ++count;
+    }
+    return count;
+}
+
+size_t inq_world_container_item_count(const struct inq_world *w)
+{
+    return inq_world_container_list(w, NULL, 0u);
+}
+
+static void update_container_looted_flag(struct inq_world *w, struct inq_world_object *obj)
+{
+    obj->looted = inq_world_container_item_count(w) == 0u;
+    (void)merge_level_delta_bits(w, 2u, obj->map_index,
+                                 obj->looted ? INQ_CONT_DELTA_LOOTED : 0u,
+                                 obj->looted ? 0u : INQ_CONT_DELTA_LOOTED);
+}
+
+static void container_log_transfer(struct inq_world *w, const char *action, const char *id,
+                                   const char *label, bool unidentified)
+{
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof(line), "%s %s", action,
+             unidentified ? inq_world_item_unidentified_label(w, id) : label);
+    inq_world_push_log(w, line);
+}
+
+static bool container_take_row(struct inq_world *w, size_t row_idx, bool batch)
+{
+    struct inq_world_object *obj = container_obj_mut(w);
+    struct inq_world_container_row rows[INQ_WORLD_CONTAINER_MAX_ROWS];
+    if (!obj || row_idx >= inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS) ||
+        !ensure_level_delta_slot(w, 2u, obj->map_index))
+        return false;
+    const struct inq_world_container_row *row = &rows[row_idx];
+    const char *id = row->item_id;
+    if (row->is_map_item) {
+        bool unid;
+        int result = award_ground_item(w, &w->ground_items[row->map_item_idx], &unid);
+        if (result <= 0) {
+            if (result == 0)
+                inq_world_push_log(w, "Inventory full");
+            return false;
+        }
+        container_log_transfer(w, "Picked up", id, row->vis_name, unid);
+        update_container_looted_flag(w, obj);
+        return true;
+    }
+
+    struct container_scopes scopes;
+    if (!container_scopes_init(w, obj, &scopes))
+        return false;
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (!lower_copy_token(id, item_lower, sizeof(item_lower)))
+        return false;
+    if (eq_ascii_ci(id, "Zlato")) {
+        int64_t cur_gold = w->gold < 0 ? 0 : w->gold;
+        uint32_t max_units = cur_gold >= INT32_MAX ? 0u : (uint32_t)((INT32_MAX - cur_gold) / 10);
+        uint32_t take_n = batch ? (row->count < max_units ? row->count : max_units)
+                                : (max_units >= 1u ? 1u : 0u);
+        if (take_n == 0u) {
+            inq_world_push_log(w, "Cannot carry more gold.");
+            return false;
+        }
+        int32_t gain = (int32_t)(take_n * 10u);
+        w->gold += gain;
+        set_script_var(w, scopes.keys[CONT_COUNT], item_lower, (int32_t)(row->count - take_n));
+        inq_world_push_audio_cue(w, INQ_SFX_GOLD_GAIN, 0u, NULL);
+        char line[INQ_WORLD_LOG_LINE_MAX];
+        snprintf(line, sizeof(line), "Found %" PRId32 " gold", gain);
+        inq_world_push_log(w, line);
+        update_container_looted_flag(w, obj);
+        return true;
+    }
+
+    const uint32_t id_cap = row->count - row->unidentified_count;
+    const bool taking_unid = id_cap == 0u;
+    const uint32_t avail = taking_unid ? row->unidentified_count : id_cap;
+    const uint32_t want = batch ? avail : 1u;
+    const size_t key = taking_unid ? CONT_UNID_WORN : CONT_WORN;
+    const int32_t max_dur = row->max_durability;
+    struct container_worn_pool pool = container_read_pool(w, &scopes, key, item_lower, avail, max_dur);
+    size_t slot = find_inventory_item(w, id);
+    if (slot == w->inventory_count && w->inventory_count >= INQ_WORLD_MAX_INVENTORY) {
+        inq_world_push_log(w, "Inventory full");
+        return false;
+    }
+    const struct inq_world_inv_item *existing = slot < w->inventory_count ? &w->inventory[slot] : NULL;
+    const uint32_t inv_room = existing ? (UINT32_MAX - existing->count) : UINT32_MAX;
+    const uint32_t cur_uid = inq_world_inv_unidentified_count(existing);
+    const uint32_t uid_room = cur_uid >= (uint32_t)INT32_MAX ? 0u : (uint32_t)INT32_MAX - cur_uid;
+    uint32_t e_wid = 0u, e_rid = 0u, e_wu = 0u, e_ru = 0u;
+    int32_t e_qid = max_dur, e_qu = max_dur;
+    if (existing && max_dur > 0)
+        extract_inv_pools(existing, max_dur, &e_wid, &e_qid, &e_rid, &e_wu, &e_qu, &e_ru);
+    const uint64_t cur_worn = (uint64_t)e_wid + e_wu;
+    const uint32_t worn_room = cur_worn >= (uint64_t)INT32_MAX
+        ? 0u : (uint32_t)((uint64_t)INT32_MAX - cur_worn);
+
+    uint32_t take_n = want;
+    if (take_n > inv_room)
+        take_n = inv_room;
+    if (taking_unid && take_n > uid_room)
+        take_n = uid_room;
+    if (pool.count > 0u && worn_room < pool.count && take_n > worn_room)
+        take_n = worn_room;
+    if (take_n == 0u || !reserve_script_vars(w, 16u) ||
+        !inq_world_add_inventory(w, id, row->vis_name, take_n))
+        return false;
+    slot = find_inventory_item(w, id);
+    struct inq_world_inv_item *item = &w->inventory[slot];
+    if (taking_unid) {
+        (void)write_dlg_var(w, "$inv_uid", item_lower, (int32_t)(cur_uid + take_n));
+        item->unidentified_count = cur_uid + take_n;
+        item->unidentified = true;
+        set_script_var(w, scopes.keys[CONT_UNID], item_lower, (int32_t)(row->unidentified_count - take_n));
+    }
+    const uint32_t take_worn = pool.count < take_n ? pool.count : take_n;
+    if (take_worn > 0u && max_dur > 0) {
+        const uint32_t hi_taken = pool.rem < take_worn ? pool.rem : take_worn;
+        const int32_t took_dur = hi_taken == take_worn ? pool.dur + 1 : pool.dur;
+        const uint32_t took_rem = hi_taken == take_worn ? 0u : hi_taken;
+        uint32_t wid = 0u, rid = 0u, wu = 0u, ru = 0u;
+        int32_t qid = max_dur, qu = max_dur;
+        extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+        if (taking_unid)
+            worn_pool_merge(wu, qu, ru, take_worn, took_dur, took_rem, max_dur, &wu, &qu, &ru);
+        else
+            worn_pool_merge(wid, qid, rid, take_worn, took_dur, took_rem, max_dur, &wid, &qid, &rid);
+        (void)set_inv_worn_pools(w, slot, wid, qid, rid, wu, qu, ru);
+        pool.count -= take_worn;
+        pool.rem = pool.count > 0u ? pool.rem - hi_taken : 0u;
+        container_write_pool(w, &scopes, key, item_lower, pool);
+    }
+    set_script_var(w, scopes.keys[CONT_COUNT], item_lower, (int32_t)(row->count - take_n));
+    inq_world_push_audio_cue(w, INQ_SFX_ITEM_PICKUP, 0u, NULL);
+    container_log_transfer(w, "Picked up", id, row->vis_name, taking_unid);
+    update_container_looted_flag(w, obj);
+    return true;
+}
+
+bool inq_world_container_take(struct inq_world *w, size_t row_idx)
+{
+    return container_take_row(w, row_idx, false);
+}
+
+bool inq_world_container_take_all(struct inq_world *w)
+{
+    bool any_taken = false;
+    size_t i = 0u, steps = 0u;
+    const size_t max_steps = INQ_WORLD_CONTAINER_MAX_ROWS * 3u;
+    while (i < inq_world_container_item_count(w) && steps < max_steps) {
+        if (container_take_row(w, i, true))
+            any_taken = true;
+        else
+            ++i;
+        ++steps;
+    }
+    return any_taken;
+}
+
+bool inq_world_container_store(struct inq_world *w, size_t inv_idx)
+{
+    struct inq_world_object *obj = container_obj_mut(w);
+    if (!obj || inv_idx >= w->inventory_count)
+        return false;
+    struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    struct container_scopes scopes;
+    char item_lower[sizeof(item->item_id)];
+    if (item->count == 0u || !container_scopes_init(w, obj, &scopes) ||
+        !lower_copy_token(item->item_id, item_lower, sizeof(item_lower)))
+        return false;
+    const int32_t count = clamp_coord(get_script_var(w, scopes.keys[CONT_COUNT], item_lower),
+                                     0, INT32_MAX);
+    if (count == INT32_MAX ||
+        (count == 0 && inq_world_container_item_count(w) >= INQ_WORLD_CONTAINER_MAX_ROWS) ||
+        !ensure_level_delta_slot(w, 2u, obj->map_index) ||
+        !reserve_script_vars(w, 16u))
+        return false;
+
+    const int32_t max_dur = inv_max_durability(w, item);
+    uint32_t wid, rid, wu, ru;
+    int32_t qid, qu;
+    extract_inv_pools(item, max_dur, &wid, &qid, &rid, &wu, &qu, &ru);
+    const uint32_t uid = inq_world_inv_unidentified_count(item);
+    const bool storing_unid = item->count == uid;
+    const bool worn_unid = storing_unid && wu > 0u && max_dur > 0;
+    int32_t durability = max_dur;
+    if (wid > 0u) {
+        durability = inq_world_inv_next_worn_durability(item);
+    } else if (worn_unid) {
+        qu = clamp_coord(qu, 0, max_dur - 1);
+        ru = worn_pool_remainder(wu, qu, ru, max_dur);
+        durability = qu + (ru > 0u ? 1 : 0);
+    }
+    if (storing_unid && uid - 1u > (uint32_t)INT32_MAX)
+        return false;
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    const char *label = storing_unid ? inq_world_item_unidentified_label(w, item->item_id) :
+                        item->vis_name[0] ? item->vis_name : item->item_id;
+    snprintf(line, sizeof(line), "Stored %s", label);
+
+    if (item->count == 1u) {
+        inq_world_clear_inv_item_meta(w, item->item_id);
+        --w->inventory_count;
+        if (inv_idx < w->inventory_count)
+            memmove(item, item + 1, (w->inventory_count - inv_idx) * sizeof(*item));
+    } else {
+        if (wid > 0u && !inq_world_pop_inv_worn(w, inv_idx))
+            return false;
+        if (storing_unid) {
+            (void)write_dlg_var(w, "$inv_uid", item_lower, (int32_t)(uid - 1u));
+            item->unidentified_count = uid - 1u;
+            item->unidentified = uid > 1u;
+        }
+        --item->count;
+        if (worn_unid) {
+            --wu;
+            ru = wu > 0u && ru > 0u ? ru - 1u : 0u;
+            (void)set_inv_worn_pools(w, inv_idx, wid, qid, rid, wu, qu, ru);
+        }
+    }
+
+    const uint32_t unid = (uint32_t)clamp_coord(
+        get_script_var(w, scopes.keys[CONT_UNID], item_lower), 0, count);
+    if (durability < max_dur) {
+        const size_t key = storing_unid ? CONT_UNID_WORN : CONT_WORN;
+        struct container_worn_pool pool = container_read_pool(
+            w, &scopes, key, item_lower, storing_unid ? unid : (uint32_t)count - unid, max_dur);
+        worn_pool_push(pool.count, pool.dur, pool.rem, durability, max_dur,
+                       &pool.count, &pool.dur, &pool.rem);
+        container_write_pool(w, &scopes, key, item_lower, pool);
+    }
+    if (storing_unid)
+        set_script_var(w, scopes.keys[CONT_UNID], item_lower, (int32_t)(unid + 1u));
+    set_script_var(w, scopes.keys[CONT_COUNT], item_lower, count + 1);
+    (void)merge_level_delta_bits(w, 2u, obj->map_index, 0u, INQ_CONT_DELTA_LOOTED);
+    obj->looted = false;
+    inq_world_push_audio_cue(w, INQ_SFX_ITEM_PICKUP, 0u, NULL);
+    inq_world_push_log(w, line);
+    return true;
 }
 
 uint64_t inq_world_visible_npc_hash(const struct inq_world *w, uint32_t vw, uint32_t vh)
@@ -6224,7 +6832,9 @@ static bool script_open_object(struct inq_world *w, const char *args, bool openi
         struct inq_world_object *obj = &w->objects[i];
         if (!eq_ascii_ci(obj->name, obj_name))
             continue;
-        if (!record_level_delta(w, 1u, obj->map_index, opening ? 1u : 0u))
+        if (!merge_level_delta_bits(w, 1u, obj->map_index,
+                                    opening ? (INQ_DOOR_DELTA_OPEN | INQ_DOOR_DELTA_UNLOCKED) : 0u,
+                                    opening ? 0u : INQ_DOOR_DELTA_OPEN))
             return false;
         obj->opened = opening;
         if (opening)
@@ -7267,7 +7877,7 @@ struct dlg_world_snapshot {
     struct inq_world_dialogue dlg;
     enum inq_world_ui_action pending_ui_action;
     enum inq_world_interact_kind pending_kind;
-    int32_t pending_index, active_npc_index, trade_npc_index;
+    int32_t pending_index, active_npc_index, trade_npc_index, container_obj_index;
     char pending_movie[64], pending_movie_level[64];
     uint32_t pending_movie_timer_sec;
     uint32_t pending_movie_delay_ticks;
@@ -7904,12 +8514,23 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         if (strcmp(w->level_name, save->level_name) != 0)
             goto fail;
         inq_world_dialogue_close(w);
+        inq_world_container_close(w);
         free(w->level_deltas);
         w->level_deltas = deltas;
         w->level_delta_count = w->level_delta_cap = save->level_delta_count;
         free(w->script_flags);
         w->script_flags = flags;
         w->script_flag_count = w->script_flag_cap = save->script_flag_count;
+        for (size_t i = 0; i < w->object_count; ++i) {
+            struct inq_world_object *obj = &w->objects[i];
+            if (obj->kind != INQ_OBJ_DOOR && obj->kind != INQ_OBJ_CONTAINER)
+                continue;
+            obj->opened = false;
+            obj->looted = false;
+            obj->locked = obj->lock_f4 > 1u;
+            obj->trapped = obj->trap_id >= 0;
+            apply_persisted_object_deltas(w, w->level_name, obj);
+        }
         w->npc_count = save->npc_count;
         if (save->npc_count > 0u)
             memcpy(w->npcs, npcs, save->npc_count * sizeof(*npcs));
@@ -8139,6 +8760,7 @@ static bool capture_dlg_snapshot(const struct inq_world *w, struct dlg_world_sna
     snap->pending_index = w->pending_index;
     snap->active_npc_index = w->active_npc_index;
     snap->trade_npc_index = w->trade_npc_index;
+    snap->container_obj_index = w->container_obj_index;
     memcpy(snap->pending_movie, w->pending_movie, sizeof(snap->pending_movie));
     memcpy(snap->pending_movie_level, w->pending_movie_level, sizeof(snap->pending_movie_level));
     snap->pending_movie_timer_sec = w->pending_movie_timer_sec;
@@ -8231,6 +8853,7 @@ static void restore_dlg_snapshot(struct inq_world *w, struct dlg_world_snapshot 
     w->pending_index = snap->pending_index;
     w->active_npc_index = snap->active_npc_index;
     w->trade_npc_index = snap->trade_npc_index;
+    w->container_obj_index = snap->container_obj_index;
     memcpy(w->pending_movie, snap->pending_movie, sizeof(w->pending_movie));
     memcpy(w->pending_movie_level, snap->pending_movie_level, sizeof(w->pending_movie_level));
     w->pending_movie_timer_sec = snap->pending_movie_timer_sec;
@@ -8831,26 +9454,183 @@ static int award_ground_item(struct inq_world *w, struct inq_world_item *item,
     return gold ? 2 : 1;
 }
 
-static int32_t find_item_owner_container(const struct inq_world *w,
-                                         const struct inq_world_item *item)
+static int32_t find_item_owner_container_xy(const struct inq_world *w, int32_t ix, int32_t iy)
 {
     int32_t owner = -1;
-    int64_t best_dist_sq = INT64_MAX;
+    uint64_t best_dist_sq = UINT64_MAX;
+    bool best_overflow = true;
+    size_t best_map_index = SIZE_MAX;
     for (size_t i = 0; i < w->object_count; ++i) {
         const struct inq_world_object *obj = &w->objects[i];
         if (obj->kind != INQ_OBJ_CONTAINER)
             continue;
-        int64_t dx = (int64_t)item->x - obj->x;
-        int64_t dy = (int64_t)item->y - obj->y;
-        if (!within_radius(dx, dy, 128))
+        int64_t dx = (int64_t)ix - obj->x;
+        int64_t dy = (int64_t)iy - obj->y;
+        int64_t adx = dx < 0 ? -dx : dx;
+        int64_t ady = dy < 0 ? -dy : dy;
+        int64_t rx = obj->search_radius_x > 384u ? (int64_t)obj->search_radius_x : 384;
+        int64_t ry = obj->search_radius_y > 384u ? (int64_t)obj->search_radius_y : 384;
+        if (!(within_radius(dx, dy, 384) || (adx <= rx && ady <= ry)))
             continue;
-        int64_t dist_sq = dx * dx + dy * dy;
-        if (dist_sq < best_dist_sq) {
+        uint64_t x_sq = (uint64_t)adx * (uint64_t)adx;
+        uint64_t dist_sq = x_sq + (uint64_t)ady * (uint64_t)ady;
+        bool overflow = dist_sq < x_sq;
+        if (owner < 0 || overflow < best_overflow ||
+            (overflow == best_overflow && (dist_sq < best_dist_sq ||
+             (dist_sq == best_dist_sq && obj->map_index < best_map_index)))) {
+            best_overflow = overflow;
             best_dist_sq = dist_sq;
+            best_map_index = obj->map_index;
             owner = (int32_t)i;
         }
     }
     return owner;
+}
+
+static int32_t find_item_owner_container(const struct inq_world *w,
+                                         const struct inq_world_item *item)
+{
+    return find_item_owner_container_xy(w, item->x, item->y);
+}
+
+int32_t inq_world_lockpick_skill(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    if (has_script_var(w, "$skill", "lockpicking"))
+        return clamp_coord(get_script_var(w, "$skill", "lockpicking"), 0, 100);
+    if (w->player_class == INQ_CLASS_THIEF)
+        return clamp_coord(6 + w->dex / 3 + (int64_t)w->level, 1, 100);
+    return clamp_coord(w->dex / 4 + w->level / 2, 0, 100);
+}
+
+int32_t inq_world_trap_skill(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    if (has_script_var(w, "$skill", "traps"))
+        return clamp_coord(get_script_var(w, "$skill", "traps"), 0, 100);
+    int64_t stats = (int64_t)w->dex + w->intel;
+    if (w->player_class == INQ_CLASS_THIEF)
+        return clamp_coord(6 + stats / 6 + w->level, 1, 100);
+    return clamp_coord(stats / 8 + w->level / 2, 0, 100);
+}
+
+static void clear_object_trap_state(struct inq_world *w, struct inq_world_object *obj)
+{
+    if (obj->kind == INQ_OBJ_DOOR || obj->kind == INQ_OBJ_CONTAINER) {
+        const bool door = obj->kind == INQ_OBJ_DOOR;
+        (void)merge_level_delta_bits(
+            w, door ? 1u : 2u, obj->map_index,
+            door ? INQ_DOOR_DELTA_TRAP_CLEARED : INQ_CONT_DELTA_TRAP_CLEARED, 0u);
+    }
+
+    char scope[sizeof(w->script_flags[0].scope)], key[sizeof(w->script_flags[0].name)];
+    if (format_level_scope(scope, "$trap:", w->level_name) &&
+        lower_copy_token(obj->name, key, sizeof(key)))
+        (void)write_dlg_var(w, scope, key, 0);
+    obj->trapped = false;
+}
+
+static void apply_object_trap_trigger(struct inq_world *w, struct inq_world_object *obj)
+{
+    clear_object_trap_state(w, obj);
+    int32_t base_damage = obj->trap_damage > 0 ? obj->trap_damage : 25;
+    int32_t damage = clamp_coord((int64_t)base_damage - inq_world_player_armor(w) / 4,
+                                 1, INT32_MAX);
+    w->hp = clamp_coord((int64_t)w->hp - damage, 0, INT32_MAX);
+    inq_world_push_audio_cue(w, w->hp <= 0 ? INQ_SFX_PLAYER_DEATH : INQ_SFX_PLAYER_HURT, 0u, NULL);
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof(line), "Trap triggered! Took %" PRId32 " damage", damage);
+    inq_world_push_log(w, line);
+
+    if (!obj->trap_alarm)
+        return;
+    for (size_t i = 0; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (!npc->dead && within_radius((int64_t)npc->x - obj->x, (int64_t)npc->y - obj->y, 400))
+            inq_world_combat_set_hostile(w, i, true);
+    }
+}
+
+static int32_t object_trap_difficulty(const struct inq_world_object *obj)
+{
+    return obj->trap_difficulty > 0u ? (int32_t)obj->trap_difficulty : 10;
+}
+
+static void disarm_object_trap(struct inq_world *w, struct inq_world_object *obj, int32_t diff)
+{
+    clear_object_trap_state(w, obj);
+    inq_world_combat_gain_exp(w, diff * 5);
+    inq_world_push_log(w, "Disarmed trap");
+}
+
+bool inq_world_disarm_object_trap(struct inq_world *w, size_t obj_idx)
+{
+    if (!w || obj_idx >= w->object_count || !w->objects[obj_idx].trapped)
+        return false;
+
+    struct inq_world_object *obj = &w->objects[obj_idx];
+    int32_t diff = object_trap_difficulty(obj);
+    if (inq_world_trap_skill(w) + 4 >= diff) {
+        disarm_object_trap(w, obj, diff);
+        return true;
+    }
+    apply_object_trap_trigger(w, obj);
+    return false;
+}
+
+static bool can_pick_object_lock(struct inq_world *w, int32_t diff)
+{
+    int32_t skill = inq_world_lockpick_skill(w);
+    if (skill >= diff)
+        return true;
+    if (skill + 4 < diff)
+        return false;
+
+    struct inq_rng rng = { .state = w->combat_rng };
+    int32_t bonus = (int32_t)inq_rng_range_u32(&rng, 5u);
+    w->combat_rng = rng.state;
+    return skill + bonus >= diff;
+}
+
+static bool try_unlock_object(struct inq_world *w, struct inq_world_object *obj)
+{
+    if (!obj->locked)
+        return true;
+
+    bool unlocked = false;
+    if (obj->key_id != 0u) {
+        char key[sizeof("Klic65535")];
+        snprintf(key, sizeof(key), "Klic%03u", (unsigned)obj->key_id);
+        unlocked = has_inventory_item(w, key);
+    } else if (!obj->script_locked && obj->lock_difficulty > 0u) {
+        unlocked = can_pick_object_lock(w, obj->lock_difficulty);
+    }
+    if (!unlocked) {
+        inq_world_push_log(w, "Locked");
+        return false;
+    }
+
+    bool door = obj->kind == INQ_OBJ_DOOR;
+    if (!merge_level_delta_bits(w, door ? 1u : 2u, obj->map_index,
+                                door ? INQ_DOOR_DELTA_UNLOCKED : INQ_CONT_DELTA_UNLOCKED, 0u))
+        return false;
+    obj->locked = false;
+    return true;
+}
+
+static bool resolve_object_trap_on_open(struct inq_world *w, struct inq_world_object *obj)
+{
+    if (!obj->trapped)
+        return true;
+    int32_t diff = object_trap_difficulty(obj);
+    if (inq_world_trap_skill(w) >= diff) {
+        disarm_object_trap(w, obj, diff);
+        return true;
+    }
+    apply_object_trap_trigger(w, obj);
+    return w->hp > 0;
 }
 
 static bool interact_with_object(struct inq_world *w, struct inq_world_object *obj,
@@ -8869,50 +9649,37 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
         }
         inq_world_push_log(w, "Cannot travel there");
         break;
-    case INQ_OBJ_DOOR:
-        if (obj->locked) {
-            inq_world_push_log(w, "Locked");
-        } else {
-            if (!ensure_level_delta_slot(w, 1u, obj->map_index))
-                break;
-            obj->opened = !obj->opened;
-            record_level_delta(w, 1u, obj->map_index, obj->opened ? 1u : 0u);
-            inq_world_push_audio_cue(w, obj->opened ? INQ_SFX_DOOR_OPEN : INQ_SFX_DOOR_CLOSE,
-                                     0u, NULL);
-            snprintf(line, sizeof(line), "%s %s", obj->opened ? "Opened" : "Closed", obj->name);
-            inq_world_push_log(w, line);
-        }
-        break;
-    case INQ_OBJ_CONTAINER: {
-        int32_t self_idx = (int32_t)(obj - w->objects);
-        bool found = false;
-        bool blocked = false;
-        for (size_t j = 0; j < w->ground_item_count; ++j) {
-            struct inq_world_item *item = &w->ground_items[j];
-            if (item->collected || item->kind != 1u ||
-                find_item_owner_container(w, item) != self_idx)
-                continue;
-            bool unid = false;
-            int res = award_ground_item(w, item, &unid);
-            if (res <= 0) {
-                blocked = true;
-                if (res == 0)
-                    inq_world_push_log(w, "Inventory full");
-            } else {
-                inq_world_push_log(w, unid ? inq_world_item_unidentified_label(w, item->item_id)
-                                           : item->vis_name);
-            }
-            found = true;
-        }
-        if (!blocked && ensure_level_delta_slot(w, 2u, obj->map_index)) {
-            obj->looted = true;
-            record_level_delta(w, 2u, obj->map_index, 1u);
-            inq_world_push_audio_cue(w, INQ_SFX_CONTAINER_OPEN, 0u, NULL);
-        }
-        if (!found)
-            inq_world_push_log(w, "Empty");
+    case INQ_OBJ_DOOR: {
+        if (!try_unlock_object(w, obj))
+            break;
+        bool opened = !obj->opened;
+        if (opened && !resolve_object_trap_on_open(w, obj))
+            return false;
+        if (!merge_level_delta_bits(w, 1u, obj->map_index,
+                                    opened ? INQ_DOOR_DELTA_OPEN : 0u,
+                                    opened ? 0u : INQ_DOOR_DELTA_OPEN))
+            break;
+        obj->opened = opened;
+        inq_world_push_audio_cue(w, opened ? INQ_SFX_DOOR_OPEN : INQ_SFX_DOOR_CLOSE, 0u, NULL);
+        snprintf(line, sizeof(line), "%s %s", opened ? "Opened" : "Closed", obj->name);
+        inq_world_push_log(w, line);
         break;
     }
+    case INQ_OBJ_CONTAINER:
+        if (!try_unlock_object(w, obj))
+            break;
+        if (!resolve_object_trap_on_open(w, obj))
+            return false;
+        (void)materialize_container_random_slots(w, obj);
+        w->container_obj_index = (int32_t)(obj - w->objects);
+        w->pending_ui_action = INQ_WORLD_UI_CONTAINER;
+        inq_world_push_audio_cue(w, INQ_SFX_CONTAINER_OPEN, 0u, NULL);
+        if (inq_world_container_item_count(w) == 0u) {
+            obj->looted = true;
+            (void)merge_level_delta_bits(w, 2u, obj->map_index, INQ_CONT_DELTA_LOOTED, 0u);
+            inq_world_push_log(w, "Empty");
+        }
+        break;
     case INQ_OBJ_SCRIPT: {
         if (obj->triggered) {
             inq_world_push_log(w, "Nothing more here");

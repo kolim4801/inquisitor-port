@@ -731,6 +731,8 @@ static int test_world_render_npc_and_panels(void)
     w->world_max_y = 600;
     w->active_npc_index = -1;
     w->pending_index = -1;
+    w->container_obj_index = -1;
+    w->trade_npc_index = -1;
 
     w->ground_items = calloc(1u, sizeof *w->ground_items);
     CHECK_PIPELINE(w->ground_items != NULL);
@@ -986,6 +988,97 @@ static int test_world_render_npc_and_panels(void)
         w->itm_db = saved_itm_db;
         w->has_itm_db = saved_has_itm_db;
         CHECK_PIPELINE(digest_5 == digest_1);
+    }
+
+    {
+        /* Container panel (chestbg_uic). */
+        const int32_t saved_container_obj_index = w->container_obj_index;
+        const size_t saved_object_count = w->object_count;
+        const struct inq_world_object saved_object = w->objects[0];
+        const size_t saved_ground_item_count = w->ground_item_count;
+        const struct inq_world_item saved_ground_item = w->ground_items[0];
+        const size_t saved_inventory_count = w->inventory_count;
+        void *saved_inventory = malloc(sizeof w->inventory);
+        CHECK_PIPELINE(saved_inventory != NULL);
+        memcpy(saved_inventory, w->inventory, sizeof w->inventory);
+        const struct inq_itm_db saved_itm_db = w->itm_db;
+        const bool saved_has_itm_db = w->has_itm_db;
+        const bool saved_has_level_map = w->has_level_map;
+        struct inq_item_def defs[] = {
+            { .name = "ChestSword", .vis_name = "Secret Blade", .type = 1u,
+              .dif_of_ident = 10, .flags = 0u },
+        };
+
+        w->objects[0] = (struct inq_world_object){
+            .kind = INQ_OBJ_CONTAINER, .x = w->player_x, .y = w->player_y,
+            .opened = true, .map_index = 0u,
+        };
+        w->object_count = 1u;
+        w->ground_items[0] = (struct inq_world_item){
+            .kind = 1u, .count = 1u, .collected = false,
+            .x = w->player_x, .y = w->player_y,
+            .item_id = "ChestSword", .vis_name = "Secret Blade",
+        };
+        w->ground_item_count = 1u;
+        w->container_obj_index = 0;
+        w->itm_db = (struct inq_itm_db){ .items = defs, .count = 1u };
+        w->has_itm_db = true;
+        w->has_level_map = false;
+
+        w->inventory[0] = (struct inq_world_inv_item){ .item_id = "SwordA", .count = 1u };
+        w->inventory[1] = (struct inq_world_inv_item){ .item_id = "PotionA", .count = 1u };
+        w->inventory_count = 2u;
+
+        const int32_t take_all = inq_world_container_action_btn_at(w, 800u, 600u, 180, 455);
+        const int32_t close = inq_world_container_action_btn_at(w, 800u, 600u, 550, 455);
+        const int32_t outside = inq_world_container_action_btn_at(w, 800u, 600u, 10, 10);
+        const size_t take_start = inq_world_container_take_start(w, 5);
+        const int32_t take_row = inq_world_container_take_row_at(w, 800u, 600u, 5, 150, 182);
+        const int32_t store_row = inq_world_container_store_row_at(w, 800u, 600u, 5, 450, 182);
+
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 9, false, 0, NULL, NULL);
+        const bool mask_a_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t mask_a = inq_sw_fb_digest(&fb);
+        strcpy(w->ground_items[0].vis_name, "Another Name");
+        defs[0].vis_name = "Revealed Sword";
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 9, false, 0, NULL, NULL);
+        const bool mask_b_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t mask_b = inq_sw_fb_digest(&fb);
+
+        defs[0].dif_of_ident = 0;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 9, false, 0, NULL, NULL);
+        const bool mask_id_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t mask_id = inq_sw_fb_digest(&fb);
+        defs[0].dif_of_ident = 10;
+
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 9, false, 5, NULL, NULL);
+        const bool rendered_5 = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t digest_5 = inq_sw_fb_digest(&fb);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 9, false, 1, NULL, NULL);
+        const bool rendered_1 = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t digest_1 = inq_sw_fb_digest(&fb);
+
+        w->container_obj_index = saved_container_obj_index;
+        w->objects[0] = saved_object;
+        w->object_count = saved_object_count;
+        w->ground_items[0] = saved_ground_item;
+        w->ground_item_count = saved_ground_item_count;
+        memcpy(w->inventory, saved_inventory, 2u * sizeof w->inventory[0]);
+        free(saved_inventory);
+        w->inventory_count = saved_inventory_count;
+        w->itm_db = saved_itm_db;
+        w->has_itm_db = saved_has_itm_db;
+        w->has_level_map = saved_has_level_map;
+
+        CHECK_PIPELINE(take_all == INQ_CONTAINER_BTN_TAKE_ALL);
+        CHECK_PIPELINE(close == INQ_CONTAINER_BTN_CLOSE);
+        CHECK_PIPELINE(outside == INQ_CONTAINER_BTN_NONE);
+        CHECK_PIPELINE(take_start == 0u);
+        CHECK_PIPELINE(take_row == 0);
+        CHECK_PIPELINE(store_row == 1);
+        CHECK_PIPELINE(mask_a_rendered && mask_b_rendered && mask_b == mask_a);
+        CHECK_PIPELINE(mask_id_rendered && mask_id != mask_a);
+        CHECK_PIPELINE(rendered_5 && rendered_1 && digest_5 == digest_1);
     }
 
     w->quest_db = (struct inq_quest_db){ .items = &quest_def, .count = 1u };

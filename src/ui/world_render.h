@@ -34,6 +34,22 @@ int32_t inq_world_trade_action_btn_at(const struct inq_world *world,
                                       uint32_t vw, uint32_t vh,
                                       int32_t x, int32_t y);
 
+enum inq_container_action_btn {
+    INQ_CONTAINER_BTN_NONE = -1,
+    INQ_CONTAINER_BTN_TAKE_ALL = 0,
+    INQ_CONTAINER_BTN_CLOSE = 1
+};
+
+size_t inq_world_container_visible_rows(const struct inq_world *world, uint32_t vw, uint32_t vh);
+size_t inq_world_container_take_start(const struct inq_world *world, int32_t scroll_offset);
+int32_t inq_world_container_take_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                       int32_t scroll_offset, int32_t x, int32_t y);
+int32_t inq_world_container_store_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                        int32_t scroll_offset, int32_t x, int32_t y);
+int32_t inq_world_container_action_btn_at(const struct inq_world *world,
+                                          uint32_t vw, uint32_t vh,
+                                          int32_t x, int32_t y);
+
 int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                 int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,

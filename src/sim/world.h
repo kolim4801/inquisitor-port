@@ -109,7 +109,8 @@ enum inq_world_ui_action {
     INQ_WORLD_UI_DIALOGUE,
     INQ_WORLD_UI_TRADE,
     INQ_WORLD_UI_PLAY_MOVIE,
-    INQ_WORLD_UI_QUIT_GAME
+    INQ_WORLD_UI_QUIT_GAME,
+    INQ_WORLD_UI_CONTAINER
 };
 
 struct inq_world_travel_target {
@@ -212,6 +213,17 @@ struct inq_world_object {
     bool opened, locked, looted, triggered;
     bool trapped;
     size_t map_index;
+    uint32_t lock_f4;
+    uint8_t lock_difficulty;
+    uint16_t key_id;
+    bool script_locked;
+    int32_t trap_id;
+    uint8_t trap_difficulty;
+    int32_t trap_damage;
+    uint32_t trap_kind;
+    bool trap_alarm;
+    uint32_t search_radius_x;
+    uint32_t search_radius_y;
 };
 
 struct inq_world_item {
@@ -448,6 +460,7 @@ struct inq_world {
     uint8_t step_sfx_ticks;
     int32_t trade_npc_index;
     uint8_t trade_mode; /* 0=buy/sell, 1=repair, 2=identify */
+    int32_t container_obj_index;
     char pending_movie[64];
     uint32_t pending_movie_timer_sec;
     uint32_t pending_movie_delay_ticks;
@@ -655,6 +668,34 @@ bool inq_world_set_inv_worn(struct inq_world *w, size_t inv_idx,
 bool inq_world_set_inv_unidentified(struct inq_world *w, size_t inv_idx, bool unidentified);
 uint32_t inq_world_inv_unidentified_count(const struct inq_world_inv_item *item);
 void inq_world_trade_close(struct inq_world *w);
+
+enum { INQ_WORLD_CONTAINER_MAX_ROWS = 64u };
+struct inq_world_container_row {
+    bool is_map_item;
+    size_t map_item_idx;
+    char item_id[51];
+    char vis_name[64];
+    uint32_t count;
+    uint32_t unidentified_count;
+    uint32_t worn_id_count;
+    int32_t durability;
+    int32_t min_durability;
+    int32_t max_durability;
+};
+
+int32_t inq_world_lockpick_skill(const struct inq_world *w);
+int32_t inq_world_trap_skill(const struct inq_world *w);
+bool inq_world_disarm_object_trap(struct inq_world *w, size_t obj_idx);
+bool inq_world_container_scope(const struct inq_world *w, const struct inq_world_object *obj,
+                               const char *prefix, char *out, size_t cap);
+bool inq_world_container_is_open(const struct inq_world *w);
+void inq_world_container_close(struct inq_world *w);
+size_t inq_world_container_list(const struct inq_world *w,
+                                struct inq_world_container_row *out, size_t cap);
+size_t inq_world_container_item_count(const struct inq_world *w);
+bool inq_world_container_take(struct inq_world *w, size_t row_idx);
+bool inq_world_container_take_all(struct inq_world *w);
+bool inq_world_container_store(struct inq_world *w, size_t inv_idx);
 
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,

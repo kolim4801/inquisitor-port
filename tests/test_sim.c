@@ -377,6 +377,7 @@ static int test_world_gamedata_combat_and_lp2(void);
 static int test_world_script_engine_and_inquisition(void);
 static int test_world_round7_mounted_scripts(void);
 static int test_world_7b1_merchants(void);
+static int test_world_7b2_containers(void);
 
 int main(void)
 {
@@ -854,6 +855,7 @@ int main(void)
     CHECK(test_world_script_engine_and_inquisition() == 0);
     CHECK(test_world_round7_mounted_scripts() == 0);
     CHECK(test_world_7b1_merchants() == 0);
+    CHECK(test_world_7b2_containers() == 0);
     return 0;
 }
 
@@ -984,6 +986,8 @@ static int test_world_objects_items_and_scripts(void)
     strcpy(w->level_name, "levelA");
     w->active_npc_index = -1;
     w->pending_index = -1;
+    w->container_obj_index = -1;
+    w->trade_npc_index = -1;
     w->world_max_x = 1000;
     w->world_max_y = 1000;
     w->player_x = 100;
@@ -1107,9 +1111,20 @@ static int test_world_objects_items_and_scripts(void)
     CHECK_OBJECTS(click_world_and_step(w, 140, 100));
     CHECK_OBJECTS(w->ground_items[1].collected && w->gold == 20);
     CHECK_OBJECTS(click_world_and_step(w, 170, 100));
+    CHECK_OBJECTS(inq_world_take_ui_action(w) == INQ_WORLD_UI_CONTAINER);
+    CHECK_OBJECTS(inq_world_container_is_open(w));
+    CHECK_OBJECTS(!w->objects[0].looted && !w->ground_items[2].collected &&
+                  w->inventory_count == 1u);
+    CHECK_OBJECTS(inq_world_container_take_all(w));
+    inq_world_container_close(w);
+    CHECK_OBJECTS(!inq_world_container_is_open(w));
     CHECK_OBJECTS(w->objects[0].looted && w->ground_items[2].collected && w->inventory_count == 2u);
     CHECK_OBJECTS(!w->ground_items[4].collected && !w->objects[6].looted);
     CHECK_OBJECTS(click_world_and_step(w, 200, 160));
+    CHECK_OBJECTS(inq_world_take_ui_action(w) == INQ_WORLD_UI_CONTAINER);
+    CHECK_OBJECTS(inq_world_container_is_open(w) && !w->ground_items[4].collected);
+    CHECK_OBJECTS(inq_world_container_take_all(w));
+    inq_world_container_close(w);
     CHECK_OBJECTS(w->ground_items[4].collected && w->objects[6].looted && w->inventory_count == 3u);
 
     /* Click each door at its interaction point. */
@@ -3955,6 +3970,7 @@ static int test_world_7b1_merchants(void)
     {
         pool_w = calloc(1u, sizeof *pool_w);
         CHECK(pool_w != NULL);
+        pool_w->container_obj_index = -1;
         pool_w->itm_db.items = calloc(2u, sizeof *pool_w->itm_db.items);
         CHECK(pool_w->itm_db.items != NULL);
         pool_w->itm_db.count = 2u;
@@ -4403,12 +4419,19 @@ static int test_world_7b1_merchants(void)
         pool_w->pending_kind = INQ_INTERACT_OBJECT;
         pool_w->pending_index = (int32_t)loot_object_index;
         inq_world_step(pool_w, 800u, 600u);
+        CHECK(inq_world_take_ui_action(pool_w) == INQ_WORLD_UI_CONTAINER);
+        CHECK(inq_world_container_is_open(pool_w));
+        CHECK(!container->looted && !loot->collected && pool_w->inventory_count == 0u);
+        CHECK(inq_world_container_take_all(pool_w));
         CHECK(container->looted);
         CHECK(loot->collected);
         CHECK(pool_w->inventory_count == 1u);
         CHECK(pool_w->inventory[0].unidentified);
         CHECK(pool_w->log_count > 0u);
-        CHECK(strcmp(pool_w->log_lines[pool_w->log_count - 1u], "Unidentified Weapon") == 0);
+        CHECK(strcmp(pool_w->log_lines[pool_w->log_count - 1u],
+                     "Picked up Unidentified Weapon") == 0);
+        inq_world_container_close(pool_w);
+        CHECK(!inq_world_container_is_open(pool_w));
 
         /* Picking up unidentified loot leaves only the known copy repairable and sellable. */
         CHECK(strcmp(pool_w->inventory[0].item_id, "SwordA") == 0);
@@ -6368,4 +6391,486 @@ cleanup:
     inq_world_save_free(&timer_quit_save);
     inq_world_save_free(&save);
     return cleanup_dialogue_archive(w, &paths, result);
+}
+
+static int test_world_7b2_containers(void)
+{
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *gw = NULL;
+    struct inq_world_save save = {0};
+    struct inq_world_container_row rows[INQ_WORLD_CONTAINER_MAX_ROWS] = {0};
+    CHECK(w != NULL);
+    w->active_npc_index = -1;
+    w->trade_npc_index = -1;
+    w->container_obj_index = -1;
+    w->pending_index = -1;
+    strcpy(w->level_name, "testarea");
+    w->player_x = w->player_y = 200;
+    w->player_x_q16 = w->player_y_q16 = 200LL << 16;
+    w->world_max_x = w->world_max_y = 1600;
+    w->hp = w->max_hp = 100;
+    w->level = 1;
+    w->combat_rng = UINT64_C(0x12345678);
+    w->objects = calloc(2u, sizeof *w->objects);
+    w->ground_items = calloc(3u, sizeof *w->ground_items);
+    CHECK(w->objects != NULL && w->ground_items != NULL);
+    w->object_count = w->object_cap = 2u;
+    w->ground_item_count = w->ground_item_cap = 3u;
+    w->objects[0] = (struct inq_world_object){
+        .kind = INQ_OBJ_CONTAINER, .map_index = 5u, .name = "A",
+        .x = 200, .y = 200, .interact_x = 200, .interact_y = 200,
+    };
+    w->objects[1] = w->objects[0];
+    w->objects[1].map_index = 2u;
+    strcpy(w->objects[1].name, "B");
+    w->ground_items[0] = (struct inq_world_item){
+        .x = 584, .y = 200, .kind = 1u, .count = 1u, .item_id = "Edge", .map_index = 0u,
+    };
+    w->ground_items[1] = (struct inq_world_item){
+        .x = 460, .y = 380, .kind = 1u, .count = 1u, .item_id = "Diagonal", .map_index = 1u,
+    };
+    w->ground_items[2] = (struct inq_world_item){
+        .x = 700, .y = 200, .kind = 1u, .count = 1u, .item_id = "Outside", .map_index = 2u,
+    };
+    w->container_obj_index = 0;
+    CHECK(inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS) == 0u);
+    inq_world_container_close(w);
+    w->container_obj_index = 1;
+    CHECK(inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS) == 2u);
+    CHECK(rows[0].is_map_item && rows[1].is_map_item);
+    CHECK((rows[0].map_item_idx == 0u && rows[1].map_item_idx == 1u) ||
+          (rows[0].map_item_idx == 1u && rows[1].map_item_idx == 0u));
+    inq_world_container_close(w);
+
+    w->player_class = INQ_CLASS_PALADIN;
+    const int32_t paladin_lockpick = inq_world_lockpick_skill(w);
+    const int32_t paladin_trap = inq_world_trap_skill(w);
+    w->player_class = INQ_CLASS_THIEF;
+    CHECK(inq_world_lockpick_skill(w) > paladin_lockpick);
+    CHECK(inq_world_trap_skill(w) > paladin_trap);
+    w->player_class = INQ_CLASS_PALADIN;
+    CHECK(paladin_lockpick < 12);
+
+    for (size_t lock = 0u; lock < 3u; ++lock) {
+        struct inq_world_object *obj = &w->objects[1];
+        w->level_delta_count = 0u;
+        obj->script_locked = lock == 0u;
+        obj->key_id = lock == 1u ? 48u : 0u;
+        obj->lock_difficulty = lock == 2u ? 12u : 0u;
+        obj->lock_f4 = lock == 0u ? 0x4000u : lock == 1u ? 48u : (12u << 16) | 666u;
+        obj->locked = true;
+        w->pending_kind = INQ_INTERACT_OBJECT;
+        w->pending_index = 1;
+        inq_world_step(w, 800u, 600u);
+        CHECK(!inq_world_container_is_open(w) && obj->locked);
+        if (obj->script_locked)
+            continue;
+
+        if (lock == 1u) {
+            CHECK(inq_world_add_inventory(w, "klic048", NULL, 1u));
+        } else {
+            w->player_class = INQ_CLASS_THIEF;
+            w->level = w->dex = w->intel = 40;
+            CHECK(inq_world_lockpick_skill(w) >= 12);
+        }
+        w->pending_kind = INQ_INTERACT_OBJECT;
+        w->pending_index = 1;
+        inq_world_step(w, 800u, 600u);
+        CHECK(inq_world_container_is_open(w) && !obj->locked);
+        if (lock == 1u) {
+            CHECK(w->inventory_count == 1u && w->inventory[0].count >= 1u);
+            CHECK(strcmp(w->inventory[0].item_id, "klic048") == 0);
+        }
+        inq_world_container_close(w);
+        CHECK(inq_world_save_capture(w, &save));
+        obj->locked = true;
+        CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+        CHECK(!w->objects[1].locked);
+        inq_world_save_free(&save);
+    }
+
+    /* Exercise automatic, triggered, fatal, and explicit trap resolution. */
+    w->objects[1].lock_f4 = 0u;
+    w->objects[1].lock_difficulty = 0u;
+    w->inventory_count = 0u;
+    for (size_t trap = 0u; trap < 5u; ++trap) {
+        const bool disarmed = trap == 0u || trap == 4u;
+        const bool explicit_disarm = trap >= 3u;
+        const bool fatal = trap == 2u;
+        w->level_delta_count = 0u;
+        w->player_class = trap == 0u ? INQ_CLASS_THIEF : INQ_CLASS_PALADIN;
+        w->level = w->dex = w->intel = trap == 0u ? 40 : 1;
+        w->hp = fatal ? 10 : 100;
+        w->npc_count = trap == 1u ? 2u : 0u;
+        w->npcs[0] = (struct inq_world_npc){
+            .x = 300, .y = 200, .id = "near", .hp = 50, .max_hp = 50, .chr_index = -1,
+        };
+        w->npcs[1] = (struct inq_world_npc){
+            .x = 900, .y = 200, .id = "far", .hp = 50, .max_hp = 50, .chr_index = -1,
+            .map_index = 1u,
+        };
+        struct inq_world_object *obj = &w->objects[1];
+        const int32_t skill = inq_world_trap_skill(w);
+        const int32_t difficulty = trap == 0u ? 7 : skill + (trap == 4u ? 4 : 5);
+        CHECK(difficulty > 0 && difficulty <= UINT8_MAX);
+        CHECK(trap != 0u || skill >= difficulty);
+        obj->trap_id = 7;
+        obj->trapped = true;
+        obj->trap_difficulty = (uint8_t)difficulty;
+        obj->trap_damage = fatal ? 60 : trap == 3u ? 1 : 24;
+        obj->trap_alarm = trap == 1u;
+        const int32_t hp_before = w->hp;
+        const int32_t exp_before = w->exp;
+        const int32_t damage = obj->trap_damage - inq_world_player_armor(w) / 4;
+
+        if (explicit_disarm) {
+            CHECK(inq_world_disarm_object_trap(w, 1u) == disarmed);
+        } else {
+            w->pending_kind = INQ_INTERACT_OBJECT;
+            w->pending_index = 1;
+            inq_world_step(w, 800u, 600u);
+            CHECK(inq_world_container_is_open(w) == !fatal);
+        }
+        CHECK(!obj->trapped);
+        CHECK(w->hp == (fatal ? 0 : disarmed ? hp_before : hp_before - (damage > 1 ? damage : 1)));
+        if (disarmed)
+            CHECK(w->exp == exp_before + difficulty * 5);
+        if (trap == 1u)
+            CHECK(w->npcs[0].hostile && !w->npcs[1].hostile);
+
+        inq_world_container_close(w);
+        if (!fatal) {
+            CHECK(inq_world_save_capture(w, &save));
+            obj->trapped = true;
+            CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+            CHECK(!w->objects[1].trapped);
+            inq_world_save_free(&save);
+        }
+    }
+
+    /* Combine map loot with a stored item, then exhaust inventory capacity. */
+    w->npc_count = 0u;
+    w->container_obj_index = 1;
+    CHECK(inq_world_add_inventory(w, "Stored", NULL, 1u));
+    CHECK(inq_world_container_store(w, 0u));
+    CHECK(inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS) == 3u);
+    size_t map_row = 0u;
+    while (map_row < 3u && !rows[map_row].is_map_item)
+        ++map_row;
+    CHECK(map_row < 3u);
+    const size_t taken_map_item = rows[map_row].map_item_idx;
+    CHECK(taken_map_item < w->ground_item_count);
+    CHECK(inq_world_container_take(w, map_row));
+    CHECK(w->ground_items[taken_map_item].collected);
+    CHECK(inq_world_container_item_count(w) == 2u);
+    while (w->inventory_count < INQ_WORLD_MAX_INVENTORY - 1u) {
+        char id[32];
+        snprintf(id, sizeof id, "Filler%zu", w->inventory_count);
+        CHECK(inq_world_add_inventory(w, id, NULL, 1u));
+    }
+    inq_world_container_take_all(w);
+    CHECK(w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+    CHECK(inq_world_container_item_count(w) == 1u && !w->objects[1].looted);
+    w->inventory[1] = w->inventory[--w->inventory_count];
+    CHECK(inq_world_container_take_all(w));
+    CHECK(inq_world_container_item_count(w) == 0u && w->objects[1].looted);
+
+    w->itm_db.items = calloc(3u, sizeof *w->itm_db.items);
+    CHECK(w->itm_db.items != NULL);
+    w->has_itm_db = true;
+    w->itm_db.count = 3u;
+    w->itm_db.items[0] = (struct inq_item_def){
+        .name = "SwordA", .type = 1u, .price = 100, .max_durability = 40,
+    };
+    w->itm_db.items[1] = w->itm_db.items[0];
+    strcpy(w->itm_db.items[1].name, "SwordB");
+    w->itm_db.items[2] = (struct inq_item_def){
+        .name = "Potion", .type = 7u, .price = 10, .potion_type = 0,
+    };
+    w->inventory_count = 0u;
+    CHECK(inq_world_add_inventory(w, "SwordA", NULL, 2u));
+    CHECK(inq_world_push_inv_worn(w, 0u, 10));
+    CHECK(inq_world_push_inv_worn(w, 0u, 11));
+    CHECK(inq_world_container_store(w, 0u));
+    CHECK(inq_world_container_store(w, 0u));
+    CHECK(!w->objects[1].looted);
+    CHECK(inq_world_add_inventory(w, "SwordB", NULL, 1u));
+    CHECK(inq_world_set_inv_durability(w, 0u, 12));
+    CHECK(inq_world_set_inv_unidentified(w, 0u, true));
+    CHECK(inq_world_container_store(w, 0u));
+    CHECK(w->inventory_count == 0u);
+    inq_world_container_close(w);
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    inq_world_save_free(&save);
+    CHECK(!w->objects[1].looted);
+    w->container_obj_index = 1;
+    CHECK(inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS) == 2u);
+    bool identified_found = false, unidentified_found = false;
+    for (size_t i = 0u; i < 2u; ++i) {
+        const struct inq_world_container_row *row = &rows[i];
+        CHECK(!row->is_map_item && row->max_durability == 40);
+        if (strcmp(row->item_id, "SwordA") == 0) {
+            CHECK(row->count == 2u && row->unidentified_count == 0u);
+            CHECK(row->worn_id_count == 2u && row->durability == 11 && row->min_durability == 10);
+            identified_found = true;
+        } else if (strcmp(row->item_id, "SwordB") == 0) {
+            CHECK(row->count == 1u && row->unidentified_count == 1u && row->worn_id_count == 0u);
+            CHECK(row->durability == 40 && row->min_durability == 40);
+            unidentified_found = true;
+        }
+    }
+    CHECK(identified_found && unidentified_found);
+    CHECK(inq_world_container_take_all(w));
+    CHECK(w->inventory_count == 2u && w->objects[1].looted);
+    CHECK(inq_world_container_item_count(w) == 0u);
+    for (size_t i = 0u; i < w->inventory_count; ++i) {
+        const struct inq_world_inv_item *item = &w->inventory[i];
+        if (strcmp(item->item_id, "SwordA") == 0) {
+            CHECK(item->count == 2u && inq_world_inv_worn_id_count(item) == 2u);
+            CHECK(inq_world_inv_unidentified_count(item) == 0u);
+            CHECK(item->durability * 2 + (int32_t)item->durability_rem == 21);
+        } else {
+            CHECK(strcmp(item->item_id, "SwordB") == 0 && item->count == 1u);
+            CHECK(inq_world_inv_unidentified_count(item) == 1u);
+            CHECK(inq_world_inv_worn_unid_count(item) == 1u && item->worn_unid_durability == 12);
+        }
+    }
+    inq_world_container_close(w);
+
+    /* Seed stored stacks directly so setup does not scale with item count. */
+    const struct {
+        const char *prefix;
+        const char *name;
+        int32_t value;
+    } batch_flags[] = {
+        {"$ci:", "sworda", 1000000},
+        {"$cw:", "sworda", 500000},
+        {"$cd:", "sworda", 11}, /* Encoded durability is durability plus one. */
+        {"$cr:", "sworda", 123456},
+        {"$ci:", "zlato", 1000000},
+    };
+    const size_t batch_flag_count = sizeof(batch_flags) / sizeof(batch_flags[0]);
+    w->inventory_count = 0u;
+    w->gold = 0;
+    w->script_flag_count = 0u;
+    if (w->script_flag_cap < batch_flag_count) {
+        struct inq_world_script_var *flags =
+            realloc(w->script_flags, batch_flag_count * sizeof(*flags));
+        CHECK(flags != NULL);
+        w->script_flags = flags;
+        w->script_flag_cap = batch_flag_count;
+    }
+    for (size_t i = 0u; i < batch_flag_count; ++i) {
+        struct inq_world_script_var *flag = &w->script_flags[i];
+        *flag = (struct inq_world_script_var){.value = batch_flags[i].value};
+        CHECK(inq_world_container_scope(w, &w->objects[1], batch_flags[i].prefix,
+                                        flag->scope, sizeof(flag->scope)));
+        strcpy(flag->name, batch_flags[i].name);
+    }
+    w->script_flag_count = batch_flag_count;
+    w->objects[1].looted = false;
+    w->container_obj_index = 1;
+    CHECK(inq_world_container_take_all(w));
+    CHECK(w->gold == 10000000);
+    CHECK(w->inventory_count == 1u);
+    CHECK(strcmp(w->inventory[0].item_id, "SwordA") == 0);
+    CHECK(w->inventory[0].count == 1000000u);
+    CHECK(inq_world_inv_worn_id_count(&w->inventory[0]) == 500000u);
+    CHECK(w->inventory[0].durability == 10 && w->inventory[0].durability_rem == 123456u);
+    CHECK(inq_world_container_item_count(w) == 0u && w->objects[1].looted);
+
+    w->inventory_count = 0u;
+    w->gold = INT32_MAX - 25;
+    w->script_flags[0] = (struct inq_world_script_var){.name = "zlato", .value = 5};
+    CHECK(inq_world_container_scope(w, &w->objects[1], "$ci:",
+                                    w->script_flags[0].scope, sizeof(w->script_flags[0].scope)));
+    w->script_flag_count = 1u;
+    w->objects[1].looted = false;
+    w->container_obj_index = 1;
+    CHECK(inq_world_container_take_all(w));
+    CHECK(w->gold == INT32_MAX - 5);
+    CHECK(inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS) == 1u);
+    CHECK(strcmp(rows[0].item_id, "zlato") == 0 && rows[0].count == 3u && !w->objects[1].looted);
+    CHECK(!inq_world_container_take_all(w));
+    CHECK(w->gold == INT32_MAX - 5);
+    CHECK(inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS) == 1u);
+    CHECK(strcmp(rows[0].item_id, "zlato") == 0 && rows[0].count == 3u);
+
+    w->gold = 0;
+    w->inventory_count = 0u;
+    w->script_flag_count = 0u;
+    inq_world_container_close(w);
+
+    /* A fresh container owns two unresolved map slots from different subtypes. */
+    w->objects[1].map_index = 3u;
+    w->objects[1].looted = false;
+    w->objects[1].trap_id = -1;
+    w->objects[1].trapped = false;
+    w->ground_item_count = 2u;
+    w->level_delta_count = 0u;
+    w->level_map.items = calloc(2u, sizeof *w->level_map.items);
+    CHECK(w->level_map.items != NULL);
+    w->has_level_map = true;
+    w->level_map.item_count = 2u;
+    for (size_t i = 0u; i < 2u; ++i) {
+        w->level_map.items[i].x = 210;
+        w->level_map.items[i].y = 200;
+        w->level_map.items[i].kind = 1u;
+        w->level_map.items[i].sub = i == 0u ? 1u : 4u;
+        w->level_map.items[i].count = 1u;
+        w->ground_items[i] = (struct inq_world_item){
+            .x = 210, .y = 200, .kind = 1u, .count = 1u, .map_index = i,
+        };
+    }
+    const uint64_t rng_before = w->combat_rng;
+    struct inq_world_container_row materialized[INQ_WORLD_CONTAINER_MAX_ROWS] = {0};
+    size_t materialized_count = 0u;
+    for (size_t opening = 0u; opening < 3u; ++opening) {
+        w->pending_kind = INQ_INTERACT_OBJECT;
+        w->pending_index = 1;
+        inq_world_step(w, 800u, 600u);
+        CHECK(inq_world_container_is_open(w) && w->combat_rng == rng_before);
+        const size_t count = inq_world_container_list(w, rows, INQ_WORLD_CONTAINER_MAX_ROWS);
+        CHECK(count > 0u && count <= INQ_WORLD_CONTAINER_MAX_ROWS);
+        CHECK(inq_world_container_item_count(w) == count);
+        if (opening == 0u) {
+            materialized_count = count;
+            memcpy(materialized, rows, count * sizeof rows[0]);
+        }
+        CHECK(count == materialized_count);
+        for (size_t i = 0u; i < count; ++i) {
+            const struct inq_world_container_row *row = &rows[i];
+            const struct inq_world_container_row *expected = &materialized[i];
+            CHECK(row->item_id[0] != '\0' && strcmp(row->item_id, expected->item_id) == 0);
+            CHECK(strcmp(row->vis_name, expected->vis_name) == 0);
+            CHECK(row->count == expected->count && row->is_map_item == expected->is_map_item);
+            CHECK(!row->is_map_item || row->map_item_idx == expected->map_item_idx);
+            CHECK(row->unidentified_count == expected->unidentified_count &&
+                  row->worn_id_count == expected->worn_id_count);
+            CHECK(row->durability == expected->durability &&
+                  row->min_durability == expected->min_durability &&
+                  row->max_durability == expected->max_durability);
+        }
+        inq_world_container_close(w);
+        if (opening == 1u) {
+            CHECK(inq_world_save_capture(w, &save));
+            CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+            CHECK(w->combat_rng == rng_before);
+            inq_world_save_free(&save);
+            inq_world_container_close(w);
+        }
+    }
+
+    /* A trapped door unlocks before the trap resolves, and opens only on survival. */
+    {
+        const struct inq_world_object original = w->objects[1];
+        const struct inq_world_inv_item first_item = w->inventory[0];
+        const size_t inventory_count = w->inventory_count;
+        w->inventory_count = 0u;
+        w->hp = w->max_hp;
+        CHECK(inq_world_trap_skill(w) < 20);
+        struct inq_world_object *obj = &w->objects[1];
+        *obj = (struct inq_world_object){
+            .kind = INQ_OBJ_DOOR, .name = "Trapped door", .map_index = 48u,
+            .x = w->player_x, .y = w->player_y,
+            .interact_x = w->player_x, .interact_y = w->player_y,
+            .locked = true, .lock_f4 = 48u, .key_id = 48u,
+            .trap_id = 9, .trapped = true, .trap_difficulty = 20u, .trap_damage = 24,
+        };
+        w->pending_kind = INQ_INTERACT_OBJECT;
+        w->pending_index = 1;
+        inq_world_step(w, 800u, 600u);
+        CHECK(obj->locked && !obj->opened && obj->trapped);
+
+        CHECK(inq_world_add_inventory(w, "klic048", NULL, 1u));
+        const int32_t hp_before = w->hp;
+        w->pending_kind = INQ_INTERACT_OBJECT;
+        w->pending_index = 1;
+        inq_world_step(w, 800u, 600u);
+        CHECK(w->hp > 0 && w->hp < hp_before);
+        CHECK(!obj->locked && obj->opened && !obj->trapped);
+        CHECK(inq_world_save_capture(w, &save));
+        obj->locked = true;
+        obj->opened = false;
+        obj->trapped = true;
+        CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+        inq_world_save_free(&save);
+        obj = &w->objects[1];
+        CHECK(!obj->locked && obj->opened && !obj->trapped);
+
+        w->pending_kind = INQ_INTERACT_OBJECT;
+        w->pending_index = 1;
+        inq_world_step(w, 800u, 600u);
+        CHECK(!obj->opened);
+        obj->map_index = 49u;
+        obj->trap_id = 10;
+        obj->trapped = true;
+        obj->trap_difficulty = 20u;
+        obj->trap_damage = 60;
+        w->hp = 10;
+        w->pending_kind = INQ_INTERACT_OBJECT;
+        w->pending_index = 1;
+        inq_world_step(w, 800u, 600u);
+        CHECK(w->hp == 0 && !obj->trapped && !obj->opened);
+        w->hp = w->max_hp;
+        *obj = original;
+        w->inventory[0] = first_item;
+        w->inventory_count = inventory_count;
+        inq_world_container_close(w);
+    }
+
+    const char *gd = getenv("INQ_GAMEDATA");
+    if (gd && gd[0]) {
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw != NULL);
+        CHECK(inq_world_init(gw, gd, "arc1", false, 0, 0, 800u, 600u));
+        bool chest0_found = false, chest2_found = false;
+        for (size_t i = 0u; i < gw->object_count; ++i) {
+            const struct inq_world_object *obj = &gw->objects[i];
+            if (strcmp(obj->name, "Truhla 0") == 0) {
+                CHECK(obj->kind == INQ_OBJ_CONTAINER && obj->locked);
+                CHECK(obj->trapped && obj->trap_difficulty == 15u);
+                chest0_found = true;
+            } else if (strcmp(obj->name, "Truhla 2") == 0) {
+                CHECK(obj->kind == INQ_OBJ_CONTAINER && obj->locked);
+                chest2_found = true;
+            }
+        }
+        CHECK(chest0_found && chest2_found);
+        CHECK(inq_world_change_level(gw, "hillbrandt", false, 0, 0, 800u, 600u));
+        size_t chest = 0u;
+        while (chest < gw->object_count && strcmp(gw->objects[chest].name, "TruhlaA") != 0)
+            ++chest;
+        CHECK(chest < gw->object_count && gw->objects[chest].kind == INQ_OBJ_CONTAINER);
+        gw->container_obj_index = (int32_t)chest;
+        CHECK(inq_world_container_is_open(gw));
+        const size_t count = inq_world_container_list(gw, rows, INQ_WORLD_CONTAINER_MAX_ROWS);
+        CHECK(count >= 10u && count <= INQ_WORLD_CONTAINER_MAX_ROWS);
+        for (unsigned item = 0u; item <= 9u; ++item) {
+            char id[16] = "Sipy";
+            if (item != 0u)
+                snprintf(id, sizeof id, "Pecet%u", item);
+            bool found = false;
+            for (size_t i = 0u; i < count; ++i) {
+                if (rows[i].is_map_item && eq_ci(rows[i].item_id, id))
+                    found = true;
+            }
+            CHECK(found);
+        }
+    }
+    result = 0;
+
+cleanup:
+    inq_world_save_free(&save);
+    if (gw) {
+        inq_world_destroy(gw);
+        free(gw);
+    }
+    if (w) {
+        inq_world_destroy(w);
+        free(w);
+    }
+    return result;
 }

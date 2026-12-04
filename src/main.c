@@ -153,6 +153,7 @@ struct visual_snapshot {
     uint32_t world_inv_count;
     uint32_t world_hotbar_slot;
     int32_t world_trade_npc;
+    int32_t world_container_obj;
     char world_active_movie[64];
     uint64_t video_frame_seq;
     bool video_paused;
@@ -387,6 +388,7 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_inv_count = (uint32_t)ctx->world->inventory_count;
         v.world_hotbar_slot = ctx->world->hotbar_slot;
         v.world_trade_npc = ctx->world->trade_npc_index;
+        v.world_container_obj = ctx->world->container_obj_index;
         snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
                  ctx->world->active_movie);
     }
@@ -417,6 +419,7 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_gold != b->world_gold ||
           a->world_inv_count != b->world_inv_count ||
           a->world_trade_npc != b->world_trade_npc ||
+          a->world_container_obj != b->world_container_obj ||
           strcmp(a->world_active_movie, b->world_active_movie) != 0 ||
           a->world_hotbar_slot != b->world_hotbar_slot))) {
         return false;
@@ -1187,6 +1190,8 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
         quit_after = ctx->world->active_movie_quit_after;
         ctx->world->active_movie[0] = '\0';
         ctx->world->active_movie_quit_after = false;
+    } else if (ctx->world && ctx->ui_screen == 9) {
+        inq_world_container_close(ctx->world);
     }
     ctx->ui_screen = 0;
     if (quit_after) {
@@ -1198,7 +1203,7 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
 static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
 {
     int32_t next = (ctx->ui_screen == screen_id) ? 0 : screen_id;
-    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 9) {
         bool quit_after = ctx->world && ctx->ui_screen == 8 &&
                           ctx->world->active_movie_quit_after;
         dismiss_world_overlay(ctx);
@@ -1228,6 +1233,11 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
         if (n < ctx->world->inventory_count) n = ctx->world->inventory_count;
         size_t last_row = n > 0u ? n - 1u : 0u;
         return last_row > (size_t)INT32_MAX ? INT32_MAX : (int32_t)last_row;
+    } else if (ctx->world && ctx->ui_screen == 9) {
+        n = inq_world_container_item_count(ctx->world);
+        if (n < ctx->world->inventory_count) n = ctx->world->inventory_count;
+        size_t last_row = n > 0u ? n - 1u : 0u;
+        return last_row > (size_t)INT32_MAX ? INT32_MAX : (int32_t)last_row;
     } else {
         return 120;
     }
@@ -1236,9 +1246,9 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
     return idx > (size_t)limit / 8u ? limit : (int32_t)(idx * 8u);
 }
 
-static void clamp_trade_scroll(struct interactive_ctx *ctx)
+static void clamp_modal_list_scroll(struct interactive_ctx *ctx)
 {
-    if (!ctx || !ctx->world || ctx->ui_screen != 7)
+    if (!ctx || !ctx->world || !(ctx->ui_screen == 7 || ctx->ui_screen == 9))
         return;
     int32_t max_scroll = world_panel_max_scroll(ctx);
     ctx->scroll_offset = clamp_i32_local(ctx->scroll_offset, 0, max_scroll);
@@ -1608,7 +1618,7 @@ static enum quickload_result restore_world_from_save_file(
         ctx->prev_frontend_open = false;
     }
     ctx->ui_menu_index = 0;
-    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 9) {
         ctx->world->active_movie_quit_after = false;
         dismiss_world_overlay(ctx);
     }
@@ -1644,7 +1654,7 @@ static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
         if (ctx->world) {
             if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
                                         ctx->cfg->width, ctx->cfg->height)) return QL_FAILED;
-            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 9) {
                 ctx->world->active_movie_quit_after = false;
                 dismiss_world_overlay(ctx);
             }
@@ -1690,7 +1700,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_MENU_NAV: {
         int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
         if (ctx->ui_screen == 8) break;
-        if (ctx->world && ctx->ui_screen == 7) {
+        if (ctx->world && (ctx->ui_screen == 7 || ctx->ui_screen == 9)) {
             if (step != 0) {
                 int64_t next = (int64_t)ctx->scroll_offset + step;
                 int32_t max_scroll = world_panel_max_scroll(ctx);
@@ -1738,6 +1748,13 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             break;
         }
         if (ctx->ui_screen == 7) break;
+        if (ctx->ui_screen == 9) {
+            if (ctx->world) {
+                (void)inq_world_container_take_all(ctx->world);
+                clamp_modal_list_scroll(ctx);
+            }
+            break;
+        }
         if (ctx->ui_screen == 6 && ctx->world) {
             if (!ctx->world->dlg.active) {
                 ctx->ui_screen = 0;
@@ -1778,7 +1795,17 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             size_t start = inq_world_trade_buy_start(ctx->world, ctx->scroll_offset);
             if (cmd->param < visible) {
                 (void)inq_world_trade_buy(ctx->world, start + cmd->param);
-                clamp_trade_scroll(ctx);
+                clamp_modal_list_scroll(ctx);
+            }
+        } else if (ctx->world && ctx->ui_screen == 9) {
+            size_t visible = inq_world_container_visible_rows(
+                ctx->world, ctx->cfg->width, ctx->cfg->height);
+            if (visible > 8u)
+                visible = 8u;
+            size_t start = inq_world_container_take_start(ctx->world, ctx->scroll_offset);
+            if (cmd->param < visible) {
+                (void)inq_world_container_take(ctx->world, start + cmd->param);
+                clamp_modal_list_scroll(ctx);
             }
         } else if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
             size_t win_start, win_count;
@@ -1807,13 +1834,15 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_SCREEN_SPELLS: toggle_screen(ctx, 5); break;
     case INQ_CMD_SCREEN_NEXT_TAB:
         if (ctx->ui_screen == 8) break;
-        if (ctx->ui_screen == 6 || ctx->ui_screen == 7) dismiss_world_overlay(ctx);
+        if (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)
+            dismiss_world_overlay(ctx);
         ctx->ui_screen = (ctx->ui_screen >= 1 && ctx->ui_screen < 5) ? (ctx->ui_screen + 1) : 1;
         if (ctx->world) reset_world_panel_scroll(ctx);
         break;
     case INQ_CMD_SCREEN_PREV_TAB:
         if (ctx->ui_screen == 8) break;
-        if (ctx->ui_screen == 6 || ctx->ui_screen == 7) dismiss_world_overlay(ctx);
+        if (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)
+            dismiss_world_overlay(ctx);
         ctx->ui_screen = (ctx->ui_screen > 1 && ctx->ui_screen <= 5) ? (ctx->ui_screen - 1) : 5;
         if (ctx->world) reset_world_panel_scroll(ctx);
         break;
@@ -1828,9 +1857,9 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             scroll_world_journal(ctx, d, d * INT64_C(8));
             break;
         }
-        bool trade = ctx->ui_screen == 7;
-        int64_t next = (int64_t)ctx->scroll_offset + d * (trade ? 1 : 8);
-        int32_t min_scroll = trade || (ctx->world &&
+        bool modal_list = (ctx->ui_screen == 7 || ctx->ui_screen == 9);
+        int64_t next = (int64_t)ctx->scroll_offset + d * (modal_list ? 1 : 8);
+        int32_t min_scroll = modal_list || (ctx->world &&
             (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)) ? 0 : -120;
         int32_t max_scroll = world_panel_max_scroll(ctx);
         if (next < min_scroll) next = min_scroll;
@@ -1888,7 +1917,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                     ctx->scroll_offset, cmd->x, cmd->y);
                 if (buy_idx >= 0) {
                     (void)inq_world_trade_buy(ctx->world, (size_t)buy_idx);
-                    clamp_trade_scroll(ctx);
+                    clamp_modal_list_scroll(ctx);
                     break;
                 }
                 int32_t sell_idx = inq_world_trade_sell_row_at(
@@ -1901,8 +1930,37 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                         (void)inq_world_trade_identify(ctx->world, (size_t)sell_idx);
                     else {
                         (void)inq_world_trade_sell(ctx->world, (size_t)sell_idx);
-                        clamp_trade_scroll(ctx);
+                        clamp_modal_list_scroll(ctx);
                     }
+                }
+                break;
+            }
+            if (ctx->world && ctx->ui_screen == 9) {
+                int32_t btn = inq_world_container_action_btn_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                if (btn == INQ_CONTAINER_BTN_TAKE_ALL) {
+                    (void)inq_world_container_take_all(ctx->world);
+                    clamp_modal_list_scroll(ctx);
+                    break;
+                }
+                if (btn == INQ_CONTAINER_BTN_CLOSE) {
+                    dismiss_world_overlay(ctx);
+                    break;
+                }
+                int32_t take_idx = inq_world_container_take_row_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height,
+                    ctx->scroll_offset, cmd->x, cmd->y);
+                if (take_idx >= 0) {
+                    (void)inq_world_container_take(ctx->world, (size_t)take_idx);
+                    clamp_modal_list_scroll(ctx);
+                    break;
+                }
+                int32_t store_idx = inq_world_container_store_row_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height,
+                    ctx->scroll_offset, cmd->x, cmd->y);
+                if (store_idx >= 0) {
+                    (void)inq_world_container_store(ctx->world, (size_t)store_idx);
+                    clamp_modal_list_scroll(ctx);
                 }
                 break;
             }
@@ -2085,6 +2143,22 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
             ctx->ui_screen = 7;
             ctx->scroll_offset = 0;
             snprintf(line, sizeof line, "Trading with %.64s", name);
+            inq_world_push_log(ctx->world, line);
+        } else {
+            ctx->ui_screen = 0;
+        }
+        sync_overlay_state(ctx, at_time_ns);
+        return true;
+    }
+    case INQ_WORLD_UI_CONTAINER: {
+        inq_world_dialogue_close(ctx->world);
+        inq_world_trade_close(ctx->world);
+        if (inq_world_container_is_open(ctx->world)) {
+            const char *name = ctx->world->objects[ctx->world->container_obj_index].name;
+            char line[128];
+            ctx->ui_screen = 9;
+            ctx->scroll_offset = 0;
+            snprintf(line, sizeof line, "Opened %.46s", name[0] ? name : "Container");
             inq_world_push_log(ctx->world, line);
         } else {
             ctx->ui_screen = 0;
@@ -2867,7 +2941,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->reconcile_pad_on_resume = false;
             } else if (is_ui_cmd(cmd.kind) ||
                        (cmd.kind == INQ_CMD_HOTBAR_SLOT &&
-                        (ctx->ui_screen == 6 || ctx->ui_screen == 7)) ||
+                        (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
                          cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
                         cmd.param != 0u)) {
