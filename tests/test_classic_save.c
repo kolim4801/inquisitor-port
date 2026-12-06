@@ -1,0 +1,996 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#if defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
+#include "sim/classic_save.h"
+#include "vfs/vfs.h"
+#include "core/core.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__linux__)
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); \
+        goto cleanup; \
+    } \
+} while (0)
+
+enum { VIEW_W = 800, VIEW_H = 600 };
+
+static char *join_path(const char *dir, const char *name)
+{
+    size_t size = strlen(dir) + strlen(name) + 2u;
+    char *path = malloc(size);
+    if (path)
+        (void)snprintf(path, size, "%s/%s", dir, name);
+    return path;
+}
+
+static const char *probe_gamedata_dir(void)
+{
+    const char *const vars[] = {"INQUISITOR_GAMEDATA", "INQ_GAMEDATA"};
+    for (size_t i = 0u; i < sizeof vars / sizeof vars[0]; ++i) {
+        const char *dir = getenv(vars[i]);
+        if (!dir || !*dir)
+            continue;
+        char *path = join_path(dir, "01_levels.dat");
+        FILE *file = path ? fopen(path, "rb") : NULL;
+        free(path);
+        if (file) {
+            (void)fclose(file);
+            return dir;
+        }
+    }
+    return NULL;
+}
+
+static int test_classic_info_codec(void)
+{
+    const struct inq_classic_info cases[] = {
+        {0, 0, "hillbrandt"}, {0, INT64_C(1709210096), "CD1"},
+        {0, INT64_C(1795965889), "hillbrandt"}
+    };
+    const char *const names[] = {"hillbrandt", "cd1", "hillbrandt"};
+    struct inq_classic_info decoded, bad = {0, -1, "hillbrandt"};
+    uint8_t buf[INQ_CLASSIC_INFO_SIZE + 1u] = {0};
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; ++i) {
+        CHECK(inq_classic_info_encode(&cases[i], buf));
+        CHECK(inq_classic_info_decode(buf, INQ_CLASSIC_INFO_SIZE, &decoded));
+        CHECK(decoded.game_type == 0u && decoded.saved_unix_sec == cases[i].saved_unix_sec);
+        CHECK(strcmp(decoded.level_name, names[i]) == 0);
+    }
+    CHECK(!inq_classic_info_decode(buf, 116u, &decoded));
+    CHECK(!inq_classic_info_decode(buf, 118u, &decoded));
+    CHECK(inq_classic_info_encode(&cases[1], buf));
+    /* Mutate the type and the low bytes of month, day, year and hour. */
+    const uint8_t mutations[][2] = {{0, 1}, {3, 13}, {7, 30}, {1, 0xe9}, {9, 24}};
+    for (size_t i = 0u; i < sizeof mutations / sizeof mutations[0]; ++i) {
+        size_t offset = mutations[i][0];
+        uint8_t old = buf[offset];
+        buf[offset] = mutations[i][1];
+        CHECK(!inq_classic_info_decode(buf, INQ_CLASSIC_INFO_SIZE, &decoded));
+        buf[offset] = old;
+    }
+    CHECK(!inq_classic_info_encode(&bad, buf));
+    bad.saved_unix_sec = 0;
+    const char *const invalid[] = {"../x", "bad/lvl"};
+    for (size_t i = 0u; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        strcpy(bad.level_name, invalid[i]);
+        CHECK(!inq_classic_info_encode(&bad, buf));
+        CHECK(inq_classic_info_encode(&cases[0], buf));
+        strcpy((char *)buf + 17u, invalid[i]);
+        CHECK(!inq_classic_info_decode(buf, INQ_CLASSIC_INFO_SIZE, &decoded));
+    }
+    return 0;
+cleanup:
+    return 1;
+}
+
+static const struct inq_world_inv_item *find_item(const struct inq_world_save *save,
+                                                  const char *id)
+{
+    for (size_t i = 0u; i < save->inventory_count; ++i)
+        if (strcmp(save->inventory[i].item_id, id) == 0)
+            return &save->inventory[i];
+    return NULL;
+}
+
+static bool find_var(const struct inq_world_save *save, const char *scope,
+                     const char *name, int32_t value)
+{
+    for (size_t i = 0u; i < save->script_flag_count; ++i) {
+        const struct inq_world_script_var *var = &save->script_flags[i];
+        if (strcmp(var->scope, scope) == 0 && strcmp(var->name, name) == 0 &&
+            var->value == value)
+            return true;
+    }
+    return false;
+}
+
+static bool has_var(const struct inq_world_save *save, const char *name, int32_t value)
+{
+    return find_var(save, "", name, value);
+}
+
+static size_t count_vars_with_scope(const struct inq_world_save *save, const char *scope)
+{
+    size_t count = 0u;
+    for (size_t i = 0u; i < save->script_flag_count; ++i)
+        if (strcmp(save->script_flags[i].scope, scope) == 0)
+            ++count;
+    return count;
+}
+
+enum { RAW_EQUIP_SLOTS = 16, RAW_BACKPACK_SLOTS = 3 };
+
+struct raw_item {
+    char id[51];
+    int32_t cur, max;
+    uint8_t flags, mod0;
+    int32_t val0;
+    bool custom_mods;
+    uint8_t extra_type[4];
+    int32_t extra_val[4];
+};
+
+static void raw_u32(uint8_t *dst, uint32_t value)
+{
+    for (size_t i = 0u; i < 4u; ++i)
+        dst[i] = (uint8_t)(value >> (8u * i));
+}
+
+static uint8_t *raw_write_item(uint8_t *dst, const struct raw_item *item)
+{
+    size_t len = strlen(item->id) + 1u;
+    memcpy(dst, item->id, len);
+    dst += len;
+    if (item->id[0]) {
+        raw_u32(dst, (uint32_t)item->cur);
+        raw_u32(dst + 4u, (uint32_t)item->max);
+        dst[8] = item->flags;
+        dst[9] = item->mod0;
+        uint32_t v0 = (!item->custom_mods && item->mod0 == 0xf6u && item->val0 == 0)
+                          ? 1u : (uint32_t)item->val0;
+        raw_u32(dst + 10u, v0);
+        for (size_t m = 0u; m < 4u; ++m) {
+            uint8_t mt = item->custom_mods ? item->extra_type[m] : 0xffu;
+            int32_t mv = item->custom_mods ? item->extra_val[m] : 0;
+            dst[14u + m * 5u] = mt;
+            raw_u32(dst + 15u + m * 5u, (uint32_t)mv);
+        }
+        dst += 34u;
+    }
+    return dst;
+}
+
+static size_t raw_write_being(uint8_t *being, const struct raw_item equip[RAW_EQUIP_SLOTS],
+                             const struct raw_item *backpack, size_t count)
+{
+    const uint8_t prefix[] = "\x02\x01" "player_paladin\0\x05";
+    const uint32_t stats[] = {14u, 12u, 14u, 10u, 10u};
+    memcpy(being, prefix, sizeof prefix - 1u);
+    uint8_t *profile = being + sizeof prefix - 1u;
+    for (size_t i = 0u; i < sizeof stats / sizeof stats[0]; ++i)
+        raw_u32(profile + 0x50u + i * 4u, stats[i]);
+    raw_u32(profile + 0x74u, 1u);
+    uint8_t *tag = profile + 0x550u;
+    *tag = 0x22u;
+    uint8_t *inventory = tag + 5u;
+    raw_u32(inventory + 1u, 1u);
+    uint8_t *pos = inventory + 5u;
+    for (size_t i = 0u; i < RAW_EQUIP_SLOTS; ++i)
+        pos = raw_write_item(pos, &equip[i]);
+    pos += 62u;
+    raw_u32(pos, (uint32_t)count);
+    pos += 4u;
+    for (size_t i = 0u; i < count; ++i)
+        pos = raw_write_item(pos + 8u, &backpack[i]);
+    raw_u32(tag + 1u, (uint32_t)(pos - inventory));
+    *pos++ = 0xffu;
+    return (size_t)(pos - being);
+}
+
+static bool import_raw_inventory(const struct raw_item equip[RAW_EQUIP_SLOTS],
+                                const struct raw_item *backpack, size_t count,
+                                struct inq_world_save *dst)
+{
+    if (count > RAW_BACKPACK_SLOTS)
+        return false;
+
+    static const char xml[] =
+        "<main><gameType>0</gameType><playerCharsInfo>"
+        "<playerChar fileid=\"0\" level=\"hillbrandt\" levelfile=\"hillbrandt_pri\">"
+        "</playerChar></playerCharsInfo></main>";
+    enum { XML_CHARS = sizeof xml - 1u, XML_BYTES = 2u + 2u * XML_CHARS };
+    uint8_t main_data[XML_BYTES] = {0xffu, 0xfeu};
+    uint8_t being[4096] = {0};
+    const char names[] = "main_save_data.dat\0being_0.stt";
+    enum { HEADER_SIZE = 6, ENTRY_SIZE = 24, FOOTER_SIZE = 16 };
+    uint8_t dpk[HEADER_SIZE + sizeof main_data + sizeof being + 2u * (5u + ENTRY_SIZE) +
+                sizeof names + FOOTER_SIZE] = {'D', 'R', 'P', 'K', 0, 0};
+    uint8_t entries[2][ENTRY_SIZE] = {{0}};
+    const uint8_t *const payloads[] = {main_data, being};
+    for (size_t i = 0u; i < XML_CHARS; ++i)
+        main_data[2u + 2u * i] = (uint8_t)xml[i];
+    const size_t sizes[] = {sizeof main_data, raw_write_being(being, equip, backpack, count)};
+
+    size_t offset = HEADER_SIZE;
+    for (size_t i = 0u; i < 2u; ++i) {
+        size_t chunk_len = sizes[i] + 1u;
+        dpk[offset] = (uint8_t)chunk_len;
+        dpk[offset + 1u] = (uint8_t)(chunk_len >> 8u);
+        dpk[offset + 2u] = INQ_DRPK_CHUNK_RAW;
+        memcpy(dpk + offset + 3u, payloads[i], sizes[i]);
+        /* Each RAW chunk ends its stream with a zero length. */
+        raw_u32(entries[i], UINT32_MAX);
+        raw_u32(entries[i] + 4u, i == 0u ? 0u : (uint32_t)sizeof "main_save_data.dat");
+        raw_u32(entries[i] + 8u, (uint32_t)sizes[i]);
+        raw_u32(entries[i] + 12u, (uint32_t)sizes[i] + 5u);
+        raw_u32(entries[i] + 16u, (uint32_t)offset);
+        memcpy(entries[i] + 20u, dpk + offset, 2u);
+        offset += sizes[i] + 5u;
+    }
+    memcpy(dpk + offset, entries, sizeof entries);
+    offset += sizeof entries;
+    memcpy(dpk + offset, names, sizeof names);
+    offset += sizeof names;
+    raw_u32(dpk + offset, 2u);
+    raw_u32(dpk + offset + 8u, (uint32_t)sizeof names);
+    raw_u32(dpk + offset + 12u, (uint32_t)sizes[1]);
+    offset += FOOTER_SIZE;
+    for (size_t i = HEADER_SIZE; i < offset; ++i)
+        dpk[i] ^= 0x4au;
+    return inq_classic_save_import_buf(dpk, offset, NULL, 0u, dst, NULL);
+}
+
+static int test_classic_buf_roundtrip_all_classes(void)
+{
+    const unsigned classes[] = {INQ_CLASS_PALADIN, INQ_CLASS_PRIEST, INQ_CLASS_THIEF};
+    const int32_t def_hp[] = {100, 88, 92}, def_sta[] = {100, 95, 125};
+    const int32_t def_mana[] = {100, 140, 95};
+    const int32_t b_con[] = {14, 12, 11}, b_int[] = {10, 16, 11};
+    const char *const names[] = {"Valerius & Co", "Kn\xc4\x9bz Petr", "Lupi\xc4\x8d"};
+    struct inq_world_quest quests[] = {{"q_act", 1}, {"q_done & \"xml\"", 2}};
+    struct inq_world_note notes[] = {{"n_<xml>"}};
+    struct inq_world_script_var flags[] = {
+        {"", "_var_a", 42}, {"", "_neg", -7},
+        {"$eq_max", "1", 28}, {"$eq_dur", "1", 16}, {"$eq_max", "0", 40},
+        {"$eq_mt0", "1", 0x02}, {"$eq_mv0", "1", 5},
+        {"$inv_mt0", "lektvarmany", 0xf7}, {"$inv_mv0", "lektvarmany", 3},
+        {"$cl_time", "mis0", 0x9abc}, {"$cl_time", "mis1", 0x5678},
+        {"$cl_time", "mis2", 0x1234}, {"$cl_time", "mis3", 0},
+        {"$cl_time", "ai0", 0xc5b1}, {"$cl_time", "ai1", 0},
+        {"$cl_time", "ai2", 0}, {"$cl_time", "ai3", 0}
+    };
+    const struct inq_world_script_var inv_flags[] = {
+        {"$inv_uid", "pecet1", 1},
+        {"$inv_uid", "velkasekera", 2}, {"$inv_w", "velkasekera", 2},
+        {"$inv_dur", "velkasekera", 13}, {"$inv_dr", "velkasekera", 1},
+        {"$inv_wu", "velkasekera", 2}, {"$inv_wud", "velkasekera", 21},
+        {"$inv_wur", "velkasekera", 1}
+    };
+    struct inq_world_save src = {
+        .level_name = "alvaron_s", .player_x = 1234, .player_y = 2345, .player_dir = 5,
+        .str = 18, .dex = 15, .con = 22, .intel = 14, .cha = 11,
+        .gold = 4321, .exp = 9876, .reputation = 12,
+        .tick = 0u,
+        .equip = {
+            [INQ_EQUIP_WEAPON] = "Tesak", [INQ_EQUIP_ARMOR] = "DratenaZbroj",
+            [INQ_EQUIP_SHIELD] = "KruhovyStit", [INQ_EQUIP_RING] = "Prsten",
+            [INQ_EQUIP_BOOTS] = "Boty"
+        },
+        .inventory = {
+            {.item_id = "LektvarZivota", .count = 2},
+            {.item_id = "LektvarMany", .count = 1},
+            {.item_id = "LektvarStaminy", .count = 1},
+            {.item_id = "Pecet1", .count = 1, .unidentified = true, .unidentified_count = 1},
+            {.item_id = "VelkaSekera", .count = 4, .durability = 12,
+             .max_durability = 30, .worn_count = 4, .unidentified = true,
+             .unidentified_count = 2, .durability_rem = 1, .worn_unid_count = 2,
+             .worn_unid_durability = 20, .worn_unid_rem = 1}
+        },
+        .inventory_count = 5, .quests = quests, .quest_count = 2,
+        .notes = notes, .note_count = 1, .script_flags = flags,
+        .script_flag_count = sizeof flags / sizeof flags[0]
+    };
+    struct inq_world_save dst = {0};
+    struct inq_save_meta slot = {.mode = INQ_SAVE_MODE_CLASSIC, .saved_unix_sec = 1795965889};
+    struct inq_save_meta meta;
+    uint8_t info[INQ_CLASSIC_INFO_SIZE], *dpk = NULL, *dpk2 = NULL, *rejected = NULL;
+    uint8_t *scratch = NULL;
+    size_t len = 0u, len2 = 0u, rejected_len = 0u;
+    int result = 1;
+
+    for (size_t i = 0u; i < sizeof classes / sizeof classes[0]; ++i) {
+        unsigned cls = classes[i];
+        src.player_class = slot.player_class = (uint8_t)cls;
+        src.portrait_index = (uint8_t)((cls + 1u) & 3u);
+        src.difficulty = (uint8_t)(cls % 3u);
+        src.level = 7 + (int32_t)cls;
+        src.max_hp = def_hp[cls] + (src.con - b_con[cls]) * 10 + (src.level - 1) * 12;
+        src.max_stamina = def_sta[cls] + (src.level - 1) * 4;
+        src.max_mana = def_mana[cls] + (src.intel - b_int[cls]) * 8 + (src.level - 1) * 6;
+        src.hp = 45;
+        src.stamina = 30;
+        src.mana = 25;
+        strcpy(src.player_name, names[i]);
+        free(dpk);
+        dpk = NULL;
+        CHECK(inq_classic_save_export_buf(&src, &slot, &dpk, &len, info));
+        CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &dst, &meta));
+        CHECK(dst.player_class == cls && dst.portrait_index == src.portrait_index &&
+              dst.difficulty == src.difficulty && strcmp(dst.player_name, src.player_name) == 0);
+        CHECK(dst.level == src.level && dst.str == src.str && dst.dex == src.dex &&
+              dst.con == src.con && dst.intel == src.intel && dst.cha == src.cha);
+        CHECK(dst.hp == 45 && dst.max_hp == src.max_hp && dst.max_hp > dst.hp);
+        CHECK(dst.stamina == 30 && dst.max_stamina == src.max_stamina);
+        CHECK(dst.mana == 25 && dst.max_mana == src.max_mana);
+        CHECK(dst.gold == src.gold && dst.exp == src.exp && dst.reputation == src.reputation &&
+              dst.tick == 0u && strcmp(dst.level_name, src.level_name) == 0);
+        CHECK(dst.player_x == src.player_x && dst.player_y == src.player_y &&
+              dst.player_dir == src.player_dir);
+        CHECK(meta.mode == slot.mode && meta.saved_unix_sec == slot.saved_unix_sec &&
+              meta.player_class == cls && meta.lang == INQ_LANG_EN &&
+              strcmp(meta.label, src.player_name) == 0 && strcmp(meta.level_name, src.level_name) == 0);
+        CHECK(meta.level == src.level && meta.hp == src.hp && meta.max_hp == src.max_hp &&
+              meta.gold == src.gold && meta.tick == 0u);
+        for (size_t j = 0u; j < INQ_EQUIP_COUNT; ++j)
+            CHECK(strcmp(dst.equip[j], src.equip[j]) == 0);
+        CHECK(dst.inventory_count == src.inventory_count);
+        for (size_t j = 0u; j < src.inventory_count; ++j) {
+            const struct inq_world_inv_item *expected = &src.inventory[j];
+            const struct inq_world_inv_item *item = find_item(&dst, expected->item_id);
+            CHECK(item && strcmp(item->vis_name, expected->vis_name) == 0 &&
+                  item->count == expected->count && item->durability == expected->durability &&
+                  item->max_durability == expected->max_durability && item->worn_count == expected->worn_count &&
+                  item->durability_rem == expected->durability_rem &&
+                  item->worn_unid_count == expected->worn_unid_count &&
+                  item->worn_unid_durability == expected->worn_unid_durability &&
+                  item->worn_unid_rem == expected->worn_unid_rem &&
+                  item->unidentified == expected->unidentified &&
+                  item->unidentified_count == expected->unidentified_count);
+        }
+        CHECK(dst.quest_count == 2u && dst.note_count == 1u);
+        for (size_t j = 0u; j < dst.quest_count; ++j)
+            CHECK(strcmp(dst.quests[j].id, quests[j].id) == 0 && dst.quests[j].state == quests[j].state);
+        CHECK(strcmp(dst.notes[0].id, notes[0].id) == 0);
+        CHECK(count_vars_with_scope(&dst, "") == 2u &&
+              has_var(&dst, "_var_a", 42) && has_var(&dst, "_neg", -7));
+        CHECK(count_vars_with_scope(&dst, "$eq_max") == 2u &&
+              count_vars_with_scope(&dst, "$eq_dur") == 1u &&
+              find_var(&dst, "$eq_max", "1", 28) && find_var(&dst, "$eq_dur", "1", 16) &&
+              find_var(&dst, "$eq_max", "0", 40));
+        CHECK(find_var(&dst, "$eq_mt0", "1", 0x02) && find_var(&dst, "$eq_mv0", "1", 5) &&
+              find_var(&dst, "$inv_mt0", "lektvarmany", 0xf7) &&
+              find_var(&dst, "$inv_mv0", "lektvarmany", 3));
+        for (size_t j = 0u; j < sizeof inv_flags / sizeof inv_flags[0]; ++j) {
+            const struct inq_world_script_var *flag = &inv_flags[j];
+            CHECK(find_var(&dst, flag->scope, flag->name, flag->value));
+        }
+        CHECK(find_var(&dst, "$cl_time", "mis0", 0x9abc) &&
+              find_var(&dst, "$cl_time", "mis1", 0x5678) &&
+              find_var(&dst, "$cl_time", "mis2", 0x1234) &&
+              find_var(&dst, "$cl_time", "mis3", 0));
+        CHECK(find_var(&dst, "$cl_time", "ai0", 0xc5b1) &&
+              find_var(&dst, "$cl_time", "ai1", 0) &&
+              find_var(&dst, "$cl_time", "ai2", 0) &&
+              find_var(&dst, "$cl_time", "ai3", 0));
+        CHECK(inq_classic_save_export_buf(&dst, &slot, &dpk2, &len2, info));
+        CHECK(inq_classic_save_import_buf(dpk2, len2, info, sizeof info, &dst, &meta));
+        CHECK(dst.tick == 0u && meta.tick == 0u);
+        CHECK(find_var(&dst, "$cl_time", "mis0", 0x9abc) &&
+              find_var(&dst, "$cl_time", "mis1", 0x5678) &&
+              find_var(&dst, "$cl_time", "mis2", 0x1234) &&
+              find_var(&dst, "$cl_time", "mis3", 0));
+        CHECK(find_var(&dst, "$cl_time", "ai0", 0xc5b1) &&
+              find_var(&dst, "$cl_time", "ai1", 0) &&
+              find_var(&dst, "$cl_time", "ai2", 0) &&
+              find_var(&dst, "$cl_time", "ai3", 0));
+        CHECK(count_vars_with_scope(&dst, "$eq_max") == 2u &&
+              count_vars_with_scope(&dst, "$eq_dur") == 1u &&
+              find_var(&dst, "$eq_max", "1", 28) && find_var(&dst, "$eq_dur", "1", 16) &&
+              find_var(&dst, "$eq_max", "0", 40));
+        CHECK(find_var(&dst, "$eq_mt0", "1", 0x02) && find_var(&dst, "$eq_mv0", "1", 5) &&
+              find_var(&dst, "$inv_mt0", "lektvarmany", 0xf7) &&
+              find_var(&dst, "$inv_mv0", "lektvarmany", 3));
+        free(dpk2);
+        dpk2 = NULL;
+    }
+    const char tag[] = "gameType";
+    uint8_t encoded_tag[2u * (sizeof tag - 1u)];
+    for (size_t i = 0u; i < sizeof tag - 1u; ++i) {
+        encoded_tag[2u * i] = (uint8_t)tag[i] ^ 0x4au;
+        encoded_tag[2u * i + 1u] = 0x4au;
+    }
+    scratch = malloc(len);
+    CHECK(scratch && len >= 6u + sizeof encoded_tag);
+    memcpy(scratch, dpk, len);
+    unsigned renamed = 0u;
+    for (size_t i = 6u; i <= len - sizeof encoded_tag; ++i) {
+        if (memcmp(scratch + i, encoded_tag, sizeof encoded_tag) == 0) {
+            scratch[i + sizeof encoded_tag - 2u] = 'X' ^ 0x4au;
+            ++renamed;
+        }
+    }
+    CHECK(renamed == 2u);
+    CHECK(!inq_classic_save_import_buf(scratch, len, info, sizeof info, &dst, &meta));
+    CHECK(dst.player_x == 1234 && dst.quest_count == 2u);
+    dpk[0] ^= 0xffu;
+    CHECK(!inq_classic_save_import_buf(dpk, len, NULL, 0u, &dst, &meta));
+    CHECK(dst.player_x == 1234 && dst.quest_count == 2u);
+
+    struct inq_world_level_delta d = {.level_name = "alvaron_s", .kind = 1u, .val = 1u};
+    struct inq_world_script_var sf = {"$haz", "cd", 30};
+    struct inq_world_script_var mismatch = {"$inv_w", "velkasekera", 99};
+    struct inq_world_npc dead_npc = {.id = "bandita", .dead = true, .combat_state = INQ_NPC_DEAD};
+    struct inq_world_save bad = src;
+    bad.inventory_count = 1u;
+    bad.inventory[0].count = 257u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad = src;
+    bad.level_deltas = &d;
+    bad.level_delta_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad = src;
+    bad.script_flags = &sf;
+    bad.script_flag_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad = src;
+    bad.npcs = &dead_npc;
+    bad.npc_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad = src;
+    bad.max_hp = src.max_hp + 50;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad = src;
+    bad.script_flags = &mismatch;
+    bad.script_flag_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad = src;
+    bad.inventory[4].durability_rem = 2u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    struct inq_world_script_var orphan_dur = {"$eq_dur", "1", 16};
+    struct inq_world_script_var over_dur[] = {{"$eq_max", "1", 28}, {"$eq_dur", "1", 29}};
+    struct inq_world_script_var empty_slot_max = {"$eq_max", "8", 20};
+    bad = src;
+    bad.script_flags = &orphan_dur;
+    bad.script_flag_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad.script_flags = over_dur;
+    bad.script_flag_count = sizeof over_dur / sizeof over_dur[0];
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad.script_flags = &empty_slot_max;
+    bad.script_flag_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+
+    struct inq_world_script_var unpaired_mod = {"$inv_mt0", "pecet1", 0xfdu};
+    struct inq_world_script_var out_of_range_mod[] = {
+        {"$eq_mt0", "1", 256}, {"$eq_mv0", "1", 1}
+    };
+    struct inq_world_script_var orphan_mod[] = {
+        {"$inv_mt0", "NoSuchItem", 0xfd}, {"$inv_mv0", "NoSuchItem", 32}
+    };
+    struct inq_world_script_var potion_mod[] = {
+        {"$inv_mt0", "lektvarzivota", 0x02}, {"$inv_mv0", "lektvarzivota", 1}
+    };
+    bad.script_flags = &unpaired_mod;
+    bad.script_flag_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad.script_flags = out_of_range_mod;
+    bad.script_flag_count = sizeof out_of_range_mod / sizeof out_of_range_mod[0];
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad.script_flags = orphan_mod;
+    bad.script_flag_count = sizeof orphan_mod / sizeof orphan_mod[0];
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad.script_flags = potion_mod;
+    bad.script_flag_count = sizeof potion_mod / sizeof potion_mod[0];
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+
+    struct inq_world_script_var partial_time = {"$cl_time", "mis0", 1};
+    struct inq_world_script_var bad_time_range[] = {
+        {"$cl_time", "mis0", 0x10000}, {"$cl_time", "mis1", 0},
+        {"$cl_time", "mis2", 0}, {"$cl_time", "mis3", 0}
+    };
+    bad = src;
+    bad.tick = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad = src;
+    bad.script_flags = &partial_time;
+    bad.script_flag_count = 1u;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    bad.script_flags = bad_time_range;
+    bad.script_flag_count = sizeof bad_time_range / sizeof bad_time_range[0];
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+
+    bad = src;
+    slot.mode = INQ_SAVE_MODE_ETERNAL;
+    CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    slot.mode = INQ_SAVE_MODE_CLASSIC;
+    result = 0;
+cleanup:
+    free(scratch);
+    free(rejected);
+    free(dpk2);
+    free(dpk);
+    inq_world_save_free(&dst);
+    return result;
+}
+
+static int test_classic_equip_spill_and_durability(void)
+{
+    const struct raw_item equip[RAW_EQUIP_SLOTS] = {
+        [0] = {.id = "Sipy", .cur = 20, .max = 20, .flags = 0x18, .mod0 = 0xff},
+        [1] = {.id = "Prsten1", .cur = 20, .max = 20, .flags = 0x18, .mod0 = 0xff},
+        [2] = {.id = "Prsten2", .cur = 10, .max = 20, .flags = 0x08, .mod0 = 0xff},
+        [11] = {.id = "Lektvar", .flags = 0x18, .mod0 = 0xf6}
+    };
+    const struct raw_item worn_eq[RAW_EQUIP_SLOTS] = {
+        [9] = {.id = "Tesak", .cur = 15, .max = 28, .flags = 0x18, .mod0 = 0xff}
+    };
+    const struct raw_item empty[RAW_EQUIP_SLOTS] = {0};
+    const struct raw_item reverse[] = {
+        {.id = "Tesak", .cur = 13, .max = 30, .flags = 0x18, .mod0 = 0xff},
+        {.id = "tesak", .cur = 12, .max = 30, .flags = 0x18, .mod0 = 0xff}
+    };
+    const struct {
+        size_t count;
+        struct raw_item items[RAW_BACKPACK_SLOTS];
+    } invalid[] = {
+        {2u, {{"Tesak", 20, 30, 0x18, 0xff, 0, false, {0}, {0}},
+              {"Tesak", 20, 40, 0x18, 0xff, 0, false, {0}, {0}}}},
+        {2u, {{"Tesak", 10, 30, 0x18, 0xff, 0, false, {0}, {0}},
+              {"Tesak", 25, 30, 0x18, 0xff, 0, false, {0}, {0}}}},
+        {3u, {{"Tesak", 12, 30, 0x18, 0xff, 0, false, {0}, {0}},
+              {"Tesak", 13, 30, 0x18, 0xff, 0, false, {0}, {0}},
+              {"Tesak", 14, 30, 0x18, 0xff, 0, false, {0}, {0}}}},
+        {1u, {{"Tesak", 35, 30, 0x18, 0xff, 0, false, {0}, {0}}}},
+        {1u, {{"Tesak", 5, 0, 0x18, 0xff, 0, false, {0}, {0}}}},
+        {2u, {{"MagickySvitek", 0, 0, 0x18, 0xfd, 32, false, {0}, {0}},
+              {"MagickySvitek", 0, 0, 0x18, 0xfd, 43, false, {0}, {0}}}},
+        {1u, {{"Tesak", 20, 30, 0x18, 0xff, 7, true, {0xff, 0xff, 0xff, 0xff}, {0}}}}
+    };
+    struct inq_world_save dst = {0};
+    struct inq_save_meta slot = {.mode = INQ_SAVE_MODE_CLASSIC};
+    uint8_t info[INQ_CLASSIC_INFO_SIZE], *dpk = NULL;
+    size_t len = 0u;
+    uint8_t baseline[sizeof dst];
+    struct inq_world_script_var baseline_flags[3];
+    int result = 1;
+
+    CHECK(import_raw_inventory(equip, NULL, 0u, &dst));
+    CHECK(strcmp(dst.equip[INQ_EQUIP_RING], "Prsten1") == 0);
+    CHECK(find_item(&dst, "Sipy"));
+    const struct inq_world_inv_item *ring = find_item(&dst, "Prsten2");
+    CHECK(ring && ring->count == 1u && ring->durability == 10 && ring->max_durability == 20 &&
+          ring->worn_count == 1u && ring->worn_unid_count == 1u && ring->unidentified);
+    const struct inq_world_inv_item *potion = find_item(&dst, "LektvarZivota");
+    CHECK(potion && potion->count == 1u);
+
+    CHECK(import_raw_inventory(worn_eq, NULL, 0u, &dst));
+    CHECK(strcmp(dst.equip[INQ_EQUIP_WEAPON], "Tesak") == 0 &&
+          find_var(&dst, "$eq_max", "1", 28) && find_var(&dst, "$eq_dur", "1", 16));
+    CHECK(inq_classic_save_export_buf(&dst, &slot, &dpk, &len, info));
+    CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &dst, NULL));
+    CHECK(find_var(&dst, "$eq_max", "1", 28) && find_var(&dst, "$eq_dur", "1", 16));
+
+    const struct raw_item worn_mod_eq[RAW_EQUIP_SLOTS] = {
+        [9] = {"Tesak", 15, 28, 0x18, 0x02, 5, true, {0x14, 0xff, 0xff, 0xff}, {-3, 0, 0, 0}}
+    };
+    const struct raw_item mod_bp[2] = {
+        {"MagickySvitek", 0, 0, 0x18, 0xfd, 32, false, {0}, {0}},
+        {"Lektvar", 0, 0, 0x18, 0xf7, 3, true, {0xff, 0xff, 0xff, 0xff}, {0}}
+    };
+    const struct inq_world_script_var mod_flags[] = {
+        {"$eq_max", "1", 28}, {"$eq_dur", "1", 16},
+        {"$eq_mt0", "1", 0x02}, {"$eq_mv0", "1", 5},
+        {"$eq_mt1", "1", 0x14}, {"$eq_mv1", "1", -3},
+        {"$inv_mt0", "magickysvitek", 0xfd}, {"$inv_mv0", "magickysvitek", 32},
+        {"$inv_mt0", "lektvarmany", 0xf7}, {"$inv_mv0", "lektvarmany", 3}
+    };
+    CHECK(import_raw_inventory(worn_mod_eq, mod_bp, 2u, &dst));
+    for (size_t i = 0u; i < sizeof mod_flags / sizeof mod_flags[0]; ++i) {
+        const struct inq_world_script_var *flag = &mod_flags[i];
+        CHECK(find_var(&dst, flag->scope, flag->name, flag->value));
+    }
+    free(dpk);
+    dpk = NULL;
+    CHECK(inq_classic_save_export_buf(&dst, &slot, &dpk, &len, info));
+    CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &dst, NULL));
+    for (size_t i = 0u; i < sizeof mod_flags / sizeof mod_flags[0]; ++i) {
+        const struct inq_world_script_var *flag = &mod_flags[i];
+        CHECK(find_var(&dst, flag->scope, flag->name, flag->value));
+    }
+
+    const struct raw_item mixed_pot[2] = {
+        {.id = "lektvar", .flags = 0x18, .mod0 = 0xf6},
+        {.id = "LEKTVAR", .flags = 0x18, .mod0 = 0xf6}
+    };
+    CHECK(import_raw_inventory(empty, mixed_pot, sizeof mixed_pot / sizeof mixed_pot[0], &dst));
+    CHECK(dst.inventory_count == 1u && strcmp(dst.inventory[0].item_id, "LektvarZivota") == 0 &&
+          dst.inventory[0].count == 2u);
+
+    struct inq_world_save pot_src = {
+        .level_name = "hillbrandt", .player_class = INQ_CLASS_PALADIN, .level = 1,
+        .str = 14, .dex = 12, .con = 14, .intel = 10, .cha = 10,
+        .hp = 100, .max_hp = 100, .stamina = 100, .max_stamina = 100,
+        .mana = 100, .max_mana = 100,
+        .inventory_count = 1u, .inventory = {{.item_id = "lektvarzivota", .count = 2}}
+    };
+    free(dpk);
+    dpk = NULL;
+    CHECK(inq_classic_save_export_buf(&pot_src, &slot, &dpk, &len, info));
+    CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &dst, NULL));
+    CHECK(dst.inventory_count == 1u && strcmp(dst.inventory[0].item_id, "LektvarZivota") == 0 &&
+          dst.inventory[0].count == 2u);
+
+    CHECK(import_raw_inventory(empty, reverse, sizeof reverse / sizeof reverse[0], &dst));
+    CHECK(dst.inventory_count == 1u);
+    const struct inq_world_inv_item *tesak = find_item(&dst, "Tesak");
+    CHECK(tesak && tesak->count == 2u && tesak->worn_count == 2u && tesak->durability == 12 &&
+          tesak->durability_rem == 1u && tesak->max_durability == 30);
+    CHECK(dst.script_flag_count == sizeof baseline_flags / sizeof baseline_flags[0] &&
+          dst.script_flags);
+    memcpy(baseline, &dst, sizeof baseline);
+    memcpy(baseline_flags, dst.script_flags, sizeof baseline_flags);
+    for (size_t i = 0u; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        CHECK(memcmp(&dst, baseline, sizeof baseline) == 0 &&
+              memcmp(dst.script_flags, baseline_flags, sizeof baseline_flags) == 0);
+        CHECK(!import_raw_inventory(empty, invalid[i].items, invalid[i].count, &dst));
+        CHECK(memcmp(&dst, baseline, sizeof baseline) == 0 &&
+              memcmp(dst.script_flags, baseline_flags, sizeof baseline_flags) == 0);
+    }
+    const struct raw_item unid_eq[RAW_EQUIP_SLOTS] = {
+        [9] = {.id = "Tesak", .cur = 15, .max = 28, .flags = 0x08, .mod0 = 0xff}
+    };
+    CHECK(!import_raw_inventory(unid_eq, NULL, 0u, &dst));
+    CHECK(memcmp(&dst, baseline, sizeof baseline) == 0 &&
+          memcmp(dst.script_flags, baseline_flags, sizeof baseline_flags) == 0);
+    result = 0;
+cleanup:
+    free(dpk);
+    inq_world_save_free(&dst);
+    return result;
+}
+
+#if defined(__linux__)
+struct temp_slot {
+    char *root, *slot, *dpk, *info;
+};
+
+static bool make_temp_slot(struct temp_slot *tmp)
+{
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir)
+        dir = "/tmp";
+    char *root = join_path(dir, "inq-classic-XXXXXX");
+    if (!root || !mkdtemp(root)) {
+        free(root);
+        return false;
+    }
+    tmp->root = root;
+    tmp->slot = join_path(root, "slot");
+    if (!tmp->slot)
+        return false;
+    tmp->dpk = join_path(tmp->slot, "save.dpk");
+    tmp->info = join_path(tmp->slot, "info.dat");
+    return tmp->dpk && tmp->info;
+}
+
+static void remove_temp_slot(struct temp_slot *tmp)
+{
+    if (tmp->info)
+        (void)unlink(tmp->info);
+    if (tmp->dpk)
+        (void)unlink(tmp->dpk);
+    if (tmp->slot)
+        (void)rmdir(tmp->slot);
+    if (tmp->root)
+        (void)rmdir(tmp->root);
+    free(tmp->info);
+    free(tmp->dpk);
+    free(tmp->slot);
+    free(tmp->root);
+}
+
+static bool write_text(const char *path, const char *contents)
+{
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return false;
+    bool ok = fputs(contents, file) != EOF;
+    return fclose(file) == 0 && ok;
+}
+#endif
+
+static int test_classic_disk_and_probes(void)
+{
+#if defined(__linux__)
+    struct temp_slot tmp = {0};
+    struct inq_world_save src = {
+        .level_name = "hillbrandt", .player_class = INQ_CLASS_PALADIN, .level = 1,
+        .str = 14, .dex = 12, .con = 14, .intel = 10, .cha = 10,
+        .hp = 80, .max_hp = 100, .stamina = 75, .max_stamina = 100,
+        .mana = 60, .max_mana = 100, .player_x = 1234
+    };
+    struct inq_world_save dst = {0};
+    struct inq_drpk *arc = NULL;
+    DIR *dir = NULL;
+    uint8_t *entry = NULL;
+    char *link = NULL, *native = NULL, *extra = NULL;
+    unsigned found = 0u;
+    int result = 1;
+
+    CHECK(make_temp_slot(&tmp));
+    CHECK(inq_classic_save_export_dir(tmp.slot, &src, NULL));
+    CHECK(inq_classic_save_probe_path(tmp.slot) && inq_classic_save_probe_path(tmp.dpk));
+    CHECK(inq_drpk_open(tmp.dpk, &arc) == INQ_VFS_OK);
+    for (size_t i = 0u; i < inq_drpk_entry_count(arc); ++i) {
+        char path[128];
+        size_t len = 0u;
+        CHECK(inq_drpk_entry_path(arc, i, path, sizeof path) == INQ_VFS_OK);
+        if (strcmp(path, "main_save_data.dat") == 0)
+            found |= 1u;
+        else if (strcmp(path, "being_0.stt") == 0)
+            found |= 2u;
+        else
+            continue;
+        CHECK(inq_drpk_read_entry(arc, i, &entry, &len, NULL) == INQ_VFS_OK && len > 0u);
+        free(entry);
+        entry = NULL;
+    }
+    CHECK(found == 3u);
+    CHECK(inq_classic_save_import_path(tmp.slot, &dst, NULL) && dst.player_x == src.player_x);
+    CHECK(dst.hp == 80 && dst.max_hp == 100);
+    CHECK(inq_classic_save_import_path(tmp.dpk, &dst, NULL) && dst.player_x == src.player_x);
+    struct inq_world_save src2 = src;
+    strcpy(src2.level_name, "alvaron_s");
+    src2.player_x = 5678;
+    CHECK(inq_classic_save_export_dir(tmp.slot, &src2, NULL));
+    CHECK(inq_classic_save_import_path(tmp.slot, &dst, NULL) &&
+          strcmp(dst.level_name, "alvaron_s") == 0 && dst.player_x == 5678);
+    dir = opendir(tmp.root);
+    CHECK(dir);
+    const char prefix[] = ".classic-slot-";
+    struct dirent *ent;
+    errno = 0;
+    while ((ent = readdir(dir)) != NULL)
+        CHECK(strncmp(ent->d_name, prefix, sizeof prefix - 1u) != 0);
+    CHECK(errno == 0);
+    int close_result = closedir(dir);
+    dir = NULL;
+    CHECK(close_result == 0);
+    extra = join_path(tmp.slot, "extra.txt");
+    CHECK(extra && write_text(extra, "keep"));
+    CHECK(!inq_classic_save_export_dir(tmp.slot, &src, NULL));
+    CHECK(inq_classic_save_import_path(tmp.slot, &dst, NULL) &&
+          strcmp(dst.level_name, "alvaron_s") == 0 && dst.player_x == 5678);
+    CHECK(access(extra, F_OK) == 0);
+    CHECK(unlink(extra) == 0);
+    free(extra);
+    extra = NULL;
+    link = join_path(tmp.root, "slot-link");
+    native = join_path(tmp.root, "native.inqs");
+    CHECK(link && native && symlink("slot", link) == 0 && write_text(native, "INQS..."));
+    const char *const invalid[] = {link, native};
+    for (size_t i = 0u; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        CHECK(!inq_classic_save_probe_path(invalid[i]));
+        CHECK(!inq_classic_save_import_path(invalid[i], &dst, NULL));
+        CHECK(!inq_classic_save_export_dir(invalid[i], &src, NULL));
+    }
+    CHECK(write_text(tmp.info, "corrupt"));
+    CHECK(!inq_classic_save_import_path(tmp.slot, &dst, NULL));
+    CHECK(!inq_classic_save_import_path(tmp.dpk, &dst, NULL));
+    CHECK(unlink(tmp.info) == 0);
+    CHECK(inq_classic_save_import_path(tmp.dpk, &dst, NULL) && dst.player_x == src2.player_x);
+    result = 0;
+cleanup:
+    free(entry);
+    if (dir)
+        (void)closedir(dir);
+    if (arc)
+        inq_drpk_close(arc);
+    if (extra)
+        (void)unlink(extra);
+    if (native)
+        (void)unlink(native);
+    if (link)
+        (void)unlink(link);
+    free(extra);
+    free(native);
+    free(link);
+    remove_temp_slot(&tmp);
+    inq_world_save_free(&dst);
+    return result;
+#else
+    return 0;
+#endif
+}
+
+static int test_classic_mounted_live_world(void)
+{
+#if defined(__linux__)
+    const char *gd = probe_gamedata_dir();
+    if (!gd)
+        return 0;
+    struct temp_slot tmp = {0};
+    struct inq_world *w = calloc(1u, sizeof *w), *w2 = NULL;
+    struct inq_world_save src = {0}, dst = {0};
+    const struct inq_world_create_opts opts = {
+        .level_name = "hillbrandt", .player_class = INQ_CLASS_PRIEST
+    };
+    int result = 1;
+
+    CHECK(w && make_temp_slot(&tmp));
+    CHECK(inq_world_init_ex(w, gd, &opts, VIEW_W, VIEW_H));
+    CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "BojovaHul") == 0);
+    int32_t eq_dur = 0, eq_max = 0;
+    (void)inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &eq_dur, &eq_max);
+    CHECK(eq_max > 12);
+    const int32_t expected_eq_max = eq_max;
+    CHECK(inq_world_set_equip_durability(w, INQ_EQUIP_WEAPON, 10, eq_max));
+    CHECK(inq_world_script_var_set(w, "$eq_max", "1", eq_max));
+    w->gold = 777;
+    w->str = 19;
+    CHECK(inq_world_script_var_set(w, "", "_classic_test_flag", 99));
+    w->hp = 35;
+    w->mana = 40;
+    w->stamina = 50;
+    CHECK(inq_world_add_inventory(w, "Tesak", NULL, 3u));
+    CHECK(inq_world_add_inventory(w, "PestniStit", NULL, 1u));
+    size_t tesak_idx = w->inventory_count, shield_idx = w->inventory_count;
+    for (size_t i = 0u; i < w->inventory_count; ++i) {
+        if (strcmp(w->inventory[i].item_id, "Tesak") == 0)
+            tesak_idx = i;
+        if (strcmp(w->inventory[i].item_id, "PestniStit") == 0)
+            shield_idx = i;
+    }
+    CHECK(tesak_idx < w->inventory_count && shield_idx < w->inventory_count);
+    CHECK(w->inventory[tesak_idx].max_durability > 15);
+    const int32_t tesak_max = w->inventory[tesak_idx].max_durability;
+    const int32_t shield_max = w->inventory[shield_idx].max_durability;
+    CHECK(inq_world_set_inv_id_worn_pool(w, tesak_idx, 2u, 12, 1u));
+    CHECK(inq_world_set_inv_unidentified(w, shield_idx, true));
+    CHECK(inq_world_save_capture(w, &src));
+    CHECK(inq_classic_save_export_dir(tmp.slot, &src, NULL));
+    CHECK(inq_classic_save_import_path(tmp.slot, &dst, NULL));
+    inq_world_destroy(w);
+    free(w);
+    w = NULL;
+    w2 = calloc(1u, sizeof *w2);
+    CHECK(w2 && inq_world_init_from_save(w2, gd, &dst, VIEW_W, VIEW_H));
+    CHECK(w2->hp == 35 && w2->max_hp == 88 && w2->mana == 40 && w2->max_mana == 140 &&
+          w2->stamina == 50 && w2->max_stamina == 95);
+    for (unsigned i = 0u; i < 5u; ++i)
+        inq_world_step(w2, VIEW_W, VIEW_H);
+    CHECK(inq_world_get_equip_durability(w2, INQ_EQUIP_WEAPON, &eq_dur, &eq_max) &&
+          eq_dur == 10 && eq_max == expected_eq_max);
+    const struct inq_world_inv_item *tesak = NULL, *shield = NULL;
+    for (size_t i = 0u; i < w2->inventory_count; ++i) {
+        const struct inq_world_inv_item *item = &w2->inventory[i];
+        if (strcmp(item->item_id, "Tesak") == 0)
+            tesak = item;
+        if (strcmp(item->item_id, "PestniStit") == 0)
+            shield = item;
+    }
+    CHECK(tesak && tesak->count == 3u && tesak->max_durability == tesak_max &&
+          tesak->worn_count == 2u && tesak->durability == 12 && tesak->durability_rem == 1u);
+    CHECK(shield && shield->count == 1u && shield->max_durability == shield_max &&
+          shield->unidentified && shield->unidentified_count == 1u);
+    CHECK(w2->player_class == INQ_CLASS_PRIEST && w2->gold == 777 && w2->str == 19);
+    CHECK(w2->max_hp == 88 && w2->max_mana == 140 && w2->max_stamina == 95);
+    CHECK(inq_world_script_var_get(w2, "", "_classic_test_flag") == 99);
+    result = 0;
+cleanup:
+    if (w)
+        inq_world_destroy(w);
+    if (w2)
+        inq_world_destroy(w2);
+    free(w);
+    free(w2);
+    inq_world_save_free(&src);
+    inq_world_save_free(&dst);
+    remove_temp_slot(&tmp);
+    return result;
+#else
+    return 0;
+#endif
+}
+
+static int test_classic_real_fixture(void)
+{
+    const char *path = getenv("INQ_CLASSIC_SAVE_FIXTURE");
+    if (!path || !*path)
+        return 0;
+    const char *gd = probe_gamedata_dir();
+    const char *const items[] = {
+        "LektvarZivota", "LektvarMany", "LektvarStaminy", "Pecet1", "MagickySvitek"
+    };
+    struct inq_world_save save = {0}, save2 = {0};
+    struct inq_save_meta meta;
+    struct inq_world *w = NULL;
+    uint8_t info[INQ_CLASSIC_INFO_SIZE], *dpk = NULL;
+    size_t len = 0u;
+    int result = 1;
+
+    CHECK(inq_classic_save_probe_path(path));
+    CHECK(inq_classic_save_import_path(path, &save, &meta));
+    CHECK(save.tick == 0u && meta.tick == 0u);
+    CHECK(find_var(&save, "$cl_time", "mis0", 0x14d8) &&
+          find_var(&save, "$cl_time", "mis1", 0x03b5) &&
+          find_var(&save, "$cl_time", "mis2", 0) && find_var(&save, "$cl_time", "mis3", 0));
+    CHECK(find_var(&save, "$cl_time", "ai0", 0xc5b1) && find_var(&save, "$cl_time", "ai1", 0) &&
+          find_var(&save, "$cl_time", "ai2", 0) && find_var(&save, "$cl_time", "ai3", 0));
+    CHECK(meta.mode == INQ_SAVE_MODE_CLASSIC && save.player_class == INQ_CLASS_PALADIN);
+    CHECK(strcmp(save.level_name, "hillbrandt") == 0 && save.player_x == 7610 && save.player_y == 6160);
+    CHECK(save.str == 15 && save.dex == 10 && save.con == 10 && save.intel == 8 && save.cha == 7);
+    CHECK(save.level == 1 && save.gold == 50);
+    CHECK(save.hp == 60 && save.max_hp == 60 && save.mana == 40 && save.max_mana == 84 &&
+          save.stamina == 53 && save.max_stamina == 100);
+    CHECK(strcmp(save.equip[INQ_EQUIP_WEAPON], "Tesak") == 0 &&
+          strcmp(save.equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
+    CHECK(find_var(&save, "$eq_max", "1", 28) && find_var(&save, "$eq_max", "2", 20));
+    CHECK(save.inventory_count == 5u);
+    for (size_t i = 0u; i < sizeof items / sizeof items[0]; ++i)
+        CHECK(find_item(&save, items[i]));
+    CHECK(has_var(&save, "_vislevel_hillbrandt", 1));
+    CHECK(find_var(&save, "$inv_mt0", "lektvarmany", 0xf7) &&
+          find_var(&save, "$inv_mv0", "lektvarmany", 3));
+    CHECK(find_var(&save, "$inv_mt0", "lektvarstaminy", 0xf5) &&
+          find_var(&save, "$inv_mv0", "lektvarstaminy", 3));
+    CHECK(find_var(&save, "$inv_mt0", "magickysvitek", 0xfd) &&
+          find_var(&save, "$inv_mv0", "magickysvitek", 32));
+    CHECK(inq_classic_save_export_buf(&save, &meta, &dpk, &len, info));
+    CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &save2, NULL));
+    CHECK(save2.tick == 0u);
+    CHECK(find_var(&save2, "$cl_time", "mis0", 0x14d8) &&
+          find_var(&save2, "$cl_time", "mis1", 0x03b5) &&
+          find_var(&save2, "$cl_time", "mis2", 0) && find_var(&save2, "$cl_time", "mis3", 0));
+    CHECK(find_var(&save2, "$cl_time", "ai0", 0xc5b1) && find_var(&save2, "$cl_time", "ai1", 0) &&
+          find_var(&save2, "$cl_time", "ai2", 0) && find_var(&save2, "$cl_time", "ai3", 0));
+    CHECK(find_var(&save2, "$eq_max", "1", 28) && find_var(&save2, "$eq_max", "2", 20));
+    CHECK(find_var(&save2, "$inv_mt0", "lektvarmany", 0xf7) &&
+          find_var(&save2, "$inv_mv0", "lektvarmany", 3));
+    CHECK(find_var(&save2, "$inv_mt0", "lektvarstaminy", 0xf5) &&
+          find_var(&save2, "$inv_mv0", "lektvarstaminy", 3));
+    CHECK(find_var(&save2, "$inv_mt0", "magickysvitek", 0xfd) &&
+          find_var(&save2, "$inv_mv0", "magickysvitek", 32));
+    if (gd) {
+        w = calloc(1u, sizeof *w);
+        CHECK(w && inq_world_init_from_save(w, gd, &save, VIEW_W, VIEW_H));
+        for (unsigned i = 0u; i < 10u; ++i)
+            inq_world_step(w, VIEW_W, VIEW_H);
+    }
+    result = 0;
+cleanup:
+    if (w)
+        inq_world_destroy(w);
+    free(w);
+    free(dpk);
+    inq_world_save_free(&save2);
+    inq_world_save_free(&save);
+    return result;
+}
+
+int main(void)
+{
+    int result = test_classic_info_codec();
+    result |= test_classic_buf_roundtrip_all_classes();
+    result |= test_classic_equip_spill_and_durability();
+    result |= test_classic_disk_and_probes();
+    result |= test_classic_mounted_live_world();
+    result |= test_classic_real_fixture();
+    return result ? EXIT_FAILURE : EXIT_SUCCESS;
+}

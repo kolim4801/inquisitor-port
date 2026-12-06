@@ -16,6 +16,7 @@
 #include "sim/sim.h"
 #include "sim/world.h"
 #include "sim/world_save_io.h"
+#include "sim/classic_save.h"
 #include "ui/world_render.h"
 #include "ui/frontend.h"
 #include "video/video.h"
@@ -3750,13 +3751,19 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         (void)refresh_frontend_disk_save(ctx, 0u, false);
     if (iopts && iopts->gamedata_dir && !boot_to_menu) {
         bool have_loaded = iopts->load_save_path != NULL;
-        if (have_loaded &&
-            (!inq_world_save_read_file(iopts->load_save_path, INQ_SAVE_MODE_CLASSIC,
-                                       &loaded, &loaded_meta) ||
-             !inq_world_valid_level_name(loaded.level_name, sizeof loaded.level_name))) {
-            fprintf(stderr, "inquisitorport: failed to load save file: %s\n",
-                    iopts->load_save_path);
-            goto cleanup;
+        if (have_loaded) {
+            bool read_ok = inq_classic_save_probe_path(iopts->load_save_path)
+                               ? inq_classic_save_import_path(iopts->load_save_path, &loaded,
+                                                              &loaded_meta)
+                               : inq_world_save_read_file(iopts->load_save_path,
+                                                          INQ_SAVE_MODE_CLASSIC, &loaded,
+                                                          &loaded_meta);
+            if (!read_ok ||
+                !inq_world_valid_level_name(loaded.level_name, sizeof loaded.level_name)) {
+                fprintf(stderr, "inquisitorport: failed to load save file: %s\n",
+                        iopts->load_save_path);
+                goto cleanup;
+            }
         }
         ctx->world = calloc(1u, sizeof *ctx->world);
         if (!ctx->world) {
