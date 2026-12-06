@@ -608,13 +608,16 @@ struct npc_xml {
         NPC_NO_FIELD, NPC_NAME, NPC_LAYER, NPC_DIALOGUE, NPC_LEVEL, NPC_AIFLAGS,
         NPC_ATTS, NPC_IMUNITIES, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_VIS_ANGLE,
         NPC_MIN_MONEY, NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR, NPC_SFX_HIT, NPC_SFX_DEATH,
-        NPC_SHOP_ITEMS, NPC_ABILITIES, NPC_SHOP_ITEM_NAME
+        NPC_SHOP_ITEMS, NPC_ABILITIES, NPC_SHOP_ITEM_NAME,
+        NPC_HEAR_RANGE, NPC_ARCH_TYPE, NPC_COWARDICE, NPC_VIS_SPEED, NPC_SPELLS_FLAGS,
+        NPC_SFX_CALL_HELP, NPC_SFX_ENEMY_SEEN
     } field;
     char id[41];
     char layer[64];
     char dialogue[41];
     char def_weapon[64], def_armour[64];
     char sfx_hit[64], sfx_death[64];
+    char sfx_call_help[64], sfx_enemy_seen[64];
     char raw_sfx[256];
     size_t raw_sfx_len;
     bool raw_sfx_overflow;
@@ -623,6 +626,10 @@ struct npc_xml {
     int32_t str, dex, con, intel, cha;
     int16_t resists[INQ_DMG_TYPE_COUNT];
     int32_t alignment, exp_gain, vis_range, vis_angle, min_money, max_money;
+    int32_t hear_range, arch_type, cowardice;
+    uint16_t vis_speed_pct;
+    uint64_t spell_flags_lo, pending_spell_flags_lo;
+    uint16_t spell_flags_hi, pending_spell_flags_hi;
     uint32_t ai_flags;
     uint32_t shop_type_mask;
     uint8_t skill_smith, skill_identify, skill_perception;
@@ -700,9 +707,14 @@ static void normalize_char_sfx(const char *raw, size_t len, char *out, size_t ca
 
 static void finalize_npc_sfx(struct npc_xml *ctx)
 {
-    if (ctx->field != NPC_SFX_HIT && ctx->field != NPC_SFX_DEATH)
-        return;
-    char *dst = (ctx->field == NPC_SFX_HIT) ? ctx->sfx_hit : ctx->sfx_death;
+    char *dst;
+    switch (ctx->field) {
+    case NPC_SFX_HIT: dst = ctx->sfx_hit; break;
+    case NPC_SFX_DEATH: dst = ctx->sfx_death; break;
+    case NPC_SFX_CALL_HELP: dst = ctx->sfx_call_help; break;
+    case NPC_SFX_ENEMY_SEEN: dst = ctx->sfx_enemy_seen; break;
+    default: return;
+    }
     size_t cap = sizeof(ctx->sfx_hit);
     if (ctx->raw_sfx_overflow)
         dst[0] = '\0';
@@ -724,9 +736,18 @@ static void commit_npc_shop_number(struct npc_xml *ctx)
     }
     if (!ctx->shop_num_bad) {
         const bool abilities = ctx->field == NPC_ABILITIES;
-        const size_t limit = abilities ? 33u : 17u;
+        const bool spells = ctx->field == NPC_SPELLS_FLAGS;
+        const size_t limit = spells ? 70u : (abilities ? 33u : 17u);
         if (ctx->shop_num_idx < limit) {
-            if (!abilities) {
+            if (spells) {
+                if (ctx->shop_num_val != 0u) {
+                    if (ctx->shop_num_idx < 64u)
+                        ctx->pending_spell_flags_lo |= UINT64_C(1) << ctx->shop_num_idx;
+                    else
+                        ctx->pending_spell_flags_hi |=
+                            (uint16_t)(1u << (ctx->shop_num_idx - 64u));
+                }
+            } else if (!abilities) {
                 if (ctx->shop_num_val != 0u)
                     ctx->pending_shop_type_mask |= UINT32_C(1) << ctx->shop_num_idx;
             } else {
@@ -775,11 +796,15 @@ static void feed_npc_shop_numbers(struct npc_xml *ctx, const char *text, size_t 
 
 static void finalize_npc_shop(struct npc_xml *ctx)
 {
-    if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES) {
+    if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES ||
+        ctx->field == NPC_SPELLS_FLAGS) {
         commit_npc_shop_number(ctx);
         if (!ctx->shop_num_bad) {
             if (ctx->field == NPC_SHOP_ITEMS) {
                 ctx->shop_type_mask = ctx->pending_shop_type_mask;
+            } else if (ctx->field == NPC_SPELLS_FLAGS) {
+                ctx->spell_flags_lo = ctx->pending_spell_flags_lo;
+                ctx->spell_flags_hi = ctx->pending_spell_flags_hi;
             } else {
                 ctx->skill_smith = ctx->pending_skill_smith;
                 ctx->skill_identify = ctx->pending_skill_identify;
@@ -790,6 +815,8 @@ static void finalize_npc_shop(struct npc_xml *ctx)
             }
         }
         ctx->pending_shop_type_mask = 0u;
+        ctx->pending_spell_flags_lo = 0u;
+        ctx->pending_spell_flags_hi = 0u;
         ctx->pending_skill_smith = 0u;
         ctx->pending_skill_identify = 0u;
         ctx->pending_skill_perception = 0u;
@@ -865,7 +892,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
     if (tok->kind == INQ_XML_TOK_TEXT) {
         if (!ctx->active || ctx->field == NPC_NO_FIELD)
             return true;
-        if (ctx->field == NPC_SFX_HIT || ctx->field == NPC_SFX_DEATH) {
+        if (ctx->field == NPC_SFX_HIT || ctx->field == NPC_SFX_DEATH ||
+            ctx->field == NPC_SFX_CALL_HELP || ctx->field == NPC_SFX_ENEMY_SEEN) {
             for (size_t i = 0u; i < tok->text_len; ++i) {
                 if (ctx->raw_sfx_comment)
                     break;
@@ -883,7 +911,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             }
             return true;
         }
-        if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES) {
+        if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES ||
+            ctx->field == NPC_SPELLS_FLAGS) {
             feed_npc_shop_numbers(ctx, tok->text, tok->text_len);
             return true;
         }
@@ -912,7 +941,9 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             copy_slice(ctx->def_weapon, sizeof(ctx->def_weapon), text, len);
         else if (ctx->field == NPC_ARMOUR && len < sizeof(ctx->def_armour))
             copy_slice(ctx->def_armour, sizeof(ctx->def_armour), text, len);
-        else if (ctx->field >= NPC_LEVEL && ctx->field <= NPC_MAX_MONEY) {
+        else if ((ctx->field >= NPC_LEVEL && ctx->field <= NPC_MAX_MONEY) ||
+                 ctx->field == NPC_HEAR_RANGE || ctx->field == NPC_ARCH_TYPE ||
+                 ctx->field == NPC_COWARDICE || ctx->field == NPC_VIS_SPEED) {
             char numbers[128];
             if (len >= sizeof(numbers))
                 return true;
@@ -920,7 +951,9 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             if (ctx->field == NPC_AIFLAGS) {
                 ctx->ai_flags = (uint32_t)strtoul(numbers, NULL, 10);
             } else if (ctx->field == NPC_ATTS) {
-                int32_t *const attrs[] = { &ctx->str, &ctx->dex, &ctx->con, &ctx->intel, &ctx->cha };
+                int32_t *const attrs[] = {
+                    &ctx->str, &ctx->dex, &ctx->con, &ctx->intel, &ctx->cha
+                };
                 const char *p = numbers;
                 for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); ++i) {
                     char *end;
@@ -940,6 +973,19 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                     ctx->resists[i] = (int16_t)clamp_coord(value, -100, 100);
                     p = end;
                 }
+            } else if (ctx->field == NPC_HEAR_RANGE) {
+                ctx->hear_range = clamp_coord(strtoimax(numbers, NULL, 10), 0, INT32_MAX);
+            } else if (ctx->field == NPC_ARCH_TYPE) {
+                ctx->arch_type = clamp_coord(strtoimax(numbers, NULL, 10), 0, 255);
+            } else if (ctx->field == NPC_COWARDICE) {
+                ctx->cowardice = clamp_coord(strtoimax(numbers, NULL, 10), 0, 100);
+            } else if (ctx->field == NPC_VIS_SPEED) {
+                char *end;
+                double v = strtod(numbers, &end);
+                if (end != numbers && v > 0.0) {
+                    double pct = v * 100.0 + 0.5;
+                    ctx->vis_speed_pct = pct < 50.0 ? 50u : (pct > 200.0 ? 200u : (uint16_t)pct);
+                }
             } else {
                 int32_t *const fields[] = {
                     [NPC_LEVEL] = &ctx->level, [NPC_ALIGNMENT] = &ctx->alignment,
@@ -947,7 +993,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                     [NPC_VIS_ANGLE] = &ctx->vis_angle, [NPC_MIN_MONEY] = &ctx->min_money,
                     [NPC_MAX_MONEY] = &ctx->max_money
                 };
-                *fields[ctx->field] = clamp_coord(strtoimax(numbers, NULL, 10), INT32_MIN, INT32_MAX);
+                *fields[ctx->field] = clamp_coord(strtoimax(numbers, NULL, 10),
+                                                  INT32_MIN, INT32_MAX);
             }
         }
         return true;
@@ -994,6 +1041,10 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 memcpy(npc->dialogue, ctx->dialogue, sizeof(npc->dialogue));
                 memcpy(npc->sfx_hit, ctx->sfx_hit, sizeof(npc->sfx_hit));
                 memcpy(npc->sfx_death, ctx->sfx_death, sizeof(npc->sfx_death));
+                memcpy(npc->sfx_call_help, ctx->sfx_call_help, sizeof(npc->sfx_call_help));
+                memcpy(npc->sfx_enemy_seen, ctx->sfx_enemy_seen, sizeof(npc->sfx_enemy_seen));
+                npc->spell_flags_lo = ctx->spell_flags_lo;
+                npc->spell_flags_hi = ctx->spell_flags_hi;
                 npc->shop_type_mask = ctx->shop_type_mask;
                 npc->skill_smith = ctx->skill_smith;
                 npc->skill_identify = ctx->skill_identify;
@@ -1003,6 +1054,7 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 npc->skill_armor = ctx->skill_armor;
                 npc->skill_defense = ctx->skill_defense;
                 npc->npc_dex = ctx->dex;
+                npc->npc_intel = ctx->intel;
                 npc->npc_spd = ctx->cha;
                 npc->weapon_accuracy = weapon ? weapon->accuracy : 0;
                 npc->attack_dmg_type = npc_attack_damage_type(ctx->id,
@@ -1025,6 +1077,10 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 npc->max_money = ctx->max_money;
                 npc->vis_range = ctx->vis_range > 0 ? ctx->vis_range : 320;
                 npc->vis_angle = ctx->vis_angle > 0 ? ctx->vis_angle : 180;
+                npc->hear_range = ctx->hear_range > 0 ? ctx->hear_range : 320;
+                npc->vis_speed_pct = ctx->vis_speed_pct ? ctx->vis_speed_pct : 100u;
+                npc->arch_type = (uint8_t)ctx->arch_type;
+                npc->cowardice = (uint8_t)ctx->cowardice;
                 npc->hostile = (ctx->ai_flags & 0x02u) != 0u ||
                                ((ctx->ai_flags & 0x40u) != 0u && ctx->alignment <= 0);
                 if (npc->chr_index < 0 && ctx->layer[0]) {
@@ -1040,7 +1096,7 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                                  .target_index = ctx->target_index,
                                  .failed = ctx->failed,
                                  .active = tok->kind == INQ_XML_TOK_OPEN,
-                                 .level = 1 };
+                                 .level = 1, .vis_speed_pct = 100u };
     } else if (tag_is(tok, "items")) {
         ctx->in_items = tok->kind == INQ_XML_TOK_OPEN;
         ctx->in_item = false;
@@ -1072,7 +1128,11 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 ctx->field = NPC_SFX_HIT;
             else if (tag_is(tok, "death"))
                 ctx->field = NPC_SFX_DEATH;
-            if (ctx->field == NPC_SFX_HIT || ctx->field == NPC_SFX_DEATH) {
+            else if (tag_is(tok, "CallHelp"))
+                ctx->field = NPC_SFX_CALL_HELP;
+            else if (tag_is(tok, "EnemySeen"))
+                ctx->field = NPC_SFX_ENEMY_SEEN;
+            if (ctx->field != NPC_NO_FIELD) {
                 ctx->raw_sfx_len = 0u;
                 ctx->raw_sfx_overflow = false;
                 ctx->raw_sfx_comment = false;
@@ -1092,6 +1152,16 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             ctx->field = NPC_VIS_RANGE;
         else if (tag_is(tok, "VisAngle"))
             ctx->field = NPC_VIS_ANGLE;
+        else if (tag_is(tok, "HearRange"))
+            ctx->field = NPC_HEAR_RANGE;
+        else if (tag_is(tok, "ArchType"))
+            ctx->field = NPC_ARCH_TYPE;
+        else if (tag_is(tok, "Cowardice"))
+            ctx->field = NPC_COWARDICE;
+        else if (tag_is(tok, "VisSpeed"))
+            ctx->field = NPC_VIS_SPEED;
+        else if (tag_is(tok, "SpellsFlags"))
+            ctx->field = NPC_SPELLS_FLAGS;
         else if (tag_is(tok, "MinMoney"))
             ctx->field = NPC_MIN_MONEY;
         else if (tag_is(tok, "MaxMoney"))
@@ -1112,8 +1182,10 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
         } else if (tag_is(tok, "MainLayer"))
             ctx->field = NPC_LAYER;
         if (ctx->field == NPC_SHOP_ITEMS || ctx->field == NPC_ABILITIES ||
-            ctx->field == NPC_SHOP_ITEM_NAME) {
+            ctx->field == NPC_SPELLS_FLAGS || ctx->field == NPC_SHOP_ITEM_NAME) {
             ctx->pending_shop_type_mask = 0u;
+            ctx->pending_spell_flags_lo = 0u;
+            ctx->pending_spell_flags_hi = 0u;
             ctx->pending_skill_smith = 0u;
             ctx->pending_skill_identify = 0u;
             ctx->pending_skill_perception = 0u;
@@ -1208,7 +1280,8 @@ static bool load_npc_types(struct inq_world *w, const char *target_id, size_t ta
     char *xml = load_xml(w, "data/main.cht", &len);
     if (xml) {
         struct npc_xml ctx = {
-            .w = w, .target_id = target_id, .target_index = target_index, .failed = &failed
+            .w = w, .target_id = target_id, .target_index = target_index, .failed = &failed,
+            .vis_speed_pct = 100u
         };
         inq_textxml_scan(xml, len, scan_npc, &ctx);
         free(xml);
@@ -1276,7 +1349,7 @@ static void init_synthetic_npc(struct inq_world *w, struct inq_world_npc *npc,
     *npc = (struct inq_world_npc){
         .dir = 6u, .chr_index = -1, .map_index = map_index, .is_synthetic = true,
         .level = 1, .max_hp = 40, .hp = 40, .attack_min = 3, .attack_max = 6,
-        .vis_range = 320, .combat_state = INQ_NPC_IDLE
+        .vis_range = 320, .vis_speed_pct = 100u, .combat_state = INQ_NPC_IDLE
     };
     set_script_npc_position(w, npc, x, y);
     copy_slice(npc->id, sizeof(npc->id), npc_id, strlen(npc_id));
@@ -3824,6 +3897,53 @@ int32_t inq_world_summon_ally(struct inq_world *w, const char *chtype_id,
         npc->stay_y = npc->y;
         npc->has_stay_anchor = true;
     }
+    return (int32_t)(w->npc_count - 1u);
+}
+
+int32_t inq_world_spawn_hostile_summon(struct inq_world *w, const char *chtype_id,
+                                     int32_t x, int32_t y)
+{
+    if (!w || !chtype_id || !chtype_id[0] || strlen(chtype_id) >= sizeof(w->npcs[0].id) ||
+        w->npc_count >= INQ_WORLD_MAX_NPCS)
+        return -1;
+
+    size_t active = 0u;
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (npc->hostile && npc->is_synthetic && !npc->dead)
+            ++active;
+    }
+    if (active >= 4u)
+        return -1;
+
+    snap_spawn_walkable(w, &x, &y);
+    if (w->has_level_mps && w->level_mps.poly_count > 0u &&
+        !inq_mps_point_walkable(&w->level_mps, x, y, NULL))
+        return -1;
+
+    size_t mi = next_synthetic_map_index(w, INQ_WORLD_SUMMON_MAP_INDEX_BASE);
+    if (mi == SIZE_MAX)
+        return -1;
+    struct inq_world_npc *npc = &w->npcs[w->npc_count++];
+    init_synthetic_npc(w, npc, chtype_id, x, y, mi);
+    if (w->vfs) {
+        if (!load_npc_types(w, npc->id, w->npc_count - 1u)) {
+            --w->npc_count;
+            return -1;
+        }
+        load_desc(w, "local/chtdesc.txt", "chtype", true, npc->id, w->npc_count - 1u);
+    } else {
+        npc->level = w->level > 0 ? w->level : 1;
+        npc->max_hp = npc->hp = 50;
+        npc->attack_min = 5;
+        npc->attack_max = 9;
+    }
+
+    npc->hostile = true;
+    npc->is_summon = false;
+    npc->exp_gain = 0;
+    npc->min_money = npc->max_money = 0;
+    npc->shop_item_count = 0u;
     return (int32_t)(w->npc_count - 1u);
 }
 
@@ -11108,7 +11228,7 @@ static int award_ground_item(struct inq_world *w, struct inq_world_item *item,
 {
     if (out_unidentified)
         *out_unidentified = false;
-    if (!ensure_level_delta_slot(w, 0u, item->map_index))
+    if (item->map_index != SIZE_MAX && !ensure_level_delta_slot(w, 0u, item->map_index))
         return -1;
     bool gold = slice_equal(item->item_id, strlen(item->item_id), "Zlato");
     if (gold) {
@@ -11118,9 +11238,55 @@ static int award_ground_item(struct inq_world *w, struct inq_world_item *item,
                                    item->count ? item->count : 1u, out_unidentified))
         return 0;
     item->collected = true;
-    record_level_delta(w, 0u, item->map_index, 1u);
+    if (item->map_index != SIZE_MAX)
+        record_level_delta(w, 0u, item->map_index, 1u);
     inq_world_push_audio_cue(w, gold ? INQ_SFX_GOLD_GAIN : INQ_SFX_ITEM_PICKUP, 0u, NULL);
     return gold ? 2 : 1;
+}
+
+bool inq_world_drop_npc_loot(struct inq_world *w, const struct inq_world_npc *npc)
+{
+    if (!w || !npc || npc->is_summon || npc->shop_type_mask != 0u || npc->shop_item_count == 0u)
+        return true;
+
+    static const int32_t offsets[8][2] = {
+        {0, 0}, {14, 0}, {-14, 0}, {0, 14}, {0, -14}, {12, 12}, {-12, 12}, {12, -12}
+    };
+    size_t dropped = 0u;
+    for (size_t i = 0u; i < npc->shop_item_count && w->ground_item_count < 2048u; ++i) {
+        const char *id = npc->shop_items[i];
+        if (!id[0])
+            continue;
+        if (w->ground_item_count >= w->ground_item_cap) {
+            size_t cap = w->ground_item_cap >= 1024u ? 2048u : w->ground_item_cap * 2u;
+            if (cap == 0u)
+                cap = 32u;
+            struct inq_world_item *items = realloc(w->ground_items, cap * sizeof(*items));
+            if (!items)
+                return false;
+            w->ground_items = items;
+            w->ground_item_cap = cap;
+        }
+
+        const int32_t *offset = offsets[dropped % 8u];
+        struct inq_world_item *item = &w->ground_items[w->ground_item_count++];
+        *item = (struct inq_world_item){ .map_index = SIZE_MAX, .count = 1u };
+        item->x = clamp_coord((int64_t)npc->x + offset[0], INT32_MIN, INT32_MAX);
+        item->y = clamp_coord((int64_t)npc->y + offset[1], INT32_MIN, INT32_MAX);
+        if (w->world_max_x > w->world_min_x)
+            item->x = clamp_coord(item->x, w->world_min_x, w->world_max_x);
+        if (w->world_max_y > w->world_min_y)
+            item->y = clamp_coord(item->y, w->world_min_y, w->world_max_y);
+        copy_slice(item->item_id, sizeof(item->item_id), id, strlen(id));
+        if (w->has_itm_db) {
+            const struct inq_item_def *def = inq_itm_find(&w->itm_db, item->item_id);
+            if (def && def->vis_name)
+                copy_slice(item->vis_name, sizeof(item->vis_name),
+                           def->vis_name, strlen(def->vis_name));
+        }
+        ++dropped;
+    }
+    return true;
 }
 
 static int32_t find_item_owner_container_xy(const struct inq_world *w, int32_t ix, int32_t iy)

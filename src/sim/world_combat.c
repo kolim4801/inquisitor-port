@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ai/ai.h"
 #include "core/core.h"
 #include "vfs/vfs.h"
 
@@ -1270,9 +1271,12 @@ static void player_facing_delta(uint8_t player_dir, int32_t *out_dx, int32_t *ou
 
 static bool within_radius(int64_t dx, int64_t dy, int32_t radius)
 {
-    int64_t r = radius;
-    return dx >= -r && dx <= r && dy >= -r && dy <= r &&
-           dx * dx + dy * dy <= r * r;
+    if (radius < 0)
+        return false;
+    uint64_t r = (uint64_t)radius;
+    uint64_t ax = dx < 0 ? (uint64_t)(-(dx + 1)) + 1u : (uint64_t)dx;
+    uint64_t ay = dy < 0 ? (uint64_t)(-(dy + 1)) + 1u : (uint64_t)dy;
+    return ax <= r && ay <= r && ax * ax + ay * ay <= r * r;
 }
 
 static bool segment_hits_circle(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
@@ -1606,9 +1610,102 @@ static bool apply_party_member_damage(struct inq_world *w, size_t member_idx, in
     return false;
 }
 
-static bool apply_npc_damage_typed(struct inq_world *w, size_t npc_index, int32_t raw_dmg,
-                                   enum inq_damage_type dmg_type, bool is_melee)
+bool inq_world_npc_has_spell(const struct inq_world_npc *npc, uint32_t spell_id)
 {
+    if (!npc || spell_id >= 70u)
+        return false;
+    return spell_id < 64u ? (npc->spell_flags_lo & (UINT64_C(1) << spell_id)) != 0u :
+        (npc->spell_flags_hi & (1u << (spell_id - 64u))) != 0u;
+}
+
+bool inq_world_npc_is_fleeing(const struct inq_world_npc *npc)
+{
+    return npc && !npc->dead && npc->hostile &&
+        inq_ai_should_flee(npc->hp, npc->max_hp, npc->cowardice);
+}
+
+static size_t npc_find_heal_potion_idx(const struct inq_world *w,
+                                      const struct inq_world_npc *npc)
+{
+    if (!npc || npc->shop_type_mask != 0u)
+        return SIZE_MAX;
+    for (size_t i = 0u; i < npc->shop_item_count; ++i) {
+        const char *id = npc->shop_items[i];
+        if (!id[0])
+            continue;
+        const struct inq_item_def *def = find_item(w, id);
+        if (def ? def->type == 3u && (def->potion_type == 0 || def->potion_type == 3) :
+            potion_prefix(id) && !str_contains_ci(id, "man") && !str_contains_ci(id, "stam"))
+            return i;
+    }
+    return SIZE_MAX;
+}
+
+static bool npc_drink_carried_potion(struct inq_world *w, struct inq_world_npc *npc)
+{
+    size_t idx = npc_find_heal_potion_idx(w, npc);
+    if (idx == SIZE_MAX)
+        return false;
+    --npc->shop_item_count;
+    if (idx < npc->shop_item_count)
+        memmove(npc->shop_items[idx], npc->shop_items[idx + 1u],
+                (npc->shop_item_count - idx) * sizeof npc->shop_items[0]);
+    int32_t heal = npc->max_hp / 3;
+    if (heal < 30)
+        heal = 30;
+    restore_vital(&npc->hp, npc->max_hp, heal);
+    npc->potion_cd = 150u;
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    format_combat_s1(line, sizeof line, "%s drank a potion",
+                     npc->vis_name[0] ? npc->vis_name : npc->id);
+    inq_world_push_log(w, line);
+    inq_world_push_audio_cue(w, INQ_SFX_POTION, 0u, NULL);
+    return true;
+}
+
+static void npc_alert_allies(struct inq_world *w, size_t idx, bool damaged)
+{
+    if (idx >= w->npc_count)
+        return;
+    struct inq_world_npc *npc = &w->npcs[idx];
+    npc->alerted = true;
+    const char *clip = (damaged && npc->sfx_call_help[0]) ?
+        npc->sfx_call_help : npc->sfx_enemy_seen;
+    if (clip[0] != '\0')
+        inq_world_push_audio_cue(w, INQ_SFX_NPC_ALERT, 0u, clip);
+    if ((npc->ai_flags & UINT32_C(0x04)) == 0u)
+        return;
+    int32_t hear = npc->hear_range > 0 ? npc->hear_range : 320;
+    for (size_t j = 0u; j < w->npc_count; ++j) {
+        struct inq_world_npc *other = &w->npcs[j];
+        if (j != idx && !other->dead && !other->hostile && !other->alerted &&
+            other->shop_type_mask == 0u && !inq_world_is_party_member(w, j) &&
+            (other->ai_flags & UINT32_C(0x40)) == (npc->ai_flags & UINT32_C(0x40)) &&
+            within_radius((int64_t)other->x - npc->x, (int64_t)other->y - npc->y, hear)) {
+            other->hostile = true;
+            other->alerted = true;
+        }
+    }
+}
+
+static size_t hostile_summon_count(const struct inq_world *w)
+{
+    size_t count = 0u;
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (!npc->dead && npc->hostile && npc->is_synthetic)
+            ++count;
+    }
+    return count;
+}
+
+static bool apply_npc_damage_from(struct inq_world *w, size_t npc_index, int32_t raw_dmg,
+                                  enum inq_damage_type dmg_type, bool is_melee,
+                                  bool reflect_to_player, size_t reflect_npc_idx,
+                                  bool *out_attacker_removed)
+{
+    if (out_attacker_removed)
+        *out_attacker_removed = false;
     if (npc_index >= w->npc_count || w->npcs[npc_index].dead)
         return false;
     if (inq_world_is_party_member(w, npc_index)) {
@@ -1619,7 +1716,7 @@ static bool apply_npc_damage_typed(struct inq_world *w, size_t npc_index, int32_
     npc->hostile = true;
     int64_t dmg = raw_dmg;
     if (dmg_type == INQ_DMG_PHYSICAL)
-        dmg -= npc->armor / 4;
+        dmg -= ((int64_t)npc->armor + (npc->buff_armor_ticks > 0u ? 20 : 0)) / 4;
     if (dmg < 1)
         dmg = 1;
     int32_t eff_res = npc->resists[dmg_type];
@@ -1648,6 +1745,24 @@ static bool apply_npc_damage_typed(struct inq_world *w, size_t npc_index, int32_
         if (is_melee)
             inq_world_push_audio_cue(w, INQ_SFX_MELEE_HIT, 0u,
                                      npc->sfx_hit[0] ? npc->sfx_hit : NULL);
+        if (inq_ai_should_call_help(npc->ai_flags, npc->alerted))
+            npc_alert_allies(w, npc_index, true);
+        if (is_melee && npc->buff_reflect_ticks > 0u &&
+            !inq_world_is_party_member(w, npc_index)) {
+            int32_t reflected = clamp_i32(dmg / 3);
+            if (reflected < 1)
+                reflected = 1;
+            if (reflect_to_player && w->hp > 0) {
+                (void)inq_world_combat_damage_player(w, reflected,
+                                                    INQ_DMG_MAGIC, false, npc->map_index);
+            } else if (reflect_npc_idx < w->npc_count &&
+                       reflect_npc_idx != npc_index &&
+                       inq_world_is_party_member(w, reflect_npc_idx)) {
+                bool removed = apply_party_member_damage(w, reflect_npc_idx, reflected);
+                if (out_attacker_removed)
+                    *out_attacker_removed = removed;
+            }
+        }
         return true;
     }
 
@@ -1678,7 +1793,16 @@ static bool apply_npc_damage_typed(struct inq_world *w, size_t npc_index, int32_
     log_item(w, "Killed", npc->vis_name[0] ? npc->vis_name : npc->id);
     inq_world_push_audio_cue(w, INQ_SFX_NPC_DEATH, 0u,
                              npc->sfx_death[0] ? npc->sfx_death : NULL);
+    if (!already_recorded && !npc->is_summon && !inq_world_is_party_member(w, npc_index))
+        (void)inq_world_drop_npc_loot(w, npc);
     return true;
+}
+
+static bool apply_npc_damage_typed(struct inq_world *w, size_t npc_index, int32_t raw_dmg,
+                                   enum inq_damage_type dmg_type, bool is_melee)
+{
+    return apply_npc_damage_from(w, npc_index, raw_dmg, dmg_type, is_melee, false,
+                                 SIZE_MAX, NULL);
 }
 
 bool inq_world_combat_apply_npc_damage_typed(struct inq_world *w, size_t npc_index,
@@ -1693,12 +1817,6 @@ bool inq_world_combat_apply_npc_damage_typed(struct inq_world *w, size_t npc_ind
 uint64_t inq_world_combat_next_rng(struct inq_world *w)
 {
     return next_rng(w);
-}
-
-static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_dmg,
-                             bool is_melee)
-{
-    (void)apply_npc_damage_typed(w, npc_index, raw_dmg, INQ_DMG_PHYSICAL, is_melee);
 }
 
 static void maybe_break_stealth_after_action(struct inq_world *w)
@@ -1841,7 +1959,8 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
         }
     }
     size_t npc_count = w->npc_count;
-    bool dealt = apply_npc_damage_typed(w, npc_index, raw_dmg, INQ_DMG_PHYSICAL, true);
+    bool dealt = apply_npc_damage_from(w, npc_index, raw_dmg, INQ_DMG_PHYSICAL, true,
+                                      true, SIZE_MAX, NULL);
     if (dealt && stun_hit && w->npc_count == npc_count && !w->npcs[npc_index].dead)
         w->npcs[npc_index].state_ticks = 18u;
     (void)inq_world_wear_equip_slot(w, INQ_EQUIP_WEAPON, 1);
@@ -2413,6 +2532,100 @@ static size_t party_member_target(struct inq_world *w, const struct inq_world_np
     return target;
 }
 
+static bool npc_cast_spell(struct inq_world *w, size_t caster_idx, uint32_t spell_id,
+                           bool target_is_player, size_t target_npc_idx)
+{
+    const struct inq_spell_info *info = inq_world_spell_catalog_info(spell_id);
+    enum inq_ai_spell_role role = inq_ai_classify_spell(spell_id);
+    if (caster_idx >= w->npc_count || !info || role == INQ_AI_SPELL_NONE)
+        return false;
+
+    struct inq_world_npc *caster = &w->npcs[caster_idx];
+    bool is_companion = inq_world_is_party_member(w, caster_idx);
+    if (role == INQ_AI_SPELL_SUMMON) {
+        const char *id = spell_id == 17u ? "PekelnyPes" : "skeleton";
+        int32_t summoned = is_companion ?
+            inq_world_summon_ally(w, id, caster->x, caster->y, 600u) :
+            inq_world_spawn_hostile_summon(w, id, caster->x, caster->y);
+        if (summoned < 0)
+            return false;
+        caster = &w->npcs[caster_idx];
+    }
+
+    caster->spell_cd = (uint16_t)(75u + (uint16_t)info->tier * 25u);
+    caster->combat_state = INQ_NPC_ATTACK;
+    caster->state_ticks = 10u;
+    caster->moving = false;
+    const char *sp_name = inq_world_spell_catalog_name(w, spell_id);
+    log_item(w, "Cast", sp_name ? sp_name : info->name);
+    inq_world_push_audio_cue(w, INQ_SFX_SPELL_CAST, 0u, info->audio_wav);
+
+    int32_t level = caster->level > 0 ? caster->level : 1;
+    int32_t intel = caster->npc_intel > 0 ? caster->npc_intel : 0;
+    if (role == INQ_AI_SPELL_HEAL) {
+        int32_t heal = clamp_i32(30 + (int64_t)level * 2 + intel);
+        if (is_companion && w->hp > 0 && w->max_hp > 0 &&
+            (int64_t)w->hp * 100 <= (int64_t)w->max_hp * 60) {
+            restore_vital(&w->hp, w->max_hp, heal);
+            if (spell_id == 31u || spell_id == 32u)
+                w->debuff_disease_ticks = 0u;
+            if (spell_id == 32u)
+                w->debuff_poison_ticks = w->debuff_curse_ticks = w->debuff_slow_ticks = 0u;
+        } else {
+            restore_vital(&caster->hp, caster->max_hp, heal);
+        }
+    } else if (role == INQ_AI_SPELL_SELF_BUFF) {
+        if (spell_id == 14u || spell_id == 45u || spell_id == 67u)
+            caster->buff_reflect_ticks = 240u;
+        else
+            caster->buff_armor_ticks = 240u;
+    } else if (role == INQ_AI_SPELL_OFFENSIVE) {
+        int32_t dmg = clamp_i32((int64_t)info->base_power / 2 + level + intel / 4);
+        if (dmg < 6)
+            dmg = 6;
+        if (target_is_player && w->hp > 0) {
+            if (inq_world_player_resist(w, info->dmg_type) >= 100)
+                return true;
+            int32_t dealt = inq_world_combat_damage_player(w, dmg, info->dmg_type, false,
+                                                         caster->map_index);
+            if (dealt > 0 && w->hp > 0) {
+                switch (spell_id) {
+                case 2u: case 4u: case 7u: case 10u: case 12u: case 63u:
+                    if (w->debuff_poison_ticks < 90u)
+                        w->debuff_poison_ticks = 90u;
+                    break;
+                case 6u:
+                    if (w->debuff_disease_ticks < 90u)
+                        w->debuff_disease_ticks = 90u;
+                    if (w->debuff_curse_ticks < 90u)
+                        w->debuff_curse_ticks = 90u;
+                    break;
+                case 22u:
+                    if (w->debuff_curse_ticks < 120u)
+                        w->debuff_curse_ticks = 120u;
+                    break;
+                case 15u:
+                    if (w->debuff_slow_ticks < 90u)
+                        w->debuff_slow_ticks = 90u;
+                    break;
+                default:
+                    break;
+                }
+                if (w->buff_reflect_ticks > 0u && !caster->dead)
+                    (void)apply_npc_damage_typed(w, caster_idx, dealt / 3 > 0 ? dealt / 3 : 1,
+                                                INQ_DMG_MAGIC, false);
+            }
+        } else if (!target_is_player && target_npc_idx < w->npc_count &&
+                   !w->npcs[target_npc_idx].dead) {
+            if (inq_world_is_party_member(w, target_npc_idx))
+                (void)apply_party_member_damage(w, target_npc_idx, dmg);
+            else
+                (void)apply_npc_damage_typed(w, target_npc_idx, dmg, info->dmg_type, false);
+        }
+    }
+    return true;
+}
+
 static bool tick_party_member(struct inq_world *w, size_t member_idx)
 {
     struct inq_world_npc *npc = &w->npcs[member_idx];
@@ -2422,7 +2635,8 @@ static bool tick_party_member(struct inq_world *w, size_t member_idx)
     }
     if (npc->is_summon && (npc->summon_ticks == 0u || --npc->summon_ticks == 0u)) {
         char line[INQ_WORLD_LOG_LINE_MAX];
-        format_combat_s1(line, sizeof line, "%s vanished.", npc->vis_name[0] ? npc->vis_name : npc->id);
+        format_combat_s1(line, sizeof line, "%s vanished.",
+                         npc->vis_name[0] ? npc->vis_name : npc->id);
         inq_world_push_log(w, line);
         inq_world_remove_npc_at(w, member_idx);
         return true;
@@ -2434,6 +2648,12 @@ static bool tick_party_member(struct inq_world *w, size_t member_idx)
         --npc->attack_cd;
     if (npc->potion_cd > 0u)
         --npc->potion_cd;
+    if (npc->spell_cd > 0u)
+        --npc->spell_cd;
+    if (npc->buff_armor_ticks > 0u)
+        --npc->buff_armor_ticks;
+    if (npc->buff_reflect_ticks > 0u)
+        --npc->buff_reflect_ticks;
     (void)party_try_drink_heal_potion(w, npc);
     if ((npc->combat_state == INQ_NPC_HIT || npc->combat_state == INQ_NPC_ATTACK) &&
         npc->state_ticks > 0u) {
@@ -2448,22 +2668,60 @@ static bool tick_party_member(struct inq_world *w, size_t member_idx)
         npc->has_stay_anchor = true;
     }
     size_t target = party_member_target(w, npc);
-    if (target < w->npc_count) {
+    struct inq_ai_npc_view view = {
+        .hp = npc->hp,
+        .max_hp = npc->max_hp,
+        .level = npc->level,
+        .vis_range = 360,
+        .ai_flags = npc->ai_flags,
+        .spell_flags_lo = npc->spell_flags_lo,
+        .spell_flags_hi = npc->spell_flags_hi,
+        .vis_speed_pct = npc->vis_speed_pct,
+        .spell_cd = npc->spell_cd,
+        .potion_cd = npc->potion_cd,
+        .arch_type = npc->arch_type,
+        .cowardice = npc->cowardice,
+        .slowed = npc->debuff_slow_ticks > 0u,
+        .has_buff_active = npc->buff_armor_ticks > 0u || npc->buff_reflect_ticks > 0u,
+        .is_companion = true,
+        .ally_needs_heal =
+            (w->hp > 0 && w->max_hp > 0 && (int64_t)w->hp * 100 <= (int64_t)w->max_hp * 60) ||
+            (npc->max_hp > 0 && (int64_t)npc->hp * 100 <= (int64_t)npc->max_hp * 60),
+        .has_target = target < w->npc_count,
+        .target_dist_sq = INT64_MAX
+    };
+    if (view.has_target) {
+        const struct inq_world_npc *other = &w->npcs[target];
+        view.target_los = inq_world_segment_walkable(w, npc->x, npc->y, other->x, other->y);
+        view.target_dist_sq = distance_sq_in_radius((int64_t)other->x - npc->x,
+                                                    (int64_t)other->y - npc->y, 360);
+    }
+    struct inq_ai_decision dec = inq_ai_decide(&view);
+    if ((dec.action == INQ_AI_ACT_CAST_SELF || dec.action == INQ_AI_ACT_CAST_OFFENSIVE) &&
+        npc_cast_spell(w, member_idx, (uint32_t)dec.spell_id, false, target))
+        return false;
+
+    if (view.has_target) {
         const struct inq_world_npc *other = &w->npcs[target];
         int64_t dx = (int64_t)other->x - npc->x;
         int64_t dy = (int64_t)other->y - npc->y;
-        if (within_radius(dx, dy, 60) &&
-            inq_world_segment_walkable(w, npc->x, npc->y, other->x, other->y)) {
+        if (within_radius(dx, dy, 60) && view.target_los) {
             npc->moving = false;
             npc->dir = combat_chr_dir(dx, dy);
             if (npc->attack_cd == 0u) {
                 npc->attack_cd = 24u;
                 npc->state_ticks = 8u;
                 npc->combat_state = INQ_NPC_ATTACK;
-                apply_npc_damage(w, target, roll_range(w, npc->attack_min, npc->attack_max), true);
+                bool attacker_removed = false;
+                (void)apply_npc_damage_from(w, target,
+                                            roll_range(w, npc->attack_min, npc->attack_max),
+                                            INQ_DMG_PHYSICAL, true, false, member_idx,
+                                            &attacker_removed);
+                if (attacker_removed)
+                    return true;
             }
         } else {
-            move_combat_npc(w, npc, dx, dy, 4);
+            move_combat_npc(w, npc, dx, dy, dec.move_speed);
         }
         return false;
     }
@@ -2473,7 +2731,7 @@ static bool tick_party_member(struct inq_world *w, size_t member_idx)
     int32_t radius = stay ? 16 : w->party_stance == INQ_PARTY_STANCE_HELP_ME ? 40 :
                      w->party_stance == INQ_PARTY_STANCE_HOLD_WEAPONS ? 52 : 64;
     if (!within_radius(dx, dy, radius)) {
-        move_combat_npc(w, npc, dx, dy, 4);
+        move_combat_npc(w, npc, dx, dy, dec.move_speed);
     } else {
         npc->combat_state = INQ_NPC_IDLE;
         npc->moving = false;
@@ -2597,6 +2855,14 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         npc->combat_state = npc->hostile ? INQ_NPC_CHASE : INQ_NPC_IDLE;
     if (npc->attack_cd > 0u)
         --npc->attack_cd;
+    if (npc->spell_cd > 0u)
+        --npc->spell_cd;
+    if (npc->buff_armor_ticks > 0u)
+        --npc->buff_armor_ticks;
+    if (npc->buff_reflect_ticks > 0u)
+        --npc->buff_reflect_ticks;
+    if (npc->potion_cd > 0u)
+        --npc->potion_cd;
     if (!npc->hostile)
         return;
     if ((npc->combat_state == INQ_NPC_HIT || npc->combat_state == INQ_NPC_ATTACK) &&
@@ -2614,12 +2880,12 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         }
         player_target = false;
     }
-    const int32_t chase_speed = npc->debuff_slow_ticks > 0u ? 1 : 3;
+    const int32_t status_move_speed = npc->debuff_slow_ticks > 0u ? 1 : 3;
     const uint32_t attack_cooldown = npc->debuff_slow_ticks > 0u ? 42u : 28u;
     int64_t dx = (int64_t)w->player_x - npc->x;
     int64_t dy = (int64_t)w->player_y - npc->y;
     if (npc->debuff_fear_ticks > 0u && w->hp > 0) {
-        move_combat_npc(w, npc, dx || dy ? -dx : 1, -dy, chase_speed);
+        move_combat_npc(w, npc, dx || dy ? -dx : 1, -dy, status_move_speed);
         return;
     }
     int32_t vis_range = npc->vis_range > 0 ? npc->vis_range : 320;
@@ -2656,7 +2922,7 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
                         roll_range(w, npc->attack_min, npc->attack_max), type, false);
                 }
             } else {
-                move_combat_npc(w, npc, tx, ty, chase_speed);
+                move_combat_npc(w, npc, tx, ty, status_move_speed);
             }
             return;
         }
@@ -2683,22 +2949,23 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
                 det_pct = 95;
             detected = next_rng(w) % 100u < (uint64_t)det_pct;
         }
-        if (!detected && !has_party) {
-            if (npc->combat_state == INQ_NPC_CHASE) {
-                npc->combat_state = INQ_NPC_IDLE;
-                npc->moving = false;
-            }
-            return;
-        }
         player_target = detected;
         if (detected)
             inq_world_break_stealth(w, true);
     }
+    if (!player_target && !has_party) {
+        if (npc->combat_state == INQ_NPC_CHASE)
+            npc->combat_state = INQ_NPC_IDLE;
+        npc->moving = false;
+        return;
+    }
 
+    size_t tgt_npc_idx = w->npc_count;
+    int32_t tx_pos = w->player_x;
+    int32_t ty_pos = w->player_y;
     if (has_party) {
         int32_t player_range = vis_range > 56 ? vis_range : 56;
         int64_t best = player_target ? distance_sq_in_radius(dx, dy, player_range) : INT64_MAX;
-        size_t target = w->npc_count;
         for (size_t i = 0u; i < w->npc_count; ++i) {
             const struct inq_world_npc *other = &w->npcs[i];
             if (other->dead || !inq_world_is_party_member(w, i))
@@ -2707,39 +2974,95 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
                                                  (int64_t)other->y - npc->y, vis_range);
             if (dist < best) {
                 best = dist;
-                target = i;
+                tgt_npc_idx = i;
             }
         }
-        if (target < w->npc_count) {
-            const struct inq_world_npc *other = &w->npcs[target];
-            int64_t tx = (int64_t)other->x - npc->x;
-            int64_t ty = (int64_t)other->y - npc->y;
-            if (within_radius(tx, ty, 56) &&
-                inq_world_segment_walkable(w, npc->x, npc->y, other->x, other->y)) {
-                npc->moving = false;
-                npc->dir = combat_chr_dir(tx, ty);
-                if (npc->attack_cd == 0u) {
-                    npc->combat_state = INQ_NPC_ATTACK;
-                    npc->state_ticks = 8u;
-                    npc->attack_cd = attack_cooldown;
-                    int32_t dmg = roll_range(w, npc->attack_min, npc->attack_max);
-                    if (apply_party_member_damage(w, target, dmg) && target < *io_npc_idx)
-                        --(*io_npc_idx);
-                }
-            } else {
-                move_combat_npc(w, npc, tx, ty, chase_speed);
-            }
+        if (tgt_npc_idx < w->npc_count) {
+            tx_pos = w->npcs[tgt_npc_idx].x;
+            ty_pos = w->npcs[tgt_npc_idx].y;
+        }
+    }
+
+    bool target_is_player = player_target && tgt_npc_idx == w->npc_count;
+    bool has_target = target_is_player || tgt_npc_idx < w->npc_count;
+    int64_t tx = (int64_t)tx_pos - npc->x;
+    int64_t ty = (int64_t)ty_pos - npc->y;
+    int64_t target_dist_sq = has_target ? distance_sq_in_radius(tx, ty, vis_range) : INT64_MAX;
+    bool target_in_range = has_target && target_dist_sq != INT64_MAX;
+    bool target_los = has_target &&
+                      inq_world_segment_walkable(w, npc->x, npc->y, tx_pos, ty_pos);
+    if (target_in_range && !npc->alerted && target_los)
+        npc_alert_allies(w, *io_npc_idx, false);
+
+    struct inq_ai_npc_view view = {
+        .hp = npc->hp,
+        .max_hp = npc->max_hp,
+        .level = npc->level,
+        .vis_range = vis_range,
+        .ai_flags = npc->ai_flags,
+        .spell_flags_lo = npc->spell_flags_lo,
+        .spell_flags_hi = npc->spell_flags_hi,
+        .vis_speed_pct = npc->vis_speed_pct,
+        .spell_cd = npc->spell_cd,
+        .potion_cd = npc->potion_cd,
+        .arch_type = npc->arch_type,
+        .cowardice = npc->cowardice,
+        .slowed = npc->debuff_slow_ticks > 0u,
+        .has_heal_potion = npc_find_heal_potion_idx(w, npc) < npc->shop_item_count,
+        .has_buff_active = npc->buff_armor_ticks > 0u || npc->buff_reflect_ticks > 0u,
+        .has_target = target_in_range,
+        .target_los = target_los,
+        .is_companion = false,
+        .summon_room = hostile_summon_count(w) < 4u,
+        .target_dist_sq = target_dist_sq
+    };
+    struct inq_ai_decision dec = inq_ai_decide(&view);
+    if (dec.action == INQ_AI_ACT_DRINK_POTION) {
+        if (npc_drink_carried_potion(w, npc))
+            return;
+    } else if (dec.action == INQ_AI_ACT_FLEE) {
+        if (target_in_range) {
+            move_combat_npc(w, npc, tx || ty ? -tx : 1, -ty, dec.move_speed);
             return;
         }
-        if (best == INT64_MAX) {
-            if (npc->combat_state == INQ_NPC_CHASE)
-                npc->combat_state = INQ_NPC_IDLE;
-            npc->moving = false;
+    } else if (dec.action == INQ_AI_ACT_CAST_SELF) {
+        if (npc_cast_spell(w, *io_npc_idx, (uint32_t)dec.spell_id, false, *io_npc_idx))
+            return;
+    } else if (dec.action == INQ_AI_ACT_CAST_OFFENSIVE) {
+        size_t count = w->npc_count;
+        if (npc_cast_spell(w, *io_npc_idx, (uint32_t)dec.spell_id, target_is_player,
+                           tgt_npc_idx)) {
+            if (w->npc_count < count && tgt_npc_idx < *io_npc_idx)
+                --(*io_npc_idx);
             return;
         }
     }
-    if (within_radius(dx, dy, 56) &&
-        inq_world_segment_walkable(w, npc->x, npc->y, w->player_x, w->player_y)) {
+
+    const int32_t chase_speed = dec.move_speed;
+    if (!has_target) {
+        if (npc->combat_state == INQ_NPC_CHASE)
+            npc->combat_state = INQ_NPC_IDLE;
+        npc->moving = false;
+        return;
+    }
+    if (!target_is_player) {
+        if (within_radius(tx, ty, 56) && view.target_los) {
+            npc->moving = false;
+            npc->dir = combat_chr_dir(tx, ty);
+            if (npc->attack_cd == 0u) {
+                npc->combat_state = INQ_NPC_ATTACK;
+                npc->state_ticks = 8u;
+                npc->attack_cd = attack_cooldown;
+                int32_t dmg = roll_range(w, npc->attack_min, npc->attack_max);
+                if (apply_party_member_damage(w, tgt_npc_idx, dmg) && tgt_npc_idx < *io_npc_idx)
+                    --(*io_npc_idx);
+            }
+        } else {
+            move_combat_npc(w, npc, tx, ty, chase_speed);
+        }
+        return;
+    }
+    if (within_radius(dx, dy, 56) && view.target_los) {
         npc->moving = false;
         npc->dir = combat_chr_dir(dx, dy);
         if (npc->attack_cd == 0u) {
@@ -2779,8 +3102,8 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
                     }
                     if (agility > 0) {
                         int32_t ret = roll_range(w, npc->attack_min, npc->attack_max) / 4;
-                        apply_npc_damage_typed(w, *io_npc_idx, ret < 1 ? 1 : ret,
-                                               INQ_DMG_PHYSICAL, true);
+                        (void)apply_npc_damage_from(w, *io_npc_idx, ret < 1 ? 1 : ret,
+                                                    INQ_DMG_PHYSICAL, true, true, SIZE_MAX, NULL);
                     }
                     return;
                 }

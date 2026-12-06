@@ -72,7 +72,8 @@ enum inq_world_sfx_event {
     INQ_SFX_DOOR_CLOSE,
     INQ_SFX_CONTAINER_OPEN,
     INQ_SFX_DIALOG_CLICK,
-    INQ_SFX_SCRIPT_SOUND
+    INQ_SFX_SCRIPT_SOUND,
+    INQ_SFX_NPC_ALERT
 };
 
 struct inq_world_audio_cue {
@@ -270,6 +271,19 @@ struct inq_world_npc {
     uint16_t debuff_fear_ticks, debuff_frenzy_ticks, dot_ticks;
     int16_t dot_dmg;
     uint8_t dot_type;
+    uint64_t spell_flags_lo;
+    uint16_t spell_flags_hi;
+    int32_t npc_intel;
+    int32_t hear_range;
+    uint16_t vis_speed_pct;
+    uint8_t arch_type;
+    uint8_t cowardice;
+    uint16_t spell_cd;
+    uint16_t buff_armor_ticks;
+    uint16_t buff_reflect_ticks;
+    bool alerted;
+    char sfx_call_help[64];
+    char sfx_enemy_seen[64];
 };
 
 struct inq_world_projectile {
@@ -941,6 +955,9 @@ const char *inq_world_class_skill_label(const struct inq_world *w, size_t index)
 bool inq_world_spend_class_skill(struct inq_world *w, size_t index);
 bool inq_world_add_skill_points(struct inq_world *w, int32_t delta);
 
+bool inq_world_npc_has_spell(const struct inq_world_npc *npc, uint32_t spell_id);
+bool inq_world_npc_is_fleeing(const struct inq_world_npc *npc);
+
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,
                                const struct inq_world_npc *npc,
@@ -1006,5 +1023,9 @@ bool inq_world_magic_spell_catalog_available(const struct inq_world *w, uint32_t
 void inq_world_magic_tick(struct inq_world *w);
 bool inq_world_magic_state_dirty(const struct inq_world *w);
 bool inq_world_magic_is_undead_or_demon(const char *npc_id);
+
+bool inq_world_drop_npc_loot(struct inq_world *w, const struct inq_world_npc *npc);
+int32_t inq_world_spawn_hostile_summon(struct inq_world *w, const char *chtype_id,
+                                       int32_t x, int32_t y);
 
 #endif

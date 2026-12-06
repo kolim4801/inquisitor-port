@@ -1050,6 +1050,7 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
             break;
         case INQ_SFX_MELEE_HIT:
         case INQ_SFX_NPC_DEATH:
+        case INQ_SFX_NPC_ALERT:
             cat = INQ_AUDIO_CAT_NPC;
             if (cue.name[0] != '\0' && cue.name[0] != '/' && !strstr(cue.name, "..")) {
                 int n = snprintf(char_path, sizeof char_path, "audio/characters/%s.wav", cue.name);

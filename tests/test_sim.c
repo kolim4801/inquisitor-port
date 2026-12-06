@@ -384,6 +384,7 @@ static int test_world_7b4_stealth_ambush_pickpocket(void);
 static int test_world_7b5_party_companions_summons(void);
 static int test_combat_stances_resistances_skills(void);
 static int test_magic_schools_70_spells_and_seals(void);
+static int test_enemy_and_companion_ai_and_loot(void);
 
 int main(void)
 {
@@ -867,6 +868,7 @@ int main(void)
     CHECK(test_world_7b5_party_companions_summons() == 0);
     CHECK(test_combat_stances_resistances_skills() == 0);
     CHECK(test_magic_schools_70_spells_and_seals() == 0);
+    CHECK(test_enemy_and_companion_ai_and_loot() == 0);
     return 0;
 }
 
@@ -9366,6 +9368,342 @@ cleanup:
     free(w2);
     if (w != NULL)
         inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static int test_enemy_and_companion_ai_and_loot(void)
+{
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *gw = NULL;
+    CHECK(w != NULL);
+
+    w->player_class = INQ_CLASS_PALADIN;
+    strcpy(w->level_name, "testarea");
+    strcpy(w->player_name, "Hero");
+    w->world_max_x = w->world_max_y = 512;
+    w->active_npc_index = w->trade_npc_index = w->container_obj_index = w->pending_index = -1;
+    w->hp = w->max_hp = 500;
+    w->mana = w->max_mana = 200;
+    w->stamina = w->max_stamina = 200;
+    w->level = 5;
+    w->difficulty = 1u;
+    w->combat_rng = 1u;
+    w->player_x = w->player_y = 100;
+    w->player_x_q16 = w->player_y_q16 = 100 * 65536;
+
+    w->npc_count = 1u;
+    struct inq_world_npc *npc = &w->npcs[0];
+    *npc = (struct inq_world_npc){
+        .id = "caster", .hostile = true, .x = 200, .y = 100,
+        .x_q16 = 200 * 65536, .y_q16 = 100 * 65536, .hp = 300, .max_hp = 300,
+        .level = 4, .npc_intel = 20, .vis_range = 320, .vis_speed_pct = 100u,
+        .attack_min = 10, .attack_max = 10, .spell_flags_lo = UINT64_C(1) << 45
+    };
+    inq_world_combat_tick(w);
+    CHECK(npc->buff_reflect_ticks > 0u && npc->spell_cd > 0u);
+    w->player_x = 176;
+    w->player_x_q16 = 176 * 65536;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(w->hp < 500);
+
+    w->hp = 500;
+    w->attack_cd = 0;
+    npc->buff_reflect_ticks = 0u;
+    npc->spell_cd = 0u;
+    npc->spell_flags_lo = UINT64_C(1) << 6;
+    /* Clear the hit recovery so the next tick can choose a spell. */
+    npc->state_ticks = 0u;
+    npc->combat_state = INQ_NPC_IDLE;
+    inq_world_combat_tick(w);
+    CHECK(w->hp < 500 && w->debuff_disease_ticks > 0u && w->debuff_curse_ticks > 0u);
+    CHECK(npc->spell_cd > 0u);
+    w->debuff_disease_ticks = w->debuff_curse_ticks = 0u;
+
+    npc->spell_flags_lo = UINT64_C(1) << 9;
+    for (size_t s = 0u; s < 5u; ++s) {
+        npc->spell_cd = 0u;
+        npc->state_ticks = 0u;
+        npc->combat_state = INQ_NPC_IDLE;
+        inq_world_combat_tick(w);
+        CHECK(w->npc_count == (s < 4u ? s + 2u : 5u));
+    }
+    for (size_t i = 1u; i < w->npc_count; ++i)
+        CHECK(w->npcs[i].hostile && w->npcs[i].is_synthetic && !w->npcs[i].dead);
+
+    w->npc_count = 1u;
+    *npc = (struct inq_world_npc){
+        .id = "skret", .x = 140, .y = 100, .x_q16 = 140 * 65536, .y_q16 = 100 * 65536,
+        .hp = 25, .max_hp = 100, .cowardice = 30, .vis_range = 320,
+        .vis_speed_pct = 100u, .hostile = true
+    };
+    w->player_x = 100;
+    w->player_x_q16 = 100 * 65536;
+    CHECK(inq_world_npc_is_fleeing(npc));
+    for (unsigned i = 0u; i < 6u; ++i)
+        inq_world_combat_tick(w);
+    CHECK(npc->x > 140);
+    npc->hp = 80;
+    CHECK(!inq_world_npc_is_fleeing(npc));
+
+    *npc = (struct inq_world_npc){
+        .id = "skret", .x = 140, .y = 100, .x_q16 = 140 * 65536, .y_q16 = 100 * 65536,
+        .hp = 25, .max_hp = 100, .cowardice = 50, .vis_range = 320,
+        .vis_speed_pct = 100u, .hostile = true
+    };
+    const uint64_t saved_tick = w->tick;
+    w->tick = 1u;
+    w->stealth_active = true;
+    w->stealth_ticks = 60u;
+    w->player_x = 20;
+    w->player_y = 100;
+    w->player_x_q16 = 20 * 65536;
+    w->player_y_q16 = 100 * 65536;
+    inq_world_combat_tick(w);
+    CHECK(npc->x == 140 && !npc->moving);
+    w->stealth_active = false;
+    w->stealth_ticks = 0u;
+    w->tick = saved_tick;
+
+    CHECK(inq_world_script_var_set(w, "$party", "far_ally", 1));
+    w->npc_count = 2u;
+    w->npcs[1] = (struct inq_world_npc){
+        .id = "far_ally", .x = 500, .y = 500,
+        .x_q16 = 500 * 65536, .y_q16 = 500 * 65536,
+        .hp = 100, .max_hp = 100
+    };
+    w->hp = 0;
+    w->player_x = 100;
+    w->player_y = 100;
+    w->player_x_q16 = 100 * 65536;
+    w->player_y_q16 = 100 * 65536;
+    inq_world_combat_tick(w);
+    CHECK(npc->x == 140 && !npc->moving);
+    CHECK(inq_world_script_var_set(w, "$party", "far_ally", 0));
+    w->hp = 500;
+    w->npc_count = 1u;
+
+    struct inq_world_audio_cue cue;
+    while (inq_world_pop_audio_cue(w, &cue)) {
+    }
+    w->npc_count = 3u;
+    *npc = (struct inq_world_npc){
+        .x = 160, .y = 100, .hostile = true, .ai_flags = 0x45u, .hear_range = 120,
+        .hp = 200, .max_hp = 200, .sfx_call_help = "skret/help"
+    };
+    w->npcs[1] = (struct inq_world_npc){.x = 220, .y = 100, .ai_flags = 0x40u};
+    w->npcs[2] = (struct inq_world_npc){
+        .x = 210, .y = 100, .ai_flags = 0x40u, .shop_type_mask = 1u
+    };
+    w->player_x = 128;
+    w->player_x_q16 = 128 * 65536;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(npc->alerted && w->npcs[1].hostile && w->npcs[1].alerted && !w->npcs[2].hostile);
+    bool heard_alert = false;
+    while (inq_world_pop_audio_cue(w, &cue)) {
+        if (cue.kind == INQ_SFX_NPC_ALERT)
+            heard_alert = true;
+    }
+    CHECK(heard_alert);
+
+    w->npc_count = 3u;
+    w->attack_cd = 0;
+    w->player_x = 128;
+    w->player_y = 100;
+    w->player_x_q16 = 128 * 65536;
+    w->player_y_q16 = 100 * 65536;
+    w->npcs[0] = (struct inq_world_npc){
+        .x = 160, .y = 100, .hostile = true, .ai_flags = 0x45u, .hear_range = 600,
+        .hp = 200, .max_hp = 200
+    };
+    w->npcs[1] = (struct inq_world_npc){.x = 600, .y = 100, .ai_flags = 0x40u};
+    w->npcs[2] = (struct inq_world_npc){.x = 900, .y = 100, .ai_flags = 0x40u};
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(w->npcs[0].alerted && w->npcs[1].hostile && w->npcs[1].alerted &&
+          !w->npcs[2].hostile && !w->npcs[2].alerted);
+
+    w->npc_count = 2u;
+    w->ground_item_count = w->inventory_count = w->level_delta_count = 0u;
+    w->hp = 500;
+    w->player_x = w->player_y = 100;
+    w->player_x_q16 = w->player_y_q16 = 100 * 65536;
+    *npc = (struct inq_world_npc){
+        .x = 130, .y = 100, .x_q16 = 130 * 65536, .y_q16 = 100 * 65536,
+        .hostile = true, .hp = 30, .max_hp = 100, .shop_item_count = 2u,
+        .shop_items = {"LektvarZivota", "HlavaGubringa"}
+    };
+    w->npcs[1] = (struct inq_world_npc){
+        .x = 150, .y = 100, .x_q16 = 150 * 65536, .y_q16 = 100 * 65536,
+        .map_index = 1u, .hp = 1, .max_hp = 100, .shop_type_mask = 1u,
+        .shop_item_count = 1u, .shop_items = {"TestSword"}
+    };
+    inq_world_combat_tick(w);
+    CHECK(npc->hp > 30 && npc->potion_cd > 0u && npc->shop_item_count == 1u);
+    CHECK(strcmp(npc->shop_items[0], "HlavaGubringa") == 0);
+
+    npc->hp = 1;
+    w->str = 200;
+    w->attack_cd = 0;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(npc->dead && w->ground_item_count == 1u);
+    CHECK(w->ground_items[0].map_index == SIZE_MAX);
+    CHECK(strcmp(w->ground_items[0].item_id, "HlavaGubringa") == 0);
+    CHECK(click_at(w, w->ground_items[0].x - w->cam_x, w->ground_items[0].y - w->cam_y));
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->ground_items[0].collected && w->inventory_count == 1u);
+    CHECK(strcmp(w->inventory[0].item_id, "HlavaGubringa") == 0);
+    for (size_t i = 0u; i < w->level_delta_count; ++i)
+        CHECK(w->level_deltas[i].kind != 0u);
+
+    w->attack_cd = 0;
+    CHECK(inq_world_combat_attack_npc(w, 1u));
+    CHECK(w->npcs[1].dead && w->ground_item_count == 1u);
+
+    w->npc_count = 1u;
+    CHECK(inq_world_script_var_set(w, "$party", "companion_test", 1));
+    *npc = (struct inq_world_npc){
+        .id = "companion_test", .hp = 100, .max_hp = 100,
+        .spell_flags_lo = UINT64_C(1) << 43
+    };
+    w->hp = 100;
+    w->max_hp = 500;
+    inq_world_combat_tick(w);
+    CHECK(w->hp > 100 && npc->spell_cd > 0u);
+
+    w->player_x = w->player_y = 400;
+    w->player_x_q16 = w->player_y_q16 = 400 * 65536;
+    w->hp = 500;
+    w->max_hp = 500;
+    w->npc_count = 2u;
+    w->npcs[0] = (struct inq_world_npc){
+        .x = 120, .y = 100, .x_q16 = 120 * 65536, .y_q16 = 100 * 65536,
+        .hp = 300, .max_hp = 300, .hostile = true, .vis_range = 320,
+        .buff_reflect_ticks = 120u, .attack_cd = 200u
+    };
+    w->npcs[1] = (struct inq_world_npc){
+        .id = "companion_test", .x = 100, .y = 100,
+        .x_q16 = 100 * 65536, .y_q16 = 100 * 65536,
+        .hp = 100, .max_hp = 100, .attack_min = 30, .attack_max = 30
+    };
+    inq_world_combat_tick(w);
+    CHECK(w->npcs[0].hp < 300 && w->npcs[1].hp < 100 && w->hp == 500);
+
+    w->npcs[0].hp = 300;
+    w->npcs[0].buff_reflect_ticks = 120u;
+    w->npcs[0].attack_cd = 200u;
+    w->npcs[0].state_ticks = 0u;
+    w->npcs[0].combat_state = INQ_NPC_IDLE;
+    w->npc_count = 3u;
+    w->npcs[1] = (struct inq_world_npc){
+        .id = "companion_test", .is_summon = true, .summon_ticks = 60u,
+        .x = 100, .y = 100, .x_q16 = 100 * 65536, .y_q16 = 100 * 65536,
+        .hp = 1, .max_hp = 50, .attack_min = 30, .attack_max = 30
+    };
+    w->npcs[2] = (struct inq_world_npc){
+        .id = "companion_test", .x = 100, .y = 120,
+        .x_q16 = 100 * 65536, .y_q16 = 120 * 65536,
+        .hp = 100, .max_hp = 100, .spell_cd = 5u, .attack_cd = 200u
+    };
+    inq_world_combat_tick(w);
+    CHECK(w->npc_count == 2u && w->hp == 500 && w->npcs[1].spell_cd == 4u);
+
+    w->player_x = w->player_y = 100;
+    w->player_x_q16 = w->player_y_q16 = 100 * 65536;
+    CHECK(inq_world_script_var_set(w, "$party", "companion_test", 0));
+    w->npc_count = 2u;
+    *npc = (struct inq_world_npc){
+        .x = 300, .y = 200, .x_q16 = 300 * 65536, .y_q16 = 200 * 65536,
+        .hp = 100, .max_hp = 100, .hostile = true, .vis_range = 400, .vis_speed_pct = 75u
+    };
+    w->npcs[1] = *npc;
+    w->npcs[1].y = 300;
+    w->npcs[1].y_q16 = 300 * 65536;
+    w->npcs[1].vis_speed_pct = 150u;
+    for (unsigned i = 0u; i < 4u; ++i)
+        inq_world_combat_tick(w);
+    CHECK(w->npcs[1].x < npc->x && npc->x < 300);
+
+    const struct inq_mps_vert los_verts[] = {
+        { 0, 0, 0u }, { 100, 0, 0u }, { 100, 100, 0u }, { 0, 100, 0u },
+        { 110, 0, 0u }, { 210, 0, 0u }, { 210, 100, 0u }, { 110, 100, 0u }
+    };
+    const struct inq_mps_poly los_polys[] = {
+        { .vert_start = 0u, .vert_count = 4u, .min_x = 0, .min_y = 0, .max_x = 100, .max_y = 100 },
+        { .vert_start = 4u, .vert_count = 4u, .min_x = 110, .min_y = 0, .max_x = 210, .max_y = 100 }
+    };
+    w->level_mps.verts = malloc(sizeof los_verts);
+    w->level_mps.polys = malloc(sizeof los_polys);
+    CHECK(w->level_mps.verts != NULL && w->level_mps.polys != NULL);
+    memcpy(w->level_mps.verts, los_verts, sizeof los_verts);
+    memcpy(w->level_mps.polys, los_polys, sizeof los_polys);
+    w->level_mps.vert_count = sizeof los_verts / sizeof los_verts[0];
+    w->level_mps.poly_count = sizeof los_polys / sizeof los_polys[0];
+    w->has_level_mps = true;
+    while (inq_world_pop_audio_cue(w, &cue)) {
+    }
+    w->player_x = 50;
+    w->player_y = 50;
+    w->player_x_q16 = 50 * 65536;
+    w->player_y_q16 = 50 * 65536;
+    w->hp = 500;
+    w->max_hp = 500;
+    w->npc_count = 2u;
+    w->npcs[0] = (struct inq_world_npc){
+        .x = 150, .y = 50, .x_q16 = 150 * 65536, .y_q16 = 50 * 65536,
+        .hp = 100, .max_hp = 100, .hostile = true, .ai_flags = 0x45u,
+        .vis_range = 320, .hear_range = 200, .sfx_enemy_seen = "skret/seen"
+    };
+    w->npcs[1] = (struct inq_world_npc){
+        .x = 180, .y = 50, .x_q16 = 180 * 65536, .y_q16 = 50 * 65536,
+        .hp = 100, .max_hp = 100, .ai_flags = 0x40u
+    };
+    inq_world_combat_tick(w);
+    CHECK(!w->npcs[0].alerted && !w->npcs[1].hostile && !w->npcs[1].alerted);
+    while (inq_world_pop_audio_cue(w, &cue))
+        CHECK(cue.kind != INQ_SFX_NPC_ALERT);
+
+    w->player_x = 130;
+    w->player_y = 50;
+    w->player_x_q16 = 130 * 65536;
+    w->player_y_q16 = 50 * 65536;
+    inq_world_combat_tick(w);
+    CHECK(w->npcs[0].alerted && w->npcs[1].hostile && w->npcs[1].alerted);
+    heard_alert = false;
+    while (inq_world_pop_audio_cue(w, &cue)) {
+        if (cue.kind == INQ_SFX_NPC_ALERT)
+            heard_alert = true;
+    }
+    CHECK(heard_alert);
+
+    const char *gd = NULL;
+    CHECK(probe_gamedata("01_levels.dat", &gd) == 0);
+    if (gd) {
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw != NULL);
+        CHECK(inq_world_init(gw, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+
+        const char *const ids[] = {"Vallarian", "Bafomet", "Gabriel", "skret_kopac"};
+        const uint32_t spells[] = {18u, 9u, 69u};
+        for (size_t i = 0u; i < sizeof ids / sizeof ids[0]; ++i) {
+            const int32_t index = inq_world_spawn_hostile_summon(
+                gw, ids[i], gw->player_x, gw->player_y);
+            CHECK(index >= 0 && (size_t)index < gw->npc_count);
+            const struct inq_world_npc *spawned = &gw->npcs[index];
+            if (i < sizeof spells / sizeof spells[0]) {
+                CHECK(inq_world_npc_has_spell(spawned, spells[i]));
+            } else {
+                CHECK(spawned->cowardice == 25);
+                CHECK(spawned->sfx_call_help[0] != '\0' && spawned->sfx_enemy_seen[0] != '\0');
+            }
+        }
+    }
+
+    result = 0;
+cleanup:
+    inq_world_destroy(gw);
+    free(gw);
+    inq_world_destroy(w);
     free(w);
     return result;
 }
