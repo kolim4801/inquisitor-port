@@ -482,6 +482,26 @@ static bool has_vis_level(const struct inq_world *w, const char *level_lower)
     return get_script_var(w, "", vis_key) != 0;
 }
 
+static uint8_t travel_level_act(const char *level_lower)
+{
+    if (strncmp(level_lower, "alvaron", 7u) == 0 ||
+        strncmp(level_lower, "cs_", 3u) == 0 ||
+        strncmp(level_lower, "sch_", 4u) == 0 ||
+        strcmp(level_lower, "aex") == 0 ||
+        strcmp(level_lower, "rc") == 0)
+        return 3u;
+    if (strncmp(level_lower, "gatz", 4u) == 0 ||
+        strncmp(level_lower, "glatz", 5u) == 0 ||
+        strncmp(level_lower, "glat_", 5u) == 0 ||
+        strncmp(level_lower, "gln_", 4u) == 0 ||
+        strncmp(level_lower, "gos", 3u) == 0 ||
+        strncmp(level_lower, "lf_", 3u) == 0 ||
+        strcmp(level_lower, "gc") == 0 ||
+        strcmp(level_lower, "gpc") == 0)
+        return 2u;
+    return 1u;
+}
+
 static bool scan_travel_levels(const struct inq_xml_tok *tok, void *user)
 {
     struct travel_xml *ctx = user;
@@ -536,11 +556,7 @@ static bool scan_travel_levels(const struct inq_xml_tok *tok, void *user)
             len < sizeof(target->level_name)) {
             copy_slice(target->level_name, sizeof(target->level_name), name, len);
             lower_string(target->level_name);
-            if (strncmp(target->level_name, "alvaron", 7u) == 0)
-                ctx->target_act = 3u;
-            else if (strncmp(target->level_name, "gatz", 4u) == 0 ||
-                     strncmp(target->level_name, "glatz", 5u) == 0)
-                ctx->target_act = 2u;
+            ctx->target_act = travel_level_act(target->level_name);
         }
     } else {
         ctx->field = TRAVEL_NONE;
@@ -10950,9 +10966,11 @@ static bool start_dialogue_by_id(struct inq_world *w, const char *raw_dlg_id,
     struct inq_dlg tree = {0};
     struct inq_dlt strings = {0};
     char path[sizeof(dlg_id) + sizeof("local/dlg/_pal.dlg")];
-    const char *suffixes[2];
+    const char *suffixes[3];
     size_t suffix_count = 0u;
     suffixes[suffix_count++] = inq_player_class_dlg_suffix(w->player_class);
+    if (w->player_class != INQ_CLASS_PRIEST)
+        suffixes[suffix_count++] = "pri";
     if (w->player_class != INQ_CLASS_PALADIN)
         suffixes[suffix_count++] = "pal";
 

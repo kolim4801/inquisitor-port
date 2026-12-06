@@ -386,6 +386,7 @@ static int test_combat_stances_resistances_skills(void);
 static int test_magic_schools_70_spells_and_seals(void);
 static int test_enemy_and_companion_ai_and_loot(void);
 static int test_inquisition_torture_and_trials(void);
+static int test_three_class_acts_and_endings(void);
 
 int main(void)
 {
@@ -871,6 +872,7 @@ int main(void)
     CHECK(test_magic_schools_70_spells_and_seals() == 0);
     CHECK(test_enemy_and_companion_ai_and_loot() == 0);
     CHECK(test_inquisition_torture_and_trials() == 0);
+    CHECK(test_three_class_acts_and_endings() == 0);
     return 0;
 }
 
@@ -10001,4 +10003,145 @@ cleanup:
     inq_world_destroy(gw);
     free(gw);
     return cleanup_dialogue_archive(w, &paths, result);
+}
+
+static const struct inq_world_travel_target *find_travel_target(
+    const struct inq_world_travel_target *targets, size_t count, const char *level_name)
+{
+    for (size_t i = 0u; i < count; ++i) {
+        if (strcmp(targets[i].level_name, level_name) == 0)
+            return &targets[i];
+    }
+    return NULL;
+}
+
+static int test_three_class_acts_and_endings(void)
+{
+    int result = 1;
+    struct inq_world *w = NULL;
+    struct inq_world *w2 = NULL;
+    const enum inq_player_class classes[3] = { INQ_CLASS_PALADIN, INQ_CLASS_PRIEST, INQ_CLASS_THIEF };
+    const unsigned magic_tiers[3] = { 2u, 4u, 3u };
+    const char *const shared_dialogues[] = {
+        "arthamon", "azrael", "bafomet", "arviasovoutociste",
+        "bartholomeus", "blutenreich", "decard"
+    };
+    const struct {
+        const char *level_name;
+        unsigned act;
+    } travel_acts[] = {
+        { "hex", 1u }, { "dcs", 1u }, { "mc_dol", 1u },
+        { "gpc", 2u }, { "gln_temple", 2u }, { "lf_keep", 2u }, { "gos1", 2u },
+        { "aex", 3u }, { "rc", 3u }, { "cs_citadel", 3u }, { "sch_were", 3u }
+    };
+    const char *const unlock_levels[] = { "gatzburg_vychod", "gln_temple", "alvaron_sz", "rc" };
+
+    const char *gd = NULL;
+    CHECK(probe_gamedata("01_levels.dat", &gd) == 0);
+    if (gd) {
+        for (size_t i = 0u; i < sizeof classes / sizeof classes[0]; ++i) {
+            const enum inq_player_class cls = classes[i];
+            const struct inq_world_create_opts opts = {
+                .level_name = "hillbrandt", .player_class = cls
+            };
+            w = calloc(1u, sizeof *w);
+            CHECK(w != NULL);
+            CHECK(inq_world_init_ex(w, gd, &opts, 800u, 600u));
+            CHECK(inq_world_current_act(w) == 1u);
+            CHECK(w->log_count > 0u && w->str_quest_written[0] != '\0' &&
+                  strcmp(w->log_lines[0], w->str_quest_written) == 0);
+            CHECK(inq_world_class_max_magic_tier(cls) == magic_tiers[i]);
+
+            for (size_t j = 0u; j < sizeof shared_dialogues / sizeof shared_dialogues[0]; ++j) {
+                const char *stem = shared_dialogues[j];
+                CHECK(inq_world_start_object_dialogue(w, stem, stem, 800u, 600u));
+                inq_world_dialogue_close(w);
+            }
+            const bool thief_dialogue = inq_world_start_object_dialogue(
+                w, "vojak_vedlejsi", "vojak_vedlejsi", 800u, 600u);
+            CHECK(thief_dialogue == (cls == INQ_CLASS_THIEF));
+            if (thief_dialogue)
+                inq_world_dialogue_close(w);
+
+            struct inq_world_travel_target targets[64];
+            size_t count = inq_world_list_travel_targets(w, targets, 64u);
+            CHECK(count == 34u);
+            unsigned act_counts[4] = { 0u };
+            for (size_t j = 0u; j < count; ++j) {
+                CHECK(targets[j].act >= 1u && targets[j].act <= 3u);
+                ++act_counts[targets[j].act];
+            }
+            CHECK(act_counts[1] == 10u && act_counts[2] == 13u && act_counts[3] == 11u);
+            for (size_t j = 0u; j < sizeof travel_acts / sizeof travel_acts[0]; ++j) {
+                const struct inq_world_travel_target *target =
+                    find_travel_target(targets, count, travel_acts[j].level_name);
+                CHECK(target && target->act == travel_acts[j].act);
+            }
+
+            CHECK(inq_world_script_var_set(w, "", "_vislevel_gatzburg_vychod", 1));
+            CHECK(inq_world_script_var_set(w, "", "_vislevel_gln_temple", 1));
+            CHECK(inq_world_script_var_set(w, "", "_vislevel_alvaron_sz", 1));
+            CHECK(inq_world_script_var_set(w, "", "_vislevel_rc", 1));
+            count = inq_world_list_travel_targets(w, targets, 64u);
+            CHECK(count == 34u);
+            for (size_t j = 0u; j < sizeof unlock_levels / sizeof unlock_levels[0]; ++j) {
+                const struct inq_world_travel_target *target =
+                    find_travel_target(targets, count, unlock_levels[j]);
+                CHECK(target && target->unlocked);
+            }
+
+            CHECK(inq_world_change_level(w, "gatzburg_vychod", false, 0, 0, 800u, 600u));
+            CHECK(inq_world_current_act(w) == 2u);
+            CHECK(inq_world_change_level(w, "alvaron_sz", false, 0, 0, 800u, 600u));
+            CHECK(inq_world_current_act(w) == 3u);
+            CHECK(inq_world_change_level(w, "rt4", false, 0, 0, 800u, 600u));
+            CHECK(inq_world_current_act(w) == 3u);
+
+            char movie[sizeof w->pending_movie];
+            CHECK(inq_world_script_var_set(w, "", "_FinalniRozhodnuti", 1));
+            CHECK(inq_world_script_var_set(w, "", "_AzraelMrtev", 1));
+            CHECK(inq_world_script_var_set(w, "", "PrvniDialog", 0));
+            (void)inq_world_take_ui_action(w);
+            (void)inq_world_take_pending_movie(w, movie, sizeof movie, NULL);
+            CHECK(inq_world_start_object_dialogue(w, "ludvik", "ludvik", 800u, 600u));
+            for (unsigned s = 0u; s < 16u && w->dlg.active; ++s)
+                CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+            CHECK(!w->dlg.active);
+            CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_QUIT_GAME);
+            CHECK(inq_world_take_pending_movie(w, movie, sizeof movie, NULL));
+            CHECK(strcmp(movie, "movie03.wmv") == 0);
+
+            const struct inq_world_create_opts ending_opts = {
+                .level_name = "rt4", .player_class = cls
+            };
+            w2 = calloc(1u, sizeof *w2);
+            CHECK(w2 != NULL);
+            CHECK(inq_world_init_ex(w2, gd, &ending_opts, 800u, 600u));
+            CHECK(inq_world_script_var_set(w2, "", "_FinalniRozhodnuti", 2));
+            CHECK(inq_world_script_var_set(w2, "", "_GabrielMrtev", 1));
+            CHECK(inq_world_script_var_set(w2, "", "PrvniDialog", 0));
+            CHECK(inq_world_start_object_dialogue(w2, "ludvik", "ludvik", 800u, 600u));
+            for (unsigned s = 0u; s < 16u && w2->dlg.active; ++s)
+                CHECK(inq_world_dialogue_choose(w2, 0u, 800u, 600u));
+            CHECK(!w2->dlg.active);
+            CHECK(inq_world_take_ui_action(w2) == INQ_WORLD_UI_QUIT_GAME);
+            CHECK(inq_world_take_pending_movie(w2, movie, sizeof movie, NULL));
+            CHECK(strcmp(movie, "movie03.wmv") == 0);
+
+            inq_world_destroy(w2);
+            free(w2);
+            w2 = NULL;
+            inq_world_destroy(w);
+            free(w);
+            w = NULL;
+        }
+    }
+
+    result = 0;
+cleanup:
+    inq_world_destroy(w2);
+    free(w2);
+    inq_world_destroy(w);
+    free(w);
+    return result;
 }
