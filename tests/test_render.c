@@ -1807,6 +1807,74 @@ static int test_world_render_npc_and_panels(void)
                        d_stealth_both != d_stealth && d_stealth_both != d_steal_pill);
     }
 
+    {
+        /* 7B.5: Party and summon rendering. */
+        const size_t saved_flag_count = w->script_flag_count;
+        const size_t saved_log_count = w->log_count;
+        const uint32_t saved_log_seq = w->log_seq;
+        const uint8_t saved_stance = w->party_stance;
+        const bool saved_forbid = w->party_forbid_potion;
+        const int32_t saved_hp = npc->hp;
+        const bool saved_hostile = npc->hostile;
+        const bool saved_is_summon = npc->is_summon;
+        const uint16_t saved_summon_ticks = npc->summon_ticks;
+        const bool saved_has_stay_anchor = npc->has_stay_anchor;
+        const uint8_t saved_combat_state = npc->combat_state;
+        char saved_log_lines[INQ_WORLD_LOG_MAX][INQ_WORLD_LOG_LINE_MAX];
+        memcpy(saved_log_lines, w->log_lines, sizeof saved_log_lines);
+        char saved_id[sizeof npc->id];
+        memcpy(saved_id, npc->id, sizeof saved_id);
+
+        snprintf(npc->id, sizeof npc->id, "companion");
+        CHECK_PIPELINE(inq_world_party_join_npc(w, 0u));
+        npc->hostile = false;
+        npc->hp = 50;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_companion = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(d_companion != d_friendly);
+        CHECK_PIPELINE(pixel_is(&fb, 283u, 299u, (struct inq_rgba8){ 55u, 195u, 75u, 255u }));
+
+        npc->is_summon = true;
+        npc->summon_ticks = 90u;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_summon = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(d_summon != d_companion && d_summon != d_friendly);
+        CHECK_PIPELINE(pixel_is(&fb, 283u, 299u, (struct inq_rgba8){ 70u, 170u, 235u, 255u }));
+
+        npc->is_summon = false;
+        npc->summon_ticks = 0u;
+        w->script_flag_count = saved_flag_count;
+        w->party_stance = INQ_PARTY_STANCE_HOLD_WEAPONS;
+        w->party_forbid_potion = true;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_party_cfg = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(d_party_cfg != d_friendly);
+
+        w->script_flag_count = saved_flag_count;
+        w->party_stance = saved_stance;
+        w->party_forbid_potion = saved_forbid;
+        memcpy(w->log_lines, saved_log_lines, sizeof saved_log_lines);
+        w->log_count = saved_log_count;
+        w->log_seq = saved_log_seq;
+        memcpy(npc->id, saved_id, sizeof saved_id);
+        npc->hp = saved_hp;
+        npc->hostile = saved_hostile;
+        npc->is_summon = saved_is_summon;
+        npc->summon_ticks = saved_summon_ticks;
+        npc->has_stay_anchor = saved_has_stay_anchor;
+        npc->combat_state = saved_combat_state;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        CHECK_PIPELINE(inq_sw_fb_digest(&fb) == d_friendly);
+    }
+
     npc->hostile = true;
     npc->hp = 50;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);

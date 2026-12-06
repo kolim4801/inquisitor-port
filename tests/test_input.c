@@ -1031,6 +1031,11 @@ int main(void)
     CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_STEAL_TOGGLE);
     CHECK(!inq_input_pop(&r, &c));
 
+    sev.key.keysym.sym = SDLK_x;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2601u, 6005u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_PARTY_HELP);
+    CHECK(!inq_input_pop(&r, &c));
+
     printf("INPUT_DIGEST=0x%016llx\n", (unsigned long long)d1);
     return 0;
 }

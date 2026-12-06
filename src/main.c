@@ -158,6 +158,9 @@ struct visual_snapshot {
     uint8_t world_inv_mode;
     int32_t world_alchemy_slot_a;
     int32_t world_container_obj;
+    uint8_t world_party_stance;
+    bool world_party_forbid_potion;
+    uint32_t world_party_count;
     char world_active_movie[64];
     uint64_t video_frame_seq;
     bool video_paused;
@@ -399,6 +402,9 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_inv_mode = ctx->world->inv_mode;
         v.world_alchemy_slot_a = ctx->world->alchemy_slot_a;
         v.world_container_obj = ctx->world->container_obj_index;
+        v.world_party_stance = ctx->world->party_stance;
+        v.world_party_forbid_potion = ctx->world->party_forbid_potion;
+        v.world_party_count = (uint32_t)inq_world_party_count(ctx->world);
         snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
                  ctx->world->active_movie);
     }
@@ -434,6 +440,9 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_inv_mode != b->world_inv_mode ||
           a->world_alchemy_slot_a != b->world_alchemy_slot_a ||
           a->world_container_obj != b->world_container_obj ||
+          a->world_party_stance != b->world_party_stance ||
+          a->world_party_forbid_potion != b->world_party_forbid_potion ||
+          a->world_party_count != b->world_party_count ||
           strcmp(a->world_active_movie, b->world_active_movie) != 0 ||
           a->world_hotbar_slot != b->world_hotbar_slot))) {
         return false;

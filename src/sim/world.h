@@ -160,6 +160,20 @@ struct inq_world_chr_entry {
 
 enum { INQ_WORLD_NPC_MAX_SHOP_ITEMS = 32u, INQ_WORLD_TRADE_MAX_STOCK = 32u };
 
+enum {
+    INQ_WORLD_MAX_SUMMONS = 4u,
+    INQ_WORLD_COMPANION_MAP_INDEX_BASE = 60000u,
+    INQ_WORLD_SUMMON_MAP_INDEX_BASE = 61000u
+};
+
+enum inq_party_stance {
+    INQ_PARTY_STANCE_CHARGE = 0,
+    INQ_PARTY_STANCE_HOLD_WEAPONS = 1,
+    INQ_PARTY_STANCE_STAY_HERE = 2,
+    INQ_PARTY_STANCE_ATTACK_TARGET = 3,
+    INQ_PARTY_STANCE_HELP_ME = 4
+};
+
 struct inq_world_npc {
     int32_t x;
     int32_t y;
@@ -191,6 +205,13 @@ struct inq_world_npc {
     int32_t vis_angle;
     char shop_items[INQ_WORLD_NPC_MAX_SHOP_ITEMS][51];
     size_t shop_item_count;
+    bool is_summon;
+    bool is_synthetic;
+    uint16_t summon_ticks;
+    uint16_t potion_cd;
+    int32_t stay_x;
+    int32_t stay_y;
+    bool has_stay_anchor;
 };
 
 struct inq_world_projectile {
@@ -477,6 +498,11 @@ struct inq_world {
     bool pending_movie_quit_after;
     char pending_movie_level[64];
     int32_t pending_movie_x, pending_movie_y;
+    uint8_t party_stance;        /* enum inq_party_stance; 0 = Charge */
+    bool party_forbid_potion;    /* false = auto-potion ALLOWED (default); true = FORBIDDEN */
+    bool has_party_target;
+    int32_t party_target_npc;
+    uint16_t party_spell_cd;     /* 30-tick recovery after casting Infernal Hounds (17) / Raise Dead (49) */
 };
 
 struct inq_world_save {
@@ -760,6 +786,27 @@ bool inq_world_pickpocket_npc(struct inq_world *w, size_t npc_index);
 bool inq_world_trade_can_steal(const struct inq_world *w);
 bool inq_world_trade_steal(struct inq_world *w, size_t stock_idx);
 
+bool inq_world_npc_is_companion(const struct inq_world *w, size_t npc_index);
+bool inq_world_npc_is_fallen_companion(const struct inq_world *w, size_t npc_index);
+size_t inq_world_find_resurrect_target(const struct inq_world *w,
+                                       int32_t target_x, int32_t target_y,
+                                       bool *out_clicked_unreachable);
+bool inq_world_npc_is_summon(const struct inq_world *w, size_t npc_index);
+bool inq_world_is_party_member(const struct inq_world *w, size_t npc_index);
+size_t inq_world_party_count(const struct inq_world *w);
+size_t inq_world_summon_count(const struct inq_world *w);
+bool inq_world_party_join_npc(struct inq_world *w, size_t npc_index);
+bool inq_world_party_unjoin_npc(struct inq_world *w, const char *npc_id);
+uint8_t inq_world_party_stance(const struct inq_world *w);
+const char *inq_world_party_stance_label(const struct inq_world *w, uint8_t stance);
+bool inq_world_party_issue_command(struct inq_world *w, uint8_t stance, int32_t target_npc);
+bool inq_world_party_auto_potion(const struct inq_world *w);
+bool inq_world_toggle_party_auto_potion(struct inq_world *w);
+bool inq_world_party_is_gathered(const struct inq_world *w, int32_t max_dist);
+int32_t inq_world_summon_ally(struct inq_world *w, const char *chtype_id, int32_t x, int32_t y, uint16_t duration_ticks);
+bool inq_world_cast_spell_by_id(struct inq_world *w, uint32_t spell_id, int32_t target_x, int32_t target_y);
+bool inq_world_spell_is_available(const struct inq_world *w, uint32_t spell_id);
+
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,
                                const struct inq_world_npc *npc,
@@ -805,5 +852,7 @@ bool inq_world_combat_reload_player_lp2(struct inq_world *w);
 bool inq_world_combat_npc_is_dead_delta(const struct inq_world *w, size_t map_index);
 bool inq_world_combat_record_death_delta(struct inq_world *w, size_t map_index);
 bool inq_world_combat_has_nondefault_state(const struct inq_world *w);
+void inq_world_remove_npc_at(struct inq_world *w, size_t idx);
+bool inq_world_combat_clear_death_delta(struct inq_world *w, size_t map_index);
 
 #endif

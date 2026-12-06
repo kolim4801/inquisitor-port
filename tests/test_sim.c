@@ -12,6 +12,7 @@
 #include "input/input.h"
 #include "sim/sim.h"
 #include "sim/world.h"
+#include "sim/world_save_io.h"
 #include "vfs/vfs.h"
 
 #define CHECK(cond)                                             \
@@ -380,6 +381,7 @@ static int test_world_7b1_merchants(void);
 static int test_world_7b2_containers(void);
 static int test_world_7b3_durability_skills_alchemy(void);
 static int test_world_7b4_stealth_ambush_pickpocket(void);
+static int test_world_7b5_party_companions_summons(void);
 
 int main(void)
 {
@@ -860,6 +862,7 @@ int main(void)
     CHECK(test_world_7b2_containers() == 0);
     CHECK(test_world_7b3_durability_skills_alchemy() == 0);
     CHECK(test_world_7b4_stealth_ambush_pickpocket() == 0);
+    CHECK(test_world_7b5_party_companions_summons() == 0);
     return 0;
 }
 
@@ -7599,6 +7602,747 @@ cleanup:
     inq_world_save_free(&save);
     inq_world_destroy(gw);
     free(gw);
+    inq_world_destroy(w);
+    free(w);
+#undef CHECK_LOG
+    return result;
+}
+
+static int test_world_7b5_party_companions_summons(void)
+{
+    const char *gd = getenv("INQ_GAMEDATA");
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *w2 = NULL;
+    struct inq_world *gw = NULL;
+    struct inq_world_save save = {0};
+    struct inq_world_save decoded = {0};
+    uint8_t *buf = NULL;
+    size_t buf_len = 0u;
+    int result = 1;
+
+#define CHECK_LOG(message)                                                       \
+    do {                                                                         \
+        bool found = false;                                                      \
+        for (size_t line = 0u; line < w->log_count; ++line)                        \
+            found |= strstr(w->log_lines[line], (message)) != NULL;               \
+        if (!found) {                                                            \
+            fprintf(stderr, "%s:%d: missing log message: %s\n",                  \
+                    __FILE__, __LINE__, (message));                               \
+            goto cleanup;                                                        \
+        }                                                                        \
+    } while (0)
+
+    CHECK(w);
+    strcpy(w->level_name, "testarea");
+    strcpy(w->player_name, "Test Paladin");
+    w->active_npc_index = w->trade_npc_index = w->container_obj_index = w->pending_index = -1;
+    w->world_max_x = w->world_max_y = 512;
+    w->hp = w->max_hp = 200;
+    w->stamina = w->max_stamina = 100;
+    w->mana = w->max_mana = 200;
+    w->level = 1;
+    w->difficulty = 1u;
+    w->combat_rng = 1u;
+
+    const size_t idx_a = 2u, idx_b = 3u;
+    w->npc_count = 4u;
+    struct inq_world_npc *ally = &w->npcs[0];
+    struct inq_world_npc *enemy_a = &w->npcs[idx_a];
+    struct inq_world_npc *enemy_b = &w->npcs[idx_b];
+    *ally = (struct inq_world_npc){
+        .id = "Ally", .map_index = 1u, .chr_index = -1,
+        .level = 1, .hp = 100, .max_hp = 100,
+        .attack_min = 6, .attack_max = 10, .vis_range = 320,
+    };
+    w->npcs[1] = (struct inq_world_npc){
+        .id = "TempAlly", .map_index = 2u, .chr_index = -1, .hp = 100, .max_hp = 100,
+    };
+    CHECK(inq_world_party_join_npc(w, 0u));
+    CHECK(inq_world_is_party_member(w, 0u));
+    CHECK(inq_world_npc_is_companion(w, 0u));
+    CHECK(inq_world_party_count(w) == 1u);
+    CHECK(inq_world_party_is_gathered(w, 320));
+    CHECK_LOG("Ally has joined your party.");
+    CHECK(inq_world_party_join_npc(w, 1u));
+    CHECK(inq_world_companion_joined(w, "TempAlly"));
+    CHECK(inq_world_party_unjoin_npc(w, "TempAlly"));
+    CHECK(!inq_world_companion_joined(w, "TempAlly"));
+
+    *enemy_a = (struct inq_world_npc){
+        .id = "EnemyA", .map_index = 3u, .chr_index = -1, .x = 20,
+        .hostile = true, .hp = 200, .max_hp = 200, .attack_cd = 100u,
+    };
+    *enemy_b = (struct inq_world_npc){
+        .id = "EnemyB", .map_index = 4u, .chr_index = -1, .x = 450,
+        .hostile = true, .hp = 200, .max_hp = 200, .attack_cd = 100u,
+    };
+    ally->x = 120;
+    struct inq_input_cmd cmd = {.kind = INQ_CMD_PARTY_FOLLOW};
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_stance == INQ_PARTY_STANCE_HOLD_WEAPONS);
+    for (unsigned tick = 0u; tick < 6u; ++tick)
+        inq_world_combat_tick(w);
+    CHECK(ally->x >= w->player_x && ally->x < 120);
+    CHECK(enemy_a->hp == 200);
+
+    cmd.kind = INQ_CMD_PARTY_GUARD;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_stance == INQ_PARTY_STANCE_STAY_HERE);
+    CHECK(ally->has_stay_anchor);
+    const int32_t stay_x = ally->stay_x, stay_y = ally->stay_y;
+    enemy_a->x = stay_x + 200;
+    for (unsigned tick = 0u; tick < 6u; ++tick)
+        inq_world_combat_tick(w);
+    CHECK(ally->x == stay_x && ally->y == stay_y && enemy_a->hp == 200);
+
+    enemy_a->x = ally->x + 12;
+    enemy_b->x = ally->x + 48;
+    cmd.kind = INQ_CMD_PARTY_HOLD;
+    cmd.x = enemy_b->x - w->cam_x;
+    cmd.y = enemy_b->y - w->cam_y;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_stance == INQ_PARTY_STANCE_ATTACK_TARGET);
+    CHECK(w->has_party_target && w->party_target_npc == (int32_t)idx_b);
+    inq_world_combat_tick(w);
+    CHECK(enemy_b->hp < 200 && enemy_a->hp == 200);
+
+    enemy_a->x = 20;
+    enemy_a->x_q16 = (int64_t)enemy_a->x * 65536;
+    enemy_b->x = ally->x + 12;
+    const int32_t enemy_b_hp = enemy_b->hp;
+    cmd.kind = INQ_CMD_PARTY_HELP;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_stance == INQ_PARTY_STANCE_HELP_ME);
+    for (unsigned tick = 0u; tick < 30u && enemy_a->hp == 200; ++tick)
+        inq_world_combat_tick(w);
+    CHECK(enemy_a->hp < 200 && enemy_b->hp == enemy_b_hp);
+
+    enemy_a->hp = 1;
+    enemy_b->x = 450;
+    cmd.kind = INQ_CMD_PARTY_ATTACK;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_stance == INQ_PARTY_STANCE_CHARGE);
+    for (unsigned tick = 0u; tick < 30u && !enemy_a->dead; ++tick)
+        inq_world_combat_tick(w);
+    CHECK(enemy_a->dead && enemy_a->hp == 0);
+    CHECK(inq_world_combat_npc_is_dead_delta(w, enemy_a->map_index));
+
+    enemy_b->hostile = false;
+    CHECK(inq_world_add_inventory(w, "LektvarZivota", "LektvarZivota", 1u));
+    CHECK(inq_world_set_inv_unidentified(w, 0u, true));
+    ally->hp = 20;
+    cmd.kind = INQ_CMD_IDENTIFY;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(!inq_world_party_auto_potion(w));
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(inq_world_party_auto_potion(w));
+    inq_world_combat_tick(w);
+    CHECK(ally->hp == 20 && w->inventory_count == 1u && w->inventory[0].count == 1u);
+    CHECK(inq_world_inv_unidentified_count(&w->inventory[0]) == 1u);
+
+    CHECK(inq_world_add_inventory(w, "Pot_Hea_k1", "Pot_Hea_k1", 2u));
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_forbid_potion);
+    inq_world_combat_tick(w);
+    CHECK(ally->hp == 20 && w->inventory_count == 2u && w->inventory[1].count == 2u);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(inq_world_party_auto_potion(w));
+    inq_world_combat_tick(w);
+    CHECK(ally->hp > 20 && ally->potion_cd == 60u);
+    CHECK(w->inventory_count == 2u && w->inventory[0].count == 1u);
+    CHECK(strcmp(w->inventory[1].item_id, "Pot_Hea_k1") == 0 && w->inventory[1].count == 1u);
+    ally->hp = 20;
+    inq_world_combat_tick(w);
+    CHECK(ally->hp == 20 && ally->potion_cd == 59u && w->inventory[1].count == 1u);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_forbid_potion);
+    for (unsigned tick = 0u; tick < 59u; ++tick)
+        inq_world_combat_tick(w);
+    CHECK(ally->potion_cd == 0u);
+
+    /* Place the hounds in range while Ally guards a distant anchor. */
+    ally->x = 240;
+    ally->x_q16 = (int64_t)ally->x * 65536;
+    cmd.kind = INQ_CMD_PARTY_GUARD;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    w->mana = 200;
+    w->intel = 20;
+    CHECK(!inq_world_spell_is_available(w, 17u));
+    CHECK(!inq_world_spell_is_available(w, 49u));
+    CHECK(inq_world_spell_is_available(w, 43u));
+    cmd = (struct inq_input_cmd){.kind = INQ_CMD_HOTBAR_SLOT, .param = 9u};
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->hotbar_slot == 9u);
+    cmd = (struct inq_input_cmd){
+        .kind = INQ_CMD_SECONDARY_ACTION, .param = 1u,
+        .x = 60 - w->cam_x, .y = -w->cam_y,
+    };
+    CHECK(!inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(inq_world_summon_count(w) == 0u && w->mana == 200);
+    CHECK(!inq_world_cast_spell_by_id(w, 17u, 60, 0) && w->mana == 200);
+    CHECK(!inq_world_cast_spell_by_id(w, 49u, 60, 0) && w->mana == 200);
+
+    w->player_class = INQ_CLASS_THIEF;
+    CHECK(inq_world_spell_is_available(w, 17u));
+    CHECK(!inq_world_spell_is_available(w, 49u));
+    CHECK(!inq_world_cast_spell_by_id(w, 49u, 60, 0));
+    struct inq_world_object blocker = { .kind = INQ_OBJ_DOOR, .x = 30, .y = 0, .opened = false };
+    w->objects = &blocker;
+    w->object_count = 1u;
+    const bool blocked_cast = inq_world_cast_spell_by_id(w, 17u, 60, 0);
+    w->objects = NULL;
+    w->object_count = 0u;
+    CHECK(!blocked_cast && inq_world_summon_count(w) == 0u &&
+          w->mana == 200 && w->party_spell_cd == 0u);
+    const size_t first_summon = w->npc_count;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_spell_cd == 30u);
+    CHECK(!inq_world_cast_spell_by_id(w, 17u, 60, 0) && inq_world_summon_count(w) == 2u);
+    CHECK(inq_world_summon_count(w) == 2u);
+    CHECK(w->npc_count == first_summon + 2u);
+    CHECK(strcmp(w->npcs[first_summon].id, "PekelnyPes") == 0);
+    CHECK(strcmp(w->npcs[first_summon + 1u].id, "PekelnyPes") == 0);
+    w->selected_spell = 0u;
+    w->hotbar_slot = 0u;
+    for (unsigned t = 0u; t < 30u; ++t) inq_world_combat_tick(w);
+    CHECK(w->party_spell_cd == 0u);
+    CHECK(inq_world_cast_spell_by_id(w, 17u, 60, 0));
+    CHECK(w->party_spell_cd == 30u);
+    CHECK(inq_world_summon_count(w) == INQ_WORLD_MAX_SUMMONS);
+    for (unsigned t = 0u; t < 30u; ++t) inq_world_combat_tick(w);
+    CHECK(w->party_spell_cd == 0u);
+    for (unsigned cast = 3u; cast <= 5u; ++cast)
+        CHECK(!inq_world_cast_spell_by_id(w, 17u, 60, 0));
+    CHECK(inq_world_summon_count(w) == INQ_WORLD_MAX_SUMMONS);
+    for (size_t i = first_summon; i < w->npc_count; ++i) {
+        CHECK(w->npcs[i].is_summon && !w->npcs[i].hostile && w->npcs[i].summon_ticks > 0u);
+        CHECK(strcmp(w->npcs[i].id, "PekelnyPes") == 0);
+    }
+    enemy_b->x = 100;
+    enemy_b->hostile = true;
+    enemy_b->attack_cd = 10u;
+    inq_world_combat_tick(w);
+    CHECK(enemy_b->hp < enemy_b_hp);
+    CHECK(ally->attack_cd == 0u);
+
+    const size_t death_delta_count = w->level_delta_count;
+    for (size_t i = first_summon; i < w->npc_count; ++i)
+        w->npcs[i].summon_ticks = 1u;
+    w->log_count = 0u;
+    inq_world_combat_tick(w);
+    CHECK(inq_world_summon_count(w) == 0u && w->npc_count == first_summon);
+    CHECK(w->level_delta_count == death_delta_count);
+    CHECK_LOG("vanished.");
+
+    cmd.kind = INQ_CMD_PARTY_FOLLOW;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    ally->hp = 1;
+    enemy_b->x = ally->x + 10;
+    enemy_b->x_q16 = (int64_t)enemy_b->x * 65536;
+    enemy_b->combat_state = INQ_NPC_IDLE;
+    enemy_b->state_ticks = enemy_b->attack_cd = 0u;
+    enemy_b->attack_min = enemy_b->attack_max = 6;
+    w->log_count = 0u;
+    inq_world_combat_tick(w);
+    CHECK(ally->dead && ally->hp == 0);
+    CHECK(inq_world_combat_npc_is_dead_delta(w, ally->map_index));
+    CHECK_LOG("has been killed.");
+    CHECK(!inq_world_cast_spell_by_id(w, 49u, ally->x, ally->y));
+    CHECK(ally->dead);
+
+    w->player_class = INQ_CLASS_PRIEST;
+    CHECK(inq_world_spell_is_available(w, 17u) && inq_world_spell_is_available(w, 49u));
+    const int32_t mana_before = w->mana;
+    CHECK(!inq_world_cast_spell_by_id(w, 49u, ally->x, ally->y));
+    CHECK(ally->dead && w->mana == mana_before && w->party_spell_cd == 0u &&
+          inq_world_summon_count(w) == 0u);
+
+    ally->x = 60;
+    ally->x_q16 = 60 * 65536;
+    ally->y = 0;
+    ally->y_q16 = 0;
+    struct inq_world_object rev_door = {.kind = INQ_OBJ_DOOR, .x = 30, .y = 0, .opened = false};
+    w->objects = &rev_door;
+    w->object_count = 1u;
+    const bool rev_blocked = inq_world_cast_spell_by_id(w, 49u, ally->x, ally->y);
+    w->objects = NULL;
+    w->object_count = 0u;
+    CHECK(!rev_blocked && ally->dead && w->mana == mana_before && w->party_spell_cd == 0u &&
+          inq_world_summon_count(w) == 0u);
+
+    CHECK(!w->npcs[1].dead && w->npcs[1].hp > 0);
+    CHECK(inq_world_party_join_npc(w, 1u));
+    w->npcs[1].x = 120;
+    w->npcs[1].x_q16 = 120 * 65536;
+    w->npcs[1].y = 0;
+    w->npcs[1].y_q16 = 0;
+    w->npcs[1].dead = true;
+    w->npcs[1].hp = 0;
+    w->npcs[1].combat_state = INQ_NPC_DEAD;
+    w->npcs[1].moving = false;
+    w->npcs[1].state_ticks = 0u;
+    CHECK(inq_world_combat_record_death_delta(w, w->npcs[1].map_index));
+    enemy_b->hostile = false;
+    CHECK(inq_world_cast_spell_by_id(w, 49u, 120, 0));
+    CHECK(!w->npcs[1].dead && !inq_world_combat_npc_is_dead_delta(w, w->npcs[1].map_index) &&
+          ally->dead);
+    CHECK(inq_world_party_unjoin_npc(w, "TempAlly"));
+    w->mana = 200;
+    for (unsigned t = 0u; t < 30u; ++t) inq_world_combat_tick(w);
+    CHECK(w->party_spell_cd == 0u);
+
+    cmd = (struct inq_input_cmd){.kind = INQ_CMD_HOTBAR_SLOT, .param = 9u};
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->hotbar_slot == 9u);
+    cmd = (struct inq_input_cmd){
+        .kind = INQ_CMD_SECONDARY_ACTION, .param = 1u,
+        .x = ally->x - w->cam_x, .y = ally->y - w->cam_y,
+    };
+    CHECK(w->mana >= 32 && inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->party_spell_cd == 30u);
+    CHECK(!inq_world_cast_spell_by_id(w, 49u, 80, 0));
+    CHECK(!ally->dead && ally->hp == ally->max_hp / 2);
+    CHECK(!inq_world_combat_npc_is_dead_delta(w, ally->map_index));
+    CHECK(w->hotbar_slot == 9u);
+    inq_world_select_spell(w, 0u);
+    CHECK(w->hotbar_slot == 0u && w->selected_spell == 0u);
+    CHECK(inq_world_cast_spell(w, 0u, 60, 0));
+    for (unsigned t = 0u; t < 30u; ++t) inq_world_combat_tick(w);
+    CHECK(w->party_spell_cd == 0u);
+    CHECK(inq_world_cast_spell_by_id(w, 49u, 160, 0));
+    CHECK(w->party_spell_cd == 30u);
+    CHECK(inq_world_summon_count(w) == 1u && w->npc_count == first_summon + 1u);
+    const struct inq_world_npc *skeleton = &w->npcs[first_summon];
+    CHECK(strcmp(skeleton->id, "skeleton") == 0);
+    CHECK(skeleton->is_summon && !skeleton->hostile && skeleton->summon_ticks > 0u);
+
+    cmd.kind = INQ_CMD_PARTY_GUARD;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(ally->has_stay_anchor && w->party_forbid_potion);
+    w2 = calloc(1u, sizeof *w2);
+    CHECK(w2);
+    strcpy(w2->level_name, w->level_name);
+    w2->world_max_x = w->world_max_x;
+    w2->world_max_y = w->world_max_y;
+    ally->potion_cd = 17u;
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+    CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+    CHECK(inq_world_save_restore(w2, &decoded, 800u, 600u));
+    CHECK(w2->party_stance == INQ_PARTY_STANCE_STAY_HERE && w2->party_forbid_potion);
+    CHECK(w2->party_spell_cd == 30u);
+    CHECK(inq_world_party_count(w2) == 2u && inq_world_summon_count(w2) == 1u);
+    CHECK(w2->npc_count == w->npc_count && inq_world_npc_is_companion(w2, 0u));
+    CHECK(strcmp(w2->npcs[0].id, "Ally") == 0 && !w2->npcs[0].dead);
+    CHECK(w2->npcs[0].potion_cd == 17u);
+    CHECK(w2->npcs[0].has_stay_anchor && w2->npcs[0].stay_x == ally->stay_x);
+    CHECK(w2->npcs[0].stay_y == ally->stay_y);
+    CHECK(w2->npcs[first_summon].is_summon);
+    CHECK(w2->npcs[first_summon].summon_ticks == skeleton->summon_ticks);
+    CHECK(inq_world_combat_hash(w2) == inq_world_combat_hash(w));
+
+    cmd.kind = INQ_CMD_PARTY_FOLLOW;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(!ally->has_stay_anchor && ally->stay_x == 0 && ally->stay_y == 0);
+    inq_world_save_free(&save);
+    inq_world_save_free(&decoded);
+    free(buf);
+    buf = NULL;
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+    CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+    CHECK(inq_world_save_restore(w2, &decoded, 800u, 600u));
+    CHECK(inq_world_combat_hash(w2) == inq_world_combat_hash(w));
+
+    const size_t script_idx = w->npc_count++;
+    CHECK(script_idx < INQ_WORLD_MAX_NPCS);
+    w->npcs[script_idx] = (struct inq_world_npc){
+        .id = "ScriptAlly", .map_index = SIZE_MAX, .chr_index = -1,
+        .x = 250, .y = 0, .x_q16 = 250 * INT64_C(65536), .y_q16 = 0,
+        .level = 1, .hp = 1, .max_hp = 20, .attack_min = 2, .attack_max = 4,
+        .vis_range = 320, .combat_state = INQ_NPC_IDLE,
+    };
+    CHECK(inq_world_party_join_npc(w, script_idx));
+    CHECK(w->npcs[script_idx].map_index >= INQ_WORLD_COMPANION_MAP_INDEX_BASE &&
+          w->npcs[script_idx].map_index < INQ_FMT_MAP_MAX_RECORDS);
+    enemy_b->dead = false;
+    enemy_b->hp = enemy_b->max_hp = 200;
+    enemy_b->x = 260;
+    enemy_b->y = 0;
+    enemy_b->x_q16 = 260 * INT64_C(65536);
+    enemy_b->y_q16 = 0;
+    enemy_b->vis_range = 320;
+    enemy_b->attack_cd = 0u;
+    enemy_b->state_ticks = 0u;
+    enemy_b->combat_state = INQ_NPC_IDLE;
+    enemy_b->attack_min = enemy_b->attack_max = 6;
+    enemy_b->hostile = true;
+    inq_world_combat_tick(w);
+    CHECK(w->npcs[script_idx].dead && w->npcs[script_idx].hp == 0 &&
+          inq_world_combat_npc_is_dead_delta(w, w->npcs[script_idx].map_index));
+    inq_world_save_free(&save);
+    inq_world_save_free(&decoded);
+    free(buf);
+    buf = NULL;
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+    CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+    CHECK(inq_world_save_restore(w2, &decoded, 800u, 600u));
+    CHECK(w2->npcs[script_idx].dead &&
+          w2->npcs[script_idx].map_index == w->npcs[script_idx].map_index);
+
+    w->npcs[script_idx].dead = false;
+    w->npcs[script_idx].hp = 1;
+    w->npcs[script_idx].combat_state = INQ_NPC_IDLE;
+    w->npcs[script_idx].state_ticks = 0u;
+    w->npcs[script_idx].map_index = SIZE_MAX;
+    enemy_b->attack_cd = 0u;
+    enemy_b->state_ticks = 0u;
+    enemy_b->combat_state = INQ_NPC_IDLE;
+    const size_t prev_deltas = w->level_delta_count;
+    inq_world_combat_tick(w);
+    CHECK(w->npcs[script_idx].dead && w->npcs[script_idx].hp == 0 &&
+          w->level_delta_count == prev_deltas);
+
+    CHECK(!w->npcs[0].is_synthetic && w->npcs[first_summon].is_synthetic);
+    w->level_map.npc_count = INQ_WORLD_COMPANION_MAP_INDEX_BASE + 2u;
+    const size_t nb_idx = w->npc_count++;
+    CHECK(nb_idx < INQ_WORLD_MAX_NPCS);
+    w->npcs[nb_idx] = (struct inq_world_npc){
+        .id = "NativeBoundAlly", .map_index = SIZE_MAX, .chr_index = -1,
+        .level = 1, .hp = 20, .max_hp = 20, .combat_state = INQ_NPC_IDLE,
+    };
+    const bool nb_joined = inq_world_party_join_npc(w, nb_idx);
+    w->level_map.npc_count = 0u;
+    CHECK(nb_joined &&
+          w->npcs[nb_idx].map_index >= INQ_WORLD_COMPANION_MAP_INDEX_BASE + 2u &&
+          w->npcs[nb_idx].map_index < INQ_WORLD_SUMMON_MAP_INDEX_BASE);
+
+    if (gd && gd[0]) {
+        inq_world_save_free(&save);
+        inq_world_save_free(&decoded);
+        free(buf);
+        buf = NULL;
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw);
+        CHECK(inq_world_init_ex(gw, gd, &(struct inq_world_create_opts){
+            .level_name = "hillbrandt", .player_class = INQ_CLASS_PRIEST,
+        }, 800u, 600u));
+        size_t companions[9];
+        char companion_ids[9][sizeof gw->npcs[0].id];
+        char companion_lower[9][sizeof gw->npcs[0].id];
+        size_t count = 0u;
+        for (size_t i = 0u; i < gw->npc_count && count < 9u; ++i) {
+            const struct inq_world_npc *npc = &gw->npcs[i];
+            if (npc->dead || npc->chr_index < 0 || npc->map_index == SIZE_MAX || !npc->id[0])
+                continue;
+            strcpy(companion_lower[count], npc->id);
+            for (char *c = companion_lower[count]; *c; ++c) {
+                if (*c >= 'A' && *c <= 'Z')
+                    *c = (char)(*c + ('a' - 'A'));
+            }
+            size_t j = 0u;
+            while (j < count && strcmp(companion_lower[j], companion_lower[count]) != 0)
+                ++j;
+            if (j == count) {
+                strcpy(companion_ids[count], npc->id);
+                companions[count++] = i;
+            }
+        }
+        CHECK(count == 9u);
+        for (size_t i = 0u; i < count; ++i)
+            CHECK(inq_world_party_join_npc(gw, companions[i]));
+        gw->npcs[companions[0]].hp = 19;
+        gw->npcs[companions[0]].potion_cd = 42u;
+        gw->npcs[companions[8]].hp = 17;
+
+        gw->mana = 200;
+        const size_t hill_hound = gw->npc_count;
+        CHECK(inq_world_cast_spell_by_id(gw, 17u, gw->player_x + 40, gw->player_y));
+        CHECK(gw->party_spell_cd == 30u);
+        CHECK(hill_hound < gw->npc_count && gw->npcs[hill_hound].is_summon);
+        CHECK(strcmp(gw->npcs[hill_hound].id, "PekelnyPes") == 0);
+        CHECK(gw->npcs[hill_hound].chr_index >= 0);
+        gw->npcs[hill_hound].hp = 7;
+        int32_t second_hound = inq_world_summon_ally(gw, "PekelnyPes", gw->player_x + 64, gw->player_y, 600u);
+        CHECK(second_hound > (int32_t)hill_hound);
+        CHECK(gw->npcs[hill_hound].hp == 7 && !gw->npcs[hill_hound].hostile);
+        CHECK(gw->npcs[hill_hound].exp_gain == 0 && gw->npcs[hill_hound].min_money == 0 && gw->npcs[hill_hound].max_money == 0);
+        CHECK(gw->npcs[second_hound].is_summon && !gw->npcs[second_hound].hostile && gw->npcs[second_hound].chr_index >= 0);
+        CHECK(gw->npcs[second_hound].hp == gw->npcs[second_hound].max_hp && gw->npcs[second_hound].hp > 7);
+        CHECK(inq_world_change_level(gw, "muc1", true, 385, 285, 800u, 600u));
+        CHECK(inq_world_summon_count(gw) == 0u);
+        const size_t carried_party_count = inq_world_party_count(gw);
+        CHECK(carried_party_count >= 9u);
+        size_t ci = SIZE_MAX, ninth = SIZE_MAX;
+        for (size_t i = 0u; i < gw->npc_count; ++i) {
+            if (!inq_world_npc_is_companion(gw, i))
+                continue;
+            if (strcmp(gw->npcs[i].id, companion_ids[0]) == 0)
+                ci = i;
+            if (strcmp(gw->npcs[i].id, companion_ids[8]) == 0)
+                ninth = i;
+        }
+        CHECK(ci < gw->npc_count && gw->npcs[ci].chr_index >= 0 &&
+              gw->npcs[ci].hp == 19 && gw->npcs[ci].potion_cd == 42u);
+        CHECK(gw->party_spell_cd == 30u);
+        CHECK(!inq_world_cast_spell_by_id(gw, 17u, gw->player_x + 40, gw->player_y));
+        for (unsigned t = 0u; t < 30u; ++t) inq_world_combat_tick(gw);
+        CHECK(gw->party_spell_cd == 0u);
+        const uint16_t saved_pcd = gw->npcs[ci].potion_cd;
+        CHECK(saved_pcd == 12u);
+        CHECK(ninth < gw->npc_count && gw->npcs[ninth].chr_index >= 0 && gw->npcs[ninth].hp == 17);
+        const size_t companion_map_index = gw->npcs[ci].map_index;
+        CHECK(companion_map_index >= INQ_WORLD_COMPANION_MAP_INDEX_BASE);
+        char companion_id[sizeof gw->npcs[0].id];
+        strcpy(companion_id, gw->npcs[ci].id);
+
+        gw->mana = 200;
+        const size_t muc_hound = gw->npc_count;
+        CHECK(inq_world_cast_spell_by_id(gw, 17u, gw->player_x + 40, gw->player_y));
+        CHECK(gw->party_spell_cd == 30u);
+        CHECK(muc_hound < gw->npc_count && gw->npcs[muc_hound].is_summon);
+        const size_t summon_count = inq_world_summon_count(gw);
+        const uint16_t summon_ticks = gw->npcs[muc_hound].summon_ticks;
+        const size_t summon_map_index = gw->npcs[muc_hound].map_index;
+        CHECK(summon_count > 0u && summon_ticks > 0u);
+        if (gw->mana > gw->max_mana)
+            gw->mana = gw->max_mana;
+        CHECK(inq_world_save_capture(gw, &save));
+        CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+        CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+        CHECK(inq_world_save_restore(gw, &decoded, 800u, 600u));
+        CHECK(gw->party_spell_cd == 30u);
+        CHECK(strcmp(gw->level_name, "muc1") == 0);
+        CHECK(inq_world_summon_count(gw) == summon_count);
+        CHECK(inq_world_party_count(gw) == carried_party_count + summon_count);
+        bool companion_restored = false, summon_restored = false;
+        for (size_t i = 0u; i < gw->npc_count; ++i) {
+            const struct inq_world_npc *npc = &gw->npcs[i];
+            if (npc->map_index == companion_map_index) {
+                companion_restored = inq_world_npc_is_companion(gw, i) &&
+                    strcmp(npc->id, companion_id) == 0 && npc->chr_index >= 0 && !npc->dead &&
+                    npc->hp == 19 && npc->potion_cd == saved_pcd;
+            }
+            if (npc->map_index == summon_map_index) {
+                summon_restored = npc->is_summon && !npc->hostile && !npc->dead &&
+                    strcmp(npc->id, "PekelnyPes") == 0 && npc->chr_index >= 0 &&
+                    npc->summon_ticks == summon_ticks;
+            }
+        }
+        CHECK(companion_restored && summon_restored);
+
+        ci = 0u;
+        while (ci < gw->npc_count && gw->npcs[ci].map_index != companion_map_index)
+            ++ci;
+        CHECK(ci < gw->npc_count);
+        gw->npcs[ci].dead = true;
+        gw->npcs[ci].hp = 0;
+        gw->npcs[ci].combat_state = INQ_NPC_DEAD;
+        gw->npcs[ci].moving = false;
+        gw->npcs[ci].state_ticks = 0u;
+        CHECK(inq_world_combat_record_death_delta(gw, companion_map_index));
+
+        CHECK(inq_world_change_level(gw, "hillbrandt", false, 0, 0, 800u, 600u));
+        size_t native_ci = 0u;
+        while (native_ci < gw->npc_count && strcmp(gw->npcs[native_ci].id, companion_id) != 0)
+            ++native_ci;
+        CHECK(native_ci < gw->npc_count);
+        CHECK(gw->npcs[native_ci].dead);
+        CHECK(!inq_world_companion_joined(gw, companion_id));
+        CHECK(!inq_world_npc_is_companion(gw, native_ci));
+        CHECK(inq_world_npc_is_fallen_companion(gw, native_ci));
+        CHECK(inq_world_combat_npc_is_dead_delta(gw, gw->npcs[native_ci].map_index));
+
+        ninth = 0u;
+        while (ninth < gw->npc_count && strcmp(gw->npcs[ninth].id, companion_ids[8]) != 0)
+            ++ninth;
+        CHECK(ninth < gw->npc_count);
+        CHECK(!gw->npcs[ninth].dead && inq_world_npc_is_companion(gw, ninth));
+
+        if (gw->mana > gw->max_mana)
+            gw->mana = gw->max_mana;
+        inq_world_save_free(&save);
+        inq_world_save_free(&decoded);
+        free(buf);
+        buf = NULL;
+        CHECK(inq_world_save_capture(gw, &save));
+        CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+        CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+        CHECK(inq_world_save_restore(gw, &decoded, 800u, 600u));
+
+        CHECK(inq_world_change_level(gw, "muc1", true, 385, 285, 800u, 600u));
+        CHECK(!inq_world_combat_npc_is_dead_delta(gw, companion_map_index));
+        size_t recreated_ci = SIZE_MAX;
+        ninth = SIZE_MAX;
+        for (size_t i = 0u; i < gw->npc_count; ++i) {
+            const struct inq_world_npc *npc = &gw->npcs[i];
+            CHECK(!(strcmp(npc->id, companion_id) == 0 && !npc->dead));
+            if (strcmp(npc->id, companion_id) == 0)
+                recreated_ci = i;
+            if (inq_world_npc_is_companion(gw, i) && strcmp(npc->id, companion_ids[8]) == 0)
+                ninth = i;
+        }
+        CHECK(recreated_ci < gw->npc_count);
+        CHECK(gw->npcs[recreated_ci].dead);
+        CHECK(inq_world_npc_is_fallen_companion(gw, recreated_ci));
+        CHECK(inq_world_combat_npc_is_dead_delta(gw, gw->npcs[recreated_ci].map_index));
+        CHECK(ninth < gw->npc_count && !gw->npcs[ninth].dead && gw->npcs[ninth].hp == 17);
+
+        CHECK(inq_world_change_level(gw, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(inq_world_combat_record_death_delta(gw, INQ_WORLD_COMPANION_MAP_INDEX_BASE));
+        CHECK(gw->level_delta_count > 0u);
+        struct inq_world_level_delta *delta = &gw->level_deltas[gw->level_delta_count - 1u];
+        CHECK(delta->kind == 4u && delta->map_index == INQ_WORLD_COMPANION_MAP_INDEX_BASE);
+        strcpy(delta->level_name, "muc1");
+        CHECK(inq_world_change_level(gw, "muc1", true, 385, 285, 800u, 600u));
+        CHECK(inq_world_combat_npc_is_dead_delta(gw, INQ_WORLD_COMPANION_MAP_INDEX_BASE));
+        ninth = SIZE_MAX;
+        for (size_t i = 0u; i < gw->npc_count; ++i) {
+            if (!inq_world_npc_is_companion(gw, i))
+                continue;
+            CHECK(gw->npcs[i].map_index != INQ_WORLD_COMPANION_MAP_INDEX_BASE);
+            if (strcmp(gw->npcs[i].id, companion_ids[8]) == 0)
+                ninth = i;
+        }
+        CHECK(ninth < gw->npc_count && !gw->npcs[ninth].dead);
+
+        inq_world_save_free(&save);
+        inq_world_save_free(&decoded);
+        free(buf);
+        buf = NULL;
+        CHECK(inq_world_save_capture(gw, &save));
+        CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+        CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+        CHECK(inq_world_save_restore(gw, &decoded, 800u, 600u));
+
+        CHECK(inq_world_change_level(gw, "hillbrandt", false, 0, 0, 800u, 600u));
+        native_ci = 0u;
+        while (native_ci < gw->npc_count && strcmp(gw->npcs[native_ci].id, companion_id) != 0)
+            ++native_ci;
+        CHECK(native_ci < gw->npc_count);
+        CHECK(gw->npcs[native_ci].dead);
+        const size_t native_mi = gw->npcs[native_ci].map_index;
+        const int32_t expected_hp = gw->npcs[native_ci].max_hp > 1 ? gw->npcs[native_ci].max_hp / 2 : 1;
+        gw->mana = 200;
+        for (unsigned t = 0u; t < 30u; ++t) inq_world_combat_tick(gw);
+        CHECK(gw->party_spell_cd == 0u);
+        gw->player_x = gw->npcs[native_ci].x;
+        gw->player_y = gw->npcs[native_ci].y;
+        gw->player_x_q16 = gw->npcs[native_ci].x_q16;
+        gw->player_y_q16 = gw->npcs[native_ci].y_q16;
+        CHECK(inq_world_cast_spell_by_id(gw, 49u, gw->npcs[native_ci].x, gw->npcs[native_ci].y));
+        CHECK(gw->party_spell_cd == 30u);
+        CHECK(!gw->npcs[native_ci].dead && gw->npcs[native_ci].hp == expected_hp);
+        CHECK(!inq_world_combat_npc_is_dead_delta(gw, native_mi));
+        CHECK(inq_world_companion_joined(gw, companion_id));
+
+        CHECK(inq_world_change_level(gw, "muc1", true, 385, 285, 800u, 600u));
+        CHECK(gw->npc_count < INQ_WORLD_MAX_NPCS);
+        const size_t synth_idx = gw->npc_count++;
+        gw->npcs[synth_idx] = (struct inq_world_npc){
+            .id = "PekelnyPes",
+            .vis_name = "PekelnyPes",
+            .x = gw->player_x,
+            .y = gw->player_y,
+            .x_q16 = (int64_t)gw->player_x * 65536,
+            .y_q16 = (int64_t)gw->player_y * 65536,
+            .dir = 6u,
+            .chr_index = -1,
+            .map_index = SIZE_MAX,
+            .is_synthetic = true,
+            .level = 1,
+            .max_hp = 40,
+            .hp = 1,
+            .vis_range = 320,
+            .combat_state = INQ_NPC_IDLE,
+        };
+        CHECK(inq_world_party_join_npc(gw, synth_idx));
+        const size_t synth_mi = gw->npcs[synth_idx].map_index;
+        const int32_t synth_x = gw->npcs[synth_idx].x;
+        const int32_t synth_y = gw->npcs[synth_idx].y;
+        CHECK(synth_mi >= INQ_WORLD_COMPANION_MAP_INDEX_BASE && synth_mi < INQ_FMT_MAP_MAX_RECORDS);
+        CHECK(gw->npcs[synth_idx].is_synthetic);
+        CHECK(inq_world_companion_joined(gw, "PekelnyPes"));
+
+        gw->npcs[synth_idx].dead = true;
+        gw->npcs[synth_idx].hp = 0;
+        gw->npcs[synth_idx].combat_state = INQ_NPC_DEAD;
+        gw->npcs[synth_idx].moving = false;
+        CHECK(inq_world_combat_record_death_delta(gw, synth_mi));
+
+        CHECK(inq_world_change_level(gw, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(!inq_world_companion_joined(gw, "PekelnyPes"));
+        for (size_t i = 0u; i < gw->npc_count; ++i) {
+            if (strcmp(gw->npcs[i].id, "PekelnyPes") == 0) {
+                CHECK(!inq_world_npc_is_companion(gw, i));
+                CHECK(!inq_world_npc_is_fallen_companion(gw, i));
+            }
+        }
+
+        CHECK(inq_world_change_level(gw, "muc1", true, 385, 285, 800u, 600u));
+        size_t corp = 0u;
+        while (corp < gw->npc_count &&
+               (gw->npcs[corp].is_summon || strcmp(gw->npcs[corp].id, "PekelnyPes") != 0))
+            ++corp;
+        CHECK(corp < gw->npc_count);
+        CHECK(gw->npcs[corp].dead && gw->npcs[corp].is_synthetic);
+        CHECK(gw->npcs[corp].x == synth_x && gw->npcs[corp].y == synth_y);
+        CHECK(inq_world_npc_is_fallen_companion(gw, corp));
+        CHECK(inq_world_combat_npc_is_dead_delta(gw, gw->npcs[corp].map_index));
+
+        if (gw->mana > gw->max_mana)
+            gw->mana = gw->max_mana;
+        inq_world_save_free(&save);
+        inq_world_save_free(&decoded);
+        free(buf);
+        buf = NULL;
+        CHECK(inq_world_save_capture(gw, &save));
+        CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+        CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+        CHECK(inq_world_save_restore(gw, &decoded, 800u, 600u));
+        CHECK(strcmp(gw->level_name, "muc1") == 0);
+        corp = 0u;
+        while (corp < gw->npc_count &&
+               (gw->npcs[corp].is_summon || strcmp(gw->npcs[corp].id, "PekelnyPes") != 0))
+            ++corp;
+        CHECK(corp < gw->npc_count);
+        CHECK(gw->npcs[corp].dead && gw->npcs[corp].is_synthetic);
+        CHECK(inq_world_npc_is_fallen_companion(gw, corp));
+        const size_t corp_mi = gw->npcs[corp].map_index;
+
+        for (unsigned t = 0u; t < 30u; ++t) inq_world_combat_tick(gw);
+        CHECK(gw->party_spell_cd == 0u);
+        gw->player_x = gw->npcs[corp].x;
+        gw->player_y = gw->npcs[corp].y;
+        gw->player_x_q16 = gw->npcs[corp].x_q16;
+        gw->player_y_q16 = gw->npcs[corp].y_q16;
+        gw->mana = 200;
+        CHECK(inq_world_cast_spell_by_id(gw, 49u, gw->npcs[corp].x, gw->npcs[corp].y));
+        CHECK(!gw->npcs[corp].dead && !gw->npcs[corp].is_summon);
+        CHECK(!inq_world_combat_npc_is_dead_delta(gw, corp_mi));
+        CHECK(inq_world_companion_joined(gw, "PekelnyPes"));
+        CHECK(inq_world_npc_is_companion(gw, corp));
+
+        CHECK(inq_world_change_level(gw, "hillbrandt", false, 0, 0, 800u, 600u));
+        size_t carried_synth = 0u;
+        while (carried_synth < gw->npc_count &&
+               (strcmp(gw->npcs[carried_synth].id, "PekelnyPes") != 0 ||
+                !inq_world_npc_is_companion(gw, carried_synth)))
+            ++carried_synth;
+        CHECK(carried_synth < gw->npc_count);
+        CHECK(!gw->npcs[carried_synth].dead && gw->npcs[carried_synth].chr_index >= 0);
+    }
+
+    result = 0;
+cleanup:
+    free(buf);
+    inq_world_save_free(&decoded);
+    inq_world_save_free(&save);
+    inq_world_destroy(gw);
+    free(gw);
+    inq_world_destroy(w2);
+    free(w2);
     inq_world_destroy(w);
     free(w);
 #undef CHECK_LOG

@@ -741,7 +741,12 @@ static void push_actors(struct inq_scene *scene, struct inq_world *world,
             continue;
         push_actor(scene, npc->y, sv, sx - (int64_t)(sv.w / 2u),
                    sy - (int64_t)sv.h + 8, flip_x, vw, vh);
-        if (npc->hostile && !npc->dead && npc->max_hp > 0) {
+        bool is_party = inq_world_is_party_member(world, n);
+        if ((is_party || npc->hostile) && !npc->dead && npc->max_hp > 0) {
+            struct inq_rgba8 color = npc->hostile
+                ? (struct inq_rgba8){ 200u, 40u, 42u, 255u }
+                : (npc->is_summon ? (struct inq_rgba8){ 70u, 170u, 235u, 255u }
+                                  : (struct inq_rgba8){ 55u, 195u, 75u, 255u });
             int32_t hp = npc->hp > npc->max_hp ? npc->max_hp : npc->hp;
             int64_t y = sy - h + 2;
             (void)inq_scene_push_rect(scene, 2u, 0,
@@ -751,7 +756,7 @@ static void push_actors(struct inq_scene *scene, struct inq_world *world,
             if (fill_w > 0u)
                 (void)inq_scene_push_rect(scene, 2u, 0,
                     (struct inq_rect_i32){ clamp_i32(sx - 17), clamp_i32(y + 1), fill_w, 2u },
-                    (struct inq_rgba8){ 200u, 40u, 42u, 255u });
+                    color);
         }
     }
 
@@ -3038,6 +3043,62 @@ static void push_stealth_status_pill(struct inq_scene *scene, struct inq_world *
                         label, panel_gold);
 }
 
+static void push_party_status_panel(struct inq_scene *scene, struct inq_world *world,
+                                    uint32_t vw)
+{
+    size_t members[4];
+    size_t mcount = 0u;
+    size_t total = inq_world_party_count(world);
+    for (size_t i = 0u; i < world->npc_count && mcount < 4u && mcount < total; ++i) {
+        if (inq_world_is_party_member(world, i))
+            members[mcount++] = i;
+    }
+
+    size_t rows = 1u + mcount;
+    uint32_t card_w = 228u, card_h = (uint32_t)(10u + rows * 16u);
+    int32_t card_x = vw > card_w + 12u ? (int32_t)(vw - card_w - 12u) : 12;
+    int32_t card_y = 12;
+    (void)inq_scene_push_rect(scene, 3u, 28,
+                              (struct inq_rect_i32){ card_x - 1, card_y - 1, card_w + 2u, card_h + 2u },
+                              (struct inq_rgba8){ 145u, 120u, 65u, 235u });
+    (void)inq_scene_push_rect(scene, 3u, 29,
+                              (struct inq_rect_i32){ card_x, card_y, card_w, card_h },
+                              (struct inq_rgba8){ 20u, 18u, 24u, 225u });
+
+    struct panel_text text;
+    if (!load_modal_text(&text, scene, world))
+        return;
+
+    static const char *const stances[] = { "Charge", "Hold", "Stay", "Attack", "Help" };
+    const char *stance = world->party_stance <= INQ_PARTY_STANCE_HELP_ME
+        ? stances[world->party_stance] : stances[INQ_PARTY_STANCE_CHARGE];
+    char line[64];
+    snprintf(line, sizeof line, "PARTY: %s [D:%s]", stance,
+             world->party_forbid_potion ? "NoPot" : "Pot");
+    push_modal_line(text, (struct inq_rect_i32){ card_x + 8, card_y + 4, card_w - 16u, 16u },
+                    line, panel_gold);
+
+    for (size_t k = 0u; k < mcount; ++k) {
+        const struct inq_world_npc *npc = &world->npcs[members[k]];
+        const char *name = npc->vis_name[0] ? npc->vis_name : npc->id;
+        struct inq_rgba8 color = panel_cream;
+        if (npc->dead) {
+            snprintf(line, sizeof line, "%.14s [DEAD]", name);
+            color = (struct inq_rgba8){ 205u, 95u, 95u, 255u };
+        } else if (npc->is_summon) {
+            snprintf(line, sizeof line, "%.14s %" PRId32 "/%" PRId32 " %us",
+                     name, npc->hp, npc->max_hp, (unsigned)((npc->summon_ticks + 29u) / 30u));
+            color = (struct inq_rgba8){ 145u, 205u, 245u, 255u };
+        } else {
+            snprintf(line, sizeof line, "%.14s %" PRId32 "/%" PRId32,
+                     name, npc->hp, npc->max_hp);
+        }
+        int32_t y = card_y + 4 + (int32_t)(k + 1u) * 16;
+        push_modal_line(text, (struct inq_rect_i32){ card_x + 8, y, card_w - 16u, 16u },
+                        line, color);
+    }
+}
+
 void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
                             uint32_t vw, uint32_t vh, int32_t cursor_x, int32_t cursor_y,
                             int32_t ui_screen, bool paused, int32_t scroll_offset,
@@ -3064,6 +3125,10 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
         overlay_fn(scene, overlay_ctx);
     if (ui_screen == 0 && (world->stealth_active || world->steal_mode))
         push_stealth_status_pill(scene, world);
+    if (ui_screen == 0 && (inq_world_party_count(world) > 0u ||
+                          world->party_stance != INQ_PARTY_STANCE_CHARGE ||
+                          world->party_forbid_potion))
+        push_party_status_panel(scene, world, vw);
     if (ui_screen != 0 || (paused && !overlay_fn)) {
         const struct inq_lgfx_node *unislots =
             inq_world_find_ui_child(world->ui_gfx.children, world->ui_gfx.child_count, "unislots_uic");
