@@ -536,6 +536,21 @@ const struct inq_pro *inq_world_load_pro(struct inq_world *w, const char *proj_n
     return &entry->pro;
 }
 
+void inq_world_combat_restore_vital(int32_t *value, int32_t cap, int64_t amount)
+{
+    restore_vital(value, cap, amount);
+}
+
+int32_t inq_world_combat_effective_spell_cost(const struct inq_world *w, int32_t base_cost)
+{
+    return effective_spell_cost(w, base_cost);
+}
+
+void inq_world_combat_maybe_clear_exhaustion(struct inq_world *w)
+{
+    maybe_clear_exhaustion(w);
+}
+
 void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int32_t *out_max)
 {
     if (!w) {
@@ -582,8 +597,10 @@ void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int
         scaled_low = scaled_low * pct / 100;
         scaled_high = scaled_high * pct / 100;
     }
-    low = clamp_i32(scaled_low);
-    high = clamp_i32(scaled_high);
+    int32_t magic_bonus = (w->buff_berserk_ticks > 0u ? 12 : 0) +
+                          (w->buff_archangel_ticks > 0u ? 8 : 0);
+    low = clamp_i32(scaled_low + magic_bonus);
+    high = clamp_i32(scaled_high + magic_bonus);
     if (low < 1)
         low = 1;
     if (out_min)
@@ -631,6 +648,8 @@ int32_t inq_world_player_armor(const struct inq_world *w)
         armor = armor * 125 / 100;
     if (w->exhausted)
         armor -= 4;
+    armor += (w->buff_stone_skin_ticks > 0u ? 25 : 0) +
+             (w->buff_protection_ticks > 0u ? 15 : 0);
     return armor < 0 ? 0 : clamp_i32(armor);
 }
 
@@ -650,6 +669,9 @@ int32_t inq_world_player_attack_rating(const struct inq_world *w)
         atk += 10;
     if (w->exhausted)
         atk -= inq_world_flagellant_skill(w) >= 1 ? 8 : 15;
+    atk += (w->buff_bless_ticks > 0u ? 15 : 0) +
+           (w->buff_berserk_ticks > 0u ? 25 : 0) +
+           (w->buff_archangel_ticks > 0u ? 25 : 0);
     return atk < 1 ? 1 : clamp_i32(atk);
 }
 
@@ -669,6 +691,8 @@ int32_t inq_world_player_defense_rating(const struct inq_world *w)
         def = def * 130 / 100;
     if (w->exhausted)
         def -= 10;
+    def += (w->buff_archangel_ticks > 0u ? 25 : 0) -
+           (w->buff_berserk_ticks > 0u ? 20 : 0);
     return def < 0 ? 0 : clamp_i32(def);
 }
 
@@ -680,18 +704,25 @@ int32_t inq_world_player_resist(const struct inq_world *w, enum inq_damage_type 
     switch (type) {
     case INQ_DMG_PHYSICAL: {
         int32_t armor = inq_world_armor_skill(w) * 2;
-        res = (armor > 40 ? 40 : armor) + (w->defense_skill_ticks > 0u ? 15 : 0);
+        res = (armor > 40 ? 40 : armor) + (w->defense_skill_ticks > 0u ? 15 : 0) +
+              (w->buff_protection_ticks > 0u ? 15 : 0);
         break;
     }
     case INQ_DMG_FIRE:
     case INQ_DMG_FROST:
     case INQ_DMG_LIGHTNING:
         res = inq_world_holy_protection_skill(w) * 3 + (w->buff_shield_ticks > 0u ? 5 : 0);
+        if ((type == INQ_DMG_FIRE && w->buff_res_fire_ticks > 0u) ||
+            (type == INQ_DMG_FROST && w->buff_res_frost_ticks > 0u) ||
+            (type == INQ_DMG_LIGHTNING && w->buff_res_lightning_ticks > 0u))
+            res += 35;
         break;
     case INQ_DMG_POISON:
         res = w->con / 2 + (inq_world_sturdiness_skill(w) >= 16 ? 25 : 0);
         if (w->script_flag_count > 0u && inq_world_potion_buff_ticks(w, "cle") > 0)
             res += 30;
+        if (w->buff_res_poison_ticks > 0u)
+            res += 35;
         break;
     case INQ_DMG_MAGIC:
         res = (int64_t)w->intel + inq_world_holy_protection_skill(w) * 3 +
@@ -702,6 +733,10 @@ int32_t inq_world_player_resist(const struct inq_world *w, enum inq_damage_type 
     default:
         return 0;
     }
+    if (w->buff_solid_faith_ticks > 0u)
+        res += type == INQ_DMG_MAGIC ? 20 : 15;
+    if (w->buff_archangel_ticks > 0u)
+        res += type == INQ_DMG_MAGIC ? 25 : 20;
     if (res < -50)
         return -50;
     return res > 90 ? 90 : (int32_t)res;
@@ -922,6 +957,18 @@ rollback:
     return false;
 }
 
+static void player_facing_delta(uint8_t player_dir, int32_t *out_dx, int32_t *out_dy);
+static bool within_radius(int64_t dx, int64_t dy, int32_t radius);
+
+static bool item_id_has_prefix(const char *id, const char *prefix)
+{
+    while (*prefix) {
+        if (ascii_lower(*id++) != *prefix++)
+            return false;
+    }
+    return true;
+}
+
 bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
 {
     if (!w || w->hp <= 0 || inv_idx >= w->inventory_count)
@@ -1029,6 +1076,52 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
         inq_world_push_audio_cue(w, INQ_SFX_POTION, 0u, NULL);
         return true;
     }
+    const char *id = item->item_id;
+    int32_t school = -1;
+    if (def && def->type == 15u) {
+        school = def->magic_type;
+    } else if (!def && item_id_has_prefix(id, "magickakniha") &&
+               id[12] >= '1' && id[12] <= '7' && id[13] == '\0') {
+        school = id[12] - '1';
+    }
+    if ((def && def->type == 15u) || school >= 0) {
+        if ((unsigned)school >= INQ_MAGIC_SCHOOL_COUNT ||
+            !inq_world_learn_magic_school(w, (enum inq_magic_school)school))
+            return false;
+        consume_item(w, inv_idx);
+        return true;
+    }
+    if (def ? def->type == 16u :
+        item_id_has_prefix(id, "magickysvitek") && id[13] == '\0') {
+        if (!inq_world_learn_next_eligible_spell(w))
+            return false;
+        consume_item(w, inv_idx);
+        return true;
+    }
+    if (def ? def->type == 4u :
+        item_id_has_prefix(id, "pecet") && id[5] >= '1' && id[5] <= '9' && id[6] == '\0') {
+        int32_t fx, fy;
+        player_facing_delta(w->player_dir, &fx, &fy);
+        int32_t tx = clamp_i32((int64_t)w->player_x + fx * 48);
+        int32_t ty = clamp_i32((int64_t)w->player_y + fy * 48);
+        int64_t closest_dist_sq = 360 * 360 + 1;
+        for (size_t i = 0; i < w->npc_count; ++i) {
+            const struct inq_world_npc *npc = &w->npcs[i];
+            if (npc->dead || !npc->hostile)
+                continue;
+            int64_t dx = (int64_t)npc->x - w->player_x;
+            int64_t dy = (int64_t)npc->y - w->player_y;
+            if (!within_radius(dx, dy, 360))
+                continue;
+            int64_t dist_sq = dx * dx + dy * dy;
+            if (dist_sq < closest_dist_sq) {
+                closest_dist_sq = dist_sq;
+                tx = npc->x;
+                ty = npc->y;
+            }
+        }
+        return inq_world_cast_seal(w, inv_idx, tx, ty);
+    }
     enum inq_equip_slot slot = INQ_EQUIP_COUNT;
     if (def != NULL) {
         if (def->req_level > w->level)
@@ -1126,6 +1219,7 @@ void inq_world_select_spell(struct inq_world *w, uint8_t slot)
 {
     if (w && slot < INQ_WORLD_CLASS_SPELLS) {
         w->selected_spell = slot;
+        w->selected_catalog_spell = 0u;
         if (w->hotbar_slot >= INQ_WORLD_CLASS_SPELLS)
             w->hotbar_slot = slot;
     }
@@ -1543,6 +1637,8 @@ static bool apply_npc_damage_typed(struct inq_world *w, size_t npc_index, int32_
         if (dmg < 1)
             dmg = 1;
     }
+    if (npc->debuff_curse_ticks > 0u)
+        dmg = clamp_i32(dmg * INT64_C(120) / 100);
     int64_t hp = (int64_t)npc->hp - dmg;
     if (hp > 0) {
         npc->hp = (int32_t)hp;
@@ -1585,6 +1681,20 @@ static bool apply_npc_damage_typed(struct inq_world *w, size_t npc_index, int32_
     return true;
 }
 
+bool inq_world_combat_apply_npc_damage_typed(struct inq_world *w, size_t npc_index,
+                                             int32_t raw_dmg, enum inq_damage_type dmg_type,
+                                             bool is_melee)
+{
+    if (!w || (unsigned)dmg_type >= INQ_DMG_TYPE_COUNT)
+        return false;
+    return apply_npc_damage_typed(w, npc_index, raw_dmg, dmg_type, is_melee);
+}
+
+uint64_t inq_world_combat_next_rng(struct inq_world *w)
+{
+    return next_rng(w);
+}
+
 static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_dmg,
                              bool is_melee)
 {
@@ -1605,6 +1715,12 @@ static void maybe_break_stealth_after_action(struct inq_world *w)
         inq_world_break_stealth(w, false);
     else
         inq_world_push_log(w, "Remained hidden");
+}
+
+void inq_world_combat_after_offensive_action(struct inq_world *w)
+{
+    w->buff_spiritual_shield_ticks = 0u;
+    maybe_break_stealth_after_action(w);
 }
 
 bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
@@ -1654,6 +1770,8 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     if (can_miss) {
         int64_t npc_def = (int64_t)npc->armor + npc->npc_dex / 2 + npc->npc_spd / 2 +
                           (int64_t)npc->skill_defense * 2;
+        npc_def -= (npc->debuff_blind_ticks > 0u ? 20 : 0) +
+                   (npc->debuff_curse_ticks > 0u ? 15 : 0);
         int32_t atk = inq_world_player_attack_rating(w);
         hit_pct = clamp_i32(92 + (atk - npc_def) * 2);
         if (hit_pct < 15)
@@ -1665,8 +1783,7 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
         inq_world_push_log(w, "Missed!");
         if (!inq_world_is_party_member(w, npc_index))
             w->npcs[npc_index].hostile = true;
-        if (was_stealthed)
-            maybe_break_stealth_after_action(w);
+        inq_world_combat_after_offensive_action(w);
         (void)inq_world_wear_equip_slot(w, INQ_EQUIP_WEAPON, 1);
         return true;
     }
@@ -1728,8 +1845,7 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     if (dealt && stun_hit && w->npc_count == npc_count && !w->npcs[npc_index].dead)
         w->npcs[npc_index].state_ticks = 18u;
     (void)inq_world_wear_equip_slot(w, INQ_EQUIP_WEAPON, 1);
-    if (was_stealthed)
-        maybe_break_stealth_after_action(w);
+    inq_world_combat_after_offensive_action(w);
     return true;
 }
 
@@ -1836,7 +1952,9 @@ static bool cast_class_slot_spell(struct inq_world *w, uint8_t slot, int32_t tar
     }
     log_item(w, "Cast", inq_world_spell_name(w, slot));
     inq_world_push_audio_cue(w, INQ_SFX_SPELL_CAST, slot, NULL);
-    if (w->stealth_active)
+    if (sp->projectile != NULL)
+        inq_world_combat_after_offensive_action(w);
+    else if (w->stealth_active)
         maybe_break_stealth_after_action(w);
     return true;
 }
@@ -1863,7 +1981,7 @@ static void combat_clear_pdd_flags(struct inq_world *w, const char *key)
 
 bool inq_world_spell_is_available(const struct inq_world *w, uint32_t spell_id)
 {
-    if (!w || spell_id == 0u)
+    if (!w)
         return false;
     enum inq_player_class cls = class_index(w);
     for (size_t s = 0u; s < INQ_WORLD_CLASS_SPELLS; ++s) {
@@ -1872,11 +1990,11 @@ bool inq_world_spell_is_available(const struct inq_world *w, uint32_t spell_id)
     }
 
     /* Pre-L3-02 class magic school caps. */
-    if (spell_id == 17u)
-        return cls == INQ_CLASS_PRIEST || cls == INQ_CLASS_THIEF;
-    if (spell_id == 49u)
-        return cls == INQ_CLASS_PRIEST;
-    return false;
+    if (spell_id == 17u && (cls == INQ_CLASS_PRIEST || cls == INQ_CLASS_THIEF))
+        return true;
+    if (spell_id == 49u && cls == INQ_CLASS_PRIEST)
+        return true;
+    return inq_world_magic_spell_catalog_available(w, spell_id);
 }
 
 bool inq_world_cast_spell_by_id(struct inq_world *w, uint32_t spell_id,
@@ -1890,7 +2008,7 @@ bool inq_world_cast_spell_by_id(struct inq_world *w, uint32_t spell_id,
             if (spells[s].id == spell_id)
                 return cast_class_slot_spell(w, (uint8_t)s, target_x, target_y);
         }
-        return false;
+        return inq_world_magic_cast_catalog_spell(w, spell_id, target_x, target_y);
     }
 
     const bool hounds = spell_id == 17u;
@@ -2391,9 +2509,22 @@ int32_t inq_world_combat_damage_player(struct inq_world *w, int32_t raw_dmg,
         if (dmg < 1)
             dmg = 1;
     }
+    if (w->debuff_curse_ticks > 0u)
+        dmg = clamp_i32(dmg * INT64_C(115) / 100);
     int32_t prev_hp = w->hp;
     int64_t hp = (int64_t)prev_hp - dmg;
     w->hp = hp > 0 ? (int32_t)hp : 0;
+    if (w->buff_salvation_ticks > 0u && prev_hp > 0 && hp <= 0) {
+        int64_t need = (1 - hp) * 2;
+        if (w->mana >= need && w->mana > 0) {
+            w->mana -= (int32_t)need;
+            hp = 1;
+            w->hp = 1;
+        } else {
+            w->mana = 0;
+            w->buff_salvation_ticks = 0u;
+        }
+    }
     if (w->defense_skill_ticks > 0u && prev_hp > 0 && hp <= 0 && w->stamina > 0) {
         w->hp = 1;
         w->stamina = w->stamina > 8 ? w->stamina - 8 : 0;
@@ -2441,6 +2572,26 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
     struct inq_world_npc *npc = &w->npcs[*io_npc_idx];
     if (npc->dead)
         return;
+    if (npc->debuff_blind_ticks > 0u)
+        --npc->debuff_blind_ticks;
+    if (npc->debuff_curse_ticks > 0u)
+        --npc->debuff_curse_ticks;
+    if (npc->debuff_slow_ticks > 0u)
+        --npc->debuff_slow_ticks;
+    if (npc->debuff_fear_ticks > 0u)
+        --npc->debuff_fear_ticks;
+    if (npc->debuff_frenzy_ticks > 0u)
+        --npc->debuff_frenzy_ticks;
+    if (npc->dot_ticks > 0u) {
+        --npc->dot_ticks;
+        if (npc->dot_ticks % 30u == 0u && npc->dot_dmg > 0) {
+            enum inq_damage_type type = (unsigned)npc->dot_type < INQ_DMG_TYPE_COUNT ?
+                (enum inq_damage_type)npc->dot_type : INQ_DMG_MAGIC;
+            (void)apply_npc_damage_typed(w, *io_npc_idx, npc->dot_dmg, type, false);
+            if (npc->dead)
+                return;
+        }
+    }
     if (npc->state_ticks > 0u && --npc->state_ticks == 0u &&
         (npc->combat_state == INQ_NPC_HIT || npc->combat_state == INQ_NPC_ATTACK))
         npc->combat_state = npc->hostile ? INQ_NPC_CHASE : INQ_NPC_IDLE;
@@ -2456,6 +2607,60 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
 
     const bool has_party = inq_world_party_count(w) > 0u;
     bool player_target = w->hp > 0;
+    if (w->buff_spiritual_shield_ticks > 0u && inq_world_magic_is_undead_or_demon(npc->id)) {
+        if (!has_party) {
+            npc->moving = false;
+            return;
+        }
+        player_target = false;
+    }
+    const int32_t chase_speed = npc->debuff_slow_ticks > 0u ? 1 : 3;
+    const uint32_t attack_cooldown = npc->debuff_slow_ticks > 0u ? 42u : 28u;
+    int64_t dx = (int64_t)w->player_x - npc->x;
+    int64_t dy = (int64_t)w->player_y - npc->y;
+    if (npc->debuff_fear_ticks > 0u && w->hp > 0) {
+        move_combat_npc(w, npc, dx || dy ? -dx : 1, -dy, chase_speed);
+        return;
+    }
+    int32_t vis_range = npc->vis_range > 0 ? npc->vis_range : 320;
+    if (npc->debuff_frenzy_ticks > 0u) {
+        int64_t best = INT64_MAX;
+        size_t target = w->npc_count;
+        for (size_t j = 0u; j < w->npc_count; ++j) {
+            const struct inq_world_npc *other = &w->npcs[j];
+            if (j == *io_npc_idx || other->dead || inq_world_is_party_member(w, j))
+                continue;
+            int64_t dist = distance_sq_in_radius((int64_t)other->x - npc->x,
+                                                 (int64_t)other->y - npc->y, vis_range);
+            if (dist < best) {
+                best = dist;
+                target = j;
+            }
+        }
+        if (target < w->npc_count) {
+            const struct inq_world_npc *other = &w->npcs[target];
+            int64_t tx = (int64_t)other->x - npc->x;
+            int64_t ty = (int64_t)other->y - npc->y;
+            if (within_radius(tx, ty, 56) &&
+                inq_world_segment_walkable(w, npc->x, npc->y, other->x, other->y)) {
+                npc->moving = false;
+                npc->dir = combat_chr_dir(tx, ty);
+                if (npc->attack_cd == 0u) {
+                    enum inq_damage_type type = npc->attack_dmg_type;
+                    if ((unsigned)type >= INQ_DMG_TYPE_COUNT)
+                        type = INQ_DMG_PHYSICAL;
+                    npc->combat_state = INQ_NPC_ATTACK;
+                    npc->state_ticks = 8u;
+                    npc->attack_cd = attack_cooldown;
+                    (void)apply_npc_damage_typed(w, target,
+                        roll_range(w, npc->attack_min, npc->attack_max), type, false);
+                }
+            } else {
+                move_combat_npc(w, npc, tx, ty, chase_speed);
+            }
+            return;
+        }
+    }
     if (!player_target && !has_party) {
         if (npc->combat_state == INQ_NPC_CHASE) {
             npc->combat_state = INQ_NPC_IDLE;
@@ -2463,8 +2668,6 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         }
         return;
     }
-    int64_t dx = (int64_t)w->player_x - npc->x;
-    int64_t dy = (int64_t)w->player_y - npc->y;
     if (player_target && w->stealth_active) {
         bool detected = false;
         if (inq_world_npc_can_detect_player(w, npc) &&
@@ -2492,7 +2695,6 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
             inq_world_break_stealth(w, true);
     }
 
-    int32_t vis_range = npc->vis_range > 0 ? npc->vis_range : 320;
     if (has_party) {
         int32_t player_range = vis_range > 56 ? vis_range : 56;
         int64_t best = player_target ? distance_sq_in_radius(dx, dy, player_range) : INT64_MAX;
@@ -2519,13 +2721,13 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
                 if (npc->attack_cd == 0u) {
                     npc->combat_state = INQ_NPC_ATTACK;
                     npc->state_ticks = 8u;
-                    npc->attack_cd = 28u;
+                    npc->attack_cd = attack_cooldown;
                     int32_t dmg = roll_range(w, npc->attack_min, npc->attack_max);
                     if (apply_party_member_damage(w, target, dmg) && target < *io_npc_idx)
                         --(*io_npc_idx);
                 }
             } else {
-                move_combat_npc(w, npc, tx, ty, 3);
+                move_combat_npc(w, npc, tx, ty, chase_speed);
             }
             return;
         }
@@ -2543,16 +2745,19 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         if (npc->attack_cd == 0u) {
             npc->combat_state = INQ_NPC_ATTACK;
             npc->state_ticks = 8u;
-            npc->attack_cd = 28u;
+            npc->attack_cd = attack_cooldown;
             const int32_t holy_aura = inq_world_holy_aura_skill(w);
             const int32_t agility = inq_world_agility_skill(w);
             const int32_t shield_sk = inq_world_shield_skill(w);
             if (w->combat_stance == INQ_COMBAT_STANCE_DEFENSIVE ||
-                w->defense_skill_ticks > 0u || agility > 0 || shield_sk > 0 || holy_aura > 0) {
+                w->defense_skill_ticks > 0u || agility > 0 || shield_sk > 0 || holy_aura > 0 ||
+                npc->debuff_blind_ticks > 0u || npc->debuff_curse_ticks > 0u) {
                 int64_t base_eatk = (int64_t)npc->npc_dex + npc->weapon_accuracy +
                                     (int64_t)npc->skill_melee * 3;
                 int64_t enemy_atk = (base_eatk > 0 ? base_eatk : 10 + (int64_t)npc->level * 2) -
-                                    (int64_t)holy_aura * 2;
+                                    (int64_t)holy_aura * 2 -
+                                    ((npc->debuff_blind_ticks > 0u ? 30 : 0) +
+                                     (npc->debuff_curse_ticks > 0u ? 15 : 0));
                 int64_t player_def = inq_world_player_defense_rating(w);
                 int64_t avoid_pct = 10 + (player_def - enemy_atk) +
                                     (w->combat_stance == INQ_COMBAT_STANCE_DEFENSIVE ? 15 : 0) +
@@ -2583,8 +2788,16 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
             enum inq_damage_type dt = npc->attack_dmg_type;
             if ((unsigned)dt >= INQ_DMG_TYPE_COUNT)
                 dt = INQ_DMG_PHYSICAL;
-            (void)inq_world_combat_damage_player(w,
+            int32_t dealt = inq_world_combat_damage_player(w,
                 roll_range(w, npc->attack_min, npc->attack_max), dt, true, npc->map_index);
+            if (dealt > 0 && w->hp > 0) {
+                if (w->buff_reflect_ticks > 0u && !npc->dead)
+                    (void)apply_npc_damage_typed(w, *io_npc_idx,
+                        dealt / 3 > 0 ? dealt / 3 : 1, INQ_DMG_MAGIC, false);
+                if (w->buff_halo_ticks > 0u && !npc->dead)
+                    (void)apply_npc_damage_typed(w, *io_npc_idx,
+                        10 + (w->intel > 0 ? w->intel / 4 : 0), INQ_DMG_PHYSICAL, false);
+            }
         }
         return;
     }
@@ -2597,7 +2810,7 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         }
         return;
     }
-    move_combat_npc(w, npc, dx, dy, 3);
+    move_combat_npc(w, npc, dx, dy, chase_speed);
 }
 
 void inq_world_combat_tick(struct inq_world *w)
@@ -2620,6 +2833,7 @@ void inq_world_combat_tick(struct inq_world *w)
     if (w->divine_strike_ticks > 0u)
         --w->divine_strike_ticks;
     inq_world_tick_potion_buffs(w);
+    inq_world_magic_tick(w);
     if (w->stealth_active) {
         if (w->hp <= 0 || w->stealth_ticks == 0u) {
             inq_world_break_stealth(w, false);
@@ -2670,7 +2884,8 @@ void inq_world_combat_tick(struct inq_world *w)
 static bool combat_state_dirty(const struct inq_world *w)
 {
     return w->combat_stance != 0u || w->run_mode || w->attack_mode || w->exhausted ||
-           w->defense_skill_ticks > 0u || w->divine_strike_ticks > 0u;
+           w->defense_skill_ticks > 0u || w->divine_strike_ticks > 0u ||
+           inq_world_magic_state_dirty(w);
 }
 
 bool inq_world_combat_has_nondefault_state(const struct inq_world *w)

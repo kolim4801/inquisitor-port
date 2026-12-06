@@ -167,6 +167,8 @@ struct visual_snapshot {
     bool world_exhausted;
     bool world_defense_active;
     bool world_divine_active;
+    uint8_t world_spellbook_tab, world_selected_catalog_spell;
+    uint32_t world_magic_buff_mask;
     int32_t world_skill_points;
     char world_active_movie[64];
     uint64_t video_frame_seq;
@@ -418,6 +420,9 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_exhausted = ctx->world->exhausted;
         v.world_defense_active = ctx->world->defense_skill_ticks > 0u;
         v.world_divine_active = ctx->world->divine_strike_ticks > 0u;
+        v.world_spellbook_tab = ctx->world->spellbook_tab;
+        v.world_selected_catalog_spell = ctx->world->selected_catalog_spell;
+        v.world_magic_buff_mask = inq_world_magic_buff_mask(ctx->world);
         v.world_skill_points = inq_world_skill_points(ctx->world);
         snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
                  ctx->world->active_movie);
@@ -463,6 +468,9 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_exhausted != b->world_exhausted ||
           a->world_defense_active != b->world_defense_active ||
           a->world_divine_active != b->world_divine_active ||
+          a->world_spellbook_tab != b->world_spellbook_tab ||
+          a->world_selected_catalog_spell != b->world_selected_catalog_spell ||
+          a->world_magic_buff_mask != b->world_magic_buff_mask ||
           a->world_skill_points != b->world_skill_points ||
           strcmp(a->world_active_movie, b->world_active_movie) != 0 ||
           a->world_hotbar_slot != b->world_hotbar_slot))) {
@@ -1050,7 +1058,9 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
             }
             break;
         case INQ_SFX_SPELL_CAST:
-            if (cue.param < sizeof spells / sizeof spells[0])
+            if (cue.name[0] != '\0' && cue.name[0] != '/' && !strstr(cue.name, ".."))
+                path = cue.name;
+            else if (cue.param < sizeof spells / sizeof spells[0])
                 path = spells[cue.param];
             break;
         case INQ_SFX_SCRIPT_SOUND:
@@ -1281,7 +1291,8 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
     } else if (ctx->world && ctx->ui_screen == 4) {
         n = inq_world_class_skill_count(ctx->world);
     } else if (ctx->world && ctx->ui_screen == 5) {
-        n = INQ_WORLD_PALADIN_SPELLS;
+        n = (ctx->world->spellbook_tab >= 1u &&
+             ctx->world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT) ? 10u : INQ_WORLD_CLASS_SPELLS;
     } else if (ctx->world && ctx->ui_screen == 7) {
         n = inq_world_trade_stock_count(ctx->world);
         if (n < ctx->world->inventory_count) n = ctx->world->inventory_count;
@@ -2204,16 +2215,48 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                     }
                 }
                 if (ctx->ui_screen == 5) {
-                    int32_t sp_row = inq_world_spell_row_at(
-                        ctx->world, ctx->cfg->width, ctx->cfg->height,
-                        ctx->scroll_offset, cmd->x, cmd->y);
-                    if (sp_row >= 0) {
-                        inq_world_select_spell(ctx->world, (uint8_t)sp_row);
-                        if (sp_row < 5) {
-                            (void)inq_world_cast_spell(ctx->world, (uint8_t)sp_row,
-                                                       ctx->world->player_x, ctx->world->player_y);
-                        }
+                    int32_t sbt = inq_world_spellbook_tab_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                    if (sbt >= 0) {
+                        ctx->world->spellbook_tab = (uint8_t)sbt;
+                        reset_world_panel_scroll(ctx);
                         break;
+                    }
+                    if (ctx->world->spellbook_tab >= 1u &&
+                        ctx->world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT) {
+                        enum inq_magic_school school =
+                            (enum inq_magic_school)(ctx->world->spellbook_tab - 1u);
+                        if (inq_world_spellbook_train_at(
+                                ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y)) {
+                            (void)inq_world_spend_magic_school(ctx->world, school);
+                            break;
+                        }
+                        int32_t sp_row = inq_world_spell_row_at(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height,
+                            ctx->scroll_offset, cmd->x, cmd->y);
+                        if (sp_row >= 0) {
+                            uint32_t spell_id =
+                                inq_world_magic_school_spell_id(school, (size_t)sp_row);
+                            inq_world_select_catalog_spell(ctx->world, spell_id);
+                            const struct inq_spell_info *info = inq_world_spell_catalog_info(spell_id);
+                            if (info != NULL && info->target_kind == INQ_SPELL_TGT_SELF) {
+                                (void)inq_world_cast_spell_by_id(ctx->world, spell_id,
+                                                                ctx->world->player_x, ctx->world->player_y);
+                            }
+                            break;
+                        }
+                    } else if (ctx->world->spellbook_tab == 0u) {
+                        int32_t sp_row = inq_world_spell_row_at(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height,
+                            ctx->scroll_offset, cmd->x, cmd->y);
+                        if (sp_row >= 0) {
+                            inq_world_select_spell(ctx->world, (uint8_t)sp_row);
+                            if (sp_row < 5) {
+                                (void)inq_world_cast_spell(ctx->world, (uint8_t)sp_row,
+                                                           ctx->world->player_x, ctx->world->player_y);
+                            }
+                            break;
+                        }
                     }
                 }
                 int32_t tab = inq_world_panel_tab_at(ctx->world, ctx->cfg->width,

@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2036,8 +2037,64 @@ void inq_world_inv_mode_reset(struct inq_world *w)
     }
 }
 
+static const struct magic_save_field {
+    const char *name;
+    size_t offset;
+    size_t size;
+    int32_t max;
+} magic_save_fields[] = {
+#define MAGIC_SAVE_FIELD(name, field, max) \
+    { name, offsetof(struct inq_world, field), sizeof(((struct inq_world *)0)->field), max }
+    MAGIC_SAVE_FIELD("sb_tab", spellbook_tab, 7),
+    MAGIC_SAVE_FIELD("cat_sp", selected_catalog_spell, INQ_SPELL_NAME_COUNT),
+    MAGIC_SAVE_FIELD("seal_cd", seal_cd, UINT16_MAX),
+    MAGIC_SAVE_FIELD("end_t", buff_endurance_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("sf_t", buff_solid_faith_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("prot_t", buff_protection_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("sp_sh_t", buff_spiritual_shield_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("rf_t", buff_res_fire_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("rfr_t", buff_res_frost_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("rl_t", buff_res_lightning_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("rp_t", buff_res_poison_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("ref_t", buff_reflect_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("ins_t", buff_insight_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("lev_t", buff_levitation_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("sal_t", buff_salvation_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("hal_t", buff_halo_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("arc_t", buff_archangel_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("keen_t", buff_keen_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("stn_t", buff_stone_skin_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("bsk_t", buff_berserk_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("reg_t", buff_regen_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("dp_t", debuff_poison_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("dd_t", debuff_disease_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("dc_t", debuff_curse_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("ds_t", debuff_slow_ticks, UINT16_MAX),
+    MAGIC_SAVE_FIELD("hg_x", holy_ground_x, INT32_MAX),
+    MAGIC_SAVE_FIELD("hg_y", holy_ground_y, INT32_MAX),
+#undef MAGIC_SAVE_FIELD
+};
+
+static void set_magic_save_field(struct inq_world *w, const struct magic_save_field *field,
+                                 int32_t value)
+{
+    unsigned char *dst = (unsigned char *)w + field->offset;
+    if (field->size == sizeof(int32_t)) {
+        *(int32_t *)dst = value;
+        return;
+    }
+    value = clamp_coord(value, 0, field->max);
+    if (field->size == sizeof(uint16_t))
+        *(uint16_t *)dst = (uint16_t)value;
+    else
+        *(uint8_t *)dst = (uint8_t)value;
+}
+
 static void reset_runtime_ui_extras(struct inq_world *w)
 {
+    for (size_t i = 0u; i < sizeof magic_save_fields / sizeof magic_save_fields[0]; ++i)
+        set_magic_save_field(w, &magic_save_fields[i], 0);
+    w->holy_ground_level[0] = '\0';
     w->combat_stance = 0u;
     w->run_mode = false;
     w->attack_mode = false;
@@ -6100,6 +6157,7 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
                 if (slot != 0u) {
                     char line[32];
                     w->hotbar_slot = slot - 1u;
+                    w->selected_catalog_spell = 0u;
                     if (slot - 1u < INQ_WORLD_CLASS_SPELLS)
                         w->selected_spell = (uint8_t)(slot - 1u);
                     snprintf(line, sizeof(line), "Quickslot %u", slot);
@@ -6219,6 +6277,9 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
             return false;
         int32_t wx = clamp_coord((int64_t)cmd->x + w->cam_x, INT32_MIN, INT32_MAX);
         int32_t wy = clamp_coord((int64_t)cmd->y + w->cam_y, INT32_MIN, INT32_MAX);
+        if (w->selected_catalog_spell >= 1u &&
+            w->selected_catalog_spell <= INQ_SPELL_NAME_COUNT)
+            return inq_world_cast_spell_by_id(w, (uint32_t)(w->selected_catalog_spell - 1u), wx, wy);
         if (w->hotbar_slot == 9u) {
             bool clicked_unreachable = false;
             size_t rev_idx = inq_world_find_resurrect_target(w, wx, wy, &clicked_unreachable);
@@ -6251,6 +6312,7 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
         return true;
     case INQ_CMD_HOTBAR_SLOT:
         w->hotbar_slot = cmd->param % 10u;
+        w->selected_catalog_spell = 0u;
         if (w->hotbar_slot < INQ_WORLD_CLASS_SPELLS)
             w->selected_spell = (uint8_t)w->hotbar_slot;
         return true;
@@ -9506,6 +9568,21 @@ static void capture_party_flag(const struct inq_world *w, struct inq_world_scrip
 static size_t capture_party_flags(const struct inq_world *w, struct inq_world_script_var *out)
 {
     size_t count = 0u;
+    for (size_t i = 0u; i < sizeof magic_save_fields / sizeof magic_save_fields[0]; ++i) {
+        const struct magic_save_field *field = &magic_save_fields[i];
+        const unsigned char *src = (const unsigned char *)w + field->offset;
+        int32_t value;
+        if (field->size == sizeof(int32_t))
+            value = *(const int32_t *)src;
+        else if (field->size == sizeof(uint16_t))
+            value = *(const uint16_t *)src;
+        else
+            value = *(const uint8_t *)src;
+        if (value != 0)
+            capture_party_flag(w, out, &count, "$mg", field->name, value);
+    }
+    if (w->holy_ground_level[0] != '\0')
+        capture_party_flag(w, out, &count, "$mg_hg", w->holy_ground_level, 1);
     if (w->combat_stance != 0u)
         capture_party_flag(w, out, &count, "$cs", "stance", w->combat_stance);
     if (w->run_mode)
@@ -9640,6 +9717,8 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
     void *tmp_ptr;
     if (w->script_flag_count > INQ_WORLD_SAVE_MAX_RECORDS ||
         (w->script_flag_count && !w->script_flags) || w->npc_count > INQ_WORLD_MAX_NPCS)
+        goto fail;
+    if (strlen(w->holy_ground_level) >= sizeof(snap.script_flags[0].name))
         goto fail;
     bool has_lvl = w->pending_movie_has_transfer && w->pending_movie_level[0] != '\0';
     size_t movie_extra = w->pending_movie[0]
@@ -10190,6 +10269,18 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
                 w->defense_skill_ticks = (uint16_t)(value < 0 ? 0 : (value > UINT16_MAX ? UINT16_MAX : value));
             else if (strcmp(flag->name, "div_t") == 0)
                 w->divine_strike_ticks = (uint16_t)(value < 0 ? 0 : (value > UINT16_MAX ? UINT16_MAX : value));
+        } else if (strcmp(flag->scope, "$mg") == 0) {
+            for (size_t j = 0u; j < sizeof magic_save_fields / sizeof magic_save_fields[0]; ++j) {
+                const struct magic_save_field *field = &magic_save_fields[j];
+                if (strcmp(flag->name, field->name) == 0) {
+                    set_magic_save_field(w, field, flag->value);
+                    break;
+                }
+            }
+        } else if (strcmp(flag->scope, "$mg_hg") == 0) {
+            size_t len = strlen(flag->name);
+            if (len < sizeof(w->holy_ground_level))
+                copy_slice(w->holy_ground_level, sizeof(w->holy_ground_level), flag->name, len);
         } else if (strcmp(flag->scope, "$pt") == 0) {
             if (strcmp(flag->name, "stance") == 0 &&
                 flag->value >= 0 && flag->value <= INQ_PARTY_STANCE_HELP_ME)
@@ -11165,9 +11256,12 @@ int32_t inq_world_perception_skill(const struct inq_world *w)
 {
     if (!w)
         return 0;
+    int32_t bonus = (w->buff_keen_ticks > 0u ? 6 : 0) +
+                    (w->buff_insight_ticks > 0u ? 6 : 0);
     if (has_script_var(w, "$skill", "perception"))
-        return clamp_coord(get_script_var(w, "$skill", "perception"), 0, 50);
-    return clamp_coord(1 + w->intel / 6 + (w->level > 1 ? (w->level - 1) / 2 : 0), 1, 50);
+        return clamp_coord((int64_t)get_script_var(w, "$skill", "perception") + bonus, 0, 50);
+    return clamp_coord(1 + (int64_t)w->intel / 6 + (w->level > 1 ? (w->level - 1) / 2 : 0) +
+                       bonus, 1, 50);
 }
 
 static int32_t script_skill_rank(const struct inq_world *w, const char *key)
@@ -11751,9 +11845,33 @@ static void clear_object_trap_state(struct inq_world *w, struct inq_world_object
     obj->trapped = false;
 }
 
+bool inq_world_unlock_object(struct inq_world *w, size_t obj_idx, bool open_door)
+{
+    if (!w || obj_idx >= w->object_count)
+        return false;
+
+    struct inq_world_object *obj = &w->objects[obj_idx];
+    if (obj->kind == INQ_OBJ_DOOR) {
+        uint8_t bits = INQ_DOOR_DELTA_UNLOCKED | (open_door ? INQ_DOOR_DELTA_OPEN : 0u);
+        if (!merge_level_delta_bits(w, 1u, obj->map_index, bits, 0u))
+            return false;
+        if (open_door)
+            obj->opened = true;
+    } else if (obj->kind == INQ_OBJ_CONTAINER) {
+        if (!merge_level_delta_bits(w, 2u, obj->map_index, INQ_CONT_DELTA_UNLOCKED, 0u))
+            return false;
+    }
+    obj->locked = false;
+    return true;
+}
+
 static void apply_object_trap_trigger(struct inq_world *w, struct inq_world_object *obj)
 {
     clear_object_trap_state(w, obj);
+    if (w->buff_levitation_ticks > 0u) {
+        inq_world_push_log(w, "Levitated past trap!");
+        return;
+    }
     int32_t base_damage = obj->trap_damage > 0 ? obj->trap_damage : 25;
     enum inq_damage_type dmg_type = obj->trap_kind < INQ_DMG_TYPE_COUNT
         ? (enum inq_damage_type)obj->trap_kind : INQ_DMG_PHYSICAL;

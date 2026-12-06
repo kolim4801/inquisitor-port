@@ -1901,11 +1901,56 @@ int32_t inq_world_skill_btn_at(const struct inq_world *world, uint32_t vw, uint3
     return -1;
 }
 
+static struct inq_rect_i32 spellbook_tab_rect(uint32_t vw, uint32_t vh, size_t tab)
+{
+    return scale_ui_rect((const int32_t[4]){ 118 + (int32_t)(793u * tab / 8u), 564, 95, 34 },
+                         vw ? vw : INQ_RENDER_DEFAULT_W, vh ? vh : INQ_RENDER_DEFAULT_H);
+}
+
+int32_t inq_world_spellbook_tab_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                  int32_t x, int32_t y)
+{
+    if (!world)
+        return -1;
+    for (size_t tab = 0u; tab < 8u; ++tab) {
+        if (ui_rect_contains(spellbook_tab_rect(vw, vh, tab), x, y))
+            return (int32_t)tab;
+    }
+    return -1;
+}
+
+static bool spellbook_can_train(const struct inq_world *world, enum inq_magic_school school)
+{
+    if (!world || world->hp <= 0 || !inq_world_magic_school_unlocked(world, school))
+        return false;
+    int32_t rank = inq_world_magic_school_rank(world, school);
+    int32_t max_rank = inq_world_class_max_magic_rank(world->player_class);
+    int32_t cost = inq_world_skill_upgrade_cost(rank);
+    return rank < max_rank && cost > 0 && inq_world_skill_points(world) >= cost;
+}
+
+bool inq_world_spellbook_train_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                  int32_t x, int32_t y)
+{
+    if (!panel_font_ready(world) || world->spellbook_tab < 1u ||
+        world->spellbook_tab > INQ_MAGIC_SCHOOL_COUNT)
+        return false;
+    if (!spellbook_can_train(world, (enum inq_magic_school)(world->spellbook_tab - 1u)))
+        return false;
+
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    return ui_rect_contains(panel_stat_button(panel_row_rect(
+        panel_text_column(vw, vh, false), panel_text_bottom(vh), panel_font_step(world), 0u)),
+        x, y);
+}
+
 int32_t inq_world_spell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y)
 {
-    return panel_scrolled_row_at(world, vw, vh, false, 1u, INQ_WORLD_CLASS_SPELLS,
-                                 scroll_offset, x, y);
+    size_t count = world && world->spellbook_tab >= 1u &&
+        world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT ? 10u : INQ_WORLD_CLASS_SPELLS;
+    return panel_scrolled_row_at(world, vw, vh, false, 1u, count, scroll_offset, x, y);
 }
 
 static struct journal_detail_layout measure_journal_detail(
@@ -2413,8 +2458,8 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     push_skill_rows(right, world, skill_list_box(NULL, vw, vh, step, NULL), scroll, step);
 }
 
-static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
-                              const struct inq_world *world, size_t scroll, int32_t step)
+static void push_quick_spells(struct panel_text *left, struct panel_text *right,
+                             const struct inq_world *world, size_t scroll, int32_t step)
 {
     char line[128];
     uint8_t selected = world->selected_spell < INQ_WORLD_CLASS_SPELLS
@@ -2446,6 +2491,82 @@ static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
     push_panel_row(right, step, inq_world_spell_desc(world, selected), panel_cream);
     push_panel_row(right, step, "Left-click: cast / select", panel_cream);
     push_panel_row(right, step, "Right-click world: cast", panel_cream);
+}
+
+static void push_school_spells(struct panel_text *left, struct panel_text *right,
+                               const struct inq_world *world, size_t scroll, int32_t step,
+                               enum inq_magic_school school)
+{
+    static const char *const tiers[] = { "T1 Novice", "T2 Student", "T3 Initiate", "T4 Magister" };
+    const struct inq_rgba8 muted = { 140u, 132u, 118u, 255u };
+    const char *school_name = inq_world_magic_school_name(school);
+    uint8_t tier = inq_world_magic_school_tier(world, school);
+    char line[128];
+    snprintf(line, sizeof line, "%s (T%u, R%" PRId32 "/%" PRId32 ")", school_name,
+             (unsigned)tier, inq_world_magic_school_rank(world, school),
+             inq_world_class_max_magic_rank(world->player_class));
+    if (spellbook_can_train(world, school))
+        push_upgrade_row(left, step, line, true);
+    else
+        push_panel_row(left, step, line, panel_gold);
+
+    const struct inq_spell_info *selected = world->selected_catalog_spell >= 1u
+        ? inq_world_spell_catalog_info(world->selected_catalog_spell - 1u) : NULL;
+    if (!selected || selected->school != school)
+        selected = inq_world_spell_catalog_info(inq_world_magic_school_spell_id(school, 0u));
+    size_t visible = panel_visible_rows(
+        (struct inq_rect_i32){ left->x, left->y, (uint32_t)left->w, 0u },
+        left->bottom, step, 0u, 10u);
+    size_t sp_start = panel_clamped_scroll(scroll, 10u, visible);
+    for (size_t i = sp_start; i < 10u && left->y < left->bottom; ++i) {
+        uint32_t id = inq_world_magic_school_spell_id(school, i);
+        const struct inq_spell_info *info = inq_world_spell_catalog_info(id);
+        bool active = info == selected;
+        if (active)
+            (void)inq_scene_push_rect(left->scene, 3u, 29, current_panel_row(left, step),
+                                      (struct inq_rgba8){ 105u, 77u, 36u, 115u });
+        snprintf(line, sizeof line, "[T%u] %s (%" PRId32 ")", (unsigned)info->tier,
+                 inq_world_spell_catalog_name(world, id), inq_world_spell_catalog_cost(world, id));
+        push_panel_row(left, step, line, active ? panel_gold :
+                       (inq_world_spell_is_available(world, id) ? panel_cream : muted));
+    }
+
+    push_panel_row(right, step, inq_world_spell_catalog_name(world, selected->id), panel_gold);
+    snprintf(line, sizeof line, "%s (%s)", school_name,
+             selected->forbidden ? "Forbidden" : "Permitted");
+    push_panel_row(right, step, line, panel_cream);
+    snprintf(line, sizeof line, "REQUIRED TIER: %s", tiers[selected->tier - 1u]);
+    push_panel_row(right, step, line, panel_cream);
+    snprintf(line, sizeof line, "MANA COST: %" PRId32,
+             inq_world_spell_catalog_cost(world, selected->id));
+    push_panel_row(right, step, line, panel_cream);
+    snprintf(line, sizeof line, "STATUS: %s",
+             inq_world_spell_is_available(world, selected->id) ? "Ready" :
+             (tier < selected->tier ? "Need tier" : "Unlearned"));
+    push_panel_row(right, step, line, panel_cream);
+    push_panel_row(right, step, selected->desc, panel_cream);
+    push_panel_row(right, step, "Left-click: select/cast", panel_cream);
+    push_panel_row(right, step, "Right-click: cast", panel_cream);
+}
+
+static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
+                              const struct inq_world *world, size_t scroll, int32_t step,
+                              uint32_t vw, uint32_t vh)
+{
+    static const char *const labels[] = { "Quick", "Div", "TF", "Mir", "Inq", "Her", "Pag", "Inf" };
+    struct panel_text tab_text = *left;
+    if (world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+        push_school_spells(left, right, world, scroll, step,
+                           (enum inq_magic_school)(world->spellbook_tab - 1u));
+    else
+        push_quick_spells(left, right, world, scroll, step);
+
+    for (size_t i = 0u; i < sizeof labels / sizeof labels[0]; ++i) {
+        bool available = i == 0u ||
+            inq_world_magic_school_unlocked(world, (enum inq_magic_school)(i - 1u));
+        push_modal_action_btn(left->scene, tab_text, spellbook_tab_rect(vw, vh, i),
+                              labels[i], i == world->spellbook_tab, available);
+    }
 }
 
 static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
@@ -2487,7 +2608,7 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
         push_character_panel(&left, &right, world, scroll, panel_font_step(world), vw, vh);
         break;
     case 5:
-        push_prayer_panel(&left, &right, world, scroll, panel_font_step(world));
+        push_prayer_panel(&left, &right, world, scroll, panel_font_step(world), vw, vh);
         break;
     }
 }

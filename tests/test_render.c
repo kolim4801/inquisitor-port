@@ -1983,6 +1983,93 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(inq_sw_fb_digest(&fb) == d_friendly);
     }
 
+    {
+        /* L3-02: Spellbook tabs, catalog rows, and school training. */
+        const uint8_t saved_spellbook_tab = w->spellbook_tab;
+        const uint8_t saved_catalog_spell = w->selected_catalog_spell;
+        const size_t saved_flag_count = w->script_flag_count;
+        const int32_t saved_skill_points = inq_world_skill_points(w);
+        const size_t saved_log_count = w->log_count;
+        const uint32_t saved_log_seq = w->log_seq;
+        const size_t saved_audio_head = w->audio_cue_head;
+        const size_t saved_audio_count = w->audio_cue_count;
+        struct inq_world_script_var saved_flags[saved_flag_count ? saved_flag_count : 1u];
+        char saved_log_lines[INQ_WORLD_LOG_MAX][INQ_WORLD_LOG_LINE_MAX];
+        struct inq_world_audio_cue saved_audio_cues[INQ_WORLD_AUDIO_QUEUE_MAX];
+        if (saved_flag_count > 0u)
+            memcpy(saved_flags, w->script_flags, saved_flag_count * sizeof saved_flags[0]);
+        memcpy(saved_log_lines, w->log_lines, sizeof saved_log_lines);
+        memcpy(saved_audio_cues, w->audio_cues, sizeof saved_audio_cues);
+
+        const int32_t sb_left = 204 * 800 / 1024;
+        const int32_t sb_width = (270 * 800 + 512) / 1024;
+        const int32_t sb_top = 152 * 600 / 768;
+        const int32_t sb_row_x = sb_left + 10;
+        const int32_t sb_row9_y = sb_top + 10 * step + step / 2;
+        const int32_t train_x = sb_left + sb_width - 14;
+        const int32_t train_y = sb_top + step / 2;
+
+        w->spellbook_tab = 0u;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_sb0 = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 600u, 0, sb_row_x, sb_row9_y) == -1);
+
+        w->spellbook_tab = 1u;
+        CHECK_PIPELINE(!inq_world_magic_school_unlocked(w, INQ_MAGIC_DIVINE));
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_sb1 = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(d_sb1 != d_sb0);
+        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 600u, 0, sb_row_x, sb_row9_y) == 9);
+
+        const int32_t tab_width = (95 * 800 + 512) / 1024;
+        const int32_t tab_height = (34 * 600 + 384) / 768;
+        const int32_t tab_y = 564 * 600 / 768 + tab_height / 2;
+        for (int32_t tab = 0; tab < 8; ++tab) {
+            const int32_t tab_x = (118 + 793 * tab / 8) * 800 / 1024 + tab_width / 2;
+            CHECK_PIPELINE(inq_world_spellbook_tab_at(w, 800u, 600u, tab_x, tab_y) == tab);
+        }
+        CHECK_PIPELINE(inq_world_spellbook_tab_at(w, 800u, 600u, 10, 10) == -1);
+
+        CHECK_PIPELINE(saved_skill_points == 0);
+        CHECK_PIPELINE(inq_world_add_skill_points(w, 10));
+        CHECK_PIPELINE(!inq_world_spellbook_train_at(w, 800u, 600u, train_x, train_y));
+        CHECK_PIPELINE(inq_world_add_skill_points(w, -10));
+        CHECK_PIPELINE(inq_world_learn_magic_school(w, INQ_MAGIC_DIVINE));
+        CHECK_PIPELINE(inq_world_skill_points(w) == 0);
+        CHECK_PIPELINE(!inq_world_spellbook_train_at(w, 800u, 600u, train_x, train_y));
+        CHECK_PIPELINE(inq_world_add_skill_points(w, 10));
+        CHECK_PIPELINE(inq_world_spellbook_train_at(w, 800u, 600u, train_x, train_y));
+
+        w->spellbook_tab = 7u;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_sb7 = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(d_sb7 != d_sb1 && d_sb7 != d_sb0);
+
+        if (saved_flag_count > 0u)
+            memcpy(w->script_flags, saved_flags, saved_flag_count * sizeof saved_flags[0]);
+        w->script_flag_count = saved_flag_count;
+        CHECK_PIPELINE(inq_world_skill_points(w) == saved_skill_points);
+        w->spellbook_tab = saved_spellbook_tab;
+        w->selected_catalog_spell = saved_catalog_spell;
+        w->log_count = saved_log_count;
+        w->log_seq = saved_log_seq;
+        memcpy(w->log_lines, saved_log_lines, sizeof saved_log_lines);
+        w->audio_cue_head = saved_audio_head;
+        w->audio_cue_count = saved_audio_count;
+        memcpy(w->audio_cues, saved_audio_cues, sizeof saved_audio_cues);
+
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        CHECK_PIPELINE(inq_sw_fb_digest(&fb) == d_friendly);
+    }
+
     npc->hostile = true;
     npc->hp = 50;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);

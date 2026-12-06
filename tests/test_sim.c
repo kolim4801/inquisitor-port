@@ -383,6 +383,7 @@ static int test_world_7b3_durability_skills_alchemy(void);
 static int test_world_7b4_stealth_ambush_pickpocket(void);
 static int test_world_7b5_party_companions_summons(void);
 static int test_combat_stances_resistances_skills(void);
+static int test_magic_schools_70_spells_and_seals(void);
 
 int main(void)
 {
@@ -865,6 +866,7 @@ int main(void)
     CHECK(test_world_7b4_stealth_ambush_pickpocket() == 0);
     CHECK(test_world_7b5_party_companions_summons() == 0);
     CHECK(test_combat_stances_resistances_skills() == 0);
+    CHECK(test_magic_schools_70_spells_and_seals() == 0);
     return 0;
 }
 
@@ -8853,5 +8855,517 @@ cleanup:
     inq_world_destroy(w);
     free(w);
 #undef CHECK_LOG
+    return result;
+}
+
+static int test_magic_schools_70_spells_and_seals(void)
+{
+    struct inq_world *w = NULL, *w2 = NULL, *gw = NULL;
+    struct inq_world_save save = {0}, decoded = {0};
+    uint8_t *buf = NULL;
+    unsigned school_counts[INQ_MAGIC_SCHOOL_COUNT] = {0};
+    unsigned school_tiers[INQ_MAGIC_SCHOOL_COUNT] = {0};
+    int result = 1;
+
+    CHECK(INQ_MAGIC_SCHOOL_COUNT == 7u);
+    for (uint32_t id = 0u; id < 70u; ++id) {
+        const struct inq_spell_info *info = inq_world_spell_catalog_info(id);
+        CHECK(info != NULL);
+        CHECK(info->id == id);
+        CHECK((unsigned)info->school < INQ_MAGIC_SCHOOL_COUNT);
+        CHECK(info->tier >= 1u && info->tier <= 4u);
+        CHECK(info->name != NULL && info->name[0] != '\0');
+        CHECK(info->desc != NULL && info->desc[0] != '\0');
+        CHECK(info->audio_wav != NULL && info->audio_wav[0] != '\0');
+        ++school_counts[info->school];
+        school_tiers[info->school] |= 1u << (info->tier - 1u);
+    }
+    for (size_t school = 0u; school < INQ_MAGIC_SCHOOL_COUNT; ++school) {
+        CHECK(school_counts[school] == 10u);
+        CHECK(school_tiers[school] == 0x0fu);
+    }
+
+    w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    strcpy(w->level_name, "testarea");
+    strcpy(w->player_name, "Mage");
+    w->world_max_x = w->world_max_y = 512;
+    w->active_npc_index = w->trade_npc_index = w->container_obj_index = w->pending_index = -1;
+    w->hp = w->max_hp = 500;
+    w->mana = w->max_mana = 500;
+    w->stamina = w->max_stamina = 200;
+    w->level = 1;
+    w->intel = 10;
+    w->difficulty = 1u;
+    w->combat_rng = 1u;
+    w->objects = calloc(2u, sizeof *w->objects);
+    CHECK(w->objects != NULL);
+    w->object_cap = 2u;
+
+    w->player_class = INQ_CLASS_PALADIN;
+    for (unsigned i = 0u; i < INQ_MAGIC_SCHOOL_COUNT; ++i) {
+        const enum inq_magic_school school = (enum inq_magic_school)i;
+        (void)snprintf(w->inventory[0].item_id, sizeof w->inventory[0].item_id,
+                       "MagickaKniha%u", i + 1u);
+        w->inventory[0].count = 2u;
+        w->inventory_count = 1u;
+        CHECK(inq_world_use_or_equip_inv(w, 0u));
+        CHECK(inq_world_magic_school_unlocked(w, school));
+        CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+        CHECK(!inq_world_use_or_equip_inv(w, 0u));
+        CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+    }
+
+    strcpy(w->inventory[0].item_id, "MagickySvitek");
+    CHECK(inq_world_use_or_equip_inv(w, 0u));
+    CHECK(w->inventory_count == 0u);
+    CHECK(inq_world_spell_is_learned(w, 0u));
+
+    static const struct {
+        enum inq_player_class player_class;
+        uint8_t tier;
+        int32_t rank;
+    } caps[] = {
+        { INQ_CLASS_PALADIN, 2u, 10 },
+        { INQ_CLASS_THIEF, 3u, 15 },
+        { INQ_CLASS_PRIEST, 4u, 20 }
+    };
+    static const struct {
+        int32_t rank, level, intel;
+    } gates[] = {
+        { 1, 1, 1 }, { 6, 15, 18 }, { 11, 35, 38 }, { 16, 45, 60 }
+    };
+    for (size_t i = 0u; i < sizeof caps / sizeof caps[0]; ++i) {
+        const enum inq_magic_school school = (enum inq_magic_school)i;
+        w->player_class = caps[i].player_class;
+        CHECK(inq_world_class_max_magic_tier(w->player_class) == caps[i].tier);
+        CHECK(inq_world_class_max_magic_rank(w->player_class) == caps[i].rank);
+        CHECK(inq_world_magic_school_rank(w, school) == 1);
+        for (int32_t rank = 1; rank <= caps[i].rank; ++rank) {
+            if (rank > 1) {
+                CHECK(inq_world_add_skill_points(w, inq_world_skill_upgrade_cost(rank - 1)));
+                CHECK(inq_world_spend_magic_school(w, school));
+            }
+            CHECK(inq_world_magic_school_rank(w, school) == rank);
+            if (w->player_class != INQ_CLASS_PRIEST)
+                continue;
+            for (uint8_t tier = 0u; tier < caps[i].tier; ++tier) {
+                if (rank == gates[tier].rank - 1) {
+                    w->level = gates[tier].level;
+                    w->intel = gates[tier].intel;
+                    CHECK(inq_world_magic_school_tier(w, school) == tier);
+                }
+                if (rank != gates[tier].rank)
+                    continue;
+                w->level = gates[tier].level - 1;
+                w->intel = gates[tier].intel;
+                CHECK(inq_world_magic_school_tier(w, school) == tier);
+                w->level = gates[tier].level;
+                w->intel = gates[tier].intel - 1;
+                CHECK(inq_world_magic_school_tier(w, school) == tier);
+                w->intel = gates[tier].intel;
+                CHECK(inq_world_magic_school_tier(w, school) == tier + 1u);
+            }
+        }
+        w->level = 50;
+        w->intel = 80;
+        CHECK(inq_world_add_skill_points(w, 100));
+        CHECK(!inq_world_spend_magic_school(w, school));
+        CHECK(inq_world_magic_school_rank(w, school) == caps[i].rank);
+        CHECK(inq_world_magic_school_tier(w, school) == caps[i].tier);
+    }
+
+    for (unsigned i = 0u; i < INQ_MAGIC_SCHOOL_COUNT; ++i) {
+        const enum inq_magic_school school = (enum inq_magic_school)i;
+        while (inq_world_magic_school_rank(w, school) < 20) {
+            const int32_t rank = inq_world_magic_school_rank(w, school);
+            CHECK(inq_world_add_skill_points(w, inq_world_skill_upgrade_cost(rank)));
+            CHECK(inq_world_spend_magic_school(w, school));
+        }
+        CHECK(inq_world_magic_school_tier(w, school) == 4u);
+    }
+    for (uint32_t id = 0u; id < 70u; ++id) {
+        if (!inq_world_spell_is_learned(w, id))
+            CHECK(inq_world_learn_spell(w, id));
+        CHECK(inq_world_spell_is_available(w, id));
+    }
+
+    memset(w->npcs, 0, sizeof w->npcs);
+    w->npc_count = 1u;
+    const struct inq_world_npc hostile = {
+        .id = "skeleton", .x = 40, .x_q16 = 40 * 65536,
+        .hp = 10000, .max_hp = 10000,
+        .level = 1, .hostile = true, .attack_min = 10, .attack_max = 10
+    };
+    w->reputation = -50;
+    w->npcs[0] = hostile;
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell_by_id(w, 61u, 40, 0));
+    const int32_t low_rep_npc_hp = w->npcs[0].hp;
+    w->reputation = 100;
+    w->npcs[0] = hostile;
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell_by_id(w, 61u, 40, 0));
+    CHECK(w->npcs[0].hp < low_rep_npc_hp);
+
+    w->npcs[0] = hostile;
+    w->reputation = 50;
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell_by_id(w, 3u, 40, 0));
+    CHECK(w->reputation == 49);
+    const int32_t high_reputation_npc_hp = w->npcs[0].hp;
+    w->npcs[0] = hostile;
+    w->reputation = -100;
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell_by_id(w, 3u, 40, 0));
+    CHECK(w->reputation == -101);
+    CHECK(w->npcs[0].hp < high_reputation_npc_hp);
+
+    w->reputation = 0;
+    w->hp = w->max_hp;
+    w->mana = w->max_mana;
+    CHECK(!inq_world_cast_spell_by_id(w, 46u, 0, 0));
+    CHECK(w->mana == w->max_mana);
+    w->player_x = 20;
+    w->player_y = 30;
+    CHECK(inq_world_cast_spell_by_id(w, 47u, 0, 0));
+    CHECK(strcmp(w->holy_ground_level, w->level_name) == 0);
+    CHECK(w->holy_ground_x == 20 && w->holy_ground_y == 30);
+    w->player_x = 60;
+    w->player_y = 70;
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell_by_id(w, 46u, 0, 0));
+    CHECK(w->player_x == 20 && w->player_y == 30);
+    w->player_x = w->player_y = 0;
+    w->player_x_q16 = w->player_y_q16 = 0;
+
+    w->stamina = 0;
+    w->mana = w->max_mana;
+    CHECK(!inq_world_cast_spell_by_id(w, 66u, 0, 0));
+    CHECK(w->mana == w->max_mana);
+    w->stamina = w->max_stamina;
+    w->hp = 1;
+    CHECK(inq_world_cast_spell_by_id(w, 66u, 0, 0));
+    CHECK(w->stamina < w->max_stamina && w->hp > 1);
+
+    strcpy(w->inventory[0].item_id, "test_item");
+    w->inventory_count = 1u;
+    w->inventory[0].count = 1u;
+    w->inventory[0].unidentified = true;
+    w->inventory[0].unidentified_count = 1u;
+    w->object_count = 1u;
+    w->objects[0].kind = INQ_OBJ_CONTAINER;
+    w->objects[0].x = 40;
+    w->objects[0].locked = true;
+    w->objects[0].lock_difficulty = 1u;
+    for (uint32_t id = 0u; id < 70u; ++id) {
+        w->mana = w->max_mana;
+        w->hp = id == 5u ? 1 : w->max_hp;
+        w->stamina = w->max_stamina;
+        w->npc_count = 1u;
+        w->npcs[0] = hostile;
+        w->party_spell_cd = 0u;
+        if (id == 31u || id == 32u)
+            w->debuff_disease_ticks = w->debuff_poison_ticks =
+                w->debuff_curse_ticks = w->debuff_slow_ticks = 30u;
+        CHECK(inq_world_cast_spell_by_id(w, id, w->player_x + 40, 0));
+        switch (id) {
+        case 1u: CHECK(w->npcs[0].debuff_fear_ticks > 0u); break;
+        case 5u: CHECK(w->hp > 1); break;
+        case 16u:
+        case 28u: CHECK(w->npcs[0].debuff_frenzy_ticks > 0u); break;
+        case 63u:
+            CHECK(w->npcs[0].dot_ticks >= 30u && w->npcs[0].dot_dmg > 0);
+            break;
+        case 20u:
+            CHECK(!w->inventory[0].unidentified && w->inventory[0].unidentified_count == 0u);
+            break;
+        case 23u: {
+            const int32_t lt = inq_world_script_var_get(w, "$magic", "light_ticks");
+            CHECK(lt > 1);
+            inq_world_magic_tick(w);
+            CHECK(inq_world_script_var_get(w, "$magic", "light_ticks") == lt - 1);
+            break;
+        }
+        case 31u:
+            CHECK(w->debuff_disease_ticks == 0u && w->debuff_poison_ticks == 30u);
+            break;
+        case 32u:
+            CHECK(w->debuff_disease_ticks == 0u && w->debuff_poison_ticks == 0u);
+            CHECK(w->debuff_curse_ticks == 0u && w->debuff_slow_ticks == 0u);
+            break;
+        case 38u: CHECK(w->buff_spiritual_shield_ticks > 0u); break;
+        case 45u: CHECK(w->buff_reflect_ticks > 0u); break;
+        case 53u: CHECK(w->buff_stone_skin_ticks > 0u); break;
+        case 54u: CHECK(w->buff_berserk_ticks > 0u); break;
+        case 55u: CHECK(!w->objects[0].locked); break;
+        case 64u: CHECK(w->buff_levitation_ticks > 0u); break;
+        case 65u: CHECK(w->buff_salvation_ticks > 0u); break;
+        case 67u: CHECK(w->buff_halo_ticks > 0u); break;
+        case 68u: CHECK(w->buff_archangel_ticks > 0u); break;
+        default: break;
+        }
+    }
+
+    w->buff_bless_ticks = w->buff_shield_ticks = w->buff_fire_ticks = 0u;
+    w->buff_endurance_ticks = w->buff_solid_faith_ticks = w->buff_protection_ticks = 0u;
+    w->buff_spiritual_shield_ticks = w->buff_res_fire_ticks = w->buff_res_frost_ticks = 0u;
+    w->buff_res_lightning_ticks = w->buff_res_poison_ticks = w->buff_reflect_ticks = 0u;
+    w->buff_insight_ticks = w->buff_levitation_ticks = w->buff_salvation_ticks = 0u;
+    w->buff_halo_ticks = w->buff_archangel_ticks = w->buff_keen_ticks = 0u;
+    w->buff_stone_skin_ticks = w->buff_berserk_ticks = w->buff_regen_ticks = 0u;
+    w->debuff_poison_ticks = w->debuff_disease_ticks = w->debuff_curse_ticks = 0u;
+    w->debuff_slow_ticks = 0u;
+    w->hp = 1;
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 65u, 0, 0));
+    const int32_t salvation_mana = w->mana;
+    (void)inq_world_combat_damage_player(w, 10, INQ_DMG_PHYSICAL, false, 0u);
+    CHECK(w->hp == 1 && w->mana == salvation_mana - 20);
+    w->mana = 1;
+    (void)inq_world_combat_damage_player(w, 10, INQ_DMG_PHYSICAL, false, 0u);
+    CHECK(w->buff_salvation_ticks == 0u && w->mana == 0);
+
+    w->player_x = w->player_y = 200;
+    w->player_x_q16 = w->player_y_q16 = 200 * 65536;
+    const struct inq_world_npc nearby = {
+        .id = "skeleton", .x = 208, .y = 200,
+        .x_q16 = (int64_t)208 * 65536, .y_q16 = (int64_t)200 * 65536,
+        .hp = 10000, .max_hp = 10000,
+        .level = 1, .hostile = true, .attack_min = 10, .attack_max = 10
+    };
+    const uint32_t retaliation_spells[] = {45u, 67u};
+    for (size_t i = 0; i < sizeof retaliation_spells / sizeof retaliation_spells[0]; ++i) {
+        w->npcs[0] = nearby;
+        w->hp = w->max_hp;
+        w->mana = w->max_mana;
+        w->stamina = w->max_stamina;
+        w->party_spell_cd = 0u;
+        w->buff_reflect_ticks = w->buff_halo_ticks = 0u;
+        CHECK(inq_world_cast_spell_by_id(w, retaliation_spells[i], 0, 0));
+        for (unsigned j = 0; j < 120u && w->npcs[0].hp == nearby.hp && w->hp > 0; ++j) {
+            ++w->tick;
+            inq_world_combat_tick(w);
+        }
+        CHECK(w->hp > 0 && w->hp < w->max_hp);
+        CHECK(w->npcs[0].hp > 0 && w->npcs[0].hp < nearby.hp);
+    }
+    w->buff_reflect_ticks = w->buff_halo_ticks = 0u;
+    w->hp = w->max_hp;
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    w->buff_levitation_ticks = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 64u, 0, 0));
+    w->objects[0].x = w->player_x;
+    w->objects[0].y = w->player_y;
+    w->objects[0].trapped = true;
+    const int32_t before_trap_hp = w->hp;
+    (void)inq_world_disarm_object_trap(w, 0u);
+    CHECK(!w->objects[0].trapped && w->hp == before_trap_hp);
+
+    w->npcs[0] = nearby;
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 1u, nearby.x, nearby.y));
+    for (unsigned j = 0; j < 8u; ++j) {
+        ++w->tick;
+        inq_world_combat_tick(w);
+    }
+    const int32_t fear_dx = w->npcs[0].x - w->player_x;
+    const int32_t fear_dy = w->npcs[0].y - w->player_y;
+    CHECK((int64_t)fear_dx * fear_dx + (int64_t)fear_dy * fear_dy > 8 * 8);
+
+    const uint32_t frenzy_spells[] = {28u, 16u};
+    for (size_t i = 0; i < sizeof frenzy_spells / sizeof frenzy_spells[0]; ++i) {
+        w->npc_count = 2u;
+        w->npcs[0] = w->npcs[1] = nearby;
+        strcpy(w->npcs[1].id, "neighbor");
+        w->npcs[1].x += 8;
+        w->npcs[1].x_q16 = (int64_t)w->npcs[1].x * 65536;
+        w->npcs[1].map_index = 1u;
+        w->hp = w->max_hp;
+        w->mana = w->max_mana;
+        w->party_spell_cd = 0u;
+        CHECK(inq_world_cast_spell_by_id(w, frenzy_spells[i], nearby.x, nearby.y));
+        for (unsigned j = 0; j < 120u && w->npcs[1].hp == nearby.hp && w->hp > 0; ++j) {
+            ++w->tick;
+            inq_world_combat_tick(w);
+        }
+        CHECK(w->npcs[1].hp < nearby.hp);
+    }
+
+    w->npc_count = 1u;
+    w->npcs[0] = nearby;
+    w->hp = w->max_hp;
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 38u, 0, 0));
+    const int32_t shield_hp = w->hp;
+    for (unsigned j = 0; j < 30u; ++j) {
+        ++w->tick;
+        inq_world_combat_tick(w);
+    }
+    CHECK(w->buff_spiritual_shield_ticks > 0u && w->hp == shield_hp);
+    CHECK(w->npcs[0].x == nearby.x && w->npcs[0].y == nearby.y);
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 63u, nearby.x, nearby.y));
+    CHECK(w->buff_spiritual_shield_ticks == 0u);
+    const int32_t dot_hp = w->npcs[0].hp;
+    for (unsigned j = 0; j < 31u; ++j) {
+        ++w->tick;
+        inq_world_combat_tick(w);
+    }
+    CHECK(w->npcs[0].hp < dot_hp);
+
+    w->hp = w->max_hp;
+    w->stamina = w->max_stamina;
+    const int32_t base_armor = inq_world_player_armor(w);
+    const int32_t base_attack = inq_world_player_attack_rating(w);
+    const int32_t base_defense = inq_world_player_defense_rating(w);
+    const int32_t base_resist = inq_world_player_resist(w, INQ_DMG_FIRE);
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 68u, 0, 0));
+    CHECK(inq_world_player_resist(w, INQ_DMG_FIRE) > base_resist);
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 53u, 0, 0));
+    CHECK(inq_world_player_armor(w) > base_armor);
+    w->mana = w->max_mana;
+    w->party_spell_cd = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 54u, 0, 0));
+    CHECK(inq_world_player_attack_rating(w) > base_attack);
+    CHECK(inq_world_player_defense_rating(w) != base_defense);
+
+    w->level_delta_count = 0u;
+    memset(w->npcs, 0, sizeof w->npcs);
+    w->npc_count = 4u;
+    const int32_t seal_target_x[] = {nearby.x, 250, 280, 500};
+    const int32_t seal_costs[] = {16, 24, 32, 18, 24, 34, 16, 24, 28};
+    for (unsigned seal = 1u; seal <= 9u; ++seal) {
+        char item_id[] = "Pecet1";
+        item_id[5] = (char)('0' + seal);
+        w->inventory[0] = (struct inq_world_inv_item){.count = 2u};
+        strcpy(w->inventory[0].item_id, item_id);
+        w->inventory_count = 1u;
+        for (size_t i = 0; i < w->npc_count; ++i) {
+            w->npcs[i] = nearby;
+            w->npcs[i].x = seal_target_x[i];
+            w->npcs[i].x_q16 = (int64_t)w->npcs[i].x * 65536;
+            w->npcs[i].map_index = i;
+        }
+        w->seal_cd = 0u;
+        w->mana = w->max_mana;
+        const int32_t before_seal_mana = w->mana;
+        const int32_t seal_cost = inq_world_combat_effective_spell_cost(w, seal_costs[seal - 1u]);
+        const bool around_caster = seal == 6u || seal == 8u;
+        const int32_t target_x = around_caster ? w->npcs[3].x : nearby.x;
+        CHECK(inq_world_cast_seal(w, 0u, target_x, nearby.y));
+        CHECK(w->mana == before_seal_mana - seal_cost && w->seal_cd == 15u);
+        CHECK(inq_world_script_var_get(w, "$seal_ch", item_id) == 19);
+        CHECK(w->inventory[0].count == 2u && w->npcs[0].hp < nearby.hp);
+        const int32_t after_seal_mana = w->mana;
+        const int32_t after_seal_hp = w->npcs[0].hp;
+        CHECK(!inq_world_cast_seal(w, 0u, target_x, nearby.y));
+        CHECK(w->seal_cd == 15u && w->mana == after_seal_mana);
+        CHECK(w->npcs[0].hp == after_seal_hp);
+        CHECK(inq_world_script_var_get(w, "$seal_ch", item_id) == 19);
+        if (seal == 5u || around_caster) {
+            CHECK(w->npcs[1].hp < nearby.hp && w->npcs[2].hp < nearby.hp);
+            CHECK(w->npcs[3].hp == nearby.hp);
+        }
+        if (seal == 9u)
+            CHECK(w->npcs[0].debuff_slow_ticks > 0u);
+        CHECK(inq_world_script_var_set(w, "$seal_ch", item_id, 1));
+        w->seal_cd = 0u;
+        w->mana = w->max_mana;
+        CHECK(inq_world_cast_seal(w, 0u, target_x, nearby.y));
+        CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+        CHECK(inq_world_script_var_get(w, "$seal_ch", item_id) == 20);
+        CHECK(inq_world_script_var_set(w, "$seal_ch", item_id, 1));
+        w->seal_cd = 0u;
+        w->mana = w->max_mana;
+        CHECK(inq_world_cast_seal(w, 0u, target_x, nearby.y));
+        CHECK(w->inventory_count == 0u);
+        CHECK(inq_world_script_var_get(w, "$seal_ch", item_id) == 0);
+    }
+
+    w->spellbook_tab = 2u;
+    inq_world_select_catalog_spell(w, 68u);
+    CHECK(w->selected_catalog_spell == 69u);
+    w->buff_archangel_ticks = 120u;
+    w->buff_salvation_ticks = 90u;
+    w->buff_levitation_ticks = 60u;
+    w->seal_cd = 5u;
+    CHECK(strcmp(w->holy_ground_level, w->level_name) == 0);
+    CHECK(w->holy_ground_x == 20 && w->holy_ground_y == 30);
+    w->mana = w->max_mana;
+    w->stamina = w->max_stamina;
+    CHECK(inq_world_save_capture(w, &save));
+    size_t save_size = 0u;
+    CHECK(inq_world_save_encode(&save, NULL, &buf, &save_size));
+    CHECK(inq_world_save_decode(buf, save_size, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+    w2 = calloc(1u, sizeof *w2);
+    CHECK(w2 != NULL);
+    strcpy(w2->level_name, w->level_name);
+    w2->world_max_x = w->world_max_x;
+    w2->world_max_y = w->world_max_y;
+    CHECK(inq_world_save_restore(w2, &decoded, 800u, 600u));
+    CHECK(w2->mana == w->mana && w2->mana <= w2->max_mana);
+    CHECK(w2->stamina == w->stamina && w2->stamina <= w2->max_stamina);
+    for (unsigned school = 0u; school < 7u; ++school) {
+        CHECK(inq_world_magic_school_rank(w2, school) == 20);
+        CHECK(inq_world_magic_school_tier(w2, school) == 4u);
+    }
+    for (uint32_t id = 0u; id < 70u; ++id) {
+        CHECK(inq_world_spell_is_learned(w2, id));
+        CHECK(inq_world_spell_is_available(w2, id));
+    }
+    CHECK(w2->spellbook_tab == 2u && w2->selected_catalog_spell == 69u);
+    CHECK(w2->buff_archangel_ticks == 120u && w2->buff_salvation_ticks == 90u);
+    CHECK(w2->buff_levitation_ticks == 60u && w2->seal_cd == 5u);
+    CHECK(strcmp(w2->holy_ground_level, w->holy_ground_level) == 0);
+    CHECK(w2->holy_ground_x == 20 && w2->holy_ground_y == 30);
+
+    const char *gd = NULL;
+    CHECK(probe_gamedata("01_levels.dat", &gd) == 0);
+    if (gd) {
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw != NULL);
+        CHECK(inq_world_init(gw, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(gw->has_itm_db && gw->has_spell_names);
+        for (unsigned school = 1u; school <= 7u; ++school) {
+            char book_id[] = "MagickaKniha1";
+            book_id[sizeof book_id - 2u] = (char)('0' + school);
+            const struct inq_item_def *book = inq_itm_find(&gw->itm_db, book_id);
+            CHECK(book != NULL && book->type == 15u);
+        }
+        const struct inq_item_def *scroll = inq_itm_find(&gw->itm_db, "MagickySvitek");
+        CHECK(scroll != NULL && scroll->type == 16u);
+        for (unsigned seal = 1u; seal <= 9u; ++seal) {
+            char item_id[] = "Pecet1";
+            item_id[5] = (char)('0' + seal);
+            const struct inq_item_def *seal_def = inq_itm_find(&gw->itm_db, item_id);
+            CHECK(seal_def != NULL && seal_def->type == 4u);
+        }
+        for (size_t id = 0; id < 70u; ++id)
+            CHECK(gw->spell_names.names[id] != NULL && gw->spell_names.names[id][0] != '\0');
+    }
+    result = 0;
+cleanup:
+    free(buf);
+    inq_world_save_free(&decoded);
+    inq_world_save_free(&save);
+    if (gw != NULL)
+        inq_world_destroy(gw);
+    free(gw);
+    if (w2 != NULL)
+        inq_world_destroy(w2);
+    free(w2);
+    if (w != NULL)
+        inq_world_destroy(w);
+    free(w);
     return result;
 }

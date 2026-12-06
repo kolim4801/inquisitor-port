@@ -190,6 +190,40 @@ enum inq_combat_stance {
     INQ_COMBAT_STANCE_DEFENSIVE = 2
 };
 
+enum inq_magic_school {
+    INQ_MAGIC_DIVINE = 0,
+    INQ_MAGIC_TRUE_FAITH = 1,
+    INQ_MAGIC_MIRACLES = 2,
+    INQ_MAGIC_INQUISITORIAL = 3,
+    INQ_MAGIC_HERETICAL = 4,
+    INQ_MAGIC_PAGAN = 5,
+    INQ_MAGIC_INFERNAL = 6,
+    INQ_MAGIC_SCHOOL_COUNT = 7
+};
+
+enum inq_spell_target_kind {
+    INQ_SPELL_TGT_SELF = 0,
+    INQ_SPELL_TGT_ENEMY = 1,
+    INQ_SPELL_TGT_AOE = 2,
+    INQ_SPELL_TGT_OBJECT = 3,
+    INQ_SPELL_TGT_ALLY_OR_SUMMON = 4
+};
+
+struct inq_spell_info {
+    uint32_t id;
+    enum inq_magic_school school;
+    uint8_t tier;
+    enum inq_spell_target_kind target_kind;
+    enum inq_damage_type dmg_type;
+    int32_t mana_cost;
+    int32_t base_power;
+    int32_t radius;
+    bool forbidden;
+    const char *name;
+    const char *desc;
+    const char *audio_wav;
+};
+
 struct inq_world_npc {
     int32_t x;
     int32_t y;
@@ -232,6 +266,10 @@ struct inq_world_npc {
     uint8_t skill_melee, skill_armor, skill_defense;
     int32_t npc_dex, npc_spd, weapon_accuracy;
     uint8_t attack_dmg_type;
+    uint16_t debuff_blind_ticks, debuff_curse_ticks, debuff_slow_ticks;
+    uint16_t debuff_fear_ticks, debuff_frenzy_ticks, dot_ticks;
+    int16_t dot_dmg;
+    uint8_t dot_type;
 };
 
 struct inq_world_projectile {
@@ -529,6 +567,20 @@ struct inq_world {
     bool exhausted;               /* true when stamina hits 0 until recovered >= 25% */
     uint16_t defense_skill_ticks;
     uint16_t divine_strike_ticks;
+    uint8_t spellbook_tab, selected_catalog_spell;
+    uint16_t seal_cd;
+    uint16_t buff_endurance_ticks, buff_solid_faith_ticks, buff_protection_ticks;
+    uint16_t buff_spiritual_shield_ticks;
+    uint16_t buff_res_fire_ticks, buff_res_frost_ticks;
+    uint16_t buff_res_lightning_ticks, buff_res_poison_ticks;
+    uint16_t buff_reflect_ticks, buff_insight_ticks, buff_levitation_ticks;
+    uint16_t buff_salvation_ticks, buff_halo_ticks, buff_archangel_ticks;
+    uint16_t buff_keen_ticks, buff_stone_skin_ticks, buff_berserk_ticks;
+    uint16_t buff_regen_ticks;
+    uint16_t debuff_poison_ticks, debuff_disease_ticks, debuff_curse_ticks;
+    uint16_t debuff_slow_ticks;
+    char holy_ground_level[64];
+    int32_t holy_ground_x, holy_ground_y;
 };
 
 struct inq_world_save {
@@ -832,6 +884,26 @@ bool inq_world_party_is_gathered(const struct inq_world *w, int32_t max_dist);
 int32_t inq_world_summon_ally(struct inq_world *w, const char *chtype_id, int32_t x, int32_t y, uint16_t duration_ticks);
 bool inq_world_cast_spell_by_id(struct inq_world *w, uint32_t spell_id, int32_t target_x, int32_t target_y);
 bool inq_world_spell_is_available(const struct inq_world *w, uint32_t spell_id);
+const char *inq_world_magic_school_name(enum inq_magic_school school);
+const char *inq_world_magic_school_key(enum inq_magic_school school);
+bool inq_world_magic_school_is_forbidden(enum inq_magic_school school);
+uint8_t inq_world_class_max_magic_tier(enum inq_player_class cls);
+int32_t inq_world_class_max_magic_rank(enum inq_player_class cls);
+bool inq_world_magic_school_unlocked(const struct inq_world *w, enum inq_magic_school school);
+bool inq_world_learn_magic_school(struct inq_world *w, enum inq_magic_school school);
+int32_t inq_world_magic_school_rank(const struct inq_world *w, enum inq_magic_school school);
+uint8_t inq_world_magic_school_tier(const struct inq_world *w, enum inq_magic_school school);
+bool inq_world_spend_magic_school(struct inq_world *w, enum inq_magic_school school);
+bool inq_world_spell_is_learned(const struct inq_world *w, uint32_t spell_id);
+bool inq_world_learn_spell(struct inq_world *w, uint32_t spell_id);
+bool inq_world_learn_next_eligible_spell(struct inq_world *w);
+const struct inq_spell_info *inq_world_spell_catalog_info(uint32_t spell_id);
+uint32_t inq_world_magic_school_spell_id(enum inq_magic_school school, size_t index);
+const char *inq_world_spell_catalog_name(const struct inq_world *w, uint32_t spell_id);
+int32_t inq_world_spell_catalog_cost(const struct inq_world *w, uint32_t spell_id);
+void inq_world_select_catalog_spell(struct inq_world *w, uint32_t spell_id);
+bool inq_world_cast_seal(struct inq_world *w, size_t inv_idx, int32_t target_x, int32_t target_y);
+uint32_t inq_world_magic_buff_mask(const struct inq_world *w);
 int32_t inq_world_player_attack_rating(const struct inq_world *w);
 int32_t inq_world_player_defense_rating(const struct inq_world *w);
 int32_t inq_world_player_resist(const struct inq_world *w, enum inq_damage_type type);
@@ -874,6 +946,7 @@ bool inq_world_trade_npc_scope(const struct inq_world *w,
                                const struct inq_world_npc *npc,
                                const char *prefix, char *scope, size_t cap);
 void inq_world_clear_inv_item_meta(struct inq_world *w, const char *item_id);
+bool inq_world_unlock_object(struct inq_world *w, size_t obj_idx, bool open_door);
 bool inq_world_equip_durability_reserve(struct inq_world *w);
 bool inq_world_get_equip_durability(const struct inq_world *w, enum inq_equip_slot slot,
                                     int32_t *out_durability, int32_t *out_max_durability);
@@ -916,5 +989,22 @@ bool inq_world_combat_record_death_delta(struct inq_world *w, size_t map_index);
 bool inq_world_combat_has_nondefault_state(const struct inq_world *w);
 void inq_world_remove_npc_at(struct inq_world *w, size_t idx);
 bool inq_world_combat_clear_death_delta(struct inq_world *w, size_t map_index);
+int32_t inq_world_script_var_get(const struct inq_world *w, const char *scope, const char *name);
+bool inq_world_script_var_set(struct inq_world *w, const char *scope, const char *name, int32_t value);
+bool inq_world_script_var_reserve(struct inq_world *w, size_t extra);
+bool inq_world_combat_apply_npc_damage_typed(struct inq_world *w, size_t npc_index,
+                                             int32_t raw_dmg, enum inq_damage_type dmg_type,
+                                             bool is_melee);
+int32_t inq_world_combat_effective_spell_cost(const struct inq_world *w, int32_t base_cost);
+void inq_world_combat_restore_vital(int32_t *value, int32_t cap, int64_t amount);
+void inq_world_combat_maybe_clear_exhaustion(struct inq_world *w);
+void inq_world_combat_after_offensive_action(struct inq_world *w);
+uint64_t inq_world_combat_next_rng(struct inq_world *w);
+bool inq_world_magic_cast_catalog_spell(struct inq_world *w, uint32_t spell_id,
+                                        int32_t target_x, int32_t target_y);
+bool inq_world_magic_spell_catalog_available(const struct inq_world *w, uint32_t spell_id);
+void inq_world_magic_tick(struct inq_world *w);
+bool inq_world_magic_state_dirty(const struct inq_world *w);
+bool inq_world_magic_is_undead_or_demon(const char *npc_id);
 
 #endif
