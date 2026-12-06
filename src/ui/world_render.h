@@ -50,6 +50,17 @@ int32_t inq_world_container_action_btn_at(const struct inq_world *world,
                                           uint32_t vw, uint32_t vh,
                                           int32_t x, int32_t y);
 
+enum inq_inv_action_btn {
+    INQ_INV_BTN_NONE = -1,
+    INQ_INV_BTN_REPAIR = 0,
+    INQ_INV_BTN_IDENTIFY = 1,
+    INQ_INV_BTN_ALCHEMY = 2
+};
+
+int32_t inq_world_inv_action_btn_at(const struct inq_world *world,
+                                    uint32_t vw, uint32_t vh,
+                                    int32_t x, int32_t y);
+
 int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                 int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,

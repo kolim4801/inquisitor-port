@@ -1453,6 +1453,78 @@ static int test_world_render_npc_and_panels(void)
     CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 600u, 0, right_x + 10, eq_y) == 0);
     CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 600u, 0, ix, eq_y) == -1);
 
+    CHECK_PIPELINE(inq_world_inv_action_btn_at(NULL, 800u, 600u, 190, 455) == INQ_INV_BTN_NONE);
+    CHECK_PIPELINE(inq_world_inv_action_btn_at(w, 800u, 600u, 190, 455) == INQ_INV_BTN_REPAIR);
+    CHECK_PIPELINE(inq_world_inv_action_btn_at(w, 800u, 600u, 400, 455) == INQ_INV_BTN_IDENTIFY);
+    CHECK_PIPELINE(inq_world_inv_action_btn_at(w, 800u, 600u, 610, 455) == INQ_INV_BTN_ALCHEMY);
+    CHECK_PIPELINE(inq_world_inv_action_btn_at(w, 800u, 600u, 10, 10) == INQ_INV_BTN_NONE);
+
+    {
+        const uint8_t saved_mode = w->inv_mode;
+        const int32_t saved_alchemy_slot = w->alchemy_slot_a;
+        const size_t saved_inventory_count = w->inventory_count;
+        const size_t saved_flag_count = w->script_flag_count;
+        const struct inq_itm_db saved_itm_db = w->itm_db;
+        const bool saved_has_itm_db = w->has_itm_db;
+        unsigned char saved_inventory[sizeof w->inventory[0] * 2u];
+        unsigned char saved_weapon[sizeof w->equip[INQ_EQUIP_WEAPON]];
+        memcpy(saved_inventory, w->inventory, sizeof saved_inventory);
+        memcpy(saved_weapon, &w->equip[INQ_EQUIP_WEAPON], sizeof saved_weapon);
+        const bool added_potion = inq_world_add_inventory(w, "Pot_Hea_k1", "Healing Potion", 1u);
+        uint64_t digests[4];
+        bool rendered = true;
+
+        w->alchemy_slot_a = -1;
+        for (uint8_t mode = 0u; mode < 4u; ++mode) {
+            w->inv_mode = mode;
+            inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 1, false, 0, NULL, NULL);
+            const bool mode_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+            rendered = rendered && mode_rendered;
+            digests[mode] = inq_sw_fb_digest(&fb);
+        }
+
+        w->alchemy_slot_a = 1;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 1, false, 0, NULL, NULL);
+        const bool highlighted_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t highlighted_digest = inq_sw_fb_digest(&fb);
+        const int32_t inv_row = inq_world_inv_row_at(w, 800u, 600u, 0, ix, iy);
+        const int32_t equip_slot = inq_world_equip_slot_at(w, 800u, 600u, 0, right_x + 10, eq_y);
+
+        struct inq_item_def sword_def = {
+            .name = "Tesak", .vis_name = "Test Sword", .type = 2u,
+            .max_durability = 20, .dif_of_repair = 1
+        };
+        w->itm_db = (struct inq_itm_db){ .items = &sword_def, .count = 1u };
+        w->has_itm_db = true;
+        w->inventory_count = 0u;
+        const bool added_sword = inq_world_add_inventory(w, "Tesak", "Test Sword", 1u);
+        const bool worn_sword = added_sword && inq_world_set_inv_durability(w, 0u, 10);
+        memset(&w->equip[INQ_EQUIP_WEAPON], 0, sizeof w->equip[INQ_EQUIP_WEAPON]);
+    memcpy(w->equip[INQ_EQUIP_WEAPON], "Tesak", sizeof "Tesak");
+        inq_world_set_equip_durability(w, INQ_EQUIP_WEAPON, 0, 20);
+        w->alchemy_slot_a = -1;
+        w->inv_mode = 0u;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 1, false, 0, NULL, NULL);
+        const bool durability_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t d_dur = inq_sw_fb_digest(&fb);
+
+        w->itm_db = saved_itm_db;
+        w->has_itm_db = saved_has_itm_db;
+        memcpy(&w->equip[INQ_EQUIP_WEAPON], saved_weapon, sizeof saved_weapon);
+        memcpy(w->inventory, saved_inventory, sizeof saved_inventory);
+        w->inventory_count = saved_inventory_count;
+        w->script_flag_count = saved_flag_count;
+        w->alchemy_slot_a = saved_alchemy_slot;
+        w->inv_mode = saved_mode;
+
+        CHECK_PIPELINE(saved_inventory_count == 1u && added_potion);
+        CHECK_PIPELINE(rendered && highlighted_rendered && digests[0] != 0u);
+        CHECK_PIPELINE(digests[1] != digests[0] && digests[2] != digests[0]);
+        CHECK_PIPELINE(highlighted_digest != digests[0] && highlighted_digest != digests[3]);
+        CHECK_PIPELINE(inv_row == 0 && equip_slot == 0);
+        CHECK_PIPELINE(worn_sword && durability_rendered && d_dur != digests[0]);
+    }
+
     w->stat_points = 3;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
@@ -1551,6 +1623,26 @@ static int test_world_render_npc_and_panels(void)
         w->stat_points = 0;
         w->ui_gfx.children = panels;
         w->ui_gfx.child_count = sizeof panels / sizeof panels[0];
+    }
+
+    {
+        const size_t saved_flag_count = w->script_flag_count;
+        const int32_t saved_smithing = inq_world_smithing_skill(w);
+        const bool set_high = inq_world_set_skill(w, "smithing", 12);
+        const bool had_smithing_flag = set_high && w->script_flag_count == saved_flag_count;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+        const bool high_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t high_digest = inq_sw_fb_digest(&fb);
+
+        const bool set_low = inq_world_set_skill(w, "smithing", 1);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+        const bool low_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t low_digest = inq_sw_fb_digest(&fb);
+
+        const bool restored = !had_smithing_flag || inq_world_set_skill(w, "smithing", saved_smithing);
+        w->script_flag_count = saved_flag_count;
+        CHECK_PIPELINE(set_high && set_low && restored);
+        CHECK_PIPELINE(high_rendered && low_rendered && high_digest != low_digest);
     }
 
     w->selected_spell = 3u;

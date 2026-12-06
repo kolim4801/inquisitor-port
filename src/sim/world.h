@@ -461,6 +461,8 @@ struct inq_world {
     int32_t trade_npc_index;
     uint8_t trade_mode; /* 0=buy/sell, 1=repair, 2=identify */
     int32_t container_obj_index;
+    uint8_t inv_mode; /* 0=equip/use, 1=self-repair, 2=self-identify, 3=alchemy mix */
+    int32_t alchemy_slot_a;
     char pending_movie[64];
     uint32_t pending_movie_timer_sec;
     uint32_t pending_movie_delay_ticks;
@@ -696,6 +698,49 @@ size_t inq_world_container_item_count(const struct inq_world *w);
 bool inq_world_container_take(struct inq_world *w, size_t row_idx);
 bool inq_world_container_take_all(struct inq_world *w);
 bool inq_world_container_store(struct inq_world *w, size_t inv_idx);
+
+enum inq_alchemy_essence {
+    INQ_ALCH_NONE = 0u,
+    INQ_ALCH_STR  = 1u << 0,
+    INQ_ALCH_DEX  = 1u << 1,
+    INQ_ALCH_CON  = 1u << 2,
+    INQ_ALCH_INT  = 1u << 3,
+    INQ_ALCH_SPD  = 1u << 4,
+    INQ_ALCH_HEA  = 1u << 5,
+    INQ_ALCH_MAN  = 1u << 6,
+    INQ_ALCH_STA  = 1u << 7,
+    INQ_ALCH_CLE  = 1u << 8
+};
+
+struct inq_alchemy_potion_info {
+    uint16_t mask;
+    uint8_t quality; /* 1..5 */
+    char key[20];    /* e.g. "StrDex", "ConHea", "StrDexConInt" */
+    char title[64];  /* "<Prefix> <Potion Name>" */
+};
+
+int32_t inq_world_smithing_skill(const struct inq_world *w);
+int32_t inq_world_identify_skill(const struct inq_world *w);
+int32_t inq_world_alchemy_skill(const struct inq_world *w);
+uint8_t inq_world_skill_mastery(int32_t rank);
+bool inq_world_set_skill(struct inq_world *w, const char *skill_name, int32_t rank);
+bool inq_world_wear_equip_slot(struct inq_world *w, enum inq_equip_slot slot, int32_t amount);
+bool inq_world_self_can_repair_inv(const struct inq_world *w, size_t inv_idx);
+bool inq_world_self_repair_inv(struct inq_world *w, size_t inv_idx);
+bool inq_world_self_can_repair_equip(const struct inq_world *w, enum inq_equip_slot slot);
+bool inq_world_self_repair_equip(struct inq_world *w, enum inq_equip_slot slot);
+bool inq_world_self_can_identify_inv(const struct inq_world *w, size_t inv_idx);
+bool inq_world_self_identify_inv(struct inq_world *w, size_t inv_idx);
+bool inq_world_alchemy_parse_potion(const struct inq_world *w, const char *item_id,
+                                    struct inq_alchemy_potion_info *out);
+bool inq_world_alchemy_is_potion(const struct inq_world *w, size_t inv_idx);
+bool inq_world_alchemy_can_mix(const struct inq_world *w, size_t idx_a, size_t idx_b,
+                               struct inq_alchemy_potion_info *out_result);
+bool inq_world_alchemy_mix(struct inq_world *w, size_t idx_a, size_t idx_b);
+int32_t inq_world_potion_buff_ticks(const struct inq_world *w, const char *buff_key);
+bool inq_world_set_potion_buff(struct inq_world *w, const char *buff_key, int32_t ticks);
+void inq_world_tick_potion_buffs(struct inq_world *w);
+void inq_world_inv_mode_reset(struct inq_world *w);
 
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,

@@ -1667,6 +1667,33 @@ int32_t inq_world_trade_action_btn_at(const struct inq_world *world,
     return INQ_TRADE_BTN_NONE;
 }
 
+static struct inq_rect_i32 inv_action_rect(uint32_t vw, uint32_t vh, int btn)
+{
+    switch (btn) {
+    case INQ_INV_BTN_REPAIR:
+        return scale_ui_rect((const int32_t[4]){ 118, 564, 250, 38 }, vw, vh);
+    case INQ_INV_BTN_IDENTIFY:
+        return scale_ui_rect((const int32_t[4]){ 387, 564, 250, 38 }, vw, vh);
+    case INQ_INV_BTN_ALCHEMY:
+        return scale_ui_rect((const int32_t[4]){ 656, 564, 250, 38 }, vw, vh);
+    default:
+        return (struct inq_rect_i32){ 0 };
+    }
+}
+
+int32_t inq_world_inv_action_btn_at(const struct inq_world *world,
+                                    uint32_t vw, uint32_t vh,
+                                    int32_t x, int32_t y)
+{
+    if (!world)
+        return INQ_INV_BTN_NONE;
+    for (int btn = INQ_INV_BTN_REPAIR; btn <= INQ_INV_BTN_ALCHEMY; ++btn) {
+        if (ui_rect_contains(inv_action_rect(vw ? vw : 800u, vh ? vh : 600u, btn), x, y))
+            return (int32_t)btn;
+    }
+    return INQ_INV_BTN_NONE;
+}
+
 static size_t trade_start(int32_t scroll_offset, size_t count)
 {
     if (count == 0u || scroll_offset <= 0)
@@ -1981,8 +2008,15 @@ static void push_combat_stats(struct panel_text *col, const struct inq_world *wo
     push_panel_row(col, step, line, panel_cream);
 }
 
+static void format_dur_tag(char *buf, size_t cap,
+                           int32_t min_dur, int32_t next_dur, int32_t max_dur);
+static void push_modal_action_btn(struct inq_scene *scene, struct panel_text text,
+                                  struct inq_rect_i32 rect, const char *label,
+                                  bool active, bool available);
+
 static void push_inventory_panel(struct panel_text *left, struct panel_text *right,
-                                 const struct inq_world *world, size_t scroll, int32_t step)
+                                 const struct inq_world *world, size_t scroll, int32_t step,
+                                 uint32_t vw, uint32_t vh)
 {
     static const char *const slots[INQ_EQUIP_COUNT] = {
         "ARMOR", "WEAPON", "SHIELD", "HELM", "BOOTS", "GLOVES", "AMULET", "RING", "BELT"
@@ -2000,14 +2034,36 @@ static void push_inventory_panel(struct panel_text *left, struct panel_text *rig
         const char *name = panel_inv_item_label(world, item);
         const uint32_t unid = inq_world_inv_unidentified_count(item);
         const uint32_t id_count = item->count - unid;
-        if (unid > 0u && id_count > 0u) {
+        const uint32_t worn_id = inq_world_inv_worn_id_count(item);
+        if (unid < item->count && worn_id > 0u) {
+            char tag[38];
+            int32_t min_d = inq_world_inv_min_worn_durability(item, worn_id);
+            int32_t next_d = inq_world_inv_next_worn_durability(item);
+            if (min_d == 0)
+                snprintf(tag, sizeof tag, "[BRK]");
+            else
+                format_dur_tag(tag, sizeof tag, min_d, next_d, item->max_durability);
+
+            if (unid > 0u)
+                snprintf(line, sizeof line, "%.62s %.37s x%" PRIu32 " (+%" PRIu32 "?)",
+                         name, tag, id_count, unid);
+            else if (item->count > 1u)
+                snprintf(line, sizeof line, "%.77s %.37s x%" PRIu32, name, tag, item->count);
+            else
+                snprintf(line, sizeof line, "%.89s %.37s", name, tag);
+            name = line;
+        } else if (unid > 0u && id_count > 0u) {
             snprintf(line, sizeof line, "%.100s x%" PRIu32 " (+%" PRIu32 "?)", name, id_count, unid);
             name = line;
         } else if (item->count > 1u) {
             snprintf(line, sizeof line, "%.115s x%" PRIu32, name, item->count);
             name = line;
         }
-        push_panel_row(left, step, name, panel_cream);
+        bool selected = world->inv_mode == 3u && (int32_t)i == world->alchemy_slot_a;
+        if (selected)
+            (void)inq_scene_push_rect(left->scene, 3u, 29, current_panel_row(left, step),
+                                      (struct inq_rgba8){ 105u, 77u, 36u, 115u });
+        push_panel_row(left, step, name, selected ? panel_gold : panel_cream);
     }
 
     push_panel_row(right, step, "EQUIPMENT", panel_gold);
@@ -2017,10 +2073,37 @@ static void push_inventory_panel(struct panel_text *left, struct panel_text *rig
     size_t eq_start = panel_clamped_scroll(scroll, INQ_EQUIP_COUNT, visible);
     for (size_t i = eq_start; i < INQ_EQUIP_COUNT && right->y < right->bottom; ++i) {
         const char *id = world->equip[i];
-        snprintf(line, sizeof line, "%s: %s", slots[i], id[0] ? panel_item_name(world, id) : "-");
-        push_panel_row(right, step, line, panel_cream);
+        const char *name = id[0] ? panel_item_name(world, id) : "-";
+        int32_t dur = 0, max_dur = 0;
+        (void)inq_world_get_equip_durability(world, (enum inq_equip_slot)i, &dur, &max_dur);
+        if (id[0] && max_dur > 0 && dur < max_dur) {
+            char tag[38];
+            if (dur == 0)
+                snprintf(tag, sizeof tag, "[BRK]");
+            else
+                format_dur_tag(tag, sizeof tag, dur, dur, max_dur);
+            snprintf(line, sizeof line, "%s: %.93s %.25s", slots[i], name, tag);
+            push_panel_row(right, step, line,
+                           dur == 0 ? (struct inq_rgba8){ 220u, 85u, 85u, 255u } : panel_cream);
+        } else {
+            snprintf(line, sizeof line, "%s: %s", slots[i], name);
+            push_panel_row(right, step, line, panel_cream);
+        }
     }
     push_combat_stats(right, world, step);
+
+    struct panel_text btn_text = *left;
+    static const char *const labels[] = { "[R] Repair", "[D] Identify", "[A] Alchemy" };
+    const bool active[] = { world->inv_mode == 1u, world->inv_mode == 2u, world->inv_mode == 3u };
+    const bool available[] = {
+        inq_world_smithing_skill(world) > 0,
+        inq_world_identify_skill(world) > 0,
+        inq_world_alchemy_skill(world) > 0
+    };
+    for (int btn = INQ_INV_BTN_REPAIR; btn <= INQ_INV_BTN_ALCHEMY; ++btn) {
+        push_modal_action_btn(left->scene, btn_text, inv_action_rect(vw, vh, btn),
+                              labels[btn], active[btn], available[btn]);
+    }
 }
 
 static void push_stats_box(const struct panel_text *text, struct inq_rect_i32 rect,
@@ -2141,6 +2224,10 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
              world->buff_fire_ticks ? " Fire" : "",
              has_buffs ? "" : " None");
     push_panel_line(&summary, line, panel_cream);
+    snprintf(line, sizeof line, "SKILLS: SM:%" PRId32 " ID:%" PRId32 " AL:%" PRId32 " TH:%" PRId32,
+             inq_world_smithing_skill(world), inq_world_identify_skill(world),
+             inq_world_alchemy_skill(world), inq_world_lockpick_skill(world));
+    push_panel_line(&summary, line, panel_cream);
     if (world->stat_points > 0)
         push_panel_line(&summary, "Click green [+] to raise stats", panel_gold);
 }
@@ -2203,6 +2290,10 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
                  world->buff_fire_ticks ? " Fire" : "");
         push_panel_row(right, step, line, panel_cream);
     }
+    snprintf(line, sizeof line, "SKILLS: SM:%" PRId32 " ID:%" PRId32 " AL:%" PRId32 " TH:%" PRId32,
+             inq_world_smithing_skill(world), inq_world_identify_skill(world),
+             inq_world_alchemy_skill(world), inq_world_lockpick_skill(world));
+    push_panel_row(right, step, line, panel_cream);
 }
 
 static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
@@ -2261,7 +2352,7 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
 
     switch (ui_screen) {
     case 1:
-        push_inventory_panel(&left, &right, world, scroll, panel_font_step(world));
+        push_inventory_panel(&left, &right, world, scroll, panel_font_step(world), vw, vh);
         break;
     case 2: {
         struct journal_detail_layout detail = measure_journal_detail(world, vw, vh, scroll);

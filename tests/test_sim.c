@@ -378,6 +378,7 @@ static int test_world_script_engine_and_inquisition(void);
 static int test_world_round7_mounted_scripts(void);
 static int test_world_7b1_merchants(void);
 static int test_world_7b2_containers(void);
+static int test_world_7b3_durability_skills_alchemy(void);
 
 int main(void)
 {
@@ -856,6 +857,7 @@ int main(void)
     CHECK(test_world_round7_mounted_scripts() == 0);
     CHECK(test_world_7b1_merchants() == 0);
     CHECK(test_world_7b2_containers() == 0);
+    CHECK(test_world_7b3_durability_skills_alchemy() == 0);
     return 0;
 }
 
@@ -6872,5 +6874,327 @@ cleanup:
         inq_world_destroy(w);
         free(w);
     }
+    return result;
+}
+
+static int test_world_7b3_durability_skills_alchemy(void)
+{
+    static const int32_t ranks[] = {0, 1, 5, 6, 10, 11, 15, 16};
+    static const uint8_t mastery[] = {0, 1, 1, 2, 2, 3, 3, 4};
+    static const struct {
+        const char *a, *b, *output;
+        int32_t rank;
+    } mixes[] = {
+        {"Pot_Str_k1", "Pot_Dex_k1", "Pot_StrDex_k1", 1},
+        {"Pot_StrDex_k1", "Pot_Con_k1", "Pot_StrDexCon_k1", 6},
+        {"Pot_StrDexCon_k1", "Pot_Int_k1", "Pot_StrDexConInt_k1", 11},
+    };
+    const char *gd = getenv("INQ_GAMEDATA");
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *gw = NULL;
+    struct inq_world_save save = {0};
+    struct inq_alchemy_potion_info potion;
+    int32_t dur, max_dur, low, high, before, armor;
+    size_t body = 0u;
+    int result = 1;
+
+#define CHECK_LOG(message)                                             \
+    do {                                                               \
+        bool found = false;                                            \
+        for (size_t line = 0u; line < w->log_count; ++line)              \
+            found |= strstr(w->log_lines[line], (message)) != NULL;    \
+        CHECK(found);                                                  \
+    } while (0)
+
+    CHECK(w);
+    w->active_npc_index = w->trade_npc_index = w->container_obj_index = w->pending_index = -1;
+    strcpy(w->level_name, "testarea");
+    for (size_t i = 0u; i < sizeof ranks / sizeof ranks[0]; ++i)
+        CHECK(inq_world_skill_mastery(ranks[i]) == mastery[i]);
+
+    w->player_class = INQ_CLASS_PALADIN;
+    CHECK(inq_world_smithing_skill(w) > 0 && inq_world_identify_skill(w) >= 1);
+    CHECK(inq_world_alchemy_skill(w) == 0 && inq_world_lockpick_skill(w) == 0);
+    w->player_class = INQ_CLASS_PRIEST;
+    CHECK(inq_world_smithing_skill(w) == 0 && inq_world_identify_skill(w) >= 1);
+    CHECK(inq_world_alchemy_skill(w) > 0 && inq_world_lockpick_skill(w) == 0);
+    w->player_class = INQ_CLASS_THIEF;
+    CHECK(inq_world_smithing_skill(w) == 0 && inq_world_identify_skill(w) >= 1);
+    CHECK(inq_world_alchemy_skill(w) == 0 && inq_world_lockpick_skill(w) > 0);
+    CHECK(inq_world_set_skill(w, "smithing", 15) && inq_world_smithing_skill(w) == 15);
+    CHECK(inq_world_set_skill(w, "smithing", -1) && inq_world_smithing_skill(w) == 0);
+    CHECK(inq_world_set_skill(w, "Alchemy", 12) && inq_world_alchemy_skill(w) == 12);
+    CHECK(inq_world_set_skill(w, "Alchemy", 51) && inq_world_alchemy_skill(w) == 50);
+
+    w->player_class = INQ_CLASS_PALADIN;
+    w->itm_db.items = calloc(4u, sizeof *w->itm_db.items);
+    CHECK(w->itm_db.items);
+    w->itm_db.count = 4u;
+    w->has_itm_db = true;
+    w->itm_db.items[0] = (struct inq_item_def){
+        .name = "Sword", .type = 2, .hit_min = 10, .hit_max = 14,
+        .max_durability = 3, .dif_of_repair = 1,
+    };
+    w->itm_db.items[1] = (struct inq_item_def){
+        .name = "Armor", .type = 0, .quality = 12, .max_durability = 2, .dif_of_repair = 1,
+    };
+    w->itm_db.items[2] = (struct inq_item_def){
+        .name = "Shield", .type = 1, .quality = 8, .max_durability = 4, .dif_of_repair = 1,
+    };
+    w->itm_db.items[3] = (struct inq_item_def){
+        .name = "Pecet1", .type = 4, .max_durability = 50, .dif_of_ident = 6,
+    };
+    w->hp = w->max_hp = 100;
+    w->stamina = w->max_stamina = 100;
+    w->level = 5;
+    CHECK(inq_world_add_inventory(w, "Sword", "Sword", 1u));
+    CHECK(inq_world_use_or_equip_inv(w, 0u));
+    CHECK(inq_world_add_inventory(w, "Armor", "Armor", 1u));
+    CHECK(inq_world_use_or_equip_inv(w, 0u));
+    while (body < INQ_EQUIP_COUNT && strcmp(w->equip[body], "Armor") != 0)
+        ++body;
+    CHECK(body < INQ_EQUIP_COUNT);
+    inq_world_player_dmg_range(w, &low, &high);
+    armor = inq_world_player_armor(w);
+    CHECK(low > 3 && high >= low && armor >= 12);
+
+    w->world_max_x = w->world_max_y = 800;
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .x = 40, .x_q16 = 40 * INT64_C(65536), .id = "Target", .chr_index = -1,
+        .level = 5, .hp = 500, .max_hp = 500, .attack_min = 20, .attack_max = 20,
+        .vis_range = 200, .hostile = true,
+    };
+    for (int32_t hit = 1; hit <= 3; ++hit) {
+        w->attack_cd = 0;
+        CHECK(inq_world_combat_attack_npc(w, 0u));
+        CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur));
+        CHECK(dur == 3 - hit && max_dur == 3 && w->npcs[0].hp > 0);
+    }
+    CHECK_LOG("Broken:");
+    inq_world_player_dmg_range(w, &low, &high);
+    CHECK(low == 1 + w->str / 4 && high == 3 + w->str / 4);
+
+    for (unsigned step = 0u; step < 120u && inq_world_player_armor(w) == armor; ++step) {
+        w->hp = w->max_hp;
+        w->npcs[0].attack_cd = 0;
+        inq_world_step(w, 800u, 600u);
+    }
+    CHECK(inq_world_get_equip_durability(w, (enum inq_equip_slot)body, &dur, &max_dur));
+    CHECK(dur == 0 && max_dur == 2 && inq_world_player_armor(w) == armor - 12);
+    w->npc_count = 0u;
+    CHECK(inq_world_save_capture(w, &save));
+    CHECK(inq_world_set_equip_durability(w, INQ_EQUIP_WEAPON, 2, 3));
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur));
+    CHECK(dur == 0 && max_dur == 3);
+    inq_world_player_dmg_range(w, &low, &high);
+    CHECK(low == 1 + w->str / 4 && high == 3 + w->str / 4);
+
+    w->player_class = INQ_CLASS_PRIEST;
+    w->stamina = 100;
+    CHECK(inq_world_add_inventory(w, "Armor", "Armor", 2u));
+    CHECK(inq_world_set_inv_worn(w, 0u, 2u, 1));
+    CHECK(inq_world_inv_worn_id_count(&w->inventory[0]) == 2u);
+    CHECK(!inq_world_self_can_repair_equip(w, INQ_EQUIP_WEAPON));
+    w->log_count = 0u;
+    CHECK(!inq_world_self_repair_equip(w, INQ_EQUIP_WEAPON));
+    CHECK_LOG("Repair skill too low");
+    CHECK(!inq_world_self_can_repair_inv(w, 0u));
+    w->log_count = 0u;
+    CHECK(!inq_world_self_repair_inv(w, 0u));
+    CHECK_LOG("Repair skill too low");
+
+    w->player_class = INQ_CLASS_PALADIN;
+    CHECK(inq_world_set_skill(w, "smithing", 1));
+    CHECK(inq_world_add_inventory(w, "Pecet1", "Pecet1", 1u));
+    CHECK(inq_world_set_inv_durability(w, 1u, 10));
+    w->log_count = 0u;
+    CHECK(!inq_world_self_repair_inv(w, 1u));
+    CHECK_LOG("Cannot be repaired");
+    CHECK(inq_world_inv_next_worn_durability(&w->inventory[1]) == 10);
+
+    w->stamina = 1;
+    CHECK(!inq_world_self_repair_equip(w, INQ_EQUIP_WEAPON));
+    CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur));
+    CHECK(dur == 0 && max_dur == 3 && w->stamina == 1);
+    w->stamina = 100;
+    CHECK(inq_world_self_repair_equip(w, INQ_EQUIP_WEAPON));
+    CHECK(w->stamina < 100);
+    CHECK(!inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur) ||
+          (dur == 3 && max_dur == 3));
+    inq_world_player_dmg_range(w, &low, &high);
+    CHECK(low >= 10 && high >= 14);
+    before = w->stamina;
+    CHECK(inq_world_self_repair_inv(w, 0u));
+    CHECK(inq_world_inv_worn_id_count(&w->inventory[0]) == 1u && w->stamina < before);
+
+    CHECK(inq_world_add_inventory(w, "Sword", "Sword", 1u));
+    CHECK(inq_world_set_inv_unidentified(w, 2u, true));
+    CHECK(inq_world_set_inv_durability(w, 2u, 1));
+    CHECK(w->inventory[2].worn_unid_durability == 1);
+    CHECK(inq_world_set_skill(w, "identification", 0));
+    w->log_count = 0u;
+    CHECK(!inq_world_self_identify_inv(w, 2u));
+    CHECK_LOG("Identification skill too low");
+    CHECK(inq_world_set_skill(w, "identification", 6));
+    w->stamina = 0;
+    w->log_count = 0u;
+    CHECK(!inq_world_self_identify_inv(w, 2u));
+    CHECK_LOG("Not enough Stamina");
+    CHECK(inq_world_inv_unidentified_count(&w->inventory[2]) == 1u);
+    CHECK(w->inventory[2].worn_unid_durability == 1);
+    w->stamina = 100;
+    CHECK(inq_world_self_identify_inv(w, 2u));
+    CHECK(w->inventory[2].unidentified_count == 0u && w->stamina < 100);
+    CHECK(inq_world_inv_next_worn_durability(&w->inventory[2]) == 1);
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
+    CHECK(inq_world_use_or_equip_inv(w, 2u));
+    CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur));
+    CHECK(dur == 1 && max_dur == 3);
+
+    w->inventory_count = 0u;
+    w->has_itm_db = false;
+    w->stamina = w->max_stamina = 100;
+    w->con = 30;
+    w->hp = 100;
+    w->max_hp = 500;
+    CHECK(inq_world_set_skill(w, "alchemy", 1));
+    CHECK(inq_world_add_inventory(w, "LektvarZivota", "Health", 2u));
+    CHECK(inq_world_add_inventory(w, "LektvarMany", "Mana", 1u));
+    w->log_count = 0u;
+    CHECK(!inq_world_alchemy_can_mix(w, 0u, 1u, &potion));
+    CHECK(!inq_world_alchemy_mix(w, 0u, 1u));
+    CHECK_LOG("Cannot mix these potions");
+    CHECK(w->inventory[0].count == 2u && w->inventory[1].count == 1u && w->stamina == 100);
+
+    w->inventory_count = 1u;
+    CHECK(inq_world_alchemy_can_mix(w, 0u, 0u, &potion));
+    CHECK(potion.mask == INQ_ALCH_HEA && potion.quality == 2);
+    CHECK(inq_world_alchemy_mix(w, 0u, 0u));
+    CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u && w->stamina == 90);
+    CHECK(strcmp(w->inventory[0].item_id, "Pot_Hea_k2") == 0);
+    CHECK(inq_world_add_inventory(w, "Pot_Hea_k2", "Health", 1u));
+    w->log_count = 0u;
+    CHECK(!inq_world_alchemy_mix(w, 0u, 0u));
+    CHECK_LOG("Alchemy skill too low");
+    CHECK(w->inventory[0].count == 2u && w->stamina == 90);
+    CHECK(inq_world_set_skill(w, "alchemy", 6));
+    CHECK(inq_world_alchemy_mix(w, 0u, 0u));
+    CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+    CHECK(strcmp(w->inventory[0].item_id, "Pot_Hea_k3") == 0);
+
+    w->inventory_count = 0u;
+    CHECK(inq_world_add_inventory(w, mixes[0].a, mixes[0].a, 1u));
+    for (size_t i = 0u; i < sizeof mixes / sizeof mixes[0]; ++i) {
+        CHECK(w->inventory_count == 1u && strcmp(w->inventory[0].item_id, mixes[i].a) == 0);
+        CHECK(inq_world_add_inventory(w, mixes[i].b, mixes[i].b, 1u));
+        w->stamina = 100;
+        if (i > 0u) {
+            CHECK(inq_world_set_skill(w, "alchemy", mixes[i].rank - 1));
+            w->log_count = 0u;
+            CHECK(!inq_world_alchemy_mix(w, 0u, 1u));
+            CHECK_LOG("Alchemy skill too low");
+            CHECK(w->inventory_count == 2u && w->inventory[0].count == 1u &&
+                  w->inventory[1].count == 1u && w->stamina == 100);
+        }
+        CHECK(inq_world_set_skill(w, "alchemy", mixes[i].rank));
+        CHECK(inq_world_alchemy_mix(w, 0u, 1u));
+        CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+        CHECK(strcmp(w->inventory[0].item_id, mixes[i].output) == 0);
+    }
+
+    w->con = 5;
+    w->log_count = 0u;
+    CHECK(!inq_world_use_or_equip_inv(w, 0u));
+    CHECK_LOG("Constitution is too low.");
+    CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+    CHECK(strcmp(w->inventory[0].item_id, "Pot_StrDexConInt_k1") == 0);
+    w->con = 30;
+    before = w->str;
+    CHECK(inq_world_use_or_equip_inv(w, 0u));
+    CHECK(w->str == before + 1 && w->inventory_count == 0u);
+    CHECK(inq_world_add_inventory(w, "Pot_StrDexConSpd_k1", "Elixir", 1u));
+    before = w->max_hp;
+    CHECK(inq_world_use_or_equip_inv(w, 0u));
+    CHECK(w->con == 31 && w->max_hp == before + 10 && w->inventory_count == 0u);
+
+    CHECK(inq_world_add_inventory(w, "Pot_Str_k1", "Strength", 2u));
+    CHECK(inq_world_add_inventory(w, "Pot_Dex_k1", "Dexterity", 2u));
+    for (size_t i = 2u; i < INQ_WORLD_MAX_INVENTORY; ++i) {
+        char id[32];
+        snprintf(id, sizeof id, "Filler%zu", i);
+        CHECK(inq_world_add_inventory(w, id, id, 1u));
+    }
+    CHECK(w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+    w->stamina = 100;
+    w->log_count = 0u;
+    CHECK(!inq_world_alchemy_mix(w, 0u, 1u));
+    CHECK_LOG("Inventory full");
+    CHECK(w->inventory_count == INQ_WORLD_MAX_INVENTORY && w->stamina == 100);
+    CHECK(w->inventory[0].count == 2u && w->inventory[1].count == 2u);
+    w->inventory[0].count = 1u;
+    CHECK(inq_world_alchemy_mix(w, 0u, 1u));
+    CHECK(w->inventory_count == INQ_WORLD_MAX_INVENTORY);
+    CHECK(strcmp(w->inventory[0].item_id, "Pot_Dex_k1") == 0 && w->inventory[0].count == 1u);
+    for (size_t i = 1u; i < INQ_WORLD_MAX_INVENTORY - 1u; ++i) {
+        char id[32];
+        snprintf(id, sizeof id, "Filler%zu", i + 1u);
+        CHECK(strcmp(w->inventory[i].item_id, id) == 0 && w->inventory[i].count == 1u);
+    }
+    const size_t mixed = INQ_WORLD_MAX_INVENTORY - 1u;
+    CHECK(strcmp(w->inventory[mixed].item_id, "Pot_StrDex_k1") == 0 &&
+          w->inventory[mixed].count == 1u);
+
+    int32_t buffed_low, buffed_high;
+    w->con = 30;
+    inq_world_player_dmg_range(w, &low, &high);
+    CHECK(inq_world_use_or_equip_inv(w, mixed));
+    before = inq_world_potion_buff_ticks(w, "strdex");
+    CHECK(before > 0);
+    inq_world_player_dmg_range(w, &buffed_low, &buffed_high);
+    CHECK(buffed_low == low + 4 && buffed_high == high + 4);
+    inq_world_combat_tick(w);
+    CHECK(inq_world_potion_buff_ticks(w, "strdex") == before - 1);
+
+    w->tick = 30u;
+    w->hp = 100;
+    inq_world_combat_tick(w);
+    before = w->hp;
+    CHECK(inq_world_add_inventory(w, "Pot_StrConSpd_k1", "Potion", 1u));
+    CHECK(inq_world_use_or_equip_inv(w, w->inventory_count - 1u));
+    w->tick = 30u;
+    w->hp = 100;
+    inq_world_combat_tick(w);
+    CHECK(w->hp == before + 4);
+
+    if (gd && gd[0]) {
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw);
+        CHECK(inq_world_init(gw, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(inq_world_alchemy_parse_potion(gw, "Pot_StrDex_k3", &potion));
+        CHECK(potion.mask == (INQ_ALCH_STR | INQ_ALCH_DEX) && potion.quality == 3);
+        CHECK(strcmp(potion.title, "Efficient Potion of Accuracy") == 0);
+        CHECK(inq_world_alchemy_parse_potion(gw, "Pot_StrDexConInt_k5", &potion));
+        CHECK(potion.quality == 5 && strcmp(potion.title, "Miraculous Elixir of Strength") == 0);
+        const struct inq_item_def *seal = inq_itm_find(&gw->itm_db, "Pecet1");
+        const struct inq_item_def *leather = inq_itm_find(&gw->itm_db, "KozenaZbroj");
+        CHECK(seal && seal->type == 4 && seal->dif_of_ident == 6 && seal->dif_of_repair == 0);
+        CHECK(leather && leather->dif_of_repair == 2 && leather->max_durability == 70);
+    }
+    result = 0;
+
+cleanup:
+    inq_world_save_free(&save);
+    if (gw) {
+        inq_world_destroy(gw);
+        free(gw);
+    }
+    if (w) {
+        w->has_itm_db = w->itm_db.items != NULL;
+        inq_world_destroy(w);
+        free(w);
+    }
+#undef CHECK_LOG
     return result;
 }

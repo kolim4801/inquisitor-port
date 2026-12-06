@@ -518,8 +518,20 @@ void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int
     const struct inq_item_def *def = find_item(w, weapon);
     int32_t low = def ? def->hit_min : (weapon[0] ? 4 : 1);
     int32_t high = def ? def->hit_max : (weapon[0] ? 8 : 3);
-    int32_t bonus = w->str / 4 + (w->buff_bless_ticks ? 3 : 0) +
+    int32_t w_dur = 0, w_max = 0;
+    (void)inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &w_dur, &w_max);
+    if (w_max > 0 && w_dur <= 0) {
+        low = 1;
+        high = 3;
+    }
+    int64_t bonus = w->str / 4 + (w->buff_bless_ticks ? 3 : 0) +
                     (w->buff_fire_ticks ? 6 : 0);
+    if (w->script_flag_count > 0u) {
+        if (inq_world_potion_buff_ticks(w, "str") > 0) bonus += 3;
+        if (inq_world_potion_buff_ticks(w, "strdex") > 0) bonus += 4;
+        if (inq_world_potion_buff_ticks(w, "strdexspd") > 0) bonus += 5;
+        if (inq_world_potion_buff_ticks(w, "dexintspd") > 0) bonus += 4;
+    }
     low = clamp_i32((int64_t)low + bonus);
     high = clamp_i32((int64_t)high + bonus);
     if (low < 1)
@@ -540,12 +552,22 @@ int32_t inq_world_player_armor(const struct inq_world *w)
     };
     int64_t armor = w->dex / 4 + (w->buff_shield_ticks ? 10 : 0);
     for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i) {
+        int32_t s_dur = 0, s_max = 0;
+        (void)inq_world_get_equip_durability(w, slots[i], &s_dur, &s_max);
+        if (s_max > 0 && s_dur <= 0)
+            continue;
         const char *id = w->equip[slots[i]];
         const struct inq_item_def *def = find_item(w, id);
         if (def)
             armor += def->quality;
         else if (id[0])
             armor += 2;
+    }
+    if (w->script_flag_count > 0u) {
+        if (inq_world_potion_buff_ticks(w, "dex") > 0) armor += 4;
+        if (inq_world_potion_buff_ticks(w, "dexspd") > 0) armor += 6;
+        if (inq_world_potion_buff_ticks(w, "strdexcon") > 0) armor += 10;
+        if (inq_world_potion_buff_ticks(w, "dexconspd") > 0) armor += 10;
     }
     return clamp_i32(armor);
 }
@@ -777,20 +799,84 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
     if (item->count <= inq_world_inv_unidentified_count(item)) return false;
 
     const struct inq_item_def *def = find_item(w, item->item_id);
-    if (def ? def->type == 3u : !w->has_itm_db && potion_prefix(item->item_id)) {
+    bool is_std_potion = def ? def->type == 3u : !w->has_itm_db && potion_prefix(item->item_id);
+    struct inq_alchemy_potion_info pinfo;
+    bool is_crafted_potion = !is_std_potion && !def &&
+                             inq_world_alchemy_parse_potion(w, item->item_id, &pinfo);
+    if (is_std_potion || is_crafted_potion) {
         const bool consumed_last = (item->count == 1u);
         const uint32_t worn_id = inq_world_inv_worn_id_count(item);
         if (!consumed_last && worn_id > 0u && !inq_world_equip_durability_reserve(w))
             return false;
-        int32_t type = def ? def->potion_type : 0;
-        if (type == 0) {
-            restore_vital(&w->hp, w->max_hp, 35);
-        } else if (type == 1) {
-            restore_vital(&w->mana, w->max_mana, 35);
+        int32_t mastery = (int32_t)inq_world_skill_mastery(inq_world_alchemy_skill(w));
+        if (is_std_potion) {
+            int32_t type = def ? def->potion_type : 0;
+            int32_t boost = mastery * 5;
+            if (type == 0 || type == 3) {
+                restore_vital(&w->hp, w->max_hp, 35 + boost);
+            } else if (type == 1) {
+                restore_vital(&w->mana, w->max_mana, 35 + boost);
+            } else if (type == 2) {
+                restore_vital(&w->stamina, w->max_stamina, 35 + boost);
+            } else {
+                restore_vital(&w->hp, w->max_hp, 25 + boost);
+                restore_vital(&w->mana, w->max_mana, 25 + boost);
+                restore_vital(&w->stamina, w->max_stamina, 25 + boost);
+            }
         } else {
-            restore_vital(&w->hp, w->max_hp, 25);
-            restore_vital(&w->mana, w->max_mana, 25);
-            restore_vital(&w->stamina, w->max_stamina, 25);
+            unsigned int ess = 0u;
+            for (unsigned int bits = pinfo.mask; bits != 0u; bits >>= 1)
+                ess += bits & 1u;
+            int32_t req_con = ess == 4u ? 10 : (pinfo.quality >= 5u ? 25 :
+                                               pinfo.quality == 4u ? 15 : 1);
+            if (w->con < req_con) {
+                inq_world_push_log(w, "Constitution is too low.");
+                return false;
+            }
+            if (ess == 4u) {
+                int32_t gain = pinfo.quality >= 4u ? 2 : 1;
+                switch (pinfo.mask) {
+                case INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_INT:
+                    w->str = clamp_i32((int64_t)w->str + gain);
+                    break;
+                case INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_INT | INQ_ALCH_SPD:
+                    w->dex = clamp_i32((int64_t)w->dex + gain);
+                    break;
+                case INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_SPD:
+                    w->con = clamp_i32((int64_t)w->con + gain);
+                    w->max_hp = clamp_i32((int64_t)w->max_hp + gain * 10);
+                    w->hp = clamp_i32((int64_t)w->hp + gain * 10);
+                    if (w->hp > w->max_hp) w->hp = w->max_hp;
+                    break;
+                case INQ_ALCH_STR | INQ_ALCH_CON | INQ_ALCH_INT | INQ_ALCH_SPD:
+                    w->intel = clamp_i32((int64_t)w->intel + gain);
+                    w->max_mana = clamp_i32((int64_t)w->max_mana + gain * 8);
+                    w->mana = clamp_i32((int64_t)w->mana + gain * 8);
+                    if (w->mana > w->max_mana) w->mana = w->max_mana;
+                    break;
+                case INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_INT | INQ_ALCH_SPD:
+                    w->cha = clamp_i32((int64_t)w->cha + gain);
+                    break;
+                }
+            } else if (ess <= 3u) {
+                int32_t quality = (int32_t)pinfo.quality;
+                int32_t vital_amt = 25 + 15 * quality + 5 * mastery;
+                if (pinfo.mask & INQ_ALCH_HEA)
+                    restore_vital(&w->hp, w->max_hp, vital_amt);
+                if (pinfo.mask & INQ_ALCH_MAN)
+                    restore_vital(&w->mana, w->max_mana, vital_amt);
+                if (pinfo.mask & INQ_ALCH_STA)
+                    restore_vital(&w->stamina, w->max_stamina, vital_amt);
+                if (pinfo.mask & INQ_ALCH_CLE)
+                    restore_vital(&w->hp, w->max_hp, 15 * quality);
+                if (pinfo.mask & (INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_CON |
+                                  INQ_ALCH_INT | INQ_ALCH_SPD | INQ_ALCH_CLE)) {
+                    int32_t ticks = 180 + 60 * quality;
+                    int32_t current_ticks = inq_world_potion_buff_ticks(w, pinfo.key);
+                    if (ticks > current_ticks)
+                        (void)inq_world_set_potion_buff(w, pinfo.key, ticks);
+                }
+            }
         }
         log_item(w, "Used", item->vis_name[0] ? item->vis_name : item->item_id);
         char consumed_id[sizeof(item->item_id)];
@@ -1196,6 +1282,7 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     inq_world_player_dmg_range(w, &low, &high);
     inq_world_push_audio_cue(w, INQ_SFX_MELEE_SWING, 0u, NULL);
     apply_npc_damage(w, npc_index, roll_range(w, low, high), true);
+    (void)inq_world_wear_equip_slot(w, INQ_EQUIP_WEAPON, 1);
     return true;
 }
 
@@ -1531,9 +1618,29 @@ static void tick_npc_combat(struct inq_world *w, struct inq_world_npc *npc)
             int64_t hp = (int64_t)prev_hp - (dmg < 1 ? 1 : dmg);
             w->hp = hp > 0 ? (int32_t)hp : 0;
             w->hit_ticks = 6;
-            if (prev_hp > 0)
+            if (prev_hp > 0) {
+                static const enum inq_equip_slot armor_slots[] = {
+                    INQ_EQUIP_ARMOR, INQ_EQUIP_SHIELD, INQ_EQUIP_HELM,
+                    INQ_EQUIP_BOOTS, INQ_EQUIP_GLOVES
+                };
+                enum inq_equip_slot intact[sizeof armor_slots / sizeof armor_slots[0]];
+                size_t intact_count = 0u;
+                for (size_t i = 0; i < sizeof armor_slots / sizeof armor_slots[0]; ++i) {
+                    enum inq_equip_slot slot = armor_slots[i];
+                    if (!w->equip[slot][0])
+                        continue;
+                    int32_t dur = 0, max_dur = 0;
+                    (void)inq_world_get_equip_durability(w, slot, &dur, &max_dur);
+                    if (max_dur > 0 && dur > 0)
+                        intact[intact_count++] = slot;
+                }
+                if (intact_count > 0u) {
+                    enum inq_equip_slot picked = intact[(w->tick + npc->map_index) % intact_count];
+                    (void)inq_world_wear_equip_slot(w, picked, 1);
+                }
                 inq_world_push_audio_cue(w, w->hp == 0 ? INQ_SFX_PLAYER_DEATH :
                                          INQ_SFX_PLAYER_HURT, 0u, NULL);
+            }
         }
         return;
     }
@@ -1588,10 +1695,19 @@ void inq_world_combat_tick(struct inq_world *w)
         --w->buff_shield_ticks;
     if (w->buff_fire_ticks > 0u)
         --w->buff_fire_ticks;
+    inq_world_tick_potion_buffs(w);
     if (w->hp > 0 && w->tick > 0u && w->tick % 30u == 0u) {
         restore_vital(&w->hp, w->max_hp, 1);
         restore_vital(&w->stamina, w->max_stamina, 1);
         restore_vital(&w->mana, w->max_mana, 1);
+        if (w->script_flag_count > 0u) {
+            if (inq_world_potion_buff_ticks(w, "strconspd") > 0)
+                restore_vital(&w->hp, w->max_hp, 4);
+            if (inq_world_potion_buff_ticks(w, "strintspd") > 0)
+                restore_vital(&w->mana, w->max_mana, 4);
+            if (inq_world_potion_buff_ticks(w, "strspd") > 0)
+                restore_vital(&w->stamina, w->max_stamina, 4);
+        }
     }
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i)
         tick_projectile(w, &w->projs[i]);

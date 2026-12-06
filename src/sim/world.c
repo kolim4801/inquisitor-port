@@ -1796,10 +1796,19 @@ static void clear_pending_movie(struct inq_world *w)
     w->pending_movie_x = w->pending_movie_y = 0;
 }
 
+void inq_world_inv_mode_reset(struct inq_world *w)
+{
+    if (w) {
+        w->inv_mode = 0u;
+        w->alchemy_slot_a = -1;
+    }
+}
+
 static void reset_runtime_ui_extras(struct inq_world *w)
 {
     inq_world_trade_close(w);
     w->container_obj_index = -1;
+    inq_world_inv_mode_reset(w);
     clear_pending_movie(w);
     w->active_movie[0] = '\0';
     w->active_movie_quit_after = false;
@@ -2656,6 +2665,28 @@ bool inq_world_set_equip_durability(struct inq_world *w, enum inq_equip_slot slo
     }
     durability = clamp_coord(durability, 0, max_durability - 1);
     return write_dlg_var(w, "$eq_dur", slot_key, durability + 1);
+}
+
+bool inq_world_wear_equip_slot(struct inq_world *w, enum inq_equip_slot slot, int32_t amount)
+{
+    if (!w || (unsigned)slot >= INQ_EQUIP_COUNT || amount <= 0 || !w->equip[slot][0])
+        return false;
+    int32_t dur = 0, max_dur = 0;
+    (void)inq_world_get_equip_durability(w, slot, &dur, &max_dur);
+    if (max_dur <= 0 || dur <= 0)
+        return false;
+    const int32_t next = clamp_coord((int64_t)dur - amount, 0, max_dur - 1);
+    if (!inq_world_set_equip_durability(w, slot, next, max_dur))
+        return false;
+    if (next == 0) {
+        const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, w->equip[slot]) : NULL;
+        const char *name = def ? def->vis_name : NULL;
+        const char *label = name && name[0] ? name : w->equip[slot];
+        char line[INQ_WORLD_LOG_LINE_MAX];
+        snprintf(line, sizeof line, "Broken: %.48s", label);
+        inq_world_push_log(w, line);
+    }
+    return true;
 }
 
 const char *inq_world_item_unidentified_label(const struct inq_world *w, const char *item_id)
@@ -3755,6 +3786,482 @@ bool inq_world_trade_identify(struct inq_world *w, size_t inv_idx)
     return true;
 }
 
+static bool item_is_self_repairable(const struct inq_item_def *def)
+{
+    return !def || (def->type != 4u && def->type != 13u &&
+                    (def->dif_of_repair > 0 || def->type == 0u || def->type == 1u ||
+                     def->type == 2u || def->type == 7u || def->type == 8u || def->type == 9u));
+}
+
+static int32_t self_repair_requirements(const struct inq_item_def *def, int32_t *cost)
+{
+    const int32_t req = def && def->dif_of_repair > 0 ? def->dif_of_repair : 1;
+    *cost = clamp_coord((int64_t)req * 4, 4, 30);
+    return req;
+}
+
+static const char *self_repair_error(const struct inq_world *w,
+                                     const struct inq_item_def *def, int32_t *cost)
+{
+    if (!item_is_self_repairable(def))
+        return "Cannot be repaired";
+    const int32_t req = self_repair_requirements(def, cost);
+    if (inq_world_smithing_skill(w) < req)
+        return "Repair skill too low";
+    if (w->stamina < *cost)
+        return "Not enough Stamina";
+    return NULL;
+}
+
+static void finish_self_repair(struct inq_world *w, int32_t cost, const char *label)
+{
+    w->stamina -= cost;
+    inq_world_push_audio_cue(w, INQ_SFX_EQUIP, 0u, NULL);
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof line, "Repaired %.48s", label);
+    inq_world_push_log(w, line);
+}
+
+bool inq_world_self_can_repair_inv(const struct inq_world *w, size_t inv_idx)
+{
+    if (!w || w->hp <= 0 || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    int32_t cost;
+    return inq_world_inv_worn_id_count(item) > 0u &&
+           !self_repair_error(w, inv_item_def(w, item), &cost);
+}
+
+bool inq_world_self_repair_inv(struct inq_world *w, size_t inv_idx)
+{
+    if (!w || w->hp <= 0 || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (inq_world_inv_worn_id_count(item) == 0u)
+        return false;
+    int32_t cost;
+    const char *error = self_repair_error(w, inv_item_def(w, item), &cost);
+    if (error) {
+        inq_world_push_log(w, error);
+        return false;
+    }
+    if (!inq_world_pop_inv_worn(w, inv_idx))
+        return false;
+    finish_self_repair(w, cost, item->vis_name[0] ? item->vis_name : item->item_id);
+    return true;
+}
+
+bool inq_world_self_can_repair_equip(const struct inq_world *w, enum inq_equip_slot slot)
+{
+    if (!w || w->hp <= 0 || !inq_world_get_equip_durability(w, slot, NULL, NULL))
+        return false;
+    const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, w->equip[slot]) : NULL;
+    int32_t cost;
+    return !self_repair_error(w, def, &cost);
+}
+
+bool inq_world_self_repair_equip(struct inq_world *w, enum inq_equip_slot slot)
+{
+    int32_t max_dur;
+    if (!w || w->hp <= 0 || !inq_world_get_equip_durability(w, slot, NULL, &max_dur))
+        return false;
+    const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, w->equip[slot]) : NULL;
+    int32_t cost;
+    const char *error = self_repair_error(w, def, &cost);
+    if (error) {
+        inq_world_push_log(w, error);
+        return false;
+    }
+    if (!inq_world_set_equip_durability(w, slot, max_dur, max_dur))
+        return false;
+    const char *name = def ? def->vis_name : NULL;
+    const char *label = name && name[0] ? name : w->equip[slot];
+    finish_self_repair(w, cost, label);
+    return true;
+}
+
+static int32_t self_identify_requirements(const struct inq_item_def *def, int32_t *cost)
+{
+    const int32_t req = def && def->dif_of_ident > 0 ? def->dif_of_ident : 1;
+    *cost = clamp_coord((int64_t)req * 3, 3, 25);
+    return req;
+}
+
+bool inq_world_self_can_identify_inv(const struct inq_world *w, size_t inv_idx)
+{
+    if (!w || w->hp <= 0 || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (inq_world_inv_unidentified_count(item) == 0u)
+        return false;
+    int32_t cost;
+    const int32_t req = self_identify_requirements(inv_item_def(w, item), &cost);
+    return inq_world_identify_skill(w) >= req && w->stamina >= cost;
+}
+
+bool inq_world_self_identify_inv(struct inq_world *w, size_t inv_idx)
+{
+    if (!w || w->hp <= 0 || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (inq_world_inv_unidentified_count(item) == 0u)
+        return false;
+    const struct inq_item_def *def = inv_item_def(w, item);
+    int32_t cost;
+    const int32_t req = self_identify_requirements(def, &cost);
+    if (inq_world_identify_skill(w) < req) {
+        inq_world_push_log(w, "Identification skill too low");
+        return false;
+    }
+    if (w->stamina < cost) {
+        inq_world_push_log(w, "Not enough Stamina");
+        return false;
+    }
+    if (!inq_world_set_inv_unidentified(w, inv_idx, false))
+        return false;
+    w->stamina -= cost;
+    inq_world_push_audio_cue(w, INQ_SFX_DIALOG_CLICK, 0u, NULL);
+    const char *label = item->vis_name[0] ? item->vis_name : item->item_id;
+    const char *name = def ? def->vis_name : NULL;
+    if (name && name[0])
+        label = name;
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof line, "Identified %.48s", label);
+    inq_world_push_log(w, line);
+    return true;
+}
+
+static size_t find_inventory_item(const struct inq_world *w, const char *id);
+
+struct alchemy_recipe {
+    uint16_t mask;
+    const char *key;
+    const char *fallback_name;
+};
+
+static const struct alchemy_recipe alchemy_recipes[] = {
+    { INQ_ALCH_STR, "Str", "Potion of Strength" },
+    { INQ_ALCH_DEX, "Dex", "Potion of Dexterity" },
+    { INQ_ALCH_CON, "Con", "Potion of Constitution" },
+    { INQ_ALCH_INT, "Int", "Potion of Intelligence" },
+    { INQ_ALCH_SPD, "Spd", "Potion of Speed" },
+    { INQ_ALCH_HEA, "Hea", "Potion of Healing" },
+    { INQ_ALCH_MAN, "Man", "Potion of Mana" },
+    { INQ_ALCH_STA, "Sta", "Potion of Stamina" },
+    { INQ_ALCH_CLE, "Cle", "Purifying Potion" },
+
+    { INQ_ALCH_STR | INQ_ALCH_DEX, "StrDex", "Potion of Accuracy" },
+    { INQ_ALCH_STR | INQ_ALCH_CON, "StrCon", "Potion of Frost Protection" },
+    { INQ_ALCH_STR | INQ_ALCH_INT, "StrInt", "Potion of Mind" },
+    { INQ_ALCH_STR | INQ_ALCH_SPD, "StrSpd", "Potion of Tirelessness" },
+    { INQ_ALCH_DEX | INQ_ALCH_CON, "DexCon", "Potion of Poison Protection" },
+    { INQ_ALCH_DEX | INQ_ALCH_INT, "DexInt", "Potion of Perception" },
+    { INQ_ALCH_DEX | INQ_ALCH_SPD, "DexSpd", "Potion of Defense" },
+    { INQ_ALCH_CON | INQ_ALCH_INT, "ConInt", "Potion of Fire Protection" },
+    { INQ_ALCH_CON | INQ_ALCH_SPD, "ConSpd", "Potion of Lightning Protection" },
+    { INQ_ALCH_INT | INQ_ALCH_SPD, "IntSpd", "Potion of Witchcraft" },
+
+    { INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_CON, "StrDexCon", "Potion of Invulnerability" },
+    { INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_INT, "StrDexInt", "Potion of Wizardry" },
+    { INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_SPD, "StrDexSpd", "Potion of Blood" },
+    { INQ_ALCH_STR | INQ_ALCH_CON | INQ_ALCH_INT, "StrConInt", "Potion of Endurance" },
+    { INQ_ALCH_STR | INQ_ALCH_CON | INQ_ALCH_SPD, "StrConSpd", "Potion of Regeneration" },
+    { INQ_ALCH_STR | INQ_ALCH_INT | INQ_ALCH_SPD, "StrIntSpd", "Potion of Mana Restoration" },
+    { INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_INT, "DexConInt", "Potion of Magic Resistance" },
+    { INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_SPD, "DexConSpd", "Potion of Invincibility" },
+    { INQ_ALCH_DEX | INQ_ALCH_INT | INQ_ALCH_SPD, "DexIntSpd", "Potion of Mastery" },
+    { INQ_ALCH_CON | INQ_ALCH_INT | INQ_ALCH_SPD, "ConIntSpd", "Potion of Elements" },
+
+    { INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_INT, "StrDexConInt", "Elixir of Strength" },
+    { INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_SPD, "StrDexConSpd", "Elixir of Constitution" },
+    { INQ_ALCH_STR | INQ_ALCH_CON | INQ_ALCH_INT | INQ_ALCH_SPD, "StrConIntSpd", "Elixir of Intelligence" },
+    { INQ_ALCH_STR | INQ_ALCH_DEX | INQ_ALCH_INT | INQ_ALCH_SPD, "StrDexIntSpd", "Elixir of Speed" },
+    { INQ_ALCH_DEX | INQ_ALCH_CON | INQ_ALCH_INT | INQ_ALCH_SPD, "DexConIntSpd", "Elixir of Dexterity" },
+
+    { INQ_ALCH_STR | INQ_ALCH_HEA, "StrHea", "Potion of Treatment" },
+    { INQ_ALCH_STR | INQ_ALCH_MAN, "StrMan", "Potion of Concentration" },
+    { INQ_ALCH_STR | INQ_ALCH_STA, "StrSta", "Potion of Courage" },
+    { INQ_ALCH_DEX | INQ_ALCH_HEA, "DexHea", "Potion of Antidote" },
+    { INQ_ALCH_DEX | INQ_ALCH_MAN, "DexMan", "Potion of Freedom" },
+    { INQ_ALCH_DEX | INQ_ALCH_STA, "DexSta", "Potion of Resting" },
+    { INQ_ALCH_CON | INQ_ALCH_HEA, "ConHea", "Potion of Cure Disease" },
+    { INQ_ALCH_CON | INQ_ALCH_MAN, "ConMan", "Potion of Remove Curse" },
+    { INQ_ALCH_CON | INQ_ALCH_STA, "ConSta", "Potion of Sobriety" },
+    { INQ_ALCH_INT | INQ_ALCH_HEA, "IntHea", "Potion of Sanity" },
+    { INQ_ALCH_INT | INQ_ALCH_MAN, "IntMan", "Potion of Resolution" },
+    { INQ_ALCH_INT | INQ_ALCH_STA, "IntSta", "Potion of Sight" },
+    { INQ_ALCH_SPD | INQ_ALCH_HEA, "SpdHea", "Potion of Survival" },
+    { INQ_ALCH_SPD | INQ_ALCH_MAN, "SpdMan", "Potion of Magic" },
+    { INQ_ALCH_SPD | INQ_ALCH_STA, "SpdSta", "Potion of Energy" },
+};
+
+static const struct alchemy_recipe *alchemy_recipe_by_mask(uint16_t mask)
+{
+    for (size_t i = 0; i < sizeof alchemy_recipes / sizeof alchemy_recipes[0]; ++i) {
+        if (alchemy_recipes[i].mask == mask)
+            return &alchemy_recipes[i];
+    }
+    return NULL;
+}
+
+static void alchemy_format_title(const struct inq_world *w, const struct alchemy_recipe *r,
+                                 uint8_t quality, char *out, size_t cap)
+{
+    static const char *const prefixes[] = { "Bad", "Acceptable", "Efficient",
+                                            "Perfect", "Miraculous" };
+    const char *prefix = prefixes[quality - 1u];
+    const char *name = r->fallback_name;
+    if (w) {
+        char pre_key[16];
+        char name_key[32];
+        snprintf(pre_key, sizeof pre_key, "ItemPotPre_%u", (unsigned)quality);
+        snprintf(name_key, sizeof name_key, "ItemPot_%s", r->key);
+        prefix = inq_world_ui_text(w, pre_key, prefix);
+        name = inq_world_ui_text(w, name_key, name);
+    }
+    snprintf(out, cap, "%s %s", prefix, name);
+}
+
+static void alchemy_fill_info(const struct inq_world *w, const struct alchemy_recipe *recipe,
+                              uint8_t quality, struct inq_alchemy_potion_info *out)
+{
+    if (!out)
+        return;
+
+    out->mask = recipe->mask;
+    out->quality = quality;
+    snprintf(out->key, sizeof out->key, "%s", recipe->key);
+    alchemy_format_title(w, recipe, quality, out->title, sizeof out->title);
+}
+
+bool inq_world_alchemy_parse_potion(const struct inq_world *w, const char *item_id,
+                                    struct inq_alchemy_potion_info *out)
+{
+    char id[32];
+    if (!item_id || !item_id[0] || !lower_copy_token(item_id, id, sizeof id))
+        return false;
+
+    const struct alchemy_recipe *recipe = NULL;
+    uint8_t quality = 1u;
+    if (strcmp(id, "lektvar") == 0 || strcmp(id, "lektvarzivota") == 0) {
+        recipe = alchemy_recipe_by_mask(INQ_ALCH_HEA);
+    } else if (strcmp(id, "lektvarmany") == 0) {
+        recipe = alchemy_recipe_by_mask(INQ_ALCH_MAN);
+    } else if (strcmp(id, "lektvarstaminy") == 0) {
+        recipe = alchemy_recipe_by_mask(INQ_ALCH_STA);
+    } else {
+        const size_t len = strlen(id);
+        if (len < 8u || strncmp(id, "pot_", 4u) != 0 ||
+            id[len - 3u] != '_' || id[len - 2u] != 'k' ||
+            id[len - 1u] < '1' || id[len - 1u] > '5')
+            return false;
+
+        quality = (uint8_t)(id[len - 1u] - '0');
+        id[len - 3u] = '\0';
+        for (size_t i = 0; i < sizeof alchemy_recipes / sizeof alchemy_recipes[0]; ++i) {
+            char key[sizeof out->key];
+            if (lower_copy_token(alchemy_recipes[i].key, key, sizeof key) &&
+                strcmp(id + 4, key) == 0) {
+                recipe = &alchemy_recipes[i];
+                break;
+            }
+        }
+    }
+
+    if (!recipe)
+        return false;
+
+    alchemy_fill_info(w, recipe, quality, out);
+    return true;
+}
+
+bool inq_world_alchemy_is_potion(const struct inq_world *w, size_t inv_idx)
+{
+    return w && inv_idx < w->inventory_count &&
+           w->inventory[inv_idx].count > inq_world_inv_unidentified_count(&w->inventory[inv_idx]) &&
+           inq_world_alchemy_parse_potion(w, w->inventory[inv_idx].item_id, NULL);
+}
+
+static void alchemy_item_id(char *out, size_t cap, const char *key, uint8_t quality)
+{
+    snprintf(out, cap, "Pot_%s_k%u", key, (unsigned)quality);
+}
+
+static bool validate_alchemy_mix(const struct inq_world *w, size_t idx_a, size_t idx_b,
+                                 struct inq_alchemy_potion_info *out_result,
+                                 int32_t *out_stam_cost, const char **out_err)
+{
+    if (out_err)
+        *out_err = "Cannot mix these potions";
+    if (!w || w->hp <= 0 || idx_a >= w->inventory_count || idx_b >= w->inventory_count)
+        return false;
+
+    const struct inq_world_inv_item *item_a = &w->inventory[idx_a];
+    const struct inq_world_inv_item *item_b = &w->inventory[idx_b];
+    const uint32_t unidentified_a = inq_world_inv_unidentified_count(item_a);
+    const uint32_t unidentified_b = inq_world_inv_unidentified_count(item_b);
+    if (item_a->count <= unidentified_a || item_b->count <= unidentified_b ||
+        (idx_a == idx_b && item_a->count - unidentified_a < 2u))
+        return false;
+
+    struct inq_alchemy_potion_info a, b;
+    if (!inq_world_alchemy_parse_potion(NULL, item_a->item_id, &a) ||
+        !inq_world_alchemy_parse_potion(NULL, item_b->item_id, &b))
+        return false;
+
+    const int32_t skill = inq_world_alchemy_skill(w);
+    const int32_t mastery = (int32_t)inq_world_skill_mastery(skill);
+    if (skill < 1) {
+        if (out_err)
+            *out_err = "Alchemy skill too low";
+        return false;
+    }
+
+    const struct alchemy_recipe *recipe;
+    uint8_t target_q;
+    int32_t req_skill;
+    if (a.mask == b.mask) {
+        if (a.quality != b.quality || a.quality >= 5u)
+            return false;
+        recipe = alchemy_recipe_by_mask(a.mask);
+        target_q = (uint8_t)(a.quality + 1u);
+        req_skill = 1 + 5 * (a.quality - 1);
+    } else {
+        if ((a.mask & b.mask) != 0u)
+            return false;
+
+        const uint16_t comb = (uint16_t)(a.mask | b.mask);
+        recipe = alchemy_recipe_by_mask(comb);
+        if (!recipe)
+            return false;
+
+        int ess = 0;
+        for (uint16_t bits = comb; bits != 0u; bits = (uint16_t)(bits & (bits - 1u)))
+            ++ess;
+        req_skill = ess <= 2 ? 1 : ess == 3 ? 6 : 11;
+
+        const uint8_t avg_q = (uint8_t)((a.quality + b.quality) / 2u);
+        const uint8_t max_q = (uint8_t)(mastery + 1 <= 5 ? mastery + 1 : 5);
+        target_q = avg_q > max_q ? max_q : avg_q;
+    }
+
+    if (skill < req_skill) {
+        if (out_err)
+            *out_err = "Alchemy skill too low";
+        return false;
+    }
+
+    const int32_t cost = 5 * (int32_t)(target_q < 4u ? target_q : 4u);
+    if (w->stamina < cost) {
+        if (out_err)
+            *out_err = "Not enough Stamina";
+        return false;
+    }
+
+    char out_id[32];
+    alchemy_item_id(out_id, sizeof out_id, recipe->key, target_q);
+    const size_t existing = find_inventory_item(w, out_id);
+    const bool frees_slot = idx_a == idx_b ? item_a->count == 2u :
+                            (item_a->count == 1u || item_b->count == 1u);
+    if (existing < w->inventory_count ? w->inventory[existing].count == UINT32_MAX :
+        (!frees_slot && w->inventory_count >= INQ_WORLD_MAX_INVENTORY)) {
+        if (out_err)
+            *out_err = "Inventory full";
+        return false;
+    }
+
+    alchemy_fill_info(w, recipe, target_q, out_result);
+    if (out_stam_cost)
+        *out_stam_cost = cost;
+    if (out_err)
+        *out_err = NULL;
+    return true;
+}
+
+bool inq_world_alchemy_can_mix(const struct inq_world *w, size_t idx_a, size_t idx_b,
+                               struct inq_alchemy_potion_info *out_result)
+{
+    return validate_alchemy_mix(w, idx_a, idx_b, out_result, NULL, NULL);
+}
+
+static void alchemy_consume(struct inq_world *w, size_t idx, uint32_t count)
+{
+    struct inq_world_inv_item *item = &w->inventory[idx];
+    item->count -= count;
+    if (item->count == 0u) {
+        inq_world_clear_inv_item_meta(w, item->item_id);
+        --w->inventory_count;
+        if (idx < w->inventory_count)
+            memmove(item, item + 1, (w->inventory_count - idx) * sizeof *item);
+    } else {
+        item->unidentified = inq_world_inv_unidentified_count(item) > 0u;
+    }
+}
+
+bool inq_world_alchemy_mix(struct inq_world *w, size_t idx_a, size_t idx_b)
+{
+    struct inq_alchemy_potion_info result;
+    int32_t stam_cost;
+    const char *err;
+    if (!validate_alchemy_mix(w, idx_a, idx_b, &result, &stam_cost, &err)) {
+        if (w && err)
+            inq_world_push_log(w, err);
+        return false;
+    }
+
+    if (idx_a == idx_b) {
+        alchemy_consume(w, idx_a, 2u);
+    } else {
+        alchemy_consume(w, idx_a > idx_b ? idx_a : idx_b, 1u);
+        alchemy_consume(w, idx_a < idx_b ? idx_a : idx_b, 1u);
+    }
+
+    w->stamina -= stam_cost;
+    w->alchemy_slot_a = -1;
+    char out_id[32];
+    alchemy_item_id(out_id, sizeof out_id, result.key, result.quality);
+    inq_world_add_inventory(w, out_id, result.title, 1u);
+    inq_world_push_audio_cue(w, INQ_SFX_POTION, 0u, NULL);
+
+    char line[INQ_WORLD_LOG_LINE_MAX];
+    snprintf(line, sizeof line, "Mixed %.48s", result.title);
+    inq_world_push_log(w, line);
+    return true;
+}
+
+int32_t inq_world_potion_buff_ticks(const struct inq_world *w, const char *buff_key)
+{
+    if (!w || w->script_flag_count == 0u || !buff_key || !buff_key[0])
+        return 0;
+
+    char key[sizeof w->script_flags[0].name];
+    if (!lower_copy_token(buff_key, key, sizeof key))
+        return 0;
+    return get_script_var(w, "$pot_buff", key);
+}
+
+bool inq_world_set_potion_buff(struct inq_world *w, const char *buff_key, int32_t ticks)
+{
+    if (!w || !buff_key || !buff_key[0])
+        return false;
+
+    char key[sizeof w->script_flags[0].name];
+    if (!lower_copy_token(buff_key, key, sizeof key))
+        return false;
+    return write_dlg_var(w, "$pot_buff", key, ticks >= 0 ? ticks : 0);
+}
+
+void inq_world_tick_potion_buffs(struct inq_world *w)
+{
+    if (!w || w->script_flag_count == 0u)
+        return;
+
+    for (size_t i = 0; i < w->script_flag_count; ++i) {
+        if (strcmp(w->script_flags[i].scope, "$pot_buff") == 0 && w->script_flags[i].value > 0)
+            --w->script_flags[i].value;
+    }
+}
+
 void inq_world_trade_close(struct inq_world *w)
 {
     if (w) {
@@ -3767,7 +4274,6 @@ static int32_t find_item_owner_container_xy(const struct inq_world *w, int32_t i
 static int32_t find_item_owner_container(const struct inq_world *w,
                                          const struct inq_world_item *item);
 static bool item_loot_unidentified(const struct inq_item_def *def);
-static size_t find_inventory_item(const struct inq_world *w, const char *id);
 static int award_ground_item(struct inq_world *w, struct inq_world_item *item,
                              bool *out_unidentified);
 
@@ -7878,6 +8384,8 @@ struct dlg_world_snapshot {
     enum inq_world_ui_action pending_ui_action;
     enum inq_world_interact_kind pending_kind;
     int32_t pending_index, active_npc_index, trade_npc_index, container_obj_index;
+    uint8_t inv_mode;
+    int32_t alchemy_slot_a;
     char pending_movie[64], pending_movie_level[64];
     uint32_t pending_movie_timer_sec;
     uint32_t pending_movie_delay_ticks;
@@ -8761,6 +9269,8 @@ static bool capture_dlg_snapshot(const struct inq_world *w, struct dlg_world_sna
     snap->active_npc_index = w->active_npc_index;
     snap->trade_npc_index = w->trade_npc_index;
     snap->container_obj_index = w->container_obj_index;
+    snap->inv_mode = w->inv_mode;
+    snap->alchemy_slot_a = w->alchemy_slot_a;
     memcpy(snap->pending_movie, w->pending_movie, sizeof(snap->pending_movie));
     memcpy(snap->pending_movie_level, w->pending_movie_level, sizeof(snap->pending_movie_level));
     snap->pending_movie_timer_sec = w->pending_movie_timer_sec;
@@ -8854,6 +9364,8 @@ static void restore_dlg_snapshot(struct inq_world *w, struct dlg_world_snapshot 
     w->active_npc_index = snap->active_npc_index;
     w->trade_npc_index = snap->trade_npc_index;
     w->container_obj_index = snap->container_obj_index;
+    w->inv_mode = snap->inv_mode;
+    w->alchemy_slot_a = snap->alchemy_slot_a;
     memcpy(w->pending_movie, snap->pending_movie, sizeof(w->pending_movie));
     memcpy(w->pending_movie_level, snap->pending_movie_level, sizeof(w->pending_movie_level));
     w->pending_movie_timer_sec = snap->pending_movie_timer_sec;
@@ -9514,6 +10026,57 @@ int32_t inq_world_trap_skill(const struct inq_world *w)
     if (w->player_class == INQ_CLASS_THIEF)
         return clamp_coord(6 + stats / 6 + w->level, 1, 100);
     return clamp_coord(stats / 8 + w->level / 2, 0, 100);
+}
+
+uint8_t inq_world_skill_mastery(int32_t rank)
+{
+    if (rank <= 0)
+        return 0u;
+    if (rank >= 16)
+        return 4u;
+    return (uint8_t)(1 + (rank - 1) / 5);
+}
+
+int32_t inq_world_smithing_skill(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    if (has_script_var(w, "$skill", "smithing"))
+        return clamp_coord(get_script_var(w, "$skill", "smithing"), 0, 50);
+    if (w->player_class == INQ_CLASS_PALADIN)
+        return clamp_coord(1 + w->con / 8 + (w->level > 1 ? (w->level - 1) / 2 : 0), 1, 50);
+    return 0;
+}
+
+int32_t inq_world_identify_skill(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    if (has_script_var(w, "$skill", "identification"))
+        return clamp_coord(get_script_var(w, "$skill", "identification"), 0, 50);
+    return clamp_coord(1 + w->intel / 6 + (w->level > 1 ? (w->level - 1) / 2 : 0), 1, 50);
+}
+
+int32_t inq_world_alchemy_skill(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    if (has_script_var(w, "$skill", "alchemy"))
+        return clamp_coord(get_script_var(w, "$skill", "alchemy"), 0, 50);
+    if (w->player_class == INQ_CLASS_PRIEST)
+        return clamp_coord(1 + ((int64_t)w->con + w->intel) / 10 +
+                           (w->level > 1 ? (w->level - 1) / 2 : 0), 1, 50);
+    return 0;
+}
+
+bool inq_world_set_skill(struct inq_world *w, const char *skill_name, int32_t rank)
+{
+    if (!w || !skill_name || !skill_name[0])
+        return false;
+    char key[sizeof(w->script_flags[0].name)];
+    if (!lower_copy_token(skill_name, key, sizeof key))
+        return false;
+    return write_dlg_var(w, "$skill", key, clamp_coord(rank, 0, 50));
 }
 
 static void clear_object_trap_state(struct inq_world *w, struct inq_world_object *obj)

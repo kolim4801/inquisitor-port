@@ -153,6 +153,8 @@ struct visual_snapshot {
     uint32_t world_inv_count;
     uint32_t world_hotbar_slot;
     int32_t world_trade_npc;
+    uint8_t world_inv_mode;
+    int32_t world_alchemy_slot_a;
     int32_t world_container_obj;
     char world_active_movie[64];
     uint64_t video_frame_seq;
@@ -388,6 +390,8 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_inv_count = (uint32_t)ctx->world->inventory_count;
         v.world_hotbar_slot = ctx->world->hotbar_slot;
         v.world_trade_npc = ctx->world->trade_npc_index;
+        v.world_inv_mode = ctx->world->inv_mode;
+        v.world_alchemy_slot_a = ctx->world->alchemy_slot_a;
         v.world_container_obj = ctx->world->container_obj_index;
         snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
                  ctx->world->active_movie);
@@ -419,6 +423,8 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_gold != b->world_gold ||
           a->world_inv_count != b->world_inv_count ||
           a->world_trade_npc != b->world_trade_npc ||
+          a->world_inv_mode != b->world_inv_mode ||
+          a->world_alchemy_slot_a != b->world_alchemy_slot_a ||
           a->world_container_obj != b->world_container_obj ||
           strcmp(a->world_active_movie, b->world_active_movie) != 0 ||
           a->world_hotbar_slot != b->world_hotbar_slot))) {
@@ -1193,6 +1199,7 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
     } else if (ctx->world && ctx->ui_screen == 9) {
         inq_world_container_close(ctx->world);
     }
+    if (ctx->world) inq_world_inv_mode_reset(ctx->world);
     ctx->ui_screen = 0;
     if (quit_after) {
         if (ctx->frontend) open_frontend_screen(ctx, INQ_FE_MAIN, true);
@@ -1209,6 +1216,8 @@ static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
         dismiss_world_overlay(ctx);
         if (quit_after) return;
     }
+    if (ctx->world && ctx->ui_screen == 1 && next != 1)
+        inq_world_inv_mode_reset(ctx->world);
     ctx->ui_screen = next;
     if (ctx->world) reset_world_panel_scroll(ctx);
 }
@@ -1694,6 +1703,24 @@ static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
     return QL_NONE;
 }
 
+static void toggle_inv_mode(struct inq_world *w, uint8_t target_mode)
+{
+    w->alchemy_slot_a = -1;
+    if (target_mode == 1u && inq_world_smithing_skill(w) <= 0) {
+        inq_world_push_log(w, "Repair skill too low");
+        return;
+    }
+    if (target_mode == 2u && inq_world_identify_skill(w) <= 0) {
+        inq_world_push_log(w, "Identification skill too low");
+        return;
+    }
+    if (target_mode == 3u && inq_world_alchemy_skill(w) <= 0) {
+        inq_world_push_log(w, "Alchemy skill too low");
+        return;
+    }
+    w->inv_mode = (w->inv_mode == target_mode) ? 0u : target_mode;
+}
+
 static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
 {
     switch (cmd->kind) {
@@ -1822,10 +1849,18 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_REPAIR:
         if (ctx->world && ctx->ui_screen == 7 && inq_world_trade_can_repair(ctx->world))
             ctx->world->trade_mode = (ctx->world->trade_mode == 1u) ? 0u : 1u;
+        else if (ctx->world && ctx->ui_screen == 1)
+            toggle_inv_mode(ctx->world, 1u);
         break;
     case INQ_CMD_IDENTIFY:
         if (ctx->world && ctx->ui_screen == 7 && inq_world_trade_can_identify(ctx->world))
             ctx->world->trade_mode = (ctx->world->trade_mode == 2u) ? 0u : 2u;
+        else if (ctx->world && ctx->ui_screen == 1)
+            toggle_inv_mode(ctx->world, 2u);
+        break;
+    case INQ_CMD_PARTY_ATTACK:
+        if (ctx->world && ctx->ui_screen == 1)
+            toggle_inv_mode(ctx->world, 3u);
         break;
     case INQ_CMD_SCREEN_INVENTORY: toggle_screen(ctx, 1); break;
     case INQ_CMD_SCREEN_JOURNAL: toggle_screen(ctx, 2); break;
@@ -1836,6 +1871,8 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         if (ctx->ui_screen == 8) break;
         if (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)
             dismiss_world_overlay(ctx);
+        if (ctx->world && ctx->ui_screen == 1)
+            inq_world_inv_mode_reset(ctx->world);
         ctx->ui_screen = (ctx->ui_screen >= 1 && ctx->ui_screen < 5) ? (ctx->ui_screen + 1) : 1;
         if (ctx->world) reset_world_panel_scroll(ctx);
         break;
@@ -1843,6 +1880,8 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         if (ctx->ui_screen == 8) break;
         if (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)
             dismiss_world_overlay(ctx);
+        if (ctx->world && ctx->ui_screen == 1)
+            inq_world_inv_mode_reset(ctx->world);
         ctx->ui_screen = (ctx->ui_screen > 1 && ctx->ui_screen <= 5) ? (ctx->ui_screen - 1) : 5;
         if (ctx->world) reset_world_panel_scroll(ctx);
         break;
@@ -1995,18 +2034,54 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             }
             if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
                 if (ctx->ui_screen == 1) {
+                    int32_t inv_btn = inq_world_inv_action_btn_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                    if (inv_btn == INQ_INV_BTN_REPAIR) {
+                        toggle_inv_mode(ctx->world, 1u);
+                        break;
+                    }
+                    if (inv_btn == INQ_INV_BTN_IDENTIFY) {
+                        toggle_inv_mode(ctx->world, 2u);
+                        break;
+                    }
+                    if (inv_btn == INQ_INV_BTN_ALCHEMY) {
+                        toggle_inv_mode(ctx->world, 3u);
+                        break;
+                    }
                     int32_t inv_row = inq_world_inv_row_at(
                         ctx->world, ctx->cfg->width, ctx->cfg->height,
                         ctx->scroll_offset, cmd->x, cmd->y);
                     if (inv_row >= 0) {
-                        (void)inq_world_use_or_equip_inv(ctx->world, (size_t)inv_row);
+                        if (ctx->world->inv_mode == 1u) {
+                            (void)inq_world_self_repair_inv(ctx->world, (size_t)inv_row);
+                        } else if (ctx->world->inv_mode == 2u) {
+                            (void)inq_world_self_identify_inv(ctx->world, (size_t)inv_row);
+                        } else if (ctx->world->inv_mode == 3u) {
+                            if (ctx->world->alchemy_slot_a < 0 ||
+                                (size_t)ctx->world->alchemy_slot_a >= ctx->world->inventory_count) {
+                                ctx->world->alchemy_slot_a = -1;
+                                if (inq_world_alchemy_is_potion(ctx->world, (size_t)inv_row))
+                                    ctx->world->alchemy_slot_a = inv_row;
+                                else
+                                    inq_world_push_log(ctx->world, "Select a potion");
+                            } else {
+                                (void)inq_world_alchemy_mix(ctx->world,
+                                    (size_t)ctx->world->alchemy_slot_a, (size_t)inv_row);
+                                ctx->world->alchemy_slot_a = -1;
+                            }
+                        } else {
+                            (void)inq_world_use_or_equip_inv(ctx->world, (size_t)inv_row);
+                        }
                         break;
                     }
                     int32_t eq_slot = inq_world_equip_slot_at(
                         ctx->world, ctx->cfg->width, ctx->cfg->height,
                         ctx->scroll_offset, cmd->x, cmd->y);
                     if (eq_slot >= 0) {
-                        (void)inq_world_unequip_slot(ctx->world, (enum inq_equip_slot)eq_slot);
+                        if (ctx->world->inv_mode == 1u)
+                            (void)inq_world_self_repair_equip(ctx->world, (enum inq_equip_slot)eq_slot);
+                        else if (ctx->world->inv_mode == 0u)
+                            (void)inq_world_unequip_slot(ctx->world, (enum inq_equip_slot)eq_slot);
                         break;
                     }
                 }
@@ -2055,6 +2130,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 int32_t tab = inq_world_panel_tab_at(ctx->world, ctx->cfg->width,
                                                      ctx->cfg->height, cmd->x, cmd->y);
                 if (tab >= 1 && tab <= 5) {
+                    if (tab != 1) inq_world_inv_mode_reset(ctx->world);
                     ctx->ui_screen = tab;
                     reset_world_panel_scroll(ctx);
                 }
@@ -2095,6 +2171,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 break;
             }
             if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
+                inq_world_inv_mode_reset(ctx->world);
                 ctx->ui_screen = 0;
                 ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0, 3);
                 ctx->ui_confirm_count++;
@@ -2940,6 +3017,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->stop_on_resume = false;
                 ctx->reconcile_pad_on_resume = false;
             } else if (is_ui_cmd(cmd.kind) ||
+                       (cmd.kind == INQ_CMD_PARTY_ATTACK && ctx->ui_screen == 1) ||
                        (cmd.kind == INQ_CMD_HOTBAR_SLOT &&
                         (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
