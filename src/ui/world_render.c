@@ -588,8 +588,9 @@ static bool actor_visible(int64_t sx, int64_t sy, uint32_t w, uint32_t h,
              shadow_top > INT32_MAX);
 }
 
-static void push_actor(struct inq_scene *scene, int32_t y_sort, struct inq_surface_view sv,
-                       int64_t sx, int64_t sy, bool flip_x, uint32_t vw, uint32_t vh)
+static void push_actor_tinted(struct inq_scene *scene, int32_t y_sort, struct inq_surface_view sv,
+                              int64_t sx, int64_t sy, bool flip_x, uint32_t vw, uint32_t vh,
+                              struct inq_rgba8 tint)
 {
     if (!actor_visible(sx, sy, sv.w, sv.h, vw, vh))
         return;
@@ -618,7 +619,13 @@ static void push_actor(struct inq_scene *scene, int32_t y_sort, struct inq_surfa
     }
     inq_scene_push_sprite(scene, 1u, y_sort, sv, src,
                           (struct inq_rect_i32){ (int32_t)sx, (int32_t)sy, sv.w, sv.h },
-                          white, flip_x);
+                          tint, flip_x);
+}
+
+static void push_actor(struct inq_scene *scene, int32_t y_sort, struct inq_surface_view sv,
+                       int64_t sx, int64_t sy, bool flip_x, uint32_t vw, uint32_t vh)
+{
+    push_actor_tinted(scene, y_sort, sv, sx, sy, flip_x, vw, vh, white);
 }
 
 static bool probe_sprite_dims(struct inq_world *world, const char *path,
@@ -784,7 +791,8 @@ static void push_actors(struct inq_scene *scene, struct inq_world *world,
         };
         int64_t sx = (int64_t)world->player_x - world->cam_x + world->player_off_x;
         int64_t sy = (int64_t)world->player_y - world->cam_y + world->player_off_y;
-        push_actor(scene, world->player_y, sv, sx, sy, false, vw, vh);
+        push_actor_tinted(scene, world->player_y, sv, sx, sy, false, vw, vh,
+                          world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
     }
     push_projectiles(scene, world);
 }
@@ -1644,11 +1652,13 @@ static struct inq_rect_i32 trade_action_rect(uint32_t vw, uint32_t vh, int btn)
 {
     switch (btn) {
     case INQ_TRADE_BTN_REPAIR:
-        return scale_ui_rect((const int32_t[4]){ 118, 564, 230, 38 }, vw, vh);
+        return scale_ui_rect((const int32_t[4]){ 118, 564, 180, 38 }, vw, vh);
     case INQ_TRADE_BTN_IDENTIFY:
-        return scale_ui_rect((const int32_t[4]){ 364, 564, 230, 38 }, vw, vh);
+        return scale_ui_rect((const int32_t[4]){ 312, 564, 180, 38 }, vw, vh);
+    case INQ_TRADE_BTN_STEAL:
+        return scale_ui_rect((const int32_t[4]){ 506, 564, 180, 38 }, vw, vh);
     case INQ_TRADE_BTN_EXIT:
-        return scale_ui_rect((const int32_t[4]){ 610, 564, 296, 38 }, vw, vh);
+        return scale_ui_rect((const int32_t[4]){ 700, 564, 206, 38 }, vw, vh);
     default:
         return (struct inq_rect_i32){ 0 };
     }
@@ -2228,6 +2238,10 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
              inq_world_smithing_skill(world), inq_world_identify_skill(world),
              inq_world_alchemy_skill(world), inq_world_lockpick_skill(world));
     push_panel_line(&summary, line, panel_cream);
+    snprintf(line, sizeof line, "STEALTH: ST:%" PRId32 " AM:%" PRId32 " SL:%" PRId32 " PR:%" PRId32,
+             inq_world_stealth_skill(world), inq_world_ambush_skill(world),
+             inq_world_stealing_skill(world), inq_world_perception_skill(world));
+    push_panel_line(&summary, line, panel_cream);
     if (world->stat_points > 0)
         push_panel_line(&summary, "Click green [+] to raise stats", panel_gold);
 }
@@ -2293,6 +2307,10 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     snprintf(line, sizeof line, "SKILLS: SM:%" PRId32 " ID:%" PRId32 " AL:%" PRId32 " TH:%" PRId32,
              inq_world_smithing_skill(world), inq_world_identify_skill(world),
              inq_world_alchemy_skill(world), inq_world_lockpick_skill(world));
+    push_panel_row(right, step, line, panel_cream);
+    snprintf(line, sizeof line, "STEALTH: ST:%" PRId32 " AM:%" PRId32 " SL:%" PRId32 " PR:%" PRId32,
+             inq_world_stealth_skill(world), inq_world_ambush_skill(world),
+             inq_world_stealing_skill(world), inq_world_perception_skill(world));
     push_panel_row(right, step, line, panel_cream);
 }
 
@@ -2674,7 +2692,9 @@ static void push_trade_panel(struct inq_scene *scene, struct inq_world *world,
         inventory_header = "INVENTORY (Click to Repair)";
     else if (world->trade_mode == 2u)
         inventory_header = "INVENTORY (Click to Identify)";
-    push_column_panel_headers(text, vw, vh, world->gold, merchant, "MERCHANT (Buy)",
+    const char *merchant_header = (world->trade_mode == 3u)
+        ? "MERCHANT (Click to Steal)" : "MERCHANT (Buy)";
+    push_column_panel_headers(text, vw, vh, world->gold, merchant, merchant_header,
                               inventory_header);
 
     size_t counts[] = { stock_count, world->inventory_count };
@@ -2778,10 +2798,13 @@ static void push_trade_panel(struct inq_scene *scene, struct inq_world *world,
             push_modal_line(text, row, line, panel_cream);
         }
     }
-    const char *labels[] = { "[R] Repair", "[D] Identify", "[Esc] Close" };
-    const bool active[] = { world->trade_mode == 1u, world->trade_mode == 2u, false };
+    const char *labels[] = { "[R] Repair", "[D] Identify", "[E] Steal", "[Esc] Close" };
+    const bool active[] = {
+        world->trade_mode == 1u, world->trade_mode == 2u, world->trade_mode == 3u, false
+    };
     const bool available[] = {
-        inq_world_trade_can_repair(world), inq_world_trade_can_identify(world), true
+        inq_world_trade_can_repair(world), inq_world_trade_can_identify(world),
+        inq_world_trade_can_steal(world), true
     };
     for (int btn = INQ_TRADE_BTN_REPAIR; btn <= INQ_TRADE_BTN_EXIT; ++btn)
         push_modal_action_btn(scene, text, trade_action_rect(vw, vh, btn),
@@ -2995,6 +3018,26 @@ static void push_panel(struct inq_scene *scene, struct inq_world *world,
     push_panel_text(scene, world, vw, vh, ui_screen, scroll_offset);
 }
 
+static void push_stealth_status_pill(struct inq_scene *scene, struct inq_world *world)
+{
+    const bool both = world->stealth_active && world->steal_mode;
+    const uint32_t pill_w = both ? 204u : 152u;
+    const char *label = both ? "STEALTH + PICKPOCKET"
+        : (world->stealth_active ? "STEALTH" : "[E] PICKPOCKET");
+
+    (void)inq_scene_push_rect(scene, 3u, 28,
+                              (struct inq_rect_i32){ 11, 11, pill_w + 2u, 24u },
+                              (struct inq_rgba8){ 145u, 120u, 65u, 235u });
+    (void)inq_scene_push_rect(scene, 3u, 29,
+                              (struct inq_rect_i32){ 12, 12, pill_w, 22u },
+                              (struct inq_rgba8){ 20u, 18u, 24u, 225u });
+
+    struct panel_text text;
+    if (load_modal_text(&text, scene, world))
+        push_modal_line(text, (struct inq_rect_i32){ 18, 15, pill_w - 12u, 18u },
+                        label, panel_gold);
+}
+
 void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
                             uint32_t vw, uint32_t vh, int32_t cursor_x, int32_t cursor_y,
                             int32_t ui_screen, bool paused, int32_t scroll_offset,
@@ -3019,6 +3062,8 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
 
     if (overlay_fn && ui_screen != 7 && ui_screen != 8 && ui_screen != 9)
         overlay_fn(scene, overlay_ctx);
+    if (ui_screen == 0 && (world->stealth_active || world->steal_mode))
+        push_stealth_status_pill(scene, world);
     if (ui_screen != 0 || (paused && !overlay_fn)) {
         const struct inq_lgfx_node *unislots =
             inq_world_find_ui_child(world->ui_gfx.children, world->ui_gfx.child_count, "unislots_uic");

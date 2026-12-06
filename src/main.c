@@ -153,6 +153,8 @@ struct visual_snapshot {
     uint32_t world_inv_count;
     uint32_t world_hotbar_slot;
     int32_t world_trade_npc;
+    bool world_stealth_active;
+    bool world_steal_mode;
     uint8_t world_inv_mode;
     int32_t world_alchemy_slot_a;
     int32_t world_container_obj;
@@ -260,6 +262,8 @@ static bool is_ui_cmd(enum inq_cmd_kind kind)
     case INQ_CMD_SCREEN_INVENTORY:
     case INQ_CMD_REPAIR:
     case INQ_CMD_IDENTIFY:
+    case INQ_CMD_STEALTH_TOGGLE:
+    case INQ_CMD_STEAL_TOGGLE:
     case INQ_CMD_SCREEN_JOURNAL:
     case INQ_CMD_SCREEN_MAP:
     case INQ_CMD_SCREEN_CHARACTER:
@@ -390,6 +394,8 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_inv_count = (uint32_t)ctx->world->inventory_count;
         v.world_hotbar_slot = ctx->world->hotbar_slot;
         v.world_trade_npc = ctx->world->trade_npc_index;
+        v.world_stealth_active = ctx->world->stealth_active;
+        v.world_steal_mode = ctx->world->steal_mode;
         v.world_inv_mode = ctx->world->inv_mode;
         v.world_alchemy_slot_a = ctx->world->alchemy_slot_a;
         v.world_container_obj = ctx->world->container_obj_index;
@@ -423,6 +429,8 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_gold != b->world_gold ||
           a->world_inv_count != b->world_inv_count ||
           a->world_trade_npc != b->world_trade_npc ||
+          a->world_stealth_active != b->world_stealth_active ||
+          a->world_steal_mode != b->world_steal_mode ||
           a->world_inv_mode != b->world_inv_mode ||
           a->world_alchemy_slot_a != b->world_alchemy_slot_a ||
           a->world_container_obj != b->world_container_obj ||
@@ -1199,7 +1207,10 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
     } else if (ctx->world && ctx->ui_screen == 9) {
         inq_world_container_close(ctx->world);
     }
-    if (ctx->world) inq_world_inv_mode_reset(ctx->world);
+    if (ctx->world) {
+        inq_world_inv_mode_reset(ctx->world);
+        ctx->world->steal_mode = false;
+    }
     ctx->ui_screen = 0;
     if (quit_after) {
         if (ctx->frontend) open_frontend_screen(ctx, INQ_FE_MAIN, true);
@@ -1218,6 +1229,8 @@ static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
     }
     if (ctx->world && ctx->ui_screen == 1 && next != 1)
         inq_world_inv_mode_reset(ctx->world);
+    if (ctx->world && next != 0)
+        ctx->world->steal_mode = false;
     ctx->ui_screen = next;
     if (ctx->world) reset_world_panel_scroll(ctx);
 }
@@ -1821,7 +1834,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 visible = 8u;
             size_t start = inq_world_trade_buy_start(ctx->world, ctx->scroll_offset);
             if (cmd->param < visible) {
-                (void)inq_world_trade_buy(ctx->world, start + cmd->param);
+                if (ctx->world->trade_mode == 3u) {
+                    (void)inq_world_trade_steal(ctx->world, start + cmd->param);
+                    if (ctx->world->trade_npc_index < 0) ctx->ui_screen = 0;
+                } else {
+                    (void)inq_world_trade_buy(ctx->world, start + cmd->param);
+                }
                 clamp_modal_list_scroll(ctx);
             }
         } else if (ctx->world && ctx->ui_screen == 9) {
@@ -1861,6 +1879,26 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_PARTY_ATTACK:
         if (ctx->world && ctx->ui_screen == 1)
             toggle_inv_mode(ctx->world, 3u);
+        break;
+    case INQ_CMD_STEALTH_TOGGLE:
+        if (ctx->world && ctx->ui_screen == 0)
+            (void)inq_world_toggle_stealth(ctx->world);
+        break;
+    case INQ_CMD_STEAL_TOGGLE:
+        if (ctx->world && ctx->ui_screen == 7) {
+            if (inq_world_trade_can_steal(ctx->world))
+                ctx->world->trade_mode = (ctx->world->trade_mode == 3u) ? 0u : 3u;
+            else
+                inq_world_push_log(ctx->world, "Stealing skill too low");
+        } else if (ctx->world && ctx->ui_screen == 0) {
+            if (inq_world_stealing_skill(ctx->world) >= 1) {
+                ctx->world->steal_mode = !ctx->world->steal_mode;
+                inq_world_push_log(ctx->world, ctx->world->steal_mode
+                                   ? "Pickpocket mode ON" : "Pickpocket mode OFF");
+            } else {
+                inq_world_push_log(ctx->world, "Stealing skill too low");
+            }
+        }
         break;
     case INQ_CMD_SCREEN_INVENTORY: toggle_screen(ctx, 1); break;
     case INQ_CMD_SCREEN_JOURNAL: toggle_screen(ctx, 2); break;
@@ -1947,6 +1985,13 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                         ctx->world->trade_mode = (ctx->world->trade_mode == 2u) ? 0u : 2u;
                     break;
                 }
+                if (btn == INQ_TRADE_BTN_STEAL) {
+                    if (inq_world_trade_can_steal(ctx->world))
+                        ctx->world->trade_mode = (ctx->world->trade_mode == 3u) ? 0u : 3u;
+                    else
+                        inq_world_push_log(ctx->world, "Stealing skill too low");
+                    break;
+                }
                 if (btn == INQ_TRADE_BTN_EXIT) {
                     dismiss_world_overlay(ctx);
                     break;
@@ -1955,7 +2000,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                     ctx->world, ctx->cfg->width, ctx->cfg->height,
                     ctx->scroll_offset, cmd->x, cmd->y);
                 if (buy_idx >= 0) {
-                    (void)inq_world_trade_buy(ctx->world, (size_t)buy_idx);
+                    if (ctx->world->trade_mode == 3u) {
+                        (void)inq_world_trade_steal(ctx->world, (size_t)buy_idx);
+                        if (ctx->world->trade_npc_index < 0) ctx->ui_screen = 0;
+                    } else {
+                        (void)inq_world_trade_buy(ctx->world, (size_t)buy_idx);
+                    }
                     clamp_modal_list_scroll(ctx);
                     break;
                 }
@@ -1967,7 +2017,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                         (void)inq_world_trade_repair(ctx->world, (size_t)sell_idx);
                     else if (ctx->world->trade_mode == 2u)
                         (void)inq_world_trade_identify(ctx->world, (size_t)sell_idx);
-                    else {
+                    else if (ctx->world->trade_mode == 0u) {
                         (void)inq_world_trade_sell(ctx->world, (size_t)sell_idx);
                         clamp_modal_list_scroll(ctx);
                     }
@@ -2198,6 +2248,7 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
     if (!ctx || !ctx->world) return false;
     enum inq_world_ui_action act = inq_world_take_ui_action(ctx->world);
     if (act == INQ_WORLD_UI_NONE) return false;
+    ctx->world->steal_mode = false;
     int32_t screen_id = 0;
     switch (act) {
     case INQ_WORLD_UI_INVENTORY: screen_id = 1; break;

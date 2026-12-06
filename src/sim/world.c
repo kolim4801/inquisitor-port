@@ -603,8 +603,8 @@ struct npc_xml {
     size_t depth;
     enum {
         NPC_NO_FIELD, NPC_NAME, NPC_LAYER, NPC_DIALOGUE, NPC_LEVEL, NPC_AIFLAGS,
-        NPC_ATTS, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_MIN_MONEY,
-        NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR, NPC_SFX_HIT, NPC_SFX_DEATH,
+        NPC_ATTS, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_VIS_ANGLE,
+        NPC_MIN_MONEY, NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR, NPC_SFX_HIT, NPC_SFX_DEATH,
         NPC_SHOP_ITEMS, NPC_ABILITIES, NPC_SHOP_ITEM_NAME
     } field;
     char id[41];
@@ -618,12 +618,12 @@ struct npc_xml {
     bool raw_sfx_comment;
     int32_t level;
     int32_t str, dex, con, intel, cha;
-    int32_t alignment, exp_gain, vis_range, min_money, max_money;
+    int32_t alignment, exp_gain, vis_range, vis_angle, min_money, max_money;
     uint32_t ai_flags;
     uint32_t shop_type_mask;
-    uint8_t skill_smith, skill_identify;
+    uint8_t skill_smith, skill_identify, skill_perception;
     uint32_t pending_shop_type_mask;
-    uint8_t pending_skill_smith, pending_skill_identify;
+    uint8_t pending_skill_smith, pending_skill_identify, pending_skill_perception;
     size_t shop_num_idx;
     unsigned shop_num_val;
     bool shop_num_active, shop_num_digits, shop_num_neg, shop_num_bad;
@@ -723,10 +723,13 @@ static void commit_npc_shop_number(struct npc_xml *ctx)
             if (!abilities) {
                 if (ctx->shop_num_val != 0u)
                     ctx->pending_shop_type_mask |= UINT32_C(1) << ctx->shop_num_idx;
-            } else if (ctx->shop_num_idx == 24u || ctx->shop_num_idx == 32u) {
+            } else if (ctx->shop_num_idx == 10u || ctx->shop_num_idx == 24u ||
+                       ctx->shop_num_idx == 32u) {
                 uint8_t skill = ctx->shop_num_neg ? 0u
                     : (uint8_t)(ctx->shop_num_val > 100u ? 100u : ctx->shop_num_val);
-                if (ctx->shop_num_idx == 24u)
+                if (ctx->shop_num_idx == 10u)
+                    ctx->pending_skill_perception = skill;
+                else if (ctx->shop_num_idx == 24u)
                     ctx->pending_skill_smith = skill;
                 else
                     ctx->pending_skill_identify = skill;
@@ -773,11 +776,13 @@ static void finalize_npc_shop(struct npc_xml *ctx)
             } else {
                 ctx->skill_smith = ctx->pending_skill_smith;
                 ctx->skill_identify = ctx->pending_skill_identify;
+                ctx->skill_perception = ctx->pending_skill_perception;
             }
         }
         ctx->pending_shop_type_mask = 0u;
         ctx->pending_skill_smith = 0u;
         ctx->pending_skill_identify = 0u;
+        ctx->pending_skill_perception = 0u;
         ctx->shop_num_idx = 0u;
         ctx->shop_num_val = 0u;
         ctx->shop_num_active = ctx->shop_num_digits = ctx->shop_num_neg = ctx->shop_num_bad = false;
@@ -889,7 +894,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 int32_t *const fields[] = {
                     [NPC_LEVEL] = &ctx->level, [NPC_ALIGNMENT] = &ctx->alignment,
                     [NPC_EXPERIENCE] = &ctx->exp_gain, [NPC_VIS_RANGE] = &ctx->vis_range,
-                    [NPC_MIN_MONEY] = &ctx->min_money, [NPC_MAX_MONEY] = &ctx->max_money
+                    [NPC_VIS_ANGLE] = &ctx->vis_angle, [NPC_MIN_MONEY] = &ctx->min_money,
+                    [NPC_MAX_MONEY] = &ctx->max_money
                 };
                 *fields[ctx->field] = clamp_coord(strtoimax(numbers, NULL, 10), INT32_MIN, INT32_MAX);
             }
@@ -937,6 +943,7 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 npc->shop_type_mask = ctx->shop_type_mask;
                 npc->skill_smith = ctx->skill_smith;
                 npc->skill_identify = ctx->skill_identify;
+                npc->skill_perception = ctx->skill_perception;
                 memcpy(npc->shop_items, ctx->shop_items, sizeof(npc->shop_items));
                 npc->shop_item_count = ctx->shop_item_count;
                 npc->level = ctx->level;
@@ -954,6 +961,7 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 npc->min_money = ctx->min_money;
                 npc->max_money = ctx->max_money;
                 npc->vis_range = ctx->vis_range > 0 ? ctx->vis_range : 320;
+                npc->vis_angle = ctx->vis_angle > 0 ? ctx->vis_angle : 180;
                 npc->hostile = (ctx->ai_flags & 0x02u) != 0u ||
                                ((ctx->ai_flags & 0x40u) != 0u && ctx->alignment <= 0);
                 if (npc->chr_index < 0 && ctx->layer[0]) {
@@ -1016,6 +1024,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             ctx->field = NPC_EXPERIENCE;
         else if (tag_is(tok, "VisRange"))
             ctx->field = NPC_VIS_RANGE;
+        else if (tag_is(tok, "VisAngle"))
+            ctx->field = NPC_VIS_ANGLE;
         else if (tag_is(tok, "MinMoney"))
             ctx->field = NPC_MIN_MONEY;
         else if (tag_is(tok, "MaxMoney"))
@@ -1040,6 +1050,7 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             ctx->pending_shop_type_mask = 0u;
             ctx->pending_skill_smith = 0u;
             ctx->pending_skill_identify = 0u;
+            ctx->pending_skill_perception = 0u;
             ctx->raw_shop_len = 0u;
             ctx->raw_shop_overflow = false;
             ctx->shop_num_idx = 0u;
@@ -1806,6 +1817,9 @@ void inq_world_inv_mode_reset(struct inq_world *w)
 
 static void reset_runtime_ui_extras(struct inq_world *w)
 {
+    w->stealth_active = false;
+    w->stealth_ticks = 0u;
+    w->steal_mode = false;
     inq_world_trade_close(w);
     w->container_obj_index = -1;
     inq_world_inv_mode_reset(w);
@@ -3545,18 +3559,47 @@ int32_t inq_world_trade_sell_price(const struct inq_world *w, size_t inv_idx)
     return clamp_coord(((int64_t)base * (40 + cha_bonus)) / 100, 1, INT32_MAX);
 }
 
-bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx)
+static bool trade_prepare_stock_vars(struct inq_world *w, const struct inq_world_npc *npc,
+                                     const struct inq_item_def *entry, char *sh_scope,
+                                     char *item_lower)
 {
-    const struct inq_world_npc *npc = trade_npc(w);
-    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
-    if (!npc || stock_idx >= trade_build_catalog(w, entries))
+    return trade_shop_scope(w, npc, sh_scope, sizeof(w->script_flags[0].scope)) &&
+           lower_copy_token(entry->name, item_lower, sizeof(w->script_flags[0].name)) &&
+           reserve_script_vars(w, 8u);
+}
+
+static size_t trade_inventory_slot(const struct inq_world *w, const char *id)
+{
+    const size_t len = strlen(id);
+    for (size_t i = 0u; i < w->inventory_count; ++i) {
+        if (slice_equal(id, len, w->inventory[i].item_id))
+            return i;
+    }
+    return w->inventory_count;
+}
+
+static bool trade_stock_fits(const struct inq_world *w, size_t slot, bool worn)
+{
+    if (slot >= w->inventory_count)
+        return w->inventory_count < INQ_WORLD_MAX_INVENTORY;
+
+    const struct inq_world_inv_item *item = &w->inventory[slot];
+    return item->count < UINT32_MAX &&
+           (!worn || inq_world_inv_worn_count(item) < (uint32_t)INT32_MAX);
+}
+
+static bool trade_transfer_stock_copy(struct inq_world *w, const struct inq_world_npc *npc,
+                                      const struct trade_entry *stock, bool charge_gold,
+                                      int32_t buy_price, const char *log_verb)
+{
+    if (stock->qty == 0u || (charge_gold && w->gold < buy_price))
         return false;
-    const struct trade_entry stock = entries[stock_idx];
-    const struct inq_item_def *entry = &w->itm_db.items[stock.itm_idx];
+
+    const struct inq_item_def *entry = &w->itm_db.items[stock->itm_idx];
     int32_t bought_dur;
     const bool bought_worn = trade_next_copy_durability(w, npc, entry, &bought_dur, NULL, NULL);
-    const int32_t buy_price = trade_buy_price(w, entry, bought_worn, bought_dur);
-    if (stock.qty == 0u || w->gold < buy_price)
+    const size_t slot = trade_inventory_slot(w, entry->name);
+    if (!trade_stock_fits(w, slot, bought_worn))
         return false;
 
     char sh_scope[sizeof(w->script_flags[0].scope)];
@@ -3564,9 +3607,7 @@ bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx)
     char sd_scope[sizeof(w->script_flags[0].scope)];
     char sr_scope[sizeof(w->script_flags[0].scope)];
     char item_lower[sizeof(w->script_flags[0].name)];
-    if (!trade_shop_scope(w, npc, sh_scope, sizeof sh_scope) ||
-        !lower_copy_token(entry->name, item_lower, sizeof item_lower) ||
-        !reserve_script_vars(w, 8u))
+    if (!trade_prepare_stock_vars(w, npc, entry, sh_scope, item_lower))
         return false;
 
     const bool has_sw = trade_worn_count_scope(w, npc, sw_scope, sizeof sw_scope);
@@ -3575,30 +3616,17 @@ bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx)
     const int32_t worn_n = has_sw && has_script_var(w, sw_scope, item_lower)
         ? get_script_var(w, sw_scope, item_lower) : 0;
 
-    size_t existing_idx = SIZE_MAX;
-    const size_t name_len = strlen(entry->name);
-    for (size_t i = 0u; i < w->inventory_count; ++i) {
-        if (slice_equal(entry->name, name_len, w->inventory[i].item_id)) {
-            existing_idx = i;
-            break;
-        }
-    }
-    const uint32_t old_worn = existing_idx == SIZE_MAX ? 0u
-        : inq_world_inv_worn_count(&w->inventory[existing_idx]);
-    if (bought_worn && old_worn >= (uint32_t)INT32_MAX)
-        return false;
     const char *label = entry->vis_name && entry->vis_name[0] ? entry->vis_name : entry->name;
     if (!inq_world_add_inventory(w, entry->name, label, 1u))
         return false;
-    if (bought_worn) {
-        const size_t slot = existing_idx == SIZE_MAX ? w->inventory_count - 1u : existing_idx;
+    if (bought_worn)
         (void)inq_world_push_inv_worn(w, slot, bought_dur);
-    }
 
-    w->gold -= buy_price;
-    set_script_var(w, sh_scope, item_lower, stock.qty > 1u ? (int32_t)(stock.qty - 1u) : -1);
+    if (charge_gold)
+        w->gold -= buy_price;
+    set_script_var(w, sh_scope, item_lower, stock->qty > 1u ? (int32_t)(stock->qty - 1u) : -1);
     if (worn_n > 0 && has_sw) {
-        const int32_t next_worn = stock.qty == 1u ? 0 : worn_n - 1;
+        const int32_t next_worn = stock->qty == 1u ? 0 : worn_n - 1;
         set_script_var(w, sw_scope, item_lower, next_worn);
         if (next_worn == 0) {
             if (has_sd && has_script_var(w, sd_scope, item_lower))
@@ -3611,15 +3639,105 @@ bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx)
                            clamp_coord(sr > 0 ? sr - 1 : 0, 0, next_worn - 1));
         }
     }
-    if (!bought_worn && stock.qty == 1u && has_sd && has_script_var(w, sd_scope, item_lower))
+    if (!bought_worn && stock->qty == 1u && has_sd && has_script_var(w, sd_scope, item_lower))
         set_script_var(w, sd_scope, item_lower, 0);
-    if (!bought_worn && stock.qty == 1u && has_sr && has_script_var(w, sr_scope, item_lower))
+    if (!bought_worn && stock->qty == 1u && has_sr && has_script_var(w, sr_scope, item_lower))
         set_script_var(w, sr_scope, item_lower, 0);
     inq_world_push_audio_cue(w, INQ_SFX_GOLD_GAIN, 0u, NULL);
     char line[INQ_WORLD_LOG_LINE_MAX];
-    snprintf(line, sizeof line, "Bought %.48s", label);
+    snprintf(line, sizeof line, "%s %.48s", log_verb, label);
     inq_world_push_log(w, line);
     return true;
+}
+
+static uint64_t world_next_combat_rng(struct inq_world *w)
+{
+    struct inq_rng rng = { .state = w->combat_rng };
+    uint64_t v = inq_rng_next_u64(&rng);
+    w->combat_rng = rng.state;
+    return v;
+}
+
+bool inq_world_trade_buy(struct inq_world *w, size_t stock_idx)
+{
+    const struct inq_world_npc *npc = trade_npc(w);
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    if (!npc || stock_idx >= trade_build_catalog(w, entries))
+        return false;
+
+    const struct trade_entry stock = entries[stock_idx];
+    const struct inq_item_def *entry = &w->itm_db.items[stock.itm_idx];
+    int32_t bought_dur;
+    const bool bought_worn = trade_next_copy_durability(w, npc, entry, &bought_dur, NULL, NULL);
+    const int32_t buy_price = trade_buy_price(w, entry, bought_worn, bought_dur);
+    return trade_transfer_stock_copy(w, npc, &stock, true, buy_price, "Bought");
+}
+
+bool inq_world_trade_can_steal(const struct inq_world *w)
+{
+    return w && w->hp > 0 && trade_npc(w) != NULL && inq_world_stealing_skill(w) >= 6;
+}
+
+bool inq_world_trade_steal(struct inq_world *w, size_t stock_idx)
+{
+    const struct inq_world_npc *npc = trade_npc(w);
+    if (!w || w->hp <= 0 || !npc)
+        return false;
+
+    const int32_t skill = inq_world_stealing_skill(w);
+    if (skill < 6) {
+        inq_world_push_log(w, "Stealing skill too low");
+        return false;
+    }
+
+    struct trade_entry entries[INQ_WORLD_TRADE_MAX_STOCK];
+    const size_t count = trade_build_catalog(w, entries);
+    if (stock_idx >= count || entries[stock_idx].qty == 0u)
+        return false;
+
+    const struct trade_entry stock = entries[stock_idx];
+    const struct inq_item_def *entry = &w->itm_db.items[stock.itm_idx];
+    int32_t bought_dur;
+    const bool bought_worn = trade_next_copy_durability(w, npc, entry, &bought_dur, NULL, NULL);
+    const int32_t buy_price = trade_buy_price(w, entry, bought_worn, bought_dur);
+    if (!trade_stock_fits(w, trade_inventory_slot(w, entry->name), bought_worn)) {
+        inq_world_push_log(w, "Inventory full");
+        return false;
+    }
+
+    char sh_scope[sizeof(w->script_flags[0].scope)];
+    char item_lower[sizeof(w->script_flags[0].name)];
+    if (!trade_prepare_stock_vars(w, npc, entry, sh_scope, item_lower))
+        return false;
+    if (w->stamina < 8) {
+        inq_world_push_log(w, inq_world_ui_text(w, "InsuffStamina", "Not enough Stamina"));
+        return false;
+    }
+
+    w->stamina -= 8;
+    const int32_t price_pen = clamp_coord(buy_price / 25, 0, 45);
+    const int32_t success_pct = clamp_coord(30 + skill * 4 + w->dex / 2 +
+                                           (w->stealth_active ? 15 : 0) - price_pen -
+                                           (int32_t)npc->skill_perception * 2, 5, 92);
+    if (world_next_combat_rng(w) % 100u < (uint64_t)success_pct)
+        return trade_transfer_stock_copy(w, npc, &stock, false, 0, "Stole");
+
+    const uint8_t m = inq_world_skill_mastery(skill);
+    const int32_t avoid_pct = clamp_coord(10 + (int32_t)m * 15 + skill -
+                                         (int32_t)npc->skill_perception * 2, 5, 80);
+    if (world_next_combat_rng(w) % 100u < (uint64_t)avoid_pct) {
+        inq_world_push_log(w, inq_world_ui_text(w, "Steal_Fail_Good",
+                                              "Theft unsuccessful but not discovered"));
+        return false;
+    }
+
+    const size_t merchant_idx = (size_t)w->trade_npc_index;
+    inq_world_break_stealth(w, true);
+    w->reputation = clamp_coord((int64_t)w->reputation - 10, -100, 100);
+    inq_world_trade_close(w);
+    inq_world_combat_set_hostile(w, merchant_idx, true);
+    inq_world_push_log(w, inq_world_ui_text(w, "Steal_Fail_Bad", "Theft discovered"));
+    return false;
 }
 
 bool inq_world_trade_sell(struct inq_world *w, size_t inv_idx)
@@ -8386,6 +8504,9 @@ struct dlg_world_snapshot {
     int32_t pending_index, active_npc_index, trade_npc_index, container_obj_index;
     uint8_t inv_mode;
     int32_t alchemy_slot_a;
+    bool stealth_active;
+    uint16_t stealth_ticks;
+    bool steal_mode;
     char pending_movie[64], pending_movie_level[64];
     uint32_t pending_movie_timer_sec;
     uint32_t pending_movie_delay_ticks;
@@ -9271,6 +9392,9 @@ static bool capture_dlg_snapshot(const struct inq_world *w, struct dlg_world_sna
     snap->container_obj_index = w->container_obj_index;
     snap->inv_mode = w->inv_mode;
     snap->alchemy_slot_a = w->alchemy_slot_a;
+    snap->stealth_active = w->stealth_active;
+    snap->stealth_ticks = w->stealth_ticks;
+    snap->steal_mode = w->steal_mode;
     memcpy(snap->pending_movie, w->pending_movie, sizeof(snap->pending_movie));
     memcpy(snap->pending_movie_level, w->pending_movie_level, sizeof(snap->pending_movie_level));
     snap->pending_movie_timer_sec = w->pending_movie_timer_sec;
@@ -9366,6 +9490,9 @@ static void restore_dlg_snapshot(struct inq_world *w, struct dlg_world_snapshot 
     w->container_obj_index = snap->container_obj_index;
     w->inv_mode = snap->inv_mode;
     w->alchemy_slot_a = snap->alchemy_slot_a;
+    w->stealth_active = snap->stealth_active;
+    w->stealth_ticks = snap->stealth_ticks;
+    w->steal_mode = snap->steal_mode;
     memcpy(w->pending_movie, snap->pending_movie, sizeof(w->pending_movie));
     memcpy(w->pending_movie_level, snap->pending_movie_level, sizeof(w->pending_movie_level));
     w->pending_movie_timer_sec = snap->pending_movie_timer_sec;
@@ -10069,6 +10196,267 @@ int32_t inq_world_alchemy_skill(const struct inq_world *w)
     return 0;
 }
 
+static int32_t thief_skill(const struct inq_world *w, const char *name)
+{
+    if (!w)
+        return 0;
+    if (has_script_var(w, "$skill", name))
+        return clamp_coord(get_script_var(w, "$skill", name), 0, 50);
+    if (w->player_class == INQ_CLASS_THIEF)
+        return clamp_coord(1 + w->dex / 6 + (w->level > 1 ? (w->level - 1) / 2 : 0), 1, 50);
+    return 0;
+}
+
+int32_t inq_world_ambush_skill(const struct inq_world *w)
+{
+    return thief_skill(w, "ambush");
+}
+
+int32_t inq_world_stealth_skill(const struct inq_world *w)
+{
+    return thief_skill(w, "stealth");
+}
+
+int32_t inq_world_stealing_skill(const struct inq_world *w)
+{
+    return thief_skill(w, "stealing");
+}
+
+int32_t inq_world_perception_skill(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    if (has_script_var(w, "$skill", "perception"))
+        return clamp_coord(get_script_var(w, "$skill", "perception"), 0, 50);
+    return clamp_coord(1 + w->intel / 6 + (w->level > 1 ? (w->level - 1) / 2 : 0), 1, 50);
+}
+
+bool inq_world_is_stealth_active(const struct inq_world *w)
+{
+    return w && w->stealth_active && w->hp > 0;
+}
+
+static const int32_t npc_facing_x[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+static const int32_t npc_facing_y[8] = { 0, -1, -1, -1, 0, 1, 1, 1 };
+
+bool inq_world_is_behind_npc(const struct inq_world *w, const struct inq_world_npc *npc)
+{
+    if (!w || !npc)
+        return false;
+    const int64_t dx = (int64_t)w->player_x - npc->x;
+    const int64_t dy = (int64_t)w->player_y - npc->y;
+    const unsigned dir = npc->dir & 7u;
+    return (dx != 0 || dy != 0) && dx * npc_facing_x[dir] + dy * npc_facing_y[dir] < 0;
+}
+
+void inq_world_break_stealth(struct inq_world *w, bool detected)
+{
+    if (!w || !w->stealth_active)
+        return;
+    w->stealth_active = false;
+    w->stealth_ticks = 0u;
+    if (detected)
+        inq_world_push_log(w, inq_world_ui_text(w, "Discreet_Discovered", "You were detected!"));
+}
+
+static bool npc_in_vis_cone(const struct inq_world_npc *npc, int64_t dx, int64_t dy)
+{
+    const int32_t angle = npc->vis_angle > 0 ? clamp_coord(npc->vis_angle, 1, 360) : 180;
+    if (angle >= 360 || (dx == 0 && dy == 0))
+        return true;
+    while (llabs(dx) > 4096 || llabs(dy) > 4096) {
+        dx /= 2;
+        dy /= 2;
+    }
+    const unsigned dir = npc->dir & 7u;
+    const int64_t dot = dx * npc_facing_x[dir] + dy * npc_facing_y[dir];
+    if (angle == 180)
+        return dot >= 0;
+
+    static const int32_t cos_q12[10] = { 4096, 4034, 3849, 3547, 3138, 2633, 2048, 1401, 711, 0 };
+    const int32_t a = angle < 180 ? angle : 360 - angle;
+    const int32_t idx = a / 20;
+    const int32_t rem = a % 20;
+    const int64_t c = cos_q12[idx] + ((int64_t)cos_q12[idx + 1] - cos_q12[idx]) * rem / 20;
+    const uint64_t d_sq = (uint64_t)(dx * dx + dy * dy);
+    const uint64_t f_sq = (dir & 1u) ? 2u : 1u;
+    const uint64_t lhs = (uint64_t)(dot * dot) * UINT64_C(16777216);
+    const uint64_t rhs = (uint64_t)(c * c) * d_sq * f_sq;
+    return angle < 180 ? (dot >= 0 && lhs >= rhs) : (dot >= 0 || lhs <= rhs);
+}
+
+bool inq_world_npc_can_detect_player(const struct inq_world *w, const struct inq_world_npc *npc)
+{
+    if (!w || !npc || npc->dead || w->hp <= 0)
+        return false;
+    const int64_t dx = (int64_t)w->player_x - npc->x;
+    const int64_t dy = (int64_t)w->player_y - npc->y;
+    const int32_t vis = npc->vis_range > 0 ? npc->vis_range : 320;
+    if (!w->stealth_active)
+        return within_radius(dx, dy, vis);
+    if (!npc_in_vis_cone(npc, dx, dy))
+        return false;
+
+    const int32_t skill = inq_world_stealth_skill(w);
+    const bool behind = inq_world_is_behind_npc(w, npc);
+    const int32_t pct = clamp_coord(75 - skill * 3 - (behind ? 30 : 0) +
+                                   (int32_t)npc->skill_perception * 2, 20, 100);
+    const int32_t eff_vis = clamp_coord((int64_t)vis * pct / 100, 48, vis);
+    return within_radius(dx, dy, eff_vis) &&
+           world_segment_walkable(w, npc->x, npc->y, w->player_x, w->player_y, -1);
+}
+
+bool inq_world_toggle_stealth(struct inq_world *w)
+{
+    if (!w || w->hp <= 0 || w->dlg.active)
+        return false;
+    if (w->stealth_active) {
+        inq_world_break_stealth(w, false);
+        inq_world_push_log(w, "Left stealth");
+        return true;
+    }
+
+    const int32_t skill = inq_world_stealth_skill(w);
+    if (skill < 1) {
+        inq_world_push_log(w, "Stealth skill too low");
+        return false;
+    }
+    const uint8_t m = inq_world_skill_mastery(skill);
+    const int32_t init_cost = clamp_coord(10 - 2 * ((int32_t)m - 1), 4, 10);
+    if (w->stamina < init_cost) {
+        inq_world_push_log(w, inq_world_ui_text(w, "InsuffStamina", "Not enough Stamina"));
+        return false;
+    }
+    if (m < 3u) {
+        for (size_t i = 0u; i < w->npc_count; ++i) {
+            const struct inq_world_npc *npc = &w->npcs[i];
+            if (!npc->dead && npc->hostile && npc->combat_state == INQ_NPC_CHASE &&
+                within_radius((int64_t)w->player_x - npc->x, (int64_t)w->player_y - npc->y, 120)) {
+                inq_world_push_log(w, inq_world_ui_text(w, "Discreet_Discovered", "You were detected!"));
+                return false;
+            }
+        }
+    }
+
+    w->stamina -= init_cost;
+    w->stealth_active = true;
+    w->stealth_ticks = (uint16_t)(300u + 150u * m);
+    inq_world_push_audio_cue(w, INQ_SFX_DIALOG_CLICK, 0u, NULL);
+    inq_world_push_log(w, "Entered stealth");
+    return true;
+}
+
+bool inq_world_can_pickpocket_npc(const struct inq_world *w, size_t npc_index)
+{
+    if (!w || w->hp <= 0 || w->dlg.active || npc_index >= w->npc_count)
+        return false;
+    const struct inq_world_npc *npc = &w->npcs[npc_index];
+    return !npc->dead && !npc->hostile && inq_world_stealing_skill(w) >= 1 &&
+           within_radius((int64_t)npc->x - w->player_x, (int64_t)npc->y - w->player_y, 88) &&
+           world_segment_walkable(w, w->player_x, w->player_y, npc->x, npc->y, -1);
+}
+
+bool inq_world_pickpocket_npc(struct inq_world *w, size_t npc_index)
+{
+    if (!w || w->hp <= 0 || w->dlg.active || npc_index >= w->npc_count)
+        return false;
+    struct inq_world_npc *npc = &w->npcs[npc_index];
+    if (npc->dead || npc->hostile ||
+        !within_radius((int64_t)npc->x - w->player_x, (int64_t)npc->y - w->player_y, 88) ||
+        !world_segment_walkable(w, w->player_x, w->player_y, npc->x, npc->y, -1))
+        return false;
+
+    const int32_t skill = inq_world_stealing_skill(w);
+    if (skill < 1) {
+        inq_world_push_log(w, "Stealing skill too low");
+        return false;
+    }
+
+    char pk_scope[sizeof w->script_flags[0].scope];
+    char npc_key[sizeof w->script_flags[0].name];
+    if (!format_level_scope(pk_scope, "$pk:", w->level_name))
+        return false;
+    if (npc->map_index != SIZE_MAX) {
+        (void)snprintf(npc_key, sizeof npc_key, "n%zu", npc->map_index);
+    } else if (!lower_copy_token(npc->id, npc_key, sizeof npc_key)) {
+        return false;
+    }
+    const bool robbed = has_script_var(w, pk_scope, npc_key) &&
+                        get_script_var(w, pk_scope, npc_key) > 0;
+    const char *pocket_item = NULL;
+    for (size_t i = 0u; i < npc->shop_item_count; ++i) {
+        if (npc->shop_items[i][0] && !eq_ascii_ci(npc->shop_items[i], "Zlato")) {
+            pocket_item = npc->shop_items[i];
+            break;
+        }
+    }
+    const bool has_gold = npc->max_money > 0;
+    if (robbed || (!pocket_item && !has_gold)) {
+        inq_world_push_log(w, inq_world_ui_text(w, "Steal_Nothing", "Nothing to steal"));
+        return false;
+    }
+
+    const bool take_item = pocket_item &&
+                           trade_stock_fits(w, trade_inventory_slot(w, pocket_item), false);
+    if (pocket_item && !take_item && !has_gold) {
+        inq_world_push_log(w, "Inventory full");
+        return false;
+    }
+    if (w->stamina < 6) {
+        inq_world_push_log(w, inq_world_ui_text(w, "InsuffStamina", "Not enough Stamina"));
+        return false;
+    }
+    if (!reserve_script_vars(w, 2u))
+        return false;
+
+    w->stamina -= 6;
+    const int32_t success_pct = clamp_coord(35 + skill * 4 + w->dex / 2 +
+                                           (w->stealth_active ? 20 : 0) +
+                                           (inq_world_is_behind_npc(w, npc) ? 15 : 0) -
+                                           (int32_t)npc->skill_perception * 2 -
+                                           (int64_t)npc->level * 2, 10, 95);
+    if ((world_next_combat_rng(w) % 100u) < (uint64_t)success_pct) {
+        char line[64];
+        if (take_item) {
+            const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, pocket_item) : NULL;
+            const char *label = def && def->vis_name && def->vis_name[0] ? def->vis_name : pocket_item;
+            if (!inq_world_add_inventory(w, pocket_item, label, 1u)) {
+                inq_world_push_log(w, "Inventory full");
+                return false;
+            }
+            (void)snprintf(line, sizeof line, "Stole %.48s", label);
+        } else {
+            const int32_t max_g = npc->max_money;
+            const int32_t min_g = clamp_coord(npc->min_money, 1, max_g);
+            const int32_t gold = min_g + (int32_t)(world_next_combat_rng(w) %
+                                                  (uint64_t)((int64_t)max_g - min_g + 1));
+            w->gold = clamp_coord((int64_t)w->gold + gold, 0, INT32_MAX);
+            (void)snprintf(line, sizeof line, "Stole %" PRId32 " gp", gold);
+        }
+        (void)write_dlg_var(w, pk_scope, npc_key, 1);
+        inq_world_push_log(w, line);
+        inq_world_push_audio_cue(w, INQ_SFX_GOLD_GAIN, 0u, NULL);
+        return true;
+    }
+
+    const uint8_t m = inq_world_skill_mastery(skill);
+    const int32_t avoid_pct = clamp_coord(15 + (int32_t)m * 15 + skill +
+                                         (w->stealth_active ? 20 : 0) -
+                                         (int32_t)npc->skill_perception * 2, 5, 85);
+    if ((world_next_combat_rng(w) % 100u) < (uint64_t)avoid_pct) {
+        inq_world_push_log(w, inq_world_ui_text(w, "Steal_Fail_Good",
+                                              "Theft unsuccessful but not discovered"));
+        return false;
+    }
+
+    inq_world_break_stealth(w, true);
+    w->reputation = clamp_coord((int64_t)w->reputation - 5, -100, 100);
+    npc->dir = chr_dir_from_delta((int64_t)w->player_x - npc->x, (int64_t)w->player_y - npc->y);
+    inq_world_combat_set_hostile(w, npc_index, true);
+    inq_world_push_log(w, inq_world_ui_text(w, "Steal_Fail_Bad", "Theft discovered"));
+    return false;
+}
+
 bool inq_world_set_skill(struct inq_world *w, const char *skill_name, int32_t rank)
 {
     if (!w || !skill_name || !skill_name[0])
@@ -10368,11 +10756,17 @@ static bool step_pending_interaction(struct inq_world *w, uint32_t vw, uint32_t 
         int64_t dx = (int64_t)npc->x - w->player_x;
         int64_t dy = (int64_t)npc->y - w->player_y;
         w->player_dir = player_dir_from_delta(dx, dy);
-        npc->dir = chr_dir_from_delta(-dx, -dy);
         if (npc->hostile) {
             (void)inq_world_combat_attack_npc(w, idx);
+            if (!npc->dead && !w->stealth_active)
+                npc->dir = chr_dir_from_delta(-dx, -dy);
             return false;
         }
+        if (w->steal_mode) {
+            (void)inq_world_pickpocket_npc(w, idx);
+            return false;
+        }
+        npc->dir = chr_dir_from_delta(-dx, -dy);
         w->active_npc_index = (int32_t)idx;
         if (!inq_world_start_dialogue(w, idx, vw, vh))
             inq_world_push_log(w, npc->vis_name[0] ? npc->vis_name : npc->id);
@@ -10560,7 +10954,8 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
             ++len_q12;
         if (len_q12 == 0u)
             len_q12 = 1u;
-        const int64_t speed_q28 = INT64_C(5) * WORLD_Q16 * INT64_C(4096);
+        const int64_t speed_q28 = (w->stealth_active ? INT64_C(3) : INT64_C(5)) *
+                                  WORLD_Q16 * INT64_C(4096);
         int64_t step_qx = (dx * speed_q28) / (int64_t)len_q12;
         int64_t step_qy = (dy * speed_q28) / (int64_t)len_q12;
         w->player_dir = player_dir_from_delta(dx, dy);

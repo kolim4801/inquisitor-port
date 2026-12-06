@@ -64,7 +64,9 @@ enum inq_cmd_kind {
     INQ_CMD_CURSOR_MOVE,
     INQ_CMD_TEXT_CHAR,
     INQ_CMD_TEXT_BACKSPACE,
-    INQ_CMD_TEXT_CLEAR
+    INQ_CMD_TEXT_CLEAR,
+    INQ_CMD_STEALTH_TOGGLE,
+    INQ_CMD_STEAL_TOGGLE
 };
 
 /** Tick-stamped logical command consumed by sim and UI. */
@@ -107,7 +109,9 @@ enum inq_key_code {
     INQ_KEY_UP, INQ_KEY_DOWN, INQ_KEY_LEFT, INQ_KEY_RIGHT,
     INQ_KEY_F5, INQ_KEY_F9,
     INQ_KEY_BACKSPACE,
-    INQ_KEY_DELETE
+    INQ_KEY_DELETE,
+    INQ_KEY_E,
+    INQ_KEY_H
 };
 
 enum inq_mouse_button {

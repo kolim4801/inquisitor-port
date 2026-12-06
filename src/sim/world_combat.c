@@ -1264,6 +1264,22 @@ static void apply_npc_damage(struct inq_world *w, size_t npc_index, int32_t raw_
                              npc->sfx_death[0] ? npc->sfx_death : NULL);
 }
 
+static void maybe_break_stealth_after_action(struct inq_world *w)
+{
+    if (!w->stealth_active)
+        return;
+    const uint8_t m = inq_world_skill_mastery(inq_world_stealth_skill(w));
+    if (m < 3u) {
+        inq_world_break_stealth(w, false);
+        return;
+    }
+    const uint64_t keep_pct = (m >= 4u) ? 70u : 40u;
+    if (next_rng(w) % 100u >= keep_pct)
+        inq_world_break_stealth(w, false);
+    else
+        inq_world_push_log(w, "Remained hidden");
+}
+
 bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
 {
     if (!w || w->dlg.active || w->hp <= 0 || w->attack_cd > 0 ||
@@ -1281,8 +1297,43 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     int32_t low, high;
     inq_world_player_dmg_range(w, &low, &high);
     inq_world_push_audio_cue(w, INQ_SFX_MELEE_SWING, 0u, NULL);
-    apply_npc_damage(w, npc_index, roll_range(w, low, high), true);
+    const bool was_stealthed = w->stealth_active;
+    const bool behind = inq_world_is_behind_npc(w, npc);
+    const bool unaware = was_stealthed || (behind && npc->combat_state != INQ_NPC_CHASE &&
+                                          npc->combat_state != INQ_NPC_ATTACK);
+    int32_t raw_dmg = roll_range(w, low, high);
+    const int32_t amb_skill = unaware ? inq_world_ambush_skill(w) : 0;
+    if (amb_skill >= 1) {
+        const uint8_t amb_m = inq_world_skill_mastery(amb_skill);
+        const int64_t mult = 150 + 35 * (int64_t)amb_m + 2 * (int64_t)amb_skill;
+        int64_t amb_dmg = (int64_t)raw_dmg * mult / 100;
+        bool instakill = false;
+        if (amb_m >= 3u && npc->max_hp < 400 && npc->level <= (int64_t)w->level + 2) {
+            const uint64_t ik_pct = (amb_m >= 4u) ? 20u : 10u;
+            if (next_rng(w) % 100u < ik_pct) {
+                amb_dmg = (int64_t)npc->hp + (npc->armor > 0 ? (int64_t)npc->armor : 0) + 1;
+                instakill = true;
+            }
+        }
+        if (instakill) {
+            inq_world_push_log(w, "Ambush! Instant kill!");
+        } else {
+            int64_t crit_pct = 15 + 10 * (int64_t)amb_m + amb_skill;
+            if (crit_pct > 75)
+                crit_pct = 75;
+            if (next_rng(w) % 100u < (uint64_t)crit_pct) {
+                amb_dmg = amb_dmg * 3 / 2;
+                inq_world_push_log(w, "Ambush critical hit!");
+            } else {
+                inq_world_push_log(w, "Ambush strike!");
+            }
+        }
+        raw_dmg = clamp_i32(amb_dmg);
+    }
+    apply_npc_damage(w, npc_index, raw_dmg, true);
     (void)inq_world_wear_equip_slot(w, INQ_EQUIP_WEAPON, 1);
+    if (was_stealthed)
+        maybe_break_stealth_after_action(w);
     return true;
 }
 
@@ -1387,6 +1438,8 @@ bool inq_world_cast_spell(struct inq_world *w, uint8_t slot, int32_t target_x, i
     }
     log_item(w, "Cast", inq_world_spell_name(w, slot));
     inq_world_push_audio_cue(w, INQ_SFX_SPELL_CAST, slot, NULL);
+    if (w->stealth_active)
+        maybe_break_stealth_after_action(w);
     return true;
 }
 
@@ -1604,6 +1657,30 @@ static void tick_npc_combat(struct inq_world *w, struct inq_world_npc *npc)
     }
     int64_t dx = (int64_t)w->player_x - npc->x;
     int64_t dy = (int64_t)w->player_y - npc->y;
+    if (w->stealth_active) {
+        bool detected = false;
+        if (inq_world_npc_can_detect_player(w, npc) &&
+            (within_radius(dx, dy, 56) || w->tick % 10u == 0u)) {
+            const int32_t st_skill = inq_world_stealth_skill(w);
+            const bool behind = inq_world_is_behind_npc(w, npc);
+            int64_t det_pct = 25 + (int32_t)npc->skill_perception * 3 +
+                              (int64_t)npc->level * 2 - (int64_t)st_skill * 4 -
+                              (behind ? 25 : 0) + (within_radius(dx, dy, 72) ? 25 : 0);
+            if (det_pct < 5)
+                det_pct = 5;
+            if (det_pct > 95)
+                det_pct = 95;
+            detected = next_rng(w) % 100u < (uint64_t)det_pct;
+        }
+        if (!detected) {
+            if (npc->combat_state == INQ_NPC_CHASE) {
+                npc->combat_state = INQ_NPC_IDLE;
+                npc->moving = false;
+            }
+            return;
+        }
+        inq_world_break_stealth(w, true);
+    }
     if (within_radius(dx, dy, 56) &&
         inq_world_segment_walkable(w, npc->x, npc->y, w->player_x, w->player_y)) {
         npc->moving = false;
@@ -1619,6 +1696,8 @@ static void tick_npc_combat(struct inq_world *w, struct inq_world_npc *npc)
             w->hp = hp > 0 ? (int32_t)hp : 0;
             w->hit_ticks = 6;
             if (prev_hp > 0) {
+                if (w->stealth_active)
+                    inq_world_break_stealth(w, true);
                 static const enum inq_equip_slot armor_slots[] = {
                     INQ_EQUIP_ARMOR, INQ_EQUIP_SHIELD, INQ_EQUIP_HELM,
                     INQ_EQUIP_BOOTS, INQ_EQUIP_GLOVES
@@ -1696,9 +1775,29 @@ void inq_world_combat_tick(struct inq_world *w)
     if (w->buff_fire_ticks > 0u)
         --w->buff_fire_ticks;
     inq_world_tick_potion_buffs(w);
+    if (w->stealth_active) {
+        if (w->hp <= 0 || w->stealth_ticks == 0u) {
+            inq_world_break_stealth(w, false);
+        } else {
+            --w->stealth_ticks;
+            const uint8_t m = inq_world_skill_mastery(inq_world_stealth_skill(w));
+            const uint64_t drain_period = (uint64_t)(12u + 6u * (m > 0u ? m : 1u));
+            if (w->tick > 0u && w->tick % drain_period == 0u) {
+                const int32_t drain = (w->player_moving && m <= 1u) ? 2 : 1;
+                w->stamina = w->stamina > drain ? w->stamina - drain : 0;
+                if (w->stamina <= 0) {
+                    inq_world_break_stealth(w, false);
+                    inq_world_push_log(w, inq_world_ui_text(w, "InsuffStamina", "Not enough Stamina"));
+                }
+            }
+            if (w->stealth_active && w->stealth_ticks == 0u)
+                inq_world_break_stealth(w, false);
+        }
+    }
     if (w->hp > 0 && w->tick > 0u && w->tick % 30u == 0u) {
         restore_vital(&w->hp, w->max_hp, 1);
-        restore_vital(&w->stamina, w->max_stamina, 1);
+        if (!w->stealth_active)
+            restore_vital(&w->stamina, w->max_stamina, 1);
         restore_vital(&w->mana, w->max_mana, 1);
         if (w->script_flag_count > 0u) {
             if (inq_world_potion_buff_ticks(w, "strconspd") > 0)
@@ -1730,7 +1829,8 @@ bool inq_world_combat_has_nondefault_state(const struct inq_world *w)
         w->buff_fire_ticks || w->selected_spell || w->combat_rng != 1u ||
         w->hp != def_hp || w->max_hp != def_hp ||
         w->stamina != def_sta || w->max_stamina != def_sta ||
-        w->mana != def_mana || w->max_mana != def_mana)
+        w->mana != def_mana || w->max_mana != def_mana ||
+        w->stealth_active || w->stealth_ticks > 0u || w->steal_mode)
         return true;
     for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i) {
         if (strcmp(w->equip[i], default_equip_id_for_class(w, cls,
@@ -1812,6 +1912,11 @@ uint64_t inq_world_combat_hash(const struct inq_world *w)
         inq_hash64_u32_le(&h, npc->dead ? 1u : 0u);
         inq_hash64_u32_le(&h, npc->state_ticks);
         inq_hash64_u32_le(&h, npc->attack_cd);
+    }
+    if (w->stealth_active || w->stealth_ticks > 0u || w->steal_mode) {
+        inq_hash64_u32_le(&h, w->stealth_active ? 1u : 0u);
+        inq_hash64_u32_le(&h, (uint32_t)w->stealth_ticks);
+        inq_hash64_u32_le(&h, w->steal_mode ? 1u : 0u);
     }
     return inq_hash64_finish(&h);
 }

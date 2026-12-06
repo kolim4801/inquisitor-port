@@ -187,6 +187,8 @@ struct inq_world_npc {
     uint32_t shop_type_mask;
     uint8_t skill_smith;
     uint8_t skill_identify;
+    uint8_t skill_perception;
+    int32_t vis_angle;
     char shop_items[INQ_WORLD_NPC_MAX_SHOP_ITEMS][51];
     size_t shop_item_count;
 };
@@ -459,10 +461,13 @@ struct inq_world {
     uint32_t audio_reset_seq;
     uint8_t step_sfx_ticks;
     int32_t trade_npc_index;
-    uint8_t trade_mode; /* 0=buy/sell, 1=repair, 2=identify */
+    uint8_t trade_mode; /* 0=buy/sell, 1=repair, 2=identify, 3=steal */
     int32_t container_obj_index;
     uint8_t inv_mode; /* 0=equip/use, 1=self-repair, 2=self-identify, 3=alchemy mix */
     int32_t alchemy_slot_a;
+    bool stealth_active;
+    uint16_t stealth_ticks;
+    bool steal_mode;
     char pending_movie[64];
     uint32_t pending_movie_timer_sec;
     uint32_t pending_movie_delay_ticks;
@@ -741,6 +746,19 @@ int32_t inq_world_potion_buff_ticks(const struct inq_world *w, const char *buff_
 bool inq_world_set_potion_buff(struct inq_world *w, const char *buff_key, int32_t ticks);
 void inq_world_tick_potion_buffs(struct inq_world *w);
 void inq_world_inv_mode_reset(struct inq_world *w);
+int32_t inq_world_ambush_skill(const struct inq_world *w);
+int32_t inq_world_stealth_skill(const struct inq_world *w);
+int32_t inq_world_stealing_skill(const struct inq_world *w);
+int32_t inq_world_perception_skill(const struct inq_world *w);
+bool inq_world_is_stealth_active(const struct inq_world *w);
+bool inq_world_toggle_stealth(struct inq_world *w);
+void inq_world_break_stealth(struct inq_world *w, bool detected);
+bool inq_world_is_behind_npc(const struct inq_world *w, const struct inq_world_npc *npc);
+bool inq_world_npc_can_detect_player(const struct inq_world *w, const struct inq_world_npc *npc);
+bool inq_world_can_pickpocket_npc(const struct inq_world *w, size_t npc_index);
+bool inq_world_pickpocket_npc(struct inq_world *w, size_t npc_index);
+bool inq_world_trade_can_steal(const struct inq_world *w);
+bool inq_world_trade_steal(struct inq_world *w, size_t stock_idx);
 
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,

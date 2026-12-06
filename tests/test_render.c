@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -840,6 +841,8 @@ static int test_world_render_npc_and_panels(void)
                    INQ_TRADE_BTN_REPAIR);
     CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 374, 455) ==
                    INQ_TRADE_BTN_IDENTIFY);
+    CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 465, 455) ==
+                   INQ_TRADE_BTN_STEAL);
     CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 592, 455) ==
                    INQ_TRADE_BTN_EXIT);
     CHECK_PIPELINE(inq_world_trade_action_btn_at(w, 800u, 600u, 400, 300) ==
@@ -941,6 +944,16 @@ static int test_world_render_npc_and_panels(void)
             stock_digests[pass] = inq_sw_fb_digest(&fb);
         }
 
+        stock_flags[1].value = 1;
+        stock_flags[2].value = 6;
+        stock_flags[3].value = 0;
+        const uint64_t buy_mode_digest = stock_digests[0];
+        w->trade_mode = 3u;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 7, false, 0, NULL, NULL);
+        const bool steal_mode_rendered = scene->overflow_count == 0u &&
+                                         inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t steal_mode_digest = inq_sw_fb_digest(&fb);
+
         w->script_flag_cap = saved_flag_cap;
         w->script_flag_count = saved_flag_count;
         w->script_flags = saved_flags;
@@ -955,6 +968,8 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(stock_digests[0] != stock_digests[1]);
         CHECK_PIPELINE(stock_rendered[2] && stock_rendered[3]);
         CHECK_PIPELINE(stock_digests[2] != stock_digests[3]);
+        CHECK_PIPELINE(stock_rendered[0] && steal_mode_rendered &&
+                       steal_mode_digest != buy_mode_digest);
 
         const struct inq_world_inv_item saved_second_item = w->inventory[1];
         w->trade_npc_index = 0;
@@ -1645,6 +1660,35 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(high_rendered && low_rendered && high_digest != low_digest);
     }
 
+    {
+        const size_t saved_flag_count = w->script_flag_count;
+        size_t stealth_flag_index = 0u;
+        int32_t saved_stealth = 0;
+        for (; stealth_flag_index < saved_flag_count; ++stealth_flag_index) {
+            const struct inq_world_script_var *flag = &w->script_flags[stealth_flag_index];
+            if (strcasecmp(flag->scope, "$skill") == 0 && strcasecmp(flag->name, "stealth") == 0) {
+                saved_stealth = flag->value;
+                break;
+            }
+        }
+
+        const bool set_high = inq_world_set_skill(w, "stealth", 16);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+        const bool high_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t stealth_high = inq_sw_fb_digest(&fb);
+
+        const bool set_low = inq_world_set_skill(w, "stealth", 1);
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+        const bool low_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t stealth_low = inq_sw_fb_digest(&fb);
+
+        if (stealth_flag_index < saved_flag_count)
+            w->script_flags[stealth_flag_index].value = saved_stealth;
+        w->script_flag_count = saved_flag_count;
+        CHECK_PIPELINE(set_high && set_low);
+        CHECK_PIPELINE(high_rendered && low_rendered && stealth_high != stealth_low);
+    }
+
     w->selected_spell = 3u;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
@@ -1733,6 +1777,35 @@ static int test_world_render_npc_and_panels(void)
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
     const uint64_t d_friendly = inq_sw_fb_digest(&fb);
+
+    {
+        w->stealth_active = true;
+        w->steal_mode = false;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        const bool stealth_rendered = scene->overflow_count == 0u && inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t d_stealth = inq_sw_fb_digest(&fb);
+
+        w->stealth_active = false;
+        w->steal_mode = true;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        const bool steal_pill_rendered = scene->overflow_count == 0u &&
+                                         inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t d_steal_pill = inq_sw_fb_digest(&fb);
+
+        w->stealth_active = true;
+        w->steal_mode = true;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        const bool stealth_both_rendered = scene->overflow_count == 0u &&
+                                           inq_sw_fb_render_scene(&fb, scene);
+        const uint64_t d_stealth_both = inq_sw_fb_digest(&fb);
+
+        w->stealth_active = false;
+        w->steal_mode = false;
+        CHECK_PIPELINE(stealth_rendered && steal_pill_rendered && stealth_both_rendered);
+        CHECK_PIPELINE(d_stealth != d_friendly && d_steal_pill != d_friendly &&
+                       d_stealth_both != d_friendly && d_stealth != d_steal_pill &&
+                       d_stealth_both != d_stealth && d_stealth_both != d_steal_pill);
+    }
 
     npc->hostile = true;
     npc->hp = 50;

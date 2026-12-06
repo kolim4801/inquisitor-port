@@ -379,6 +379,7 @@ static int test_world_round7_mounted_scripts(void);
 static int test_world_7b1_merchants(void);
 static int test_world_7b2_containers(void);
 static int test_world_7b3_durability_skills_alchemy(void);
+static int test_world_7b4_stealth_ambush_pickpocket(void);
 
 int main(void)
 {
@@ -858,6 +859,7 @@ int main(void)
     CHECK(test_world_7b1_merchants() == 0);
     CHECK(test_world_7b2_containers() == 0);
     CHECK(test_world_7b3_durability_skills_alchemy() == 0);
+    CHECK(test_world_7b4_stealth_ambush_pickpocket() == 0);
     return 0;
 }
 
@@ -7195,6 +7197,410 @@ cleanup:
         inq_world_destroy(w);
         free(w);
     }
+#undef CHECK_LOG
+    return result;
+}
+
+static int test_world_7b4_stealth_ambush_pickpocket(void)
+{
+    static const struct {
+        const char *name;
+        int32_t (*rank)(const struct inq_world *);
+    } skills[] = {
+        {"ambush", inq_world_ambush_skill},
+        {"stealth", inq_world_stealth_skill},
+        {"stealing", inq_world_stealing_skill},
+        {"perception", inq_world_perception_skill},
+    };
+    static const char *const ui_keys[] = {
+        "Discreet_Discovered", "Steal_Nothing", "Steal_Fail_Good",
+        "Steal_Fail_Bad", "ButtonDesc_Steal",
+    };
+    const char *gd = getenv("INQ_GAMEDATA");
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *gw = NULL;
+    struct inq_world_save save = {0};
+    int result = 1;
+
+#define CHECK_LOG(message)                                                       \
+    do {                                                                         \
+        bool found = false;                                                      \
+        for (size_t line = 0u; line < w->log_count; ++line)                        \
+            found |= strcmp(w->log_lines[line], (message)) == 0;                  \
+        if (!found) {                                                            \
+            fprintf(stderr, "%s:%d: missing log message: %s\n",                  \
+                    __FILE__, __LINE__, (message));                               \
+            goto cleanup;                                                        \
+        }                                                                        \
+    } while (0)
+
+    CHECK(w);
+    strcpy(w->level_name, "testarea");
+    strcpy(w->player_name, "Test Thief");
+    w->active_npc_index = w->trade_npc_index = w->container_obj_index = w->pending_index = -1;
+    w->world_max_x = w->world_max_y = 512;
+    w->hp = w->max_hp = 200;
+    w->stamina = w->max_stamina = 100;
+    w->mana = w->max_mana = 200;
+    w->str = 20;
+    w->dex = w->intel = 12;
+    w->level = 1;
+
+    /* Class defaults and script overrides. */
+    for (int cls = 0; cls < INQ_CLASS_COUNT; ++cls) {
+        w->player_class = (enum inq_player_class)cls;
+        for (size_t i = 0u; i < 3u; ++i)
+            CHECK(skills[i].rank(w) == (cls == INQ_CLASS_THIEF ? 3 : 0));
+        CHECK(inq_world_perception_skill(w) == 3);
+    }
+    w->player_class = INQ_CLASS_PALADIN;
+    CHECK(!inq_world_toggle_stealth(w));
+    CHECK_LOG("Stealth skill too low");
+    for (size_t i = 0u; i < sizeof skills / sizeof skills[0]; ++i) {
+        CHECK(inq_world_set_skill(w, skills[i].name, 12) && skills[i].rank(w) == 12);
+        CHECK(inq_world_set_skill(w, skills[i].name, 51) && skills[i].rank(w) == 50);
+        CHECK(inq_world_set_skill(w, skills[i].name, -1) && skills[i].rank(w) == 0);
+    }
+
+    /* Stealth entry, movement speed, stamina drain and timeout. */
+    w->player_class = INQ_CLASS_THIEF;
+    CHECK(inq_world_set_skill(w, "stealth", 1));
+    w->stamina = 1;
+    w->log_count = 0u;
+    CHECK(!inq_world_toggle_stealth(w));
+    CHECK_LOG("Not enough Stamina");
+
+    const struct inq_world_npc target = {
+        .id = "Target", .map_index = 1u, .x = 40, .dir = 0u,
+        .level = 1, .hp = 300, .max_hp = 300, .vis_range = 320,
+        .alignment = 1,
+    };
+    struct inq_world_npc *npc = &w->npcs[0];
+    w->npc_count = 1u;
+    *npc = target;
+    npc->hostile = true;
+    npc->combat_state = INQ_NPC_CHASE;
+    w->stamina = 100;
+    w->log_count = 0u;
+    CHECK(!inq_world_toggle_stealth(w));
+    CHECK_LOG("You were detected!");
+    CHECK(!w->stealth_active && w->stamina == 100);
+
+    w->npc_count = 0u;
+    const uint64_t digest = inq_world_digest(w);
+    CHECK(inq_world_toggle_stealth(w));
+    CHECK(w->stealth_active && w->stealth_ticks > 0u && w->stamina < 100);
+    CHECK(inq_world_digest(w) != digest);
+    const uint64_t pre_steal_digest = inq_world_digest(w);
+    w->steal_mode = true;
+    CHECK(inq_world_digest(w) != pre_steal_digest);
+    w->steal_mode = false;
+    CHECK(inq_world_digest(w) == pre_steal_digest);
+    w->target_x = 100;
+    w->has_target = true;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 3 && w->player_y == 0);
+
+    w->log_count = 0u;
+    CHECK(inq_world_toggle_stealth(w));
+    CHECK(!w->stealth_active && w->stealth_ticks == 0u);
+    CHECK_LOG("Left stealth");
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 8 && w->player_y == 0);
+
+    w->has_target = false;
+    w->path_count = w->path_index = 0u;
+    CHECK(inq_world_toggle_stealth(w));
+    const int32_t sneak_stamina = w->stamina;
+    const uint16_t duration = w->stealth_ticks;
+    CHECK(duration > 30u);
+    for (uint16_t i = 0u; i < duration; ++i) {
+        inq_world_step(w, 800u, 600u);
+        if (i == 29u)
+            CHECK(w->stealth_active && w->stamina < sneak_stamina);
+    }
+    CHECK(!w->stealth_active && w->stealth_ticks == 0u && w->stamina > 0);
+
+    /* Facing and hostile detection inside and outside the reduced radius. */
+    w->npc_count = 1u;
+    *npc = target;
+    CHECK(!inq_world_is_behind_npc(w, npc));
+    npc->dir = 4u;
+    CHECK(inq_world_is_behind_npc(w, npc));
+    npc->x = w->player_x - 8;
+    CHECK(!inq_world_is_behind_npc(w, npc));
+    npc->dir = 0u;
+    CHECK(inq_world_is_behind_npc(w, npc));
+
+    CHECK(inq_world_set_skill(w, "stealth", 16));
+    npc->x = w->player_x + 160;
+    npc->hostile = true;
+    npc->combat_state = INQ_NPC_CHASE;
+    CHECK(inq_world_npc_can_detect_player(w, npc));
+    CHECK(inq_world_toggle_stealth(w));
+    CHECK(!inq_world_npc_can_detect_player(w, npc));
+    inq_world_combat_tick(w);
+    CHECK(w->stealth_active && npc->combat_state == INQ_NPC_IDLE);
+
+    {
+        const int32_t saved_px = w->player_x, saved_py = w->player_y;
+        w->player_x = w->player_y = 200;
+        w->player_x_q16 = w->player_y_q16 = 200 * INT64_C(65536);
+        npc->dir = 0u;
+        npc->skill_perception = 50u;
+
+        npc->vis_angle = 90;
+        npc->x = 215; npc->y = 170; /* dx = -15, dy = +30: ~63 deg off West axis */
+        CHECK(!inq_world_npc_can_detect_player(w, npc));
+        npc->x = 232; npc->y = 200; /* directly in front */
+        CHECK(inq_world_npc_can_detect_player(w, npc));
+
+        npc->vis_angle = 270;
+        npc->x = 185; npc->y = 170; /* dx = +15, dy = +30: ~117 deg off West axis */
+        CHECK(inq_world_npc_can_detect_player(w, npc));
+        npc->x = 168; npc->y = 200; /* directly behind */
+        CHECK(!inq_world_npc_can_detect_player(w, npc));
+
+        npc->vis_angle = 0;
+        npc->y = saved_py;
+        w->player_x = saved_px;
+        w->player_y = saved_py;
+        w->player_x_q16 = (int64_t)saved_px * INT64_C(65536);
+        w->player_y_q16 = (int64_t)saved_py * INT64_C(65536);
+    }
+
+    npc->x = w->player_x + 32;
+    npc->skill_perception = 50u;
+    CHECK(!inq_world_is_behind_npc(w, npc));
+    CHECK(inq_world_npc_can_detect_player(w, npc));
+    w->log_count = 0u;
+    for (uint64_t seed = 1u; seed <= 64u && w->stealth_active; ++seed) {
+        w->combat_rng = seed;
+        inq_world_combat_tick(w);
+    }
+    CHECK(!w->stealth_active && w->stealth_ticks == 0u);
+    CHECK_LOG("You were detected!");
+
+    /* Compare the same damage roll, then sweep for critical and instant kills. */
+    *npc = target;
+    CHECK(inq_world_set_skill(w, "ambush", 1));
+    w->combat_rng = 1u;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    const int32_t baseline_damage = target.hp - npc->hp;
+    CHECK(baseline_damage > 0);
+    *npc = target;
+    w->attack_cd = 0;
+    w->combat_rng = 1u;
+    CHECK(inq_world_set_skill(w, "stealth", 1));
+    CHECK(inq_world_toggle_stealth(w));
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(target.hp - npc->hp > baseline_damage);
+    CHECK(!w->stealth_active && w->stealth_ticks == 0u);
+
+    CHECK(inq_world_set_skill(w, "ambush", 16));
+    CHECK(inq_world_set_skill(w, "stealth", 16));
+    bool critical = false, instant_kill = false, melee_hidden = false, spell_hidden = false;
+    for (uint64_t seed = 1u; seed <= 64u &&
+         !(critical && instant_kill && melee_hidden && spell_hidden); ++seed) {
+        *npc = target;
+        w->attack_cd = 0;
+        w->stamina = 100;
+        w->combat_rng = seed;
+        inq_world_break_stealth(w, false);
+        CHECK(inq_world_toggle_stealth(w));
+        w->log_count = 0u;
+        CHECK(inq_world_combat_attack_npc(w, 0u));
+        for (size_t line = 0u; line < w->log_count; ++line) {
+            if (strcmp(w->log_lines[line], "Ambush critical hit!") == 0)
+                critical = true;
+            if (strcmp(w->log_lines[line], "Ambush! Instant kill!") == 0) {
+                CHECK(npc->dead && npc->hp == 0);
+                instant_kill = true;
+            }
+        }
+        if (w->stealth_active) {
+            CHECK_LOG("Remained hidden");
+            melee_hidden = true;
+        }
+
+        inq_world_break_stealth(w, false);
+        CHECK(inq_world_toggle_stealth(w));
+        w->combat_rng = seed;
+        w->mana = 200;
+        w->log_count = 0u;
+        CHECK(inq_world_cast_spell(w, 0u, npc->x, npc->y));
+        if (w->stealth_active) {
+            CHECK_LOG("Remained hidden");
+            spell_hidden = true;
+        }
+    }
+    CHECK(critical && instant_kill && melee_hidden && spell_hidden);
+    inq_world_break_stealth(w, false);
+    w->level_delta_count = 0u;
+
+    /* Street theft, both kinds of loot, and the saved robbed marker. */
+    w->npc_count = 2u;
+    *npc = target;
+    strcpy(npc->shop_items[0], "PocketItem");
+    npc->shop_item_count = 1u;
+    w->npcs[1] = (struct inq_world_npc){
+        .id = "Neighbor", .map_index = 2u, .x = 56, .dir = 0u,
+        .level = 1, .hp = 100, .max_hp = 100, .alignment = 1,
+        .min_money = 7, .max_money = 13,
+    };
+    CHECK(!inq_world_can_pickpocket_npc(w, 0u));
+    CHECK(inq_world_set_skill(w, "stealing", 50));
+    for (size_t index = 0u; index < w->npc_count; ++index) {
+        bool stolen = false;
+        for (uint64_t seed = 1u; seed <= 64u && !stolen; ++seed) {
+            w->stamina = 100;
+            w->combat_rng = seed;
+            w->reputation = 20;
+            w->npcs[0].hostile = w->npcs[1].hostile = false;
+            CHECK(inq_world_can_pickpocket_npc(w, index));
+            stolen = inq_world_pickpocket_npc(w, index);
+        }
+        CHECK(stolen);
+    }
+    CHECK(w->inventory_count == 1u && w->inventory[0].count == 1u);
+    CHECK(strcmp(w->inventory[0].item_id, "PocketItem") == 0);
+    CHECK(w->gold >= w->npcs[1].min_money && w->gold <= w->npcs[1].max_money);
+    w->log_count = 0u;
+    CHECK(!inq_world_pickpocket_npc(w, 0u));
+    CHECK_LOG("Nothing to steal");
+    CHECK(inq_world_save_capture(w, &save));
+    bool robbed_marker = false;
+    for (size_t i = 0u; i < w->script_flag_count; ++i) {
+        struct inq_world_script_var *flag = &w->script_flags[i];
+        if (strcmp(flag->scope, "$pk:testarea") == 0 && strcmp(flag->name, "n1") == 0) {
+            CHECK(flag->value == 1);
+            flag->value = 0;
+            robbed_marker = true;
+        }
+    }
+    CHECK(robbed_marker);
+    CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+    w->log_count = 0u;
+    CHECK(!inq_world_pickpocket_npc(w, 0u));
+    CHECK_LOG("Nothing to steal");
+    inq_world_save_free(&save);
+
+    npc->map_index = 3u;
+    npc->skill_perception = 50u;
+    CHECK(inq_world_set_skill(w, "stealing", 1));
+    CHECK(inq_world_save_capture(w, &save));
+    bool unnoticed = false, discovered = false;
+    for (uint64_t seed = 1u; seed <= 64u && !(unnoticed && discovered); ++seed) {
+        CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+        w->stamina = 100;
+        w->combat_rng = seed;
+        w->reputation = 20;
+        CHECK(inq_world_toggle_stealth(w));
+        w->log_count = 0u;
+        if (inq_world_pickpocket_npc(w, 0u))
+            continue;
+        if (npc->hostile) {
+            CHECK_LOG("Theft discovered");
+            CHECK(!w->stealth_active && w->stealth_ticks == 0u);
+            CHECK(w->reputation == 15 && w->npcs[1].hostile);
+            discovered = true;
+        } else {
+            CHECK_LOG("Theft unsuccessful but not discovered");
+            CHECK(w->reputation == 20 && !w->npcs[1].hostile);
+            unnoticed = true;
+        }
+    }
+    CHECK(unnoticed && discovered);
+    inq_world_save_free(&save);
+    inq_world_break_stealth(w, false);
+
+    /* Shop theft preserves the condition of a worn copy sold to the merchant. */
+    w->itm_db.items = calloc(1u, sizeof *w->itm_db.items);
+    CHECK(w->itm_db.items);
+    w->itm_db.count = 1u;
+    w->has_itm_db = true;
+    w->itm_db.items[0] = (struct inq_item_def){
+        .name = "ShopSword", .type = 2u, .price = 100, .max_durability = 40,
+    };
+    w->npc_count = 1u;
+    *npc = target;
+    npc->shop_type_mask = 1u << 2;
+    w->trade_npc_index = 0;
+    CHECK(inq_world_add_inventory(w, "ShopSword", "ShopSword", 1u));
+    const size_t sword_index = w->inventory_count - 1u;
+    CHECK(inq_world_set_inv_durability(w, sword_index, 10));
+    CHECK(inq_world_trade_sell(w, sword_index));
+    const uint32_t stock = inq_world_trade_stock_qty(w, 0u);
+    const int32_t shop_gold = w->gold;
+    int32_t worn_durability = 0;
+    CHECK(stock > 1u);
+    CHECK(inq_world_trade_stock_condition(w, 0u, &worn_durability, NULL, NULL));
+    CHECK(worn_durability == 10);
+
+    CHECK(inq_world_set_skill(w, "stealing", 5));
+    CHECK(!inq_world_trade_can_steal(w));
+    w->log_count = 0u;
+    CHECK(!inq_world_trade_steal(w, 0u));
+    CHECK_LOG("Stealing skill too low");
+    CHECK(inq_world_set_skill(w, "stealing", 50));
+    CHECK(inq_world_trade_can_steal(w));
+    CHECK(inq_world_save_capture(w, &save));
+    bool shop_stolen = false;
+    for (uint64_t seed = 1u; seed <= 64u && !shop_stolen; ++seed) {
+        CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+        w->trade_npc_index = 0;
+        w->stamina = 100;
+        w->combat_rng = seed;
+        shop_stolen = inq_world_trade_steal(w, 0u);
+    }
+    CHECK(shop_stolen);
+    CHECK(w->inventory_count == sword_index + 1u);
+    CHECK(strcmp(w->inventory[sword_index].item_id, "ShopSword") == 0);
+    CHECK(inq_world_inv_next_worn_durability(&w->inventory[sword_index]) == 10);
+    CHECK(inq_world_trade_stock_qty(w, 0u) == stock - 1u && w->gold == shop_gold);
+    inq_world_save_free(&save);
+
+    npc->skill_perception = 50u;
+    CHECK(inq_world_set_skill(w, "stealing", 6));
+    CHECK(inq_world_trade_can_steal(w));
+    CHECK(inq_world_save_capture(w, &save));
+    discovered = false;
+    for (uint64_t seed = 1u; seed <= 64u && !discovered; ++seed) {
+        CHECK(inq_world_save_restore(w, &save, 800u, 600u));
+        w->trade_npc_index = 0;
+        w->stamina = 100;
+        w->combat_rng = seed;
+        w->reputation = 20;
+        w->log_count = 0u;
+        CHECK(inq_world_trade_can_steal(w));
+        if (!inq_world_trade_steal(w, 0u) && npc->hostile) {
+            CHECK_LOG("Theft discovered");
+            CHECK(w->trade_npc_index == -1 && w->reputation == 10);
+            discovered = true;
+        }
+    }
+    CHECK(discovered);
+
+    if (gd && gd[0]) {
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw);
+        CHECK(inq_world_init(gw, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(gw->npc_count > 0u);
+        for (size_t i = 0u; i < gw->npc_count; ++i)
+            CHECK(gw->npcs[i].vis_angle > 0);
+        for (size_t i = 0u; i < sizeof ui_keys / sizeof ui_keys[0]; ++i) {
+            const char *value = inq_world_ui_text(gw, ui_keys[i], NULL);
+            CHECK(value && value[0]);
+        }
+    }
+
+    result = 0;
+cleanup:
+    inq_world_save_free(&save);
+    inq_world_destroy(gw);
+    free(gw);
+    inq_world_destroy(w);
+    free(w);
 #undef CHECK_LOG
     return result;
 }

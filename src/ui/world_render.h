@@ -27,7 +27,8 @@ enum inq_trade_action_btn {
     INQ_TRADE_BTN_NONE = -1,
     INQ_TRADE_BTN_REPAIR = 0,
     INQ_TRADE_BTN_IDENTIFY = 1,
-    INQ_TRADE_BTN_EXIT = 2
+    INQ_TRADE_BTN_STEAL = 2,
+    INQ_TRADE_BTN_EXIT = 3
 };
 
 int32_t inq_world_trade_action_btn_at(const struct inq_world *world,
