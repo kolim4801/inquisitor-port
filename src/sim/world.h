@@ -91,7 +91,8 @@ enum inq_world_obj_kind {
     INQ_OBJ_DOOR,
     INQ_OBJ_CONTAINER,
     INQ_OBJ_SCRIPT,
-    INQ_OBJ_DIALOGUE
+    INQ_OBJ_DIALOGUE,
+    INQ_OBJ_HAZARD
 };
 
 enum inq_muc_device {
@@ -337,6 +338,9 @@ struct inq_world_object {
     char dlg_id[48];
     char script_tag[32];
     uint8_t muc_device;
+    char target_name[64];
+    bool is_switch;
+    bool is_falling_bridge;
 };
 
 struct inq_world_item {
@@ -619,6 +623,7 @@ struct inq_world {
     uint16_t muc_anim_ticks;
     uint8_t muc_anim_device;
     uint8_t muc_anim_kind;
+    uint16_t hazard_tick_cd;
 };
 
 struct inq_world_save {

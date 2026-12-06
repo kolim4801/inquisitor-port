@@ -384,7 +384,8 @@ static const struct inq_world_object *find_object_for_widget(const struct inq_wo
 {
     for (size_t i = 0; i < world->object_count; ++i) {
         const struct inq_world_object *obj = &world->objects[i];
-        if (obj->kind != INQ_OBJ_DOOR && obj->kind != INQ_OBJ_CONTAINER)
+        if (obj->kind != INQ_OBJ_DOOR && obj->kind != INQ_OBJ_CONTAINER &&
+            !(obj->kind == INQ_OBJ_SCRIPT && obj->is_switch))
             continue;
         if (str_eq_ci(obj->name, widget_name))
             return obj;
@@ -413,7 +414,7 @@ static void object_anim_state(const struct inq_world *world, const char *node_na
             continue;
 
         const uint32_t *indices = widget->anim_indices;
-        if (obj->kind == INQ_OBJ_DOOR) {
+        if (obj->kind == INQ_OBJ_DOOR || (obj->kind == INQ_OBJ_SCRIPT && obj->is_switch)) {
             if (widget->anim_index_count == 5u) {
                 size_t closed = indices[0];
                 size_t open = indices[1];

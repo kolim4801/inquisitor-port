@@ -387,6 +387,7 @@ static int test_magic_schools_70_spells_and_seals(void);
 static int test_enemy_and_companion_ai_and_loot(void);
 static int test_inquisition_torture_and_trials(void);
 static int test_three_class_acts_and_endings(void);
+static int test_map_scripts_switches_hazards_and_minecart(void);
 
 int main(void)
 {
@@ -873,6 +874,7 @@ int main(void)
     CHECK(test_enemy_and_companion_ai_and_loot() == 0);
     CHECK(test_inquisition_torture_and_trials() == 0);
     CHECK(test_three_class_acts_and_endings() == 0);
+    CHECK(test_map_scripts_switches_hazards_and_minecart() == 0);
     return 0;
 }
 
@@ -10141,6 +10143,299 @@ static int test_three_class_acts_and_endings(void)
 cleanup:
     inq_world_destroy(w2);
     free(w2);
+    inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static int test_map_scripts_switches_hazards_and_minecart(void)
+{
+    int result = 1;
+    struct inq_world *w = NULL;
+    struct inq_world *gw = NULL;
+    struct inq_world_save haz_sv = {0};
+    const struct inq_world_object objects[] = {
+        { .kind = INQ_OBJ_SCRIPT, .name = "LeverDual", .target_name = "Brana I,J",
+          .is_switch = true, .x = 110, .y = 100, .interact_x = 110, .interact_y = 100,
+          .map_index = 0u },
+        { .kind = INQ_OBJ_DOOR, .name = "Brana I",
+          .x = 300, .y = 300, .interact_x = 300, .interact_y = 300, .map_index = 1u },
+        { .kind = INQ_OBJ_DOOR, .name = "Brana J",
+          .x = 340, .y = 300, .interact_x = 340, .interact_y = 300, .map_index = 2u },
+        { .kind = INQ_OBJ_SCRIPT, .name = "ShrineTest",
+          .x = 120, .y = 100, .interact_x = 120, .interact_y = 100, .map_index = 3u },
+        { .kind = INQ_OBJ_CONTAINER, .name = "Truhla 0", .script_tag = "AmbushTag",
+          .trapped = true, .trap_difficulty = 20u, .trap_damage = 10,
+          .x = 130, .y = 100, .interact_x = 130, .interact_y = 100, .map_index = 4u },
+        { .kind = INQ_OBJ_CONTAINER, .name = "Truhla 1", .script_tag = "AmbushTag1",
+          .trapped = true, .trap_difficulty = 5u, .trap_damage = 10,
+          .x = 140, .y = 100, .interact_x = 140, .interact_y = 100, .map_index = 5u },
+        { .kind = INQ_OBJ_HAZARD, .trap_damage = 40, .trap_kind = INQ_DMG_FIRE,
+          .x = 500, .y = 500, .interact_x = 500, .interact_y = 500, .map_index = 6u },
+        { .kind = INQ_OBJ_HAZARD, .is_falling_bridge = true, .trap_damage = 60,
+          .x = 700, .y = 700, .interact_x = 700, .interact_y = 700, .map_index = 7u },
+        { .kind = INQ_OBJ_SCRIPT, .name = "LeverFail", .target_name = "Brana I",
+          .is_switch = true, .x = 150, .y = 100, .interact_x = 150, .interact_y = 100,
+          .map_index = 8u }
+    };
+    const struct {
+        const char *name;
+        const char *text;
+    } scripts[] = {
+        { "ShrineTest", "if (_shrine_cnt < 2) then (addskillpts 1; _shrine_cnt = _shrine_cnt +1;) else (heal -50;)" },
+        { "AmbushTag", "if (isopen Truhla\\ 0 & istrapped Truhla\\ 0) then (addbeing ambusher 200 200;)" },
+        { "AmbushTag1", "if (isopen Truhla\\ 1 & istrapped Truhla\\ 1) then (addbeing ambusher2 220 220;)" },
+        { "LeverFail", "if (isopen LeverFail) then (addexp 10; getmoney 999999;)" }
+    };
+
+    w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    strcpy(w->level_name, "syn");
+    w->world_max_x = w->world_max_y = 1000;
+    w->player_x = w->player_y = 100;
+    w->player_x_q16 = w->player_y_q16 = 100 * INT64_C(65536);
+    w->hp = w->max_hp = 300;
+    w->container_obj_index = -1;
+    w->objects = malloc(sizeof objects);
+    CHECK(w->objects != NULL);
+    memcpy(w->objects, objects, sizeof objects);
+    w->object_count = w->object_cap = sizeof objects / sizeof objects[0];
+
+    w->has_level_map = true;
+    const size_t script_count = sizeof scripts / sizeof scripts[0];
+    w->level_map.scripts = calloc(script_count, sizeof *w->level_map.scripts);
+    CHECK(w->level_map.scripts != NULL);
+    w->level_map.script_count = script_count;
+    for (size_t i = 0u; i < script_count; ++i) {
+        struct inq_map_script *script = &w->level_map.scripts[i];
+        strcpy(script->name, scripts[i].name);
+        script->utf8_len = strlen(scripts[i].text);
+        script->utf8 = malloc(script->utf8_len + 1u);
+        CHECK(script->utf8 != NULL);
+        memcpy(script->utf8, scripts[i].text, script->utf8_len + 1u);
+    }
+
+    CHECK(click_at(w, 110, 100));
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->objects[0].opened && w->objects[1].opened && w->objects[2].opened);
+    CHECK(click_at(w, 110, 100));
+    inq_world_step(w, 800u, 600u);
+    CHECK(!w->objects[0].opened && !w->objects[1].opened && !w->objects[2].opened);
+    const size_t pre_deltas = w->level_delta_count;
+    CHECK(click_at(w, 150, 100));
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->exp == 0 && !w->objects[8].opened && !w->objects[1].opened &&
+          w->level_delta_count == pre_deltas &&
+          inq_world_script_var_get(w, "$obj:syn", "leverfail") == 0);
+
+    w->hp = 200;
+    const int32_t points = inq_world_skill_points(w);
+    for (int32_t gain = 1; gain <= 2; ++gain) {
+        CHECK(click_at(w, 120, 100));
+        inq_world_step(w, 800u, 600u);
+        CHECK(inq_world_skill_points(w) == points + gain && w->hp == 200);
+    }
+    CHECK(click_at(w, 120, 100));
+    inq_world_step(w, 800u, 600u);
+    CHECK(inq_world_skill_points(w) == points + 2 && w->hp == 150);
+
+    CHECK(inq_world_script_var_set(w, "$skill", "traps", 1));
+    int32_t hp = w->hp;
+    CHECK(click_at(w, 130, 100));
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->objects[4].opened && w->hp == hp - 10);
+    CHECK(w->npc_count == 1u && strcmp(w->npcs[0].id, "ambusher") == 0);
+    inq_world_container_close(w);
+    (void)inq_world_take_ui_action(w);
+
+    CHECK(inq_world_script_var_set(w, "$skill", "traps", 20));
+    hp = w->hp;
+    CHECK(click_at(w, 140, 100));
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->objects[5].opened && !w->objects[5].trapped && w->hp == hp);
+    CHECK(w->npc_count == 1u);
+    inq_world_container_close(w);
+    (void)inq_world_take_ui_action(w);
+
+    w->player_x = w->player_y = 500;
+    w->player_x_q16 = w->player_y_q16 = 500 * INT64_C(65536);
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->hp == hp - 40 && w->hazard_tick_cd == 30u);
+    const uint64_t hazard_digest = inq_world_digest(w);
+    w->hazard_tick_cd = 0u;
+    CHECK(inq_world_digest(w) != hazard_digest);
+    w->hazard_tick_cd = 30u;
+    CHECK(w->objects[4].triggered && !w->objects[7].triggered && !w->objects[0].opened);
+    CHECK(inq_world_save_capture(w, &haz_sv));
+    w->hazard_tick_cd = 0u;
+    w->objects[4].triggered = false;
+    w->objects[7].triggered = true;
+    w->objects[0].opened = true;
+    CHECK(inq_world_save_restore(w, &haz_sv, 800u, 600u));
+    CHECK(w->objects[4].triggered && !w->objects[7].triggered && !w->objects[0].opened);
+    for (size_t i = 0u; i < w->script_flag_count; ++i)
+        CHECK(strcmp(w->script_flags[i].scope, "$haz") != 0);
+    CHECK(w->hazard_tick_cd == 30u && inq_world_digest(w) == hazard_digest);
+
+    hp = w->hp;
+    w->buff_levitation_ticks = 60u;
+    w->hazard_tick_cd = 0u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->hp == hp && w->hazard_tick_cd == 30u);
+
+    w->player_x = w->player_y = 700;
+    w->player_x_q16 = w->player_y_q16 = 700 * INT64_C(65536);
+    w->buff_levitation_ticks = 0u;
+    w->hazard_tick_cd = 0u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->hp == hp - 60 && w->objects[7].triggered);
+    hp = w->hp;
+    w->hazard_tick_cd = 0u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->hp == hp);
+
+    const char *gd = NULL;
+    CHECK(probe_gamedata("01_levels.dat", &gd) == 0);
+    if (!gd) {
+        result = 0;
+        goto cleanup;
+    }
+
+    const struct inq_world_create_opts opts = {
+        .level_name = "im1", .player_class = INQ_CLASS_PRIEST
+    };
+    gw = calloc(1u, sizeof *gw);
+    CHECK(gw != NULL);
+    CHECK(inq_world_init_ex(gw, gd, &opts, 800u, 600u));
+
+    const struct inq_world_object *web = find_inquisition_object(gw, "pavucina 1");
+    const struct inq_world_object *vozik = find_inquisition_object(gw, "vozik");
+    CHECK(web && web->kind == INQ_OBJ_DOOR);
+    CHECK(vozik && vozik->kind == INQ_OBJ_SCRIPT && vozik->is_switch);
+    gw->player_x = vozik->interact_x;
+    gw->player_y = vozik->interact_y;
+    gw->player_x_q16 = (int64_t)gw->player_x * INT64_C(65536);
+    gw->player_y_q16 = (int64_t)gw->player_y * INT64_C(65536);
+    inq_world_update_camera(gw, 800u, 600u);
+    CHECK(click_at(gw, vozik->x - gw->cam_x, vozik->y - gw->cam_y));
+    inq_world_step(gw, 800u, 600u);
+    CHECK(vozik->opened);
+    CHECK(inq_world_script_var_get(gw, "$obj:im1", "pruraz voziku") == 1);
+
+    CHECK(inq_world_change_level(gw, "im2", false, 0, 0, 800u, 600u));
+    const struct inq_world_object *secret = find_inquisition_object(gw, "TajneDvereC");
+    const struct inq_world_object *pole = find_inquisition_object(gw, "Pole01");
+    const struct inq_world_object *bridge = find_inquisition_object(gw, "Padajici most");
+    CHECK(secret && secret->kind == INQ_OBJ_DOOR);
+    CHECK(pole && pole->kind == INQ_OBJ_HAZARD && pole->trap_damage == 50);
+    CHECK(bridge && bridge->kind == INQ_OBJ_HAZARD && bridge->is_falling_bridge);
+    gw->npc_count = 0u;
+    gw->hp = gw->max_hp = 500;
+    gw->player_x = bridge->x;
+    gw->player_y = bridge->y;
+    gw->player_x_q16 = (int64_t)gw->player_x * INT64_C(65536);
+    gw->player_y_q16 = (int64_t)gw->player_y * INT64_C(65536);
+    inq_world_step(gw, 800u, 600u);
+    CHECK(gw->hp < 500 && bridge->triggered);
+    hp = gw->hp;
+    for (unsigned tick = 0u; tick < 35u; ++tick) {
+        inq_world_step(gw, 800u, 600u);
+        CHECK(gw->hp >= hp);
+    }
+    CHECK(gw->hazard_tick_cd == 0u);
+
+    CHECK(inq_world_change_level(gw, "dc1", false, 0, 0, 800u, 600u));
+    const struct inq_world_object *lava = find_inquisition_object(gw, "Lavove pole");
+    const struct inq_world_object *paka = find_inquisition_object(gw, "PakaA");
+    CHECK(lava && lava->kind == INQ_OBJ_HAZARD && lava->trap_damage == 200 &&
+          lava->trap_kind == INQ_DMG_FIRE);
+    CHECK(paka && paka->kind == INQ_OBJ_SCRIPT && paka->is_switch &&
+          strcmp(paka->script_tag, "Paky") == 0);
+    gw->npc_count = 0u;
+    gw->player_x = lava->x;
+    gw->player_y = lava->y;
+    gw->player_x_q16 = (int64_t)gw->player_x * INT64_C(65536);
+    gw->player_y_q16 = (int64_t)gw->player_y * INT64_C(65536);
+    gw->hp = gw->max_hp = 1000;
+    gw->hazard_tick_cd = 0u;
+    inq_world_step(gw, 800u, 600u);
+    CHECK(gw->hp < 1000);
+    gw->buff_levitation_ticks = 60u;
+    gw->hazard_tick_cd = 0u;
+    const int32_t hp_lev = gw->hp;
+    inq_world_step(gw, 800u, 600u);
+    CHECK(gw->hp == hp_lev);
+    gw->buff_levitation_ticks = 0u;
+
+    CHECK(inq_world_change_level(gw, "cd3", false, 0, 0, 800u, 600u));
+    gw->npc_count = 0u;
+    paka = find_inquisition_object(gw, "PakaA");
+    CHECK(paka != NULL);
+    gw->player_x = paka->x;
+    gw->player_y = paka->y;
+    gw->player_x_q16 = (int64_t)gw->player_x * INT64_C(65536);
+    gw->player_y_q16 = (int64_t)gw->player_y * INT64_C(65536);
+    inq_world_update_camera(gw, 800u, 600u);
+    CHECK(click_at(gw, paka->x - gw->cam_x, paka->y - gw->cam_y));
+    inq_world_step(gw, 800u, 600u);
+    const struct inq_world_object *gate_a = find_inquisition_object(gw, "Brana A");
+    CHECK(paka->opened && gate_a && gate_a->opened);
+
+    const struct inq_world_object *portal = find_inquisition_object(gw, "cd3 tel");
+    CHECK(portal != NULL);
+    gw->player_x = portal->x;
+    gw->player_y = portal->y;
+    gw->player_x_q16 = (int64_t)gw->player_x * INT64_C(65536);
+    gw->player_y_q16 = (int64_t)gw->player_y * INT64_C(65536);
+    inq_world_update_camera(gw, 800u, 600u);
+    CHECK(click_at(gw, portal->x - gw->cam_x, portal->y - gw->cam_y));
+    inq_world_step(gw, 800u, 600u);
+    CHECK(strcmp(gw->level_name, "cd3") == 0);
+    CHECK(inq_world_script_var_set(gw, "", "_TruncquilliusZatcen", 1));
+    CHECK(click_at(gw, portal->x - gw->cam_x, portal->y - gw->cam_y));
+    inq_world_step(gw, 800u, 600u);
+    CHECK(strcmp(gw->level_name, "cd1") == 0);
+
+    CHECK(inq_world_change_level(gw, "col3a", false, 0, 0, 800u, 600u));
+    const struct inq_world_object *krystal = find_inquisition_object(gw, "Krystal");
+    CHECK(krystal != NULL);
+    gw->hp = 50;
+    gw->max_hp = 300;
+    gw->player_x = krystal->interact_x;
+    gw->player_y = krystal->interact_y;
+    gw->player_x_q16 = (int64_t)gw->player_x * INT64_C(65536);
+    gw->player_y_q16 = (int64_t)gw->player_y * INT64_C(65536);
+    inq_world_update_camera(gw, 800u, 600u);
+    CHECK(click_at(gw, krystal->x - gw->cam_x, krystal->y - gw->cam_y));
+    inq_world_step(gw, 800u, 600u);
+    CHECK(gw->hp == 300 && !krystal->triggered);
+    CHECK(inq_world_script_var_set(gw, "", "_YrrmaxiusMrtev", 1));
+    CHECK(click_at(gw, krystal->x - gw->cam_x, krystal->y - gw->cam_y));
+    inq_world_step(gw, 800u, 600u);
+    CHECK(strcmp(gw->level_name, "gln_coll") == 0);
+
+    CHECK(inq_world_change_level(gw, "rcst2", false, 0, 0, 800u, 600u));
+    const struct inq_world_object *pg = find_inquisition_object(gw, "PakaG");
+    const struct inq_world_object *gate = find_inquisition_object(gw, "Brana I,J");
+    CHECK(pg && gate);
+    gw->player_x = pg->interact_x;
+    gw->player_y = pg->interact_y;
+    gw->player_x_q16 = (int64_t)gw->player_x * INT64_C(65536);
+    gw->player_y_q16 = (int64_t)gw->player_y * INT64_C(65536);
+    inq_world_update_camera(gw, 800u, 600u);
+    CHECK(click_at(gw, pg->x - gw->cam_x, pg->y - gw->cam_y));
+    inq_world_step(gw, 800u, 600u);
+    CHECK(pg->opened && gate->opened);
+
+    CHECK(inq_world_change_level(gw, "sew", false, 0, 0, 800u, 600u));
+    const struct inq_world_object *d1 = find_inquisition_object(gw, "Dvere1");
+    CHECK(d1 && d1->kind == INQ_OBJ_DOOR);
+
+    result = 0;
+cleanup:
+    inq_world_save_free(&haz_sv);
+    inq_world_destroy(gw);
+    free(gw);
     inq_world_destroy(w);
     free(w);
     return result;
