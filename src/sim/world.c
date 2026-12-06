@@ -1723,6 +1723,8 @@ enum {
     INQ_CONT_DELTA_MATERIALIZED = 0x08u
 };
 
+static uint8_t parse_muc_device_code(const char *tok);
+
 static enum inq_world_obj_kind classify_map_object(const struct inq_map_object *o)
 {
     bool travel = (o->f0 & 0x18u) == 0x18u;
@@ -1732,12 +1734,15 @@ static enum inq_world_obj_kind classify_map_object(const struct inq_map_object *
     if (travel && o->extra[0])
         return INQ_OBJ_PORTAL;
     if (o->pos.x >= 0) {
-        if (strstr_ci(o->anim_open, "door") || strstr_ci(o->anim_open, "gate"))
+        if (strstr_ci(o->anim_open, "door") || strstr_ci(o->anim_open, "gate") ||
+            strstr_ci(o->anim_open, "cell"))
             return INQ_OBJ_DOOR;
         if (o->f0 == 4u || o->f0 == 36u || o->f0 == 0x40000004u)
             return INQ_OBJ_CONTAINER;
         if ((o->f0 & 0x10u) != 0u)
             return INQ_OBJ_SCRIPT;
+        if ((o->f0 & 0x28u) == 0x28u && o->extra[0])
+            return INQ_OBJ_DIALOGUE;
     }
     return INQ_OBJ_OTHER;
 }
@@ -1870,11 +1875,20 @@ static bool build_objects_and_items(const struct inq_world *w, const char *level
                                          .interact_x = point.x, .interact_y = point.y,
                                          .map_index = i };
         copy_slice(obj->name, sizeof(obj->name), o->name, strlen(o->name));
+        if (o->tag[0])
+            copy_slice(obj->script_tag, sizeof(obj->script_tag), o->tag, strlen(o->tag));
         if (kind == INQ_OBJ_PORTAL) {
             copy_slice(obj->dst_level, sizeof(obj->dst_level), o->extra, strlen(o->extra));
             lower_string(obj->dst_level);
             obj->dst_x = (int32_t)(o->f8 & 0xffffu);
             obj->dst_y = (int32_t)(o->f8 >> 16);
+        }
+        if (kind == INQ_OBJ_DIALOGUE) {
+            copy_slice(obj->dlg_id, sizeof(obj->dlg_id), o->extra, strlen(o->extra));
+            if (eq_ascii_ci(o->extra, "muceni") || eq_ascii_ci(o->extra, "popravy")) {
+                const char *slash = strchr(o->name, '\\');
+                obj->muc_device = parse_muc_device_code(slash ? slash + 1 : o->name);
+            }
         }
         uint8_t val;
         if (kind == INQ_OBJ_DOOR || kind == INQ_OBJ_CONTAINER) {
@@ -2188,10 +2202,19 @@ static void reset_runtime_ui_extras(struct inq_world *w)
     clear_pending_movie(w);
     w->active_movie[0] = '\0';
     w->active_movie_quit_after = false;
+    w->muc_timer_level[0] = '\0';
+    w->muc_timer_ticks = 0u;
+    w->muc_timer_device = 0u;
+    w->muc_anim_ticks = 0u;
+    w->muc_anim_device = 0u;
+    w->muc_anim_kind = 0u;
 }
 
 static void free_level_content(struct inq_world *w)
 {
+    w->muc_anim_ticks = 0u;
+    w->muc_anim_device = 0u;
+    w->muc_anim_kind = 0u;
     w->has_party_target = false;
     w->party_target_npc = -1;
     inq_world_container_close(w);
@@ -2583,6 +2606,9 @@ static bool change_level_ex(struct inq_world *w, const char *level_name,
     memset(w->projs, 0, sizeof(w->projs));
     ++w->level_gen;
     w->step_sfx_ticks = 0u;
+    w->muc_anim_ticks = 0u;
+    w->muc_anim_device = 0u;
+    w->muc_anim_kind = 0u;
     return true;
 }
 
@@ -6365,6 +6391,7 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
             bool worldmap = obj->kind == INQ_OBJ_WORLDMAP;
             if (obj->kind != INQ_OBJ_PORTAL && obj->kind != INQ_OBJ_DOOR &&
                 obj->kind != INQ_OBJ_CONTAINER && obj->kind != INQ_OBJ_SCRIPT &&
+                !(obj->kind == INQ_OBJ_DIALOGUE && inq_world_object_is_active(w, obj)) &&
                 !(worldmap && (obj->x >= 0 || obj->interact_x >= 0)))
                 continue;
             int64_t dx = (int64_t)wx - obj->x, dy = (int64_t)wy - obj->y;
@@ -8583,42 +8610,160 @@ static bool script_custody_put(struct inq_world *w, const char *args, bool to_le
     return true;
 }
 
+static int muc_level_chamber(const char *level)
+{
+    if (strncmp(level, "muc", 3u) == 0 &&
+        level[3] >= '1' && level[3] <= '3' && level[4] == '\0')
+        return level[3] - '0';
+    return 0;
+}
+
+static uint8_t decode_legacy_muc_chamber(int32_t legacy)
+{
+    switch (legacy) {
+    case 1: return INQ_MUC_SKRIPEC_MALE;
+    case 2: return INQ_MUC_KLADA_MALE;
+    case 3: return INQ_MUC_PANNA_MALE;
+    case 4: return INQ_MUC_STUL_MALE;
+    default: return INQ_MUC_NONE;
+    }
+}
+
+static bool parse_muc_target_level(const char *tok, char out[64])
+{
+    out[0] = '\0';
+    if (!tok || !tok[0])
+        return false;
+    if (tok[0] >= '1' && tok[0] <= '3' && tok[1] == '\0') {
+        memcpy(out, "muc1", sizeof("muc1"));
+        out[3] = tok[0];
+        return true;
+    }
+    if (!inq_world_valid_level_name(tok, 48u))
+        return false;
+    copy_slice(out, 64u, tok, strlen(tok));
+    lower_string(out);
+    return true;
+}
+
+static uint8_t parse_muc_device_code(const char *tok)
+{
+    char dev[64];
+    if (!lower_copy_token(tok, dev, sizeof(dev)))
+        return INQ_MUC_NONE;
+    if (strcmp(dev, "nic") == 0 || strcmp(dev, "hranice_nic") == 0)
+        return INQ_MUC_NONE;
+    if (strcmp(dev, "klada_zena") == 0)
+        return INQ_MUC_KLADA_FEMALE;
+    if (strncmp(dev, "klada", 5u) == 0)
+        return INQ_MUC_KLADA_MALE;
+    if (strcmp(dev, "stul_zena") == 0)
+        return INQ_MUC_STUL_FEMALE;
+    if (strncmp(dev, "stul", 4u) == 0)
+        return INQ_MUC_STUL_MALE;
+    if (strcmp(dev, "skripec_zena") == 0)
+        return INQ_MUC_SKRIPEC_FEMALE;
+    if (strncmp(dev, "skripec", 7u) == 0)
+        return INQ_MUC_SKRIPEC_MALE;
+    if (strcmp(dev, "panna_zena") == 0 || strcmp(dev, "zeleznapanna_zena") == 0)
+        return INQ_MUC_PANNA_FEMALE;
+    if (strncmp(dev, "panna", 5u) == 0 || strncmp(dev, "zeleznapanna", 12u) == 0)
+        return INQ_MUC_PANNA_MALE;
+    if (strcmp(dev, "hranice_zena") == 0)
+        return INQ_MUC_PYRE_FEMALE;
+    if (strncmp(dev, "hranice", 7u) == 0)
+        return INQ_MUC_PYRE_MALE;
+    return INQ_MUC_NONE;
+}
+
+static bool apply_muc_level_device(struct inq_world *w, const char *level_lower,
+                                   uint8_t code)
+{
+    if (!reserve_script_vars(w, 1u) || !write_dlg_var(w, "$muc", level_lower, code))
+        return false;
+    if (strcmp(level_lower, w->level_name) == 0) {
+        w->muc_anim_ticks = 0u;
+        w->muc_anim_kind = 0u;
+        w->muc_anim_device = code;
+    }
+    return true;
+}
+
+uint8_t inq_world_muc_level_device(const struct inq_world *w, const char *level_name)
+{
+    char lvl[64];
+    if (!w || !inq_world_valid_level_name(level_name, sizeof(w->script_flags[0].name)) ||
+        !lower_copy_token(level_name, lvl, sizeof(lvl)))
+        return INQ_MUC_NONE;
+    if (has_script_var(w, "$muc", lvl))
+        return (uint8_t)clamp_coord(get_script_var(w, "$muc", lvl), 0, INQ_MUC_PYRE_FEMALE);
+    int chamber = muc_level_chamber(lvl);
+    if (chamber != 0) {
+        char cname[16];
+        snprintf(cname, sizeof(cname), "chamber_%d", chamber);
+        return decode_legacy_muc_chamber(get_script_var(w, "$muc", cname));
+    }
+    return INQ_MUC_NONE;
+}
+
+bool inq_world_object_is_active(const struct inq_world *w, const struct inq_world_object *obj)
+{
+    if (!w || !obj)
+        return false;
+    if (obj->kind == INQ_OBJ_DIALOGUE && obj->muc_device != 0u)
+        return obj->muc_device == inq_world_muc_level_device(w, w->level_name);
+    /* Dialogue objects with muc_device == 0 gate availability through their .dlg conditions. */
+    return true;
+}
+
+static void cancel_muc_level_timer(struct inq_world *w, const char *level)
+{
+    if (w->muc_timer_ticks > 0u && strcmp(w->muc_timer_level, level) == 0) {
+        w->muc_timer_ticks = 0u;
+        w->muc_timer_level[0] = '\0';
+        w->muc_timer_device = 0u;
+    }
+}
+
 static bool script_muc_init(struct inq_world *w, const char *args)
 {
-    int32_t chamber;
-    char device[64], cname[16];
-    if (!dlg_integer(&args, &chamber) || chamber < 1 || chamber > 3 ||
-        !isspace((unsigned char)*args))
-        return false;
+    char target[64], device[64], level[64];
+    args = take_script_arg_token(args, target, sizeof(target));
     args = take_script_arg_token(skip_dlg_space(args), device, sizeof(device));
-    if (!device[0] || *skip_dlg_space(args))
+    if (*skip_dlg_space(args) || !parse_muc_target_level(target, level) ||
+        !device[0])
         return false;
-    lower_string(device);
-    int32_t code = 4;
-    if (strcmp(device, "nic") == 0)
-        code = 0;
-    else if (strncmp(device, "skripec", 7u) == 0)
-        code = 1;
-    else if (strncmp(device, "klada", 5u) == 0)
-        code = 2;
-    else if (strncmp(device, "zeleznapanna", 12u) == 0)
-        code = 3;
-    snprintf(cname, sizeof(cname), "chamber_%d", (int)chamber);
-    return write_dlg_var(w, "$muc", cname, code);
+    uint8_t code = parse_muc_device_code(device);
+    if (!apply_muc_level_device(w, level, code))
+        return false;
+    cancel_muc_level_timer(w, level);
+    return true;
 }
 
 static bool script_muc_inittimer(struct inq_world *w, const char *args)
 {
     int32_t sec;
-    char level[64], pyre[64];
-    if (!dlg_integer(&args, &sec) || !isspace((unsigned char)*args))
+    char target[64], device[64], level[64];
+    if (!dlg_integer(&args, &sec) || sec < 0 || !isspace((unsigned char)*args))
         return false;
-    args = take_script_arg_token(skip_dlg_space(args), level, sizeof(level));
-    args = take_script_arg_token(skip_dlg_space(args), pyre, sizeof(pyre));
-    if (!inq_world_valid_level_name(level, sizeof(level)) || !pyre[0] ||
-        *skip_dlg_space(args))
+    args = take_script_arg_token(skip_dlg_space(args), target, sizeof(target));
+    args = take_script_arg_token(skip_dlg_space(args), device, sizeof(device));
+    if (*skip_dlg_space(args) || !parse_muc_target_level(target, level) ||
+        !device[0])
         return false;
-    return write_dlg_var(w, "$muc", "exec_timer", sec >= 0 ? sec : 0);
+    uint8_t code = parse_muc_device_code(device);
+    if (!reserve_script_vars(w, 2u) || !write_dlg_var(w, "$muc", "exec_timer", sec))
+        return false;
+    if (sec == 0) {
+        if (!apply_muc_level_device(w, level, code))
+            return false;
+        cancel_muc_level_timer(w, level);
+    } else {
+        copy_slice(w->muc_timer_level, sizeof(w->muc_timer_level), level, strlen(level));
+        w->muc_timer_device = code;
+        w->muc_timer_ticks = (uint32_t)(sec > 3600 ? 3600 : sec) * 30u;
+    }
+    return true;
 }
 
 static bool transfer_for_movie(struct inq_world *w, const char *level,
@@ -8762,13 +8907,33 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
         if (*args)
             return false;
         bool torture = slice_equal(verb, len, "muc_torture");
+        uint8_t dev = inq_world_muc_level_device(w, w->level_name);
         const char *counter = torture ? "tortures" : "executions";
         int64_t next = (int64_t)get_script_var(w, "$muc", counter) + 1;
         if (!write_dlg_var(w, "$muc", counter, clamp_dlg_value(next)))
             return false;
-        if (torture)
-            inq_world_push_audio_cue(w, INQ_SFX_MELEE_HIT, 0u, NULL);
-        inq_world_push_log(w, torture ? "Torture applied" : "Sentence executed");
+        if (torture) {
+            if (dev >= INQ_MUC_KLADA_MALE && dev <= INQ_MUC_PANNA_FEMALE) {
+                char snd[16];
+                snprintf(snd, sizeof(snd), "muc_%u", (unsigned)dev);
+                inq_world_push_audio_cue(w, INQ_SFX_SCRIPT_SOUND, 0u, snd);
+            } else {
+                inq_world_push_audio_cue(w, INQ_SFX_MELEE_HIT, 0u, NULL);
+            }
+            w->muc_anim_kind = 1u;
+            w->muc_anim_device = dev;
+            w->muc_anim_ticks = 90u;
+            inq_world_push_log(w, "Torture applied");
+        } else {
+            if (dev != INQ_MUC_PYRE_MALE && dev != INQ_MUC_PYRE_FEMALE)
+                dev = INQ_MUC_PYRE_MALE;
+            inq_world_push_audio_cue(w, INQ_SFX_SCRIPT_SOUND, 0u,
+                                     dev == INQ_MUC_PYRE_FEMALE ? "poprava_zena" : "poprava_muz");
+            w->muc_anim_kind = 2u;
+            w->muc_anim_device = dev;
+            w->muc_anim_ticks = 450u;
+            inq_world_push_log(w, "Sentence executed");
+        }
     } else if (slice_equal(verb, len, "join")) {
         if (*args)
             return false;
@@ -9446,6 +9611,10 @@ struct dlg_world_snapshot {
     bool pending_movie_has_transfer;
     bool pending_movie_quit_after;
     int32_t pending_movie_x, pending_movie_y;
+    char muc_timer_level[64];
+    uint32_t muc_timer_ticks;
+    uint16_t muc_anim_ticks;
+    uint8_t muc_timer_device, muc_anim_device, muc_anim_kind;
     char level_name[64];
     size_t npc_count, object_count, level_delta_count;
     struct inq_world_npc *npcs;
@@ -9703,6 +9872,13 @@ static size_t capture_party_flags(const struct inq_world *w, struct inq_world_sc
     }
     if (w->holy_ground_level[0] != '\0')
         capture_party_flag(w, out, &count, "$mg_hg", w->holy_ground_level, 1);
+    if (w->muc_timer_ticks > 0u && w->muc_timer_level[0] != '\0') {
+        int32_t ticks = (int32_t)(w->muc_timer_ticks <= (uint32_t)INT32_MAX ?
+                                  w->muc_timer_ticks : (uint32_t)INT32_MAX);
+        capture_party_flag(w, out, &count, "$muc_tm", "ticks", ticks);
+        capture_party_flag(w, out, &count, "$muc_tm", "dev", w->muc_timer_device);
+        capture_party_flag(w, out, &count, "$muc_tl", w->muc_timer_level, 1);
+    }
     if (w->combat_stance != 0u)
         capture_party_flag(w, out, &count, "$cs", "stance", w->combat_stance);
     if (w->run_mode)
@@ -9838,7 +10014,8 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
     if (w->script_flag_count > INQ_WORLD_SAVE_MAX_RECORDS ||
         (w->script_flag_count && !w->script_flags) || w->npc_count > INQ_WORLD_MAX_NPCS)
         goto fail;
-    if (strlen(w->holy_ground_level) >= sizeof(snap.script_flags[0].name))
+    if (strlen(w->holy_ground_level) >= sizeof(snap.script_flags[0].name) ||
+        strlen(w->muc_timer_level) >= sizeof(snap.script_flags[0].name))
         goto fail;
     bool has_lvl = w->pending_movie_has_transfer && w->pending_movie_level[0] != '\0';
     size_t movie_extra = w->pending_movie[0]
@@ -10347,6 +10524,8 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     char mv_lvl[sizeof(w->pending_movie_level)] = "";
     int32_t delay_ticks = 0, sec = 0, has_xfer = 0, x = 0, y = 0;
     int32_t quit_after = 0;
+    char muc_level[sizeof(w->muc_timer_level)] = "";
+    int32_t muc_ticks = 0, muc_dev = 0;
     bool has_tgt_mi = false;
     size_t tgt_mi = 0u;
     size_t keep = 0;
@@ -10401,6 +10580,14 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
             size_t len = strlen(flag->name);
             if (len < sizeof(w->holy_ground_level))
                 copy_slice(w->holy_ground_level, sizeof(w->holy_ground_level), flag->name, len);
+        } else if (strcmp(flag->scope, "$muc_tm") == 0) {
+            if (strcmp(flag->name, "ticks") == 0)
+                muc_ticks = flag->value;
+            else if (strcmp(flag->name, "dev") == 0)
+                muc_dev = flag->value;
+        } else if (strcmp(flag->scope, "$muc_tl") == 0) {
+            if (inq_world_valid_level_name(flag->name, sizeof(flag->name)))
+                (void)lower_copy_token(flag->name, muc_level, sizeof(muc_level));
         } else if (strcmp(flag->scope, "$pt") == 0) {
             if (strcmp(flag->name, "stance") == 0 &&
                 flag->value >= 0 && flag->value <= INQ_PARTY_STANCE_HELP_ME)
@@ -10456,6 +10643,12 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         }
     }
     w->script_flag_count = keep;
+    if (muc_level[0] && muc_ticks > 0) {
+        copy_slice(w->muc_timer_level, sizeof(w->muc_timer_level), muc_level,
+                   strlen(muc_level));
+        w->muc_timer_ticks = (uint32_t)clamp_coord(muc_ticks, 0, 3600 * 30);
+        w->muc_timer_device = (uint8_t)clamp_coord(muc_dev, 0, INQ_MUC_PYRE_FEMALE);
+    }
     if (w->exhausted)
         w->run_mode = false;
 
@@ -10553,6 +10746,12 @@ static bool capture_dlg_snapshot(const struct inq_world *w, struct dlg_world_sna
     snap->pending_movie_quit_after = w->pending_movie_quit_after;
     snap->pending_movie_x = w->pending_movie_x;
     snap->pending_movie_y = w->pending_movie_y;
+    memcpy(snap->muc_timer_level, w->muc_timer_level, sizeof(snap->muc_timer_level));
+    snap->muc_timer_ticks = w->muc_timer_ticks;
+    snap->muc_timer_device = w->muc_timer_device;
+    snap->muc_anim_ticks = w->muc_anim_ticks;
+    snap->muc_anim_device = w->muc_anim_device;
+    snap->muc_anim_kind = w->muc_anim_kind;
     memcpy(snap->level_name, w->level_name, sizeof(snap->level_name));
     snap->npc_count = w->npc_count;
     snap->object_count = w->object_count;
@@ -10651,6 +10850,12 @@ static void restore_dlg_snapshot(struct inq_world *w, struct dlg_world_snapshot 
     w->pending_movie_quit_after = snap->pending_movie_quit_after;
     w->pending_movie_x = snap->pending_movie_x;
     w->pending_movie_y = snap->pending_movie_y;
+    memcpy(w->muc_timer_level, snap->muc_timer_level, sizeof(w->muc_timer_level));
+    w->muc_timer_ticks = snap->muc_timer_ticks;
+    w->muc_timer_device = snap->muc_timer_device;
+    w->muc_anim_ticks = snap->muc_anim_ticks;
+    w->muc_anim_device = snap->muc_anim_device;
+    w->muc_anim_kind = snap->muc_anim_kind;
     if (snap->npc_count <= INQ_WORLD_MAX_NPCS) {
         if (snap->npc_count)
             memcpy(w->npcs, snap->npcs, snap->npc_count * sizeof(*w->npcs));
@@ -10730,15 +10935,15 @@ static bool enter_npc_node(struct inq_world *w, uint32_t npc_node_idx, size_t ex
     return true;
 }
 
-bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index, uint32_t vw, uint32_t vh)
+static bool start_dialogue_by_id(struct inq_world *w, const char *raw_dlg_id,
+                                 const char *display_name, int32_t npc_index,
+                                 uint32_t vw, uint32_t vh)
 {
-    if (!w || !w->vfs || npc_index >= w->npc_count)
+    if (npc_index >= 0 && (size_t)npc_index >= w->npc_count)
         return false;
     struct inq_world_dialogue *d = &w->dlg;
-    const struct inq_world_npc *npc = &w->npcs[npc_index];
-    const char *id = npc->dialogue[0] ? npc->dialogue : npc->id;
     char dlg_id[sizeof(d->dlg_id)];
-    copy_slice(dlg_id, sizeof(dlg_id), id, strlen(id));
+    copy_slice(dlg_id, sizeof(dlg_id), raw_dlg_id, strlen(raw_dlg_id));
     for (char *p = dlg_id; *p; ++p)
         *p = ascii_lower(*p);
 
@@ -10799,12 +11004,12 @@ bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index, uint32_t vw
     d->strings = strings;
     d->active = true;
     copy_slice(d->dlg_id, sizeof(d->dlg_id), dlg_id, strlen(dlg_id));
-    const char *name = npc->vis_name[0] ? npc->vis_name : npc->id;
+    const char *name = (display_name && display_name[0]) ? display_name : raw_dlg_id;
     copy_slice(d->npc_name, sizeof(d->npc_name), name, strlen(name));
     d->rng_state = ((uint32_t)(w->tick + 1u) * UINT32_C(2654435761)) | 1u;
     d->stack[0] = 0u;
     d->stack_depth = 1u;
-    w->active_npc_index = (int32_t)npc_index;
+    w->active_npc_index = npc_index;
 
     for (size_t i = 0u; i < d->tree.var_count; ++i) {
         const struct inq_dlg_var *var = &d->tree.vars[i];
@@ -10848,7 +11053,7 @@ bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index, uint32_t vw
     if (d->active) {
         w->pending_ui_action = INQ_WORLD_UI_DIALOGUE;
         inq_world_push_log(w, d->npc_name);
-    } else if (w->active_npc_index == (int32_t)npc_index) {
+    } else if (npc_index >= 0 && w->active_npc_index == npc_index) {
         w->active_npc_index = -1;
     }
     inq_dlg_free(&snap.dlg.tree);
@@ -10866,6 +11071,28 @@ load_failed:
     inq_dlg_free(&tree);
     inq_dlt_free(&strings);
     return false;
+}
+
+bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index, uint32_t vw, uint32_t vh)
+{
+    if (!w || !w->vfs || npc_index >= w->npc_count || npc_index > INT32_MAX)
+        return false;
+    const struct inq_world_npc *npc = &w->npcs[npc_index];
+    const char *id = npc->dialogue[0] ? npc->dialogue : npc->id;
+    const char *name = npc->vis_name[0] ? npc->vis_name : npc->id;
+    return start_dialogue_by_id(w, id, name, (int32_t)npc_index, vw, vh);
+}
+
+bool inq_world_start_object_dialogue(struct inq_world *w, const char *dlg_id,
+                                     const char *display_name, uint32_t vw, uint32_t vh)
+{
+    if (!w || !w->vfs || !dlg_id || !dlg_id[0] ||
+        strlen(dlg_id) >= sizeof(w->dlg.dlg_id) ||
+        strchr(dlg_id, '/') || strchr(dlg_id, '\\') || strstr(dlg_id, ".."))
+        return false;
+    return start_dialogue_by_id(w, dlg_id,
+                                (display_name && display_name[0]) ? display_name : dlg_id,
+                                -1, vw, vh);
 }
 
 bool inq_world_dialogue_choose(struct inq_world *w, size_t choice_idx, uint32_t vw, uint32_t vh)
@@ -11651,6 +11878,21 @@ bool inq_world_spend_class_skill(struct inq_world *w, size_t index)
     return key && inq_world_spend_skill(w, key);
 }
 
+uint8_t inq_world_player_rank_tier(const struct inq_world *w)
+{
+    if (!w)
+        return 0u;
+    int32_t tier = get_script_var(w, "$player", "rank");
+    if (tier < 1 || tier > 4)
+        tier = w->level < 10 ? 1 : (w->level < 20 ? 2 : (w->level < 30 ? 3 : 4));
+    return (uint8_t)tier;
+}
+
+bool inq_world_set_player_rank_tier(struct inq_world *w, uint8_t tier)
+{
+    return w && write_dlg_var(w, "$player", "rank", clamp_coord(tier, 1, 4));
+}
+
 const char *inq_world_player_rank_title(const struct inq_world *w)
 {
     static const char *const suffixes[INQ_CLASS_COUNT] = {
@@ -11666,12 +11908,39 @@ const char *inq_world_player_rank_title(const struct inq_world *w)
 
     const enum inq_player_class cls = (unsigned)w->player_class < INQ_CLASS_COUNT
         ? w->player_class : INQ_CLASS_PALADIN;
-    int32_t tier = get_script_var(w, "$player", "rank");
-    if (tier < 1 || tier > 4)
-        tier = w->level < 10 ? 1 : (w->level < 20 ? 2 : (w->level < 30 ? 3 : 4));
+    uint8_t tier = inq_world_player_rank_tier(w);
     char key[sizeof("rank1_pal")];
     (void)snprintf(key, sizeof key, "rank%d_%s", (int)tier, suffixes[cls]);
     return inq_world_ui_text(w, key, titles[cls][tier - 1]);
+}
+
+bool inq_world_has_note(const struct inq_world *w, const char *note_id)
+{
+    return w && note_id && note_id[0] && has_note_entry(w, note_id);
+}
+
+int32_t inq_world_inquisition_evidence_count(const struct inq_world *w)
+{
+    if (!w)
+        return 0;
+    return w->note_count > INT32_MAX ? INT32_MAX : (int32_t)w->note_count;
+}
+
+int32_t inq_world_inquisition_torture_count(const struct inq_world *w)
+{
+    return w ? get_script_var(w, "$muc", "tortures") : 0;
+}
+
+int32_t inq_world_inquisition_execution_count(const struct inq_world *w)
+{
+    return w ? get_script_var(w, "$muc", "executions") : 0;
+}
+
+bool inq_world_inquisition_session_active(const struct inq_world *w)
+{
+    return w && (get_script_var(w, "", "_PraveSeMuci") != 0 ||
+                 get_script_var(w, "", "_PraveSeMuciG") != 0 ||
+                 get_script_var(w, "", "_PraveSeMuciA") != 0);
 }
 
 uint8_t inq_world_combat_stance(const struct inq_world *w)
@@ -12176,7 +12445,34 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
     case INQ_OBJ_WORLDMAP:
         w->pending_ui_action = INQ_WORLD_UI_MAP;
         break;
-    case INQ_OBJ_PORTAL:
+    case INQ_OBJ_PORTAL: {
+        bool found_script = false;
+        bool ok = false;
+        struct map_script_transfer xfer = {0};
+        if (obj->script_tag[0] != '\0') {
+            for (size_t s = 0; s < w->level_map.script_count; ++s) {
+                const struct inq_map_script *script = &w->level_map.scripts[s];
+                if (!slice_equal(script->name, strlen(script->name), obj->script_tag))
+                    continue;
+                found_script = true;
+                int32_t amount = 0;
+                ok = execute_map_script(w, script->utf8, &amount, &xfer);
+                break;
+            }
+        }
+        if (found_script) {
+            if (!ok || !xfer.active) {
+                inq_world_push_log(w, "Way is blocked");
+                break;
+            }
+            if (!inq_world_change_level(w, xfer.level, true, xfer.x, xfer.y, vw, vh)) {
+                inq_world_push_log(w, "Cannot travel there");
+                break;
+            }
+            snprintf(line, sizeof(line), "Entered %s", w->level_name);
+            inq_world_push_log(w, line);
+            return true;
+        }
         if (inq_world_change_level(w, obj->dst_level, true, obj->dst_x, obj->dst_y, vw, vh)) {
             snprintf(line, sizeof(line), "Entered %s", w->level_name);
             inq_world_push_log(w, line);
@@ -12184,6 +12480,18 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
         }
         inq_world_push_log(w, "Cannot travel there");
         break;
+    }
+    case INQ_OBJ_DIALOGUE: {
+        if (!inq_world_object_is_active(w, obj))
+            break;
+        char prev_level[sizeof(w->level_name)];
+        memcpy(prev_level, w->level_name, sizeof(prev_level));
+        const char *slash = strchr(obj->name, '\\');
+        const char *label = (slash && slash[1]) ? slash + 1 :
+                            (obj->name[0] ? obj->name : obj->dlg_id);
+        (void)inq_world_start_object_dialogue(w, obj->dlg_id, label, vw, vh);
+        return strcmp(w->level_name, prev_level) != 0;
+    }
     case INQ_OBJ_DOOR: {
         if (w->attack_mode && obj->locked && !obj->script_locked &&
             !try_bash_locked_object(w, obj))
@@ -12476,6 +12784,18 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
     if (!w)
         return;
     ++w->tick;
+    if (w->muc_anim_ticks > 0u && --w->muc_anim_ticks == 0u)
+        w->muc_anim_kind = 0u;
+    if (w->muc_timer_ticks > 0u && --w->muc_timer_ticks == 0u) {
+        char lvl[sizeof(w->muc_timer_level)];
+        memcpy(lvl, w->muc_timer_level, sizeof(lvl));
+        uint8_t dev = w->muc_timer_device;
+        w->muc_timer_level[0] = '\0';
+        w->muc_timer_device = 0u;
+        (void)apply_muc_level_device(w, lvl, dev);
+        if (has_script_var(w, "$muc", "exec_timer"))
+            (void)write_dlg_var(w, "$muc", "exec_timer", 0);
+    }
     if (w->pending_movie_delay_ticks > 0u && --w->pending_movie_delay_ticks == 0u) {
         char movie[sizeof(w->pending_movie)], level[sizeof(w->pending_movie_level)];
         memcpy(movie, w->pending_movie, sizeof(movie));
@@ -12809,9 +13129,16 @@ uint64_t inq_world_digest(const struct inq_world *w)
             inq_hash64_u64_le(&h, (uint64_t)npc->wp_index);
             inq_hash64_u32_le(&h, npc->wait_ticks);
         }
-        inq_hash64_u64_le(&h, (uint64_t)w->object_count);
+        size_t hashed_objs = 0u;
+        for (size_t i = 0; i < w->object_count; ++i) {
+            if (w->objects[i].kind != INQ_OBJ_DIALOGUE)
+                ++hashed_objs;
+        }
+        inq_hash64_u64_le(&h, (uint64_t)hashed_objs);
         for (size_t i = 0; i < w->object_count; ++i) {
             const struct inq_world_object *obj = &w->objects[i];
+            if (obj->kind == INQ_OBJ_DIALOGUE)
+                continue;
             inq_hash64_u32_le(&h, obj->opened ? 1u : 0u);
             inq_hash64_u32_le(&h, obj->locked ? 1u : 0u);
             inq_hash64_u32_le(&h, obj->looted ? 1u : 0u);
@@ -12836,6 +13163,12 @@ uint64_t inq_world_digest(const struct inq_world *w)
         inq_hash64_u64_le(&h, inq_world_dialogue_hash(w));
         if (inq_world_combat_has_nondefault_state(w))
             inq_hash64_u64_le(&h, inq_world_combat_hash(w));
+        if (w->muc_timer_ticks > 0u && w->muc_timer_level[0] != '\0') {
+            inq_hash64_u32_le(&h, UINT32_C(0x4d554354));
+            inq_hash64_u32_le(&h, w->muc_timer_ticks);
+            inq_hash64_u32_le(&h, w->muc_timer_device);
+            inq_hash64_bytes(&h, w->muc_timer_level, strlen(w->muc_timer_level) + 1u);
+        }
     }
     return inq_hash64_finish(&h);
 }

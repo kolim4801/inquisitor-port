@@ -252,6 +252,71 @@ static bool is_bg_child_name(const char *name)
            str_eq_ci(name, "background") || str_eq_ci(name, "base");
 }
 
+static bool ends_with_ci(const char *s, const char *suffix)
+{
+    size_t len = strlen(s);
+    size_t suffix_len = strlen(suffix);
+    if (len < suffix_len)
+        return false;
+    s += len - suffix_len;
+    for (size_t i = 0; i < suffix_len; ++i) {
+        if (ascii_lower((unsigned char)s[i]) != ascii_lower((unsigned char)suffix[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool classify_muc_lgfx_node(const char *name, uint8_t *out_group, uint8_t *out_dev)
+{
+    static const struct {
+        const char *name;
+        uint8_t group;
+        uint8_t dev;
+    } variants[] = {
+        { "klada_nic", 1u, INQ_MUC_NONE },
+        { "klada_muz", 1u, INQ_MUC_KLADA_MALE },
+        { "klada_zena", 1u, INQ_MUC_KLADA_FEMALE },
+        { "stul_nic", 2u, INQ_MUC_NONE },
+        { "stul_muz", 2u, INQ_MUC_STUL_MALE },
+        { "stul_zena", 2u, INQ_MUC_STUL_FEMALE },
+        { "skripec_nic", 3u, INQ_MUC_NONE },
+        { "skripec_muz", 3u, INQ_MUC_SKRIPEC_MALE },
+        { "skripec_zena", 3u, INQ_MUC_SKRIPEC_FEMALE },
+        { "panna_nic", 4u, INQ_MUC_NONE },
+        { "panna_muz", 4u, INQ_MUC_PANNA_MALE },
+        { "panna_zena", 4u, INQ_MUC_PANNA_FEMALE },
+        { "hranice_nic", 5u, INQ_MUC_NONE },
+        { "hranice_muz", 5u, INQ_MUC_PYRE_MALE },
+        { "hranice_zena", 5u, INQ_MUC_PYRE_FEMALE },
+    };
+
+    *out_group = 0u;
+    *out_dev = 0u;
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i < sizeof variants / sizeof variants[0]; ++i) {
+        const char *suffix = variants[i].name;
+        if (variants[i].group == 5u) {
+            size_t slen = strlen(suffix);
+            if (!ends_with_ci(name, suffix) ||
+                (nlen != slen && name[nlen - slen - 1u] != '_'))
+                continue;
+        } else if (!str_eq_ci(name, suffix)) {
+            continue;
+        }
+        *out_group = variants[i].group;
+        *out_dev = variants[i].dev;
+        return true;
+    }
+    return false;
+}
+
+static uint8_t muc_device_group(uint8_t dev)
+{
+    if (dev < 1u || dev > 10u)
+        return 0u;
+    return (uint8_t)((dev + 1u) / 2u);
+}
+
 static void select_level_children(const struct inq_world *world, size_t count,
                                   uint32_t vw, uint32_t vh, bool *active)
 {
@@ -298,6 +363,18 @@ static void select_level_children(const struct inq_world *world, size_t count,
             active[c] = inside;
             active[other] = !inside;
         }
+    }
+
+    const uint8_t active_dev = inq_world_muc_level_device(world, world->level_name);
+    const uint8_t active_group = muc_device_group(active_dev);
+    for (size_t c = 0; c < count; ++c) {
+        uint8_t grp = 0u, dev = 0u;
+        if (!classify_muc_lgfx_node(gfx->children[c].name, &grp, &dev))
+            continue;
+        if (dev == 0u)
+            active[c] = active[c] && (grp != active_group);
+        else
+            active[c] = active[c] && (dev == active_dev);
     }
 }
 
@@ -379,14 +456,24 @@ static void push_level_anims(struct inq_scene *scene, struct inq_world *world,
                              const char *node_name, const struct inq_lgfx_widget *widgets,
                              size_t widget_count,
                              const struct inq_ani *anims, size_t anim_count, size_t vis_count,
+                             uint8_t muc_filter, size_t muc_primary_idx,
                              int64_t bg_base, int64_t off_x, int64_t off_y,
                              uint32_t vw, uint32_t vh)
 {
     size_t vis_end = vis_count <= anim_count ? vis_count : anim_count;
-    for (size_t i = 0; i < vis_end; ++i)
+    for (size_t i = 0; i < vis_end; ++i) {
+        if (muc_filter == 1u && anims[i].frame_count > 1u)
+            continue;
+        if (muc_filter == 2u && anims[i].frame_count > 1u && i != muc_primary_idx)
+            continue;
         push_level_anim_entry(scene, world, node_name, widgets, widget_count, i, &anims[i],
                               0u, clamp_i32(bg_base + (int64_t)i), off_x, off_y, vw, vh);
+    }
     for (size_t i = vis_end; i < anim_count; ++i) {
+        if (muc_filter == 1u && anims[i].frame_count > 1u)
+            continue;
+        if (muc_filter == 2u && anims[i].frame_count > 1u && i != muc_primary_idx)
+            continue;
         const struct inq_ani *ani = &anims[i];
         push_level_anim_entry(scene, world, node_name, widgets, widget_count, i, ani,
                               1u, clamp_i32((int64_t)ani->box[1] + ani->box[3]),
@@ -407,7 +494,7 @@ static void push_level(struct inq_scene *scene, struct inq_world *world,
                             ((uint32_t)gfx->root_layout[20] << 24);
         push_level_anims(scene, world, gfx->root_name, gfx->widgets, gfx->widget_count,
                          gfx->anims, gfx->anim_count, (size_t)root_vis,
-                         0, off_x, off_y, vw, vh);
+                         0u, SIZE_MAX, 0, off_x, off_y, vw, vh);
     }
     size_t count = gfx->child_count;
     if (count == 0u)
@@ -422,8 +509,21 @@ static void push_level(struct inq_scene *scene, struct inq_world *world,
         if (!active[c])
             continue;
         const struct inq_lgfx_node *node = &gfx->children[c];
+        uint8_t muc_grp = 0u, muc_dev = 0u;
+        uint8_t muc_filter = 0u;
+        size_t muc_primary_idx = SIZE_MAX;
+        if (classify_muc_lgfx_node(node->name, &muc_grp, &muc_dev) && muc_dev != 0u) {
+            if (node->widget_count > 0u && node->widgets[0].primary_anim_idx >= 0 &&
+                (size_t)node->widgets[0].primary_anim_idx < node->anim_count)
+                muc_primary_idx = (size_t)node->widgets[0].primary_anim_idx;
+            bool playing = world->muc_anim_ticks > 0u &&
+                           world->muc_anim_device == muc_dev &&
+                           muc_primary_idx != SIZE_MAX;
+            muc_filter = playing ? 2u : 1u;
+        }
         push_level_anims(scene, world, node->name, node->widgets, node->widget_count,
                          node->anims, node->anim_count, node->visible_anim_count,
+                         muc_filter, muc_primary_idx,
                          (int64_t)c * 10000, off_x, off_y, vw, vh);
     }
     free(heap_active);

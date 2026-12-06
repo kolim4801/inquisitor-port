@@ -385,6 +385,7 @@ static int test_world_7b5_party_companions_summons(void);
 static int test_combat_stances_resistances_skills(void);
 static int test_magic_schools_70_spells_and_seals(void);
 static int test_enemy_and_companion_ai_and_loot(void);
+static int test_inquisition_torture_and_trials(void);
 
 int main(void)
 {
@@ -869,6 +870,7 @@ int main(void)
     CHECK(test_combat_stances_resistances_skills() == 0);
     CHECK(test_magic_schools_70_spells_and_seals() == 0);
     CHECK(test_enemy_and_companion_ai_and_loot() == 0);
+    CHECK(test_inquisition_torture_and_trials() == 0);
     return 0;
 }
 
@@ -9372,6 +9374,29 @@ cleanup:
     return result;
 }
 
+static bool heard_script_sound(struct inq_world *w, const char *name)
+{
+    struct inq_world_audio_cue cue;
+    bool heard = false;
+    while (inq_world_pop_audio_cue(w, &cue)) {
+        if (cue.kind == INQ_SFX_SCRIPT_SOUND && strcmp(cue.name, name) == 0)
+            heard = true;
+    }
+    return heard;
+}
+
+static const struct inq_world_object *find_inquisition_object(const struct inq_world *w,
+                                                              const char *name)
+{
+    for (size_t i = 0u; i < w->object_count; ++i) {
+        const struct inq_world_object *obj = &w->objects[i];
+        const char *leaf = strrchr(obj->name, '\\');
+        if (strcmp(obj->name, name) == 0 || (leaf && strcmp(leaf + 1, name) == 0))
+            return obj;
+    }
+    return NULL;
+}
+
 static int test_enemy_and_companion_ai_and_loot(void)
 {
     int result = 1;
@@ -9706,4 +9731,274 @@ cleanup:
     inq_world_destroy(w);
     free(w);
     return result;
+}
+
+static int test_inquisition_torture_and_trials(void)
+{
+    static const char inquisitor_dlg[] =
+        "<P><N><text id=\"000\"/>"
+        "<P><text id=\"001\"/><action>muc_init 1 klada_muz; muc_torture; eod</action></P>"
+        "<P><text id=\"002\"/><action>muc_init 1 klada_zena; muc_torture; eod</action></P>"
+        "<P><text id=\"003\"/><action>muc_init 1 stul_muz; muc_torture; eod</action></P>"
+        "<P><text id=\"004\"/><action>muc_init 1 stul_zena; muc_torture; eod</action></P>"
+        "<P><text id=\"005\"/><action>muc_init 1 skripec_muz; muc_torture; eod</action></P>"
+        "<P><text id=\"006\"/><action>muc_init 1 skripec_zena; muc_torture; eod</action></P>"
+        "<P><text id=\"007\"/><action>muc_init 1 panna_muz; muc_torture; eod</action></P>"
+        "<P><text id=\"008\"/><action>muc_init 1 panna_zena; muc_torture; eod</action></P>"
+        "<P><text id=\"009\"/><action>note Evidence01; muc_init hex hranice_muz; "
+        "muc_execute; eod</action></P>"
+        "<P><text id=\"010\"/><action>muc_init hex hranice_zena; muc_execute; "
+        "muc_inittimer 2 hex hranice_nic; eod</action></P>"
+        "<P><text id=\"011\"/><action>muc_init 1 nic; eod</action></P>"
+        "<P><text id=\"012\"/><action>eod</action></P>"
+        "</N></P>";
+    static const char inquisitor_dlt[] =
+        "<strings><string id=\"000\">Select an action.</string>"
+        "<string id=\"001\">Stocks (male)</string><string id=\"002\">Stocks (female)</string>"
+        "<string id=\"003\">Table (male)</string><string id=\"004\">Table (female)</string>"
+        "<string id=\"005\">Rack (male)</string><string id=\"006\">Rack (female)</string>"
+        "<string id=\"007\">Maiden (male)</string><string id=\"008\">Maiden (female)</string>"
+        "<string id=\"009\">Record evidence and execute</string>"
+        "<string id=\"010\">Execute and schedule pyre removal</string>"
+        "<string id=\"011\">Release</string><string id=\"012\">Leave</string></strings>";
+    static const char timerpyre_dlg[] =
+        "<P><N><text id=\"000\"/><P><text id=\"001\"/><action>eod</action></P></N></P>";
+    static const char timerpyre_dlt[] =
+        "<strings><string id=\"000\">Awaiting pyre removal.</string>"
+        "<string id=\"001\">Leave</string></strings>";
+    const struct dialogue_archive_file files[] = {
+        { "inquisitor_pri.dlg", inquisitor_dlg, sizeof inquisitor_dlg - 1u, DIALOGUE_DLG },
+        { "inquisitor_pri.dlt", inquisitor_dlt, sizeof inquisitor_dlt - 1u, DIALOGUE_DLG },
+        { "timerpyre_pri.dlg", timerpyre_dlg, sizeof timerpyre_dlg - 1u, DIALOGUE_DLG },
+        { "timerpyre_pri.dlt", timerpyre_dlt, sizeof timerpyre_dlt - 1u, DIALOGUE_DLG },
+    };
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *gw = NULL;
+    struct dialogue_archive_paths paths = {0};
+    struct inq_world_save timer_sv = {0};
+
+    CHECK(w != NULL);
+    CHECK(mount_dialogue_archive(w, &paths, files, sizeof files / sizeof files[0]));
+    strcpy(w->level_name, "muc1");
+    strcpy(w->player_name, "Hero");
+    w->level = 1;
+    w->hp = w->max_hp = 100;
+    w->player_class = INQ_CLASS_PRIEST;
+    CHECK(inq_world_player_rank_tier(w) == 1u);
+    CHECK(inq_world_set_player_rank_tier(w, 3u));
+    CHECK(inq_world_player_rank_tier(w) == 3u);
+    CHECK(strcmp(inq_world_player_rank_title(w), "Judge") == 0);
+    CHECK(inq_world_set_player_rank_tier(w, 9u));
+    CHECK(inq_world_player_rank_tier(w) == 4u);
+    CHECK(strcmp(inq_world_player_rank_title(w), "Curial Inquisitor") == 0);
+    CHECK(inq_world_set_player_rank_tier(w, 0u));
+    CHECK(inq_world_player_rank_tier(w) == 1u);
+    w->player_class = INQ_CLASS_PALADIN;
+    CHECK(strcmp(inq_world_player_rank_title(w), "Knight") == 0);
+    w->player_class = INQ_CLASS_THIEF;
+    CHECK(strcmp(inq_world_player_rank_title(w), "Squire") == 0);
+    w->player_class = INQ_CLASS_PRIEST;
+
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){ .id = "inquisitor", .dialogue = "inquisitor" };
+    CHECK(inq_world_script_var_set(w, "$muc", "chamber_2", 1));
+    CHECK(inq_world_muc_level_device(w, "muc2") == INQ_MUC_SKRIPEC_MALE);
+    CHECK(inq_world_script_var_set(w, "$muc", "chamber_2", 2));
+    CHECK(inq_world_muc_level_device(w, "muc2") == INQ_MUC_KLADA_MALE);
+    CHECK(inq_world_script_var_set(w, "$muc", "chamber_2", 3));
+    CHECK(inq_world_muc_level_device(w, "muc2") == INQ_MUC_PANNA_MALE);
+    CHECK(inq_world_script_var_set(w, "$muc", "chamber_2", 4));
+    CHECK(inq_world_muc_level_device(w, "muc2") == INQ_MUC_STUL_MALE);
+    CHECK(inq_world_script_var_set(w, "$muc", "muc2", INQ_MUC_NONE));
+    CHECK(inq_world_muc_level_device(w, "muc2") == INQ_MUC_NONE);
+
+    for (unsigned i = 0u; i < 8u; ++i) {
+        const uint8_t device = (uint8_t)(i + 1u);
+        CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+        CHECK(w->dlg.choice_count == 12u);
+        CHECK(inq_world_dialogue_choose(w, i, 800u, 600u));
+        CHECK(inq_world_muc_level_device(w, "muc1") == device);
+        CHECK(w->muc_anim_kind == 1u && w->muc_anim_ticks == 90u &&
+              w->muc_anim_device == device);
+        char sound[16];
+        snprintf(sound, sizeof sound, "muc_%u", i + 1u);
+        CHECK(heard_script_sound(w, sound));
+        CHECK(inq_world_inquisition_torture_count(w) == (int32_t)(i + 1u));
+    }
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 10u, 800u, 600u));
+    CHECK(inq_world_muc_level_device(w, "muc1") == INQ_MUC_NONE);
+    CHECK(w->muc_anim_kind == 0u && w->muc_anim_ticks == 0u);
+
+    strcpy(w->level_name, "hex");
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 8u, 800u, 600u));
+    CHECK(inq_world_has_note(w, "Evidence01"));
+    CHECK(inq_world_inquisition_evidence_count(w) == 1);
+    CHECK(inq_world_muc_level_device(w, "hex") == INQ_MUC_PYRE_MALE);
+    CHECK(heard_script_sound(w, "poprava_muz"));
+    CHECK(w->muc_anim_kind == 2u && w->muc_anim_ticks == 450u);
+    CHECK(inq_world_inquisition_execution_count(w) == 1);
+
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 9u, 800u, 600u));
+    CHECK(inq_world_muc_level_device(w, "hex") == INQ_MUC_PYRE_FEMALE);
+    CHECK(heard_script_sound(w, "poprava_zena"));
+    CHECK(w->muc_timer_ticks == 60u && w->muc_timer_device == INQ_MUC_NONE);
+    CHECK(strcmp(w->muc_timer_level, "hex") == 0);
+
+    w->npcs[0] = (struct inq_world_npc){ .id = "timerpyre", .dialogue = "timerpyre" };
+    CHECK(inq_world_start_dialogue(w, 0u, 800u, 600u));
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    for (unsigned i = 0u; i < 30u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->muc_timer_ticks == 30u);
+    const uint64_t timer_digest = inq_world_digest(w);
+    w->muc_timer_ticks = 29u;
+    CHECK(inq_world_digest(w) != timer_digest);
+    w->muc_timer_ticks = 30u;
+    w->muc_timer_device = INQ_MUC_PYRE_MALE;
+    CHECK(inq_world_digest(w) != timer_digest);
+    w->muc_timer_device = INQ_MUC_NONE;
+    CHECK(inq_world_digest(w) == timer_digest);
+    CHECK(inq_world_save_capture(w, &timer_sv));
+    for (unsigned i = 0u; i < 30u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->muc_timer_ticks == 0u);
+    CHECK(inq_world_muc_level_device(w, "hex") == INQ_MUC_NONE);
+    CHECK(inq_world_save_restore(w, &timer_sv, 800u, 600u));
+    CHECK(inq_world_digest(w) == timer_digest);
+    for (size_t i = 0u; i < w->script_flag_count; ++i) {
+        CHECK(strcmp(w->script_flags[i].scope, "$muc_tm") != 0);
+        CHECK(strcmp(w->script_flags[i].scope, "$muc_tl") != 0);
+    }
+    CHECK(w->muc_timer_ticks == 30u);
+    CHECK(inq_world_muc_level_device(w, "hex") == INQ_MUC_PYRE_FEMALE);
+    for (unsigned i = 0u; i < 30u; ++i)
+        inq_world_step(w, 800u, 600u);
+    CHECK(w->muc_timer_ticks == 0u);
+    CHECK(inq_world_muc_level_device(w, "hex") == INQ_MUC_NONE);
+
+    const char *gd = NULL;
+    CHECK(probe_gamedata("01_levels.dat", &gd) == 0);
+    if (gd) {
+        const struct inq_world_create_opts opts = {
+            .level_name = "muc1", .player_class = INQ_CLASS_PRIEST
+        };
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw != NULL);
+        CHECK(inq_world_init_ex(gw, gd, &opts, 800u, 600u));
+
+        const char *const cells[] = { "cela 1", "cela 2", "cela 3" };
+        for (size_t i = 0u; i < sizeof cells / sizeof cells[0]; ++i) {
+            const struct inq_world_object *cell = find_inquisition_object(gw, cells[i]);
+            CHECK(cell && cell->kind == INQ_OBJ_DOOR);
+        }
+        const struct inq_world_object *exit = find_inquisition_object(gw, "vstup");
+        CHECK(exit && exit->kind == INQ_OBJ_PORTAL && strcmp(exit->script_tag, "Muceni") == 0);
+        const struct inq_world_object *rack =
+            find_inquisition_object(gw, "skripec_muz\\skripec_muz");
+        CHECK(rack && rack->kind == INQ_OBJ_DIALOGUE && rack->muc_device == INQ_MUC_SKRIPEC_MALE);
+        CHECK(!inq_world_object_is_active(gw, rack));
+
+        CHECK(inq_world_script_var_set(gw, "", "_PraveSeMuci", 1));
+        CHECK(inq_world_script_var_set(gw, "", "_MucitRiemanna", 1));
+        CHECK(inq_world_script_var_set(gw, "$muc", "muc1", INQ_MUC_SKRIPEC_MALE));
+        CHECK(inq_world_inquisition_session_active(gw));
+        CHECK(inq_world_object_is_active(gw, rack));
+        const struct inq_world_object *stocks = find_inquisition_object(gw, "klada_muz");
+        CHECK(stocks && !inq_world_object_is_active(gw, stocks));
+
+        gw->player_x = 387;
+        gw->player_y = 288;
+        gw->player_x_q16 = 387 * 65536;
+        gw->player_y_q16 = 288 * 65536;
+        inq_world_update_camera(gw, 800u, 600u);
+        CHECK(click_at(gw, 387 - gw->cam_x, 288 - gw->cam_y));
+        CHECK(gw->pending_kind == INQ_INTERACT_OBJECT &&
+              gw->pending_index == exit - gw->objects);
+        inq_world_step(gw, 800u, 600u);
+        CHECK(gw->pending_kind == INQ_INTERACT_NONE);
+        CHECK(strcmp(gw->level_name, "muc1") == 0);
+
+        struct inq_world_audio_cue cue;
+        while (inq_world_pop_audio_cue(gw, &cue)) {
+        }
+        gw->player_x = 398;
+        gw->player_y = 468;
+        gw->player_x_q16 = 398 * 65536;
+        gw->player_y_q16 = 468 * 65536;
+        inq_world_update_camera(gw, 800u, 600u);
+        CHECK(click_at(gw, rack->x - gw->cam_x, rack->y - gw->cam_y));
+        inq_world_step(gw, 800u, 600u);
+        CHECK(gw->dlg.active && strcmp(gw->dlg.dlg_id, "muceni") == 0);
+        CHECK(inq_world_dialogue_choose(gw, 0u, 800u, 600u));
+        CHECK(gw->dlg.active && gw->dlg.choice_count == 2u);
+        CHECK(inq_world_dialogue_choose(gw, 0u, 800u, 600u));
+        CHECK(!gw->dlg.active && inq_world_inquisition_torture_count(gw) == 1);
+        CHECK(gw->muc_anim_kind == 1u && gw->muc_anim_ticks == 90u);
+        CHECK(heard_script_sound(gw, "muc_5"));
+
+        CHECK(click_at(gw, rack->x - gw->cam_x, rack->y - gw->cam_y));
+        inq_world_step(gw, 800u, 600u);
+        CHECK(gw->dlg.active && strcmp(gw->dlg.dlg_id, "muceni") == 0);
+        CHECK(inq_world_dialogue_choose(gw, 0u, 800u, 600u));
+        CHECK(gw->dlg.active && gw->dlg.choice_count == 2u);
+        CHECK(inq_world_dialogue_choose(gw, 1u, 800u, 600u));
+        CHECK(!inq_world_inquisition_session_active(gw));
+        CHECK(inq_world_muc_level_device(gw, "muc1") == INQ_MUC_NONE);
+        CHECK(strcmp(gw->level_name, "hillbrandt") == 0);
+
+        CHECK(inq_world_change_level(gw, "muc2", false, 0, 0, 800u, 600u));
+        const struct inq_world_object *table = find_inquisition_object(gw, "stul_muz\\stul_muz");
+        CHECK(table && table->kind == INQ_OBJ_DIALOGUE && table->muc_device == INQ_MUC_STUL_MALE);
+        CHECK(inq_world_change_level(gw, "muc3", false, 0, 0, 800u, 600u));
+        const struct inq_world_object *maiden = find_inquisition_object(gw, "panna_muz\\panna_muz");
+        CHECK(maiden && maiden->kind == INQ_OBJ_DIALOGUE &&
+              maiden->muc_device == INQ_MUC_PANNA_MALE);
+
+        CHECK(inq_world_change_level(gw, "hex", false, 0, 0, 800u, 600u));
+        CHECK(inq_world_script_var_set(gw, "$muc", "hex", INQ_MUC_PYRE_MALE));
+        CHECK(inq_world_script_var_set(gw, "", "_PopravujeHrac", 0));
+        CHECK(inq_world_script_var_set(gw, "", "_PopravujevHill", 1));
+        const struct inq_world_object *pyre =
+            find_inquisition_object(gw, "hex_hranice_muz\\hranice_muz");
+        CHECK(pyre && pyre->kind == INQ_OBJ_DIALOGUE && inq_world_object_is_active(gw, pyre));
+        const struct inq_world_object *stone = find_inquisition_object(gw, "UmrlciKamen");
+        CHECK(stone && stone->kind == INQ_OBJ_DIALOGUE &&
+              stone->muc_device == INQ_MUC_NONE && inq_world_object_is_active(gw, stone));
+        gw->player_x = 1943;
+        gw->player_y = 3034;
+        gw->player_x_q16 = 1943 * 65536;
+        gw->player_y_q16 = 3034 * 65536;
+        inq_world_update_camera(gw, 800u, 600u);
+        while (inq_world_pop_audio_cue(gw, &cue)) {
+        }
+        CHECK(click_at(gw, pyre->x - gw->cam_x, pyre->y - gw->cam_y));
+        inq_world_step(gw, 800u, 600u);
+        CHECK(gw->dlg.active && strcmp(gw->dlg.dlg_id, "popravy") == 0);
+        CHECK(inq_world_dialogue_choose(gw, 0u, 800u, 600u));
+        CHECK(!gw->dlg.active);
+        CHECK(inq_world_inquisition_execution_count(gw) >= 1);
+        CHECK(heard_script_sound(gw, "poprava_muz"));
+        CHECK(gw->muc_anim_kind == 2u && gw->muc_timer_ticks == 450u);
+        CHECK(gw->pending_movie_delay_ticks == 450u);
+        for (unsigned i = 0u; i < 450u; ++i)
+            inq_world_step(gw, 800u, 600u);
+        CHECK(strcmp(gw->level_name, "hillbrandt") == 0);
+        CHECK(inq_world_take_ui_action(gw) == INQ_WORLD_UI_PLAY_MOVIE);
+        char movie[64];
+        CHECK(inq_world_take_pending_movie(gw, movie, sizeof movie, NULL));
+        CHECK(strcmp(movie, "movie02.wmv") == 0);
+        CHECK(inq_world_muc_level_device(gw, "hex") == INQ_MUC_NONE);
+    }
+
+    result = 0;
+cleanup:
+    inq_world_save_free(&timer_sv);
+    inq_world_destroy(gw);
+    free(gw);
+    return cleanup_dialogue_archive(w, &paths, result);
 }

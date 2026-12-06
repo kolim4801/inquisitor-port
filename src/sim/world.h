@@ -90,7 +90,22 @@ enum inq_world_obj_kind {
     INQ_OBJ_WORLDMAP,
     INQ_OBJ_DOOR,
     INQ_OBJ_CONTAINER,
-    INQ_OBJ_SCRIPT
+    INQ_OBJ_SCRIPT,
+    INQ_OBJ_DIALOGUE
+};
+
+enum inq_muc_device {
+    INQ_MUC_NONE = 0,
+    INQ_MUC_KLADA_MALE = 1,
+    INQ_MUC_KLADA_FEMALE = 2,
+    INQ_MUC_STUL_MALE = 3,
+    INQ_MUC_STUL_FEMALE = 4,
+    INQ_MUC_SKRIPEC_MALE = 5,
+    INQ_MUC_SKRIPEC_FEMALE = 6,
+    INQ_MUC_PANNA_MALE = 7,
+    INQ_MUC_PANNA_FEMALE = 8,
+    INQ_MUC_PYRE_MALE = 9,
+    INQ_MUC_PYRE_FEMALE = 10
 };
 
 enum inq_world_interact_kind {
@@ -319,6 +334,9 @@ struct inq_world_object {
     bool trap_alarm;
     uint32_t search_radius_x;
     uint32_t search_radius_y;
+    char dlg_id[48];
+    char script_tag[32];
+    uint8_t muc_device;
 };
 
 struct inq_world_item {
@@ -595,6 +613,12 @@ struct inq_world {
     uint16_t debuff_slow_ticks;
     char holy_ground_level[64];
     int32_t holy_ground_x, holy_ground_y;
+    char muc_timer_level[64];
+    uint32_t muc_timer_ticks;
+    uint8_t muc_timer_device;
+    uint16_t muc_anim_ticks;
+    uint8_t muc_anim_device;
+    uint8_t muc_anim_kind;
 };
 
 struct inq_world_save {
@@ -925,6 +949,17 @@ int32_t inq_world_combat_damage_player(struct inq_world *w, int32_t raw_dmg,
                                        enum inq_damage_type dmg_type,
                                        bool wear_armor, size_t wear_seed);
 const char *inq_world_player_rank_title(const struct inq_world *w);
+uint8_t inq_world_muc_level_device(const struct inq_world *w, const char *level_name);
+bool inq_world_object_is_active(const struct inq_world *w, const struct inq_world_object *obj);
+bool inq_world_start_object_dialogue(struct inq_world *w, const char *dlg_id,
+                                     const char *display_name, uint32_t vw, uint32_t vh);
+uint8_t inq_world_player_rank_tier(const struct inq_world *w);
+bool inq_world_set_player_rank_tier(struct inq_world *w, uint8_t tier);
+bool inq_world_has_note(const struct inq_world *w, const char *note_id);
+int32_t inq_world_inquisition_evidence_count(const struct inq_world *w);
+int32_t inq_world_inquisition_torture_count(const struct inq_world *w);
+int32_t inq_world_inquisition_execution_count(const struct inq_world *w);
+bool inq_world_inquisition_session_active(const struct inq_world *w);
 uint8_t inq_world_combat_stance(const struct inq_world *w);
 const char *inq_world_combat_stance_label(uint8_t stance);
 bool inq_world_set_combat_stance(struct inq_world *w, uint8_t stance);
