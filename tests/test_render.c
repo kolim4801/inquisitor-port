@@ -1875,6 +1875,114 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(inq_sw_fb_digest(&fb) == d_friendly);
     }
 
+    {
+        /* L3-01: Character panel and combat status badge. */
+        const uint8_t saved_stance = w->combat_stance;
+        const bool saved_run_mode = w->run_mode;
+        const bool saved_attack_mode = w->attack_mode;
+        const bool saved_exhausted = w->exhausted;
+        const uint16_t saved_defense_ticks = w->defense_skill_ticks;
+        const uint16_t saved_divine_ticks = w->divine_strike_ticks;
+        const int32_t saved_stat_points = w->stat_points;
+        const int32_t saved_skill_points = inq_world_skill_points(w);
+        const size_t saved_flag_count = w->script_flag_count;
+        const bool saved_has_font_main = w->has_font_main;
+        struct inq_lgfx_node *saved_ui_children = w->ui_gfx.children;
+        const size_t saved_ui_child_count = w->ui_gfx.child_count;
+
+        CHECK_PIPELINE(saved_skill_points == 0);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, stat_x, iy) == -1);
+
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_char0 = inq_sw_fb_digest(&fb);
+
+        w->combat_stance = INQ_COMBAT_STANCE_AGGRESSIVE;
+        CHECK_PIPELINE(inq_world_add_skill_points(w, 10));
+        CHECK_PIPELINE(inq_world_skill_points(w) == 10);
+        const int32_t fallback_skill_x = right_x + 10;
+        const int32_t fallback_skill_y = text_y + 8 * step + step / 2;
+        w->has_font_main = false;
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0,
+                                             fallback_skill_x, fallback_skill_y) == -1);
+        w->has_font_main = true;
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0,
+                                             fallback_skill_x, fallback_skill_y) == 0);
+        w->has_font_main = saved_has_font_main;
+        /* Stat points add fallback button rectangles with the synthetic font. */
+        w->stat_points = 1;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        const uint64_t d_char1 = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(d_char1 != d_char0);
+
+        struct inq_lgfx_widget stats_widgets[] = {
+            { .name = "stats-up-strength_btr", .primary_anim_idx = 0 },
+            { .name = "stats-up-dex_btr", .primary_anim_idx = 1 },
+            { .name = "stats-up-int_btr", .primary_anim_idx = 2 },
+            { .name = "stats-up-const_btr", .primary_anim_idx = 3 },
+            { .name = "stats-up-speed_btr", .primary_anim_idx = 4 },
+            { .name = "skillstable_ca_sb", .primary_anim_idx = 5 },
+        };
+        struct inq_ani stats_anims[] = {
+            { .enabled = true, .box = { 328, 270, 17, 20 } },
+            { .enabled = true, .box = { 328, 294, 17, 20 } },
+            { .enabled = true, .box = { 328, 318, 17, 20 } },
+            { .enabled = true, .box = { 328, 342, 17, 20 } },
+            { .enabled = true, .box = { 328, 366, 17, 20 } },
+            { .enabled = true, .box = { 597, 148, 241, 445 } },
+        };
+        struct inq_lgfx_node stats_node = {
+            .name = "stats_uic",
+            .widgets = stats_widgets,
+            .widget_count = sizeof stats_widgets / sizeof stats_widgets[0],
+            .anims = stats_anims,
+            .anim_count = sizeof stats_anims / sizeof stats_anims[0],
+        };
+        struct inq_lgfx_node unislots_panel = {
+            .name = "unislots_uic", .child_count = 1u, .children = &stats_node,
+        };
+        const int32_t *skill_box = stats_anims[5].box;
+        const int32_t skill_x = skill_box[0] * 800 / 1024 + 11;
+        const int32_t header_y = skill_box[1] * 600 / 768 + 8 + step / 2;
+        const int32_t skill_y = header_y + 2 * step;
+        w->ui_gfx.children = &unislots_panel;
+        w->ui_gfx.child_count = 1u;
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, skill_y) == 0);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, header_y) == -1);
+
+        if (w->script_flag_count == saved_flag_count) {
+            const int32_t skill_delta = saved_skill_points - inq_world_skill_points(w);
+            CHECK_PIPELINE(inq_world_add_skill_points(w, skill_delta));
+        }
+        w->script_flag_count = saved_flag_count;
+        CHECK_PIPELINE(inq_world_skill_points(w) == 0);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, skill_y) == -1);
+        w->ui_gfx.children = saved_ui_children;
+        w->ui_gfx.child_count = saved_ui_child_count;
+        w->stat_points = saved_stat_points;
+
+        w->run_mode = true;
+        w->exhausted = true;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        CHECK_PIPELINE(inq_sw_fb_digest(&fb) != d_friendly);
+
+        w->combat_stance = saved_stance;
+        w->run_mode = saved_run_mode;
+        w->attack_mode = saved_attack_mode;
+        w->exhausted = saved_exhausted;
+        w->defense_skill_ticks = saved_defense_ticks;
+        w->divine_strike_ticks = saved_divine_ticks;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        CHECK_PIPELINE(inq_sw_fb_digest(&fb) == d_friendly);
+    }
+
     npc->hostile = true;
     npc->hp = 50;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);

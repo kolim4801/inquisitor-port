@@ -1036,6 +1036,26 @@ int main(void)
     CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_PARTY_HELP);
     CHECK(!inq_input_pop(&r, &c));
 
+    sev.key.keysym.sym = SDLK_t;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2602u, 6006u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_COMBAT_STANCE);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev.key.keysym.sym = SDLK_v;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2603u, 6007u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_ATTACK_MODE);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev.key.keysym.sym = SDLK_q;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2604u, 6008u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SKILL_DEFENSE);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev.key.keysym.sym = SDLK_w;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2605u, 6009u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SKILL_STRIKE);
+    CHECK(!inq_input_pop(&r, &c));
+
     printf("INPUT_DIGEST=0x%016llx\n", (unsigned long long)d1);
     return 0;
 }

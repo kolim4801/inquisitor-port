@@ -174,6 +174,22 @@ enum inq_party_stance {
     INQ_PARTY_STANCE_HELP_ME = 4
 };
 
+enum inq_damage_type {
+    INQ_DMG_PHYSICAL = 0,
+    INQ_DMG_FIRE = 1,
+    INQ_DMG_FROST = 2,
+    INQ_DMG_LIGHTNING = 3,
+    INQ_DMG_POISON = 4,
+    INQ_DMG_MAGIC = 5,
+    INQ_DMG_TYPE_COUNT = 6
+};
+
+enum inq_combat_stance {
+    INQ_COMBAT_STANCE_BALANCED = 0,
+    INQ_COMBAT_STANCE_AGGRESSIVE = 1,
+    INQ_COMBAT_STANCE_DEFENSIVE = 2
+};
+
 struct inq_world_npc {
     int32_t x;
     int32_t y;
@@ -212,6 +228,10 @@ struct inq_world_npc {
     int32_t stay_x;
     int32_t stay_y;
     bool has_stay_anchor;
+    int16_t resists[INQ_DMG_TYPE_COUNT];
+    uint8_t skill_melee, skill_armor, skill_defense;
+    int32_t npc_dex, npc_spd, weapon_accuracy;
+    uint8_t attack_dmg_type;
 };
 
 struct inq_world_projectile {
@@ -503,6 +523,12 @@ struct inq_world {
     bool has_party_target;
     int32_t party_target_npc;
     uint16_t party_spell_cd;     /* 30-tick recovery after casting Infernal Hounds (17) / Raise Dead (49) */
+    uint8_t combat_stance;        /* enum inq_combat_stance; 0 = Balanced */
+    bool run_mode;                /* false = Walk default */
+    bool attack_mode;             /* false = normal cursor default */
+    bool exhausted;               /* true when stamina hits 0 until recovered >= 25% */
+    uint16_t defense_skill_ticks;
+    uint16_t divine_strike_ticks;
 };
 
 struct inq_world_save {
@@ -806,6 +832,42 @@ bool inq_world_party_is_gathered(const struct inq_world *w, int32_t max_dist);
 int32_t inq_world_summon_ally(struct inq_world *w, const char *chtype_id, int32_t x, int32_t y, uint16_t duration_ticks);
 bool inq_world_cast_spell_by_id(struct inq_world *w, uint32_t spell_id, int32_t target_x, int32_t target_y);
 bool inq_world_spell_is_available(const struct inq_world *w, uint32_t spell_id);
+int32_t inq_world_player_attack_rating(const struct inq_world *w);
+int32_t inq_world_player_defense_rating(const struct inq_world *w);
+int32_t inq_world_player_resist(const struct inq_world *w, enum inq_damage_type type);
+int32_t inq_world_combat_damage_player(struct inq_world *w, int32_t raw_dmg,
+                                       enum inq_damage_type dmg_type,
+                                       bool wear_armor, size_t wear_seed);
+const char *inq_world_player_rank_title(const struct inq_world *w);
+uint8_t inq_world_combat_stance(const struct inq_world *w);
+const char *inq_world_combat_stance_label(uint8_t stance);
+bool inq_world_set_combat_stance(struct inq_world *w, uint8_t stance);
+bool inq_world_cycle_combat_stance(struct inq_world *w);
+bool inq_world_toggle_run_mode(struct inq_world *w);
+bool inq_world_toggle_attack_mode(struct inq_world *w);
+bool inq_world_activate_combat_skill(struct inq_world *w, uint8_t skill_kind);
+int32_t inq_world_melee_skill(const struct inq_world *w);
+int32_t inq_world_ranged_skill(const struct inq_world *w);
+int32_t inq_world_armor_skill(const struct inq_world *w);
+int32_t inq_world_shield_skill(const struct inq_world *w);
+int32_t inq_world_sturdiness_skill(const struct inq_world *w);
+int32_t inq_world_holy_protection_skill(const struct inq_world *w);
+int32_t inq_world_enemy_estimation_skill(const struct inq_world *w);
+int32_t inq_world_defense_skill(const struct inq_world *w);
+int32_t inq_world_divine_strike_skill(const struct inq_world *w);
+int32_t inq_world_agility_skill(const struct inq_world *w);
+int32_t inq_world_magical_attack_skill(const struct inq_world *w);
+int32_t inq_world_flagellant_skill(const struct inq_world *w);
+int32_t inq_world_holy_aura_skill(const struct inq_world *w);
+int32_t inq_world_wisdom_skill(const struct inq_world *w);
+int32_t inq_world_skill_rank(const struct inq_world *w, const char *skill_name);
+int32_t inq_world_skill_upgrade_cost(int32_t current_rank);
+bool inq_world_spend_skill(struct inq_world *w, const char *skill_name);
+size_t inq_world_class_skill_count(const struct inq_world *w);
+const char *inq_world_class_skill_key(const struct inq_world *w, size_t index);
+const char *inq_world_class_skill_label(const struct inq_world *w, size_t index);
+bool inq_world_spend_class_skill(struct inq_world *w, size_t index);
+bool inq_world_add_skill_points(struct inq_world *w, int32_t delta);
 
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,

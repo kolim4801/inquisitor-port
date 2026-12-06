@@ -605,7 +605,7 @@ struct npc_xml {
     size_t depth;
     enum {
         NPC_NO_FIELD, NPC_NAME, NPC_LAYER, NPC_DIALOGUE, NPC_LEVEL, NPC_AIFLAGS,
-        NPC_ATTS, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_VIS_ANGLE,
+        NPC_ATTS, NPC_IMUNITIES, NPC_ALIGNMENT, NPC_EXPERIENCE, NPC_VIS_RANGE, NPC_VIS_ANGLE,
         NPC_MIN_MONEY, NPC_MAX_MONEY, NPC_WEAPON, NPC_ARMOUR, NPC_SFX_HIT, NPC_SFX_DEATH,
         NPC_SHOP_ITEMS, NPC_ABILITIES, NPC_SHOP_ITEM_NAME
     } field;
@@ -620,12 +620,15 @@ struct npc_xml {
     bool raw_sfx_comment;
     int32_t level;
     int32_t str, dex, con, intel, cha;
+    int16_t resists[INQ_DMG_TYPE_COUNT];
     int32_t alignment, exp_gain, vis_range, vis_angle, min_money, max_money;
     uint32_t ai_flags;
     uint32_t shop_type_mask;
     uint8_t skill_smith, skill_identify, skill_perception;
+    uint8_t skill_melee, skill_armor, skill_defense;
     uint32_t pending_shop_type_mask;
     uint8_t pending_skill_smith, pending_skill_identify, pending_skill_perception;
+    uint8_t pending_skill_melee, pending_skill_armor, pending_skill_defense;
     size_t shop_num_idx;
     unsigned shop_num_val;
     bool shop_num_active, shop_num_digits, shop_num_neg, shop_num_bad;
@@ -725,16 +728,17 @@ static void commit_npc_shop_number(struct npc_xml *ctx)
             if (!abilities) {
                 if (ctx->shop_num_val != 0u)
                     ctx->pending_shop_type_mask |= UINT32_C(1) << ctx->shop_num_idx;
-            } else if (ctx->shop_num_idx == 10u || ctx->shop_num_idx == 24u ||
-                       ctx->shop_num_idx == 32u) {
+            } else {
                 uint8_t skill = ctx->shop_num_neg ? 0u
                     : (uint8_t)(ctx->shop_num_val > 100u ? 100u : ctx->shop_num_val);
-                if (ctx->shop_num_idx == 10u)
-                    ctx->pending_skill_perception = skill;
-                else if (ctx->shop_num_idx == 24u)
-                    ctx->pending_skill_smith = skill;
-                else
-                    ctx->pending_skill_identify = skill;
+                switch (ctx->shop_num_idx) {
+                case 7u: ctx->pending_skill_melee = skill; break;
+                case 9u: ctx->pending_skill_armor = skill; break;
+                case 10u: ctx->pending_skill_perception = skill; break;
+                case 23u: ctx->pending_skill_defense = skill; break;
+                case 24u: ctx->pending_skill_smith = skill; break;
+                case 32u: ctx->pending_skill_identify = skill; break;
+                }
             }
             ++ctx->shop_num_idx;
         }
@@ -779,12 +783,18 @@ static void finalize_npc_shop(struct npc_xml *ctx)
                 ctx->skill_smith = ctx->pending_skill_smith;
                 ctx->skill_identify = ctx->pending_skill_identify;
                 ctx->skill_perception = ctx->pending_skill_perception;
+                ctx->skill_melee = ctx->pending_skill_melee;
+                ctx->skill_armor = ctx->pending_skill_armor;
+                ctx->skill_defense = ctx->pending_skill_defense;
             }
         }
         ctx->pending_shop_type_mask = 0u;
         ctx->pending_skill_smith = 0u;
         ctx->pending_skill_identify = 0u;
         ctx->pending_skill_perception = 0u;
+        ctx->pending_skill_melee = 0u;
+        ctx->pending_skill_armor = 0u;
+        ctx->pending_skill_defense = 0u;
         ctx->shop_num_idx = 0u;
         ctx->shop_num_val = 0u;
         ctx->shop_num_active = ctx->shop_num_digits = ctx->shop_num_neg = ctx->shop_num_bad = false;
@@ -819,6 +829,33 @@ static void finalize_npc_shop(struct npc_xml *ctx)
     }
     ctx->raw_shop_len = 0u;
     ctx->raw_shop_overflow = false;
+}
+
+static enum inq_damage_type npc_attack_damage_type(const char *id, int32_t magic_type)
+{
+    if (magic_type > 0) {
+        switch (magic_type) {
+        case 1: return INQ_DMG_FIRE;
+        case 2: return INQ_DMG_FROST;
+        case 3: return INQ_DMG_LIGHTNING;
+        case 4: return INQ_DMG_POISON;
+        default: return INQ_DMG_MAGIC;
+        }
+    }
+
+    if (strstr_ci(id, "_spell") || strstr_ci(id, "mage") || strstr_ci(id, "nekromant"))
+        return INQ_DMG_MAGIC;
+    if (strstr_ci(id, "fire") || strstr_ci(id, "ohn") ||
+        strstr_ci(id, "demon") || strstr_ci(id, "ifrit"))
+        return INQ_DMG_FIRE;
+    if (strstr_ci(id, "frost") || strstr_ci(id, "led") || strstr_ci(id, "ice"))
+        return INQ_DMG_FROST;
+    if (strstr_ci(id, "light") || strstr_ci(id, "blesk"))
+        return INQ_DMG_LIGHTNING;
+    if (strstr_ci(id, "poison") || strstr_ci(id, "jed") ||
+        strstr_ci(id, "pavouk") || strstr_ci(id, "spider"))
+        return INQ_DMG_POISON;
+    return INQ_DMG_PHYSICAL;
 }
 
 static bool scan_npc(const struct inq_xml_tok *tok, void *user)
@@ -892,6 +929,16 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                     *attrs[i] = clamp_coord(value, INT32_MIN, INT32_MAX);
                     p = end;
                 }
+            } else if (ctx->field == NPC_IMUNITIES) {
+                const char *p = numbers;
+                for (size_t i = 0u; i < INQ_DMG_TYPE_COUNT; ++i) {
+                    char *end;
+                    intmax_t value = strtoimax(p, &end, 10);
+                    if (end == p || (*end && !isspace((unsigned char)*end)))
+                        break;
+                    ctx->resists[i] = (int16_t)clamp_coord(value, -100, 100);
+                    p = end;
+                }
             } else {
                 int32_t *const fields[] = {
                     [NPC_LEVEL] = &ctx->level, [NPC_ALIGNMENT] = &ctx->alignment,
@@ -950,6 +997,15 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 npc->skill_smith = ctx->skill_smith;
                 npc->skill_identify = ctx->skill_identify;
                 npc->skill_perception = ctx->skill_perception;
+                memcpy(npc->resists, ctx->resists, sizeof(npc->resists));
+                npc->skill_melee = ctx->skill_melee;
+                npc->skill_armor = ctx->skill_armor;
+                npc->skill_defense = ctx->skill_defense;
+                npc->npc_dex = ctx->dex;
+                npc->npc_spd = ctx->cha;
+                npc->weapon_accuracy = weapon ? weapon->accuracy : 0;
+                npc->attack_dmg_type = npc_attack_damage_type(ctx->id,
+                                                              weapon ? weapon->magic_type : 0);
                 memcpy(npc->shop_items, ctx->shop_items, sizeof(npc->shop_items));
                 npc->shop_item_count = ctx->shop_item_count;
                 npc->level = ctx->level;
@@ -1025,6 +1081,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
                 ctx->field = ctx->in_default_weapon ? NPC_WEAPON : NPC_ARMOUR;
         } else if (tag_is(tok, "atts"))
             ctx->field = NPC_ATTS;
+        else if (tag_is(tok, "imunities"))
+            ctx->field = NPC_IMUNITIES;
         else if (tag_is(tok, "Alignment"))
             ctx->field = NPC_ALIGNMENT;
         else if (tag_is(tok, "ExperienceGain"))
@@ -1058,6 +1116,9 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             ctx->pending_skill_smith = 0u;
             ctx->pending_skill_identify = 0u;
             ctx->pending_skill_perception = 0u;
+            ctx->pending_skill_melee = 0u;
+            ctx->pending_skill_armor = 0u;
+            ctx->pending_skill_defense = 0u;
             ctx->raw_shop_len = 0u;
             ctx->raw_shop_overflow = false;
             ctx->shop_num_idx = 0u;
@@ -1977,6 +2038,12 @@ void inq_world_inv_mode_reset(struct inq_world *w)
 
 static void reset_runtime_ui_extras(struct inq_world *w)
 {
+    w->combat_stance = 0u;
+    w->run_mode = false;
+    w->attack_mode = false;
+    w->exhausted = false;
+    w->defense_skill_ticks = 0u;
+    w->divine_strike_ticks = 0u;
     w->party_stance = 0u;
     w->party_forbid_potion = false;
     w->party_spell_cd = 0u;
@@ -6226,6 +6293,16 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
         return !w->dlg.active && inq_world_party_issue_command(w, INQ_PARTY_STANCE_HELP_ME, -1);
     case INQ_CMD_IDENTIFY:
         return !w->dlg.active && inq_world_toggle_party_auto_potion(w);
+    case INQ_CMD_REPAIR:
+        return !w->dlg.active && inq_world_toggle_run_mode(w);
+    case INQ_CMD_COMBAT_STANCE:
+        return !w->dlg.active && inq_world_cycle_combat_stance(w);
+    case INQ_CMD_ATTACK_MODE:
+        return !w->dlg.active && inq_world_toggle_attack_mode(w);
+    case INQ_CMD_SKILL_DEFENSE:
+        return !w->dlg.active && inq_world_activate_combat_skill(w, 0u);
+    case INQ_CMD_SKILL_STRIKE:
+        return !w->dlg.active && inq_world_activate_combat_skill(w, 1u);
     default:
         return false;
     }
@@ -9429,6 +9506,18 @@ static void capture_party_flag(const struct inq_world *w, struct inq_world_scrip
 static size_t capture_party_flags(const struct inq_world *w, struct inq_world_script_var *out)
 {
     size_t count = 0u;
+    if (w->combat_stance != 0u)
+        capture_party_flag(w, out, &count, "$cs", "stance", w->combat_stance);
+    if (w->run_mode)
+        capture_party_flag(w, out, &count, "$cs", "run", 1);
+    if (w->attack_mode)
+        capture_party_flag(w, out, &count, "$cs", "atkmode", 1);
+    if (w->exhausted)
+        capture_party_flag(w, out, &count, "$cs", "exhaust", 1);
+    if (w->defense_skill_ticks > 0u)
+        capture_party_flag(w, out, &count, "$cs", "def_t", w->defense_skill_ticks);
+    if (w->divine_strike_ticks > 0u)
+        capture_party_flag(w, out, &count, "$cs", "div_t", w->divine_strike_ticks);
     if (w->party_stance != 0u)
         capture_party_flag(w, out, &count, "$pt", "stance", w->party_stance);
     if (w->party_forbid_potion)
@@ -10087,6 +10176,20 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
             mv_lvl[0] = '\0';
             if (len < sizeof(mv_lvl))
                 copy_slice(mv_lvl, sizeof(mv_lvl), flag->name, len);
+        } else if (strcmp(flag->scope, "$cs") == 0) {
+            int32_t value = flag->value;
+            if (strcmp(flag->name, "stance") == 0)
+                w->combat_stance = (uint8_t)(value < 0 ? 0 : (value > 2 ? 2 : value));
+            else if (strcmp(flag->name, "run") == 0)
+                w->run_mode = value != 0;
+            else if (strcmp(flag->name, "atkmode") == 0)
+                w->attack_mode = value != 0;
+            else if (strcmp(flag->name, "exhaust") == 0)
+                w->exhausted = value != 0;
+            else if (strcmp(flag->name, "def_t") == 0)
+                w->defense_skill_ticks = (uint16_t)(value < 0 ? 0 : (value > UINT16_MAX ? UINT16_MAX : value));
+            else if (strcmp(flag->name, "div_t") == 0)
+                w->divine_strike_ticks = (uint16_t)(value < 0 ? 0 : (value > UINT16_MAX ? UINT16_MAX : value));
         } else if (strcmp(flag->scope, "$pt") == 0) {
             if (strcmp(flag->name, "stance") == 0 &&
                 flag->value >= 0 && flag->value <= INQ_PARTY_STANCE_HELP_ME)
@@ -10142,6 +10245,8 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         }
     }
     w->script_flag_count = keep;
+    if (w->exhausted)
+        w->run_mode = false;
 
     if (has_tgt_mi) {
         for (size_t j = 0u; j < w->npc_count; ++j) {
@@ -11065,6 +11170,335 @@ int32_t inq_world_perception_skill(const struct inq_world *w)
     return clamp_coord(1 + w->intel / 6 + (w->level > 1 ? (w->level - 1) / 2 : 0), 1, 50);
 }
 
+static int32_t script_skill_rank(const struct inq_world *w, const char *key)
+{
+    return w && has_script_var(w, "$skill", key)
+        ? clamp_coord(get_script_var(w, "$skill", key), 0, 50) : 0;
+}
+
+int32_t inq_world_melee_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "melee");
+}
+
+int32_t inq_world_ranged_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "ranged");
+}
+
+int32_t inq_world_armor_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "armor");
+}
+
+int32_t inq_world_shield_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "shield");
+}
+
+int32_t inq_world_sturdiness_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "sturdiness");
+}
+
+int32_t inq_world_holy_protection_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "holy_protection");
+}
+
+int32_t inq_world_enemy_estimation_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "enemy_estimation");
+}
+
+int32_t inq_world_defense_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "defense");
+}
+
+int32_t inq_world_divine_strike_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "divine_strike");
+}
+
+int32_t inq_world_agility_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "agility");
+}
+
+int32_t inq_world_magical_attack_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "magical_attack");
+}
+
+int32_t inq_world_flagellant_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "flagellant");
+}
+
+int32_t inq_world_holy_aura_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "holy_aura");
+}
+
+int32_t inq_world_wisdom_skill(const struct inq_world *w)
+{
+    return script_skill_rank(w, "wisdom");
+}
+
+struct skill_entry {
+    const char *key;
+    const char *alias;
+    enum inq_player_class player_class;
+    const char *label;
+};
+
+static const struct skill_entry skill_entries[] = {
+    { "melee", NULL, INQ_CLASS_COUNT, "Melee" },
+    { "ranged", NULL, INQ_CLASS_COUNT, "Ranged" },
+    { "armor", NULL, INQ_CLASS_COUNT, "Armor" },
+    { "perception", NULL, INQ_CLASS_COUNT, "Perception" },
+    { "identification", NULL, INQ_CLASS_COUNT, "Identify" },
+    { "lockpicking", "thieving", INQ_CLASS_COUNT, "Lockpick" },
+    { "traps", NULL, INQ_CLASS_COUNT, "Traps" },
+    { "shield", NULL, INQ_CLASS_PALADIN, "Shield" },
+    { "sturdiness", "persistence", INQ_CLASS_PALADIN, "Sturdiness" },
+    { "holy_protection", NULL, INQ_CLASS_PALADIN, "Holy Prot" },
+    { "enemy_estimation", NULL, INQ_CLASS_PALADIN, "Estimation" },
+    { "divine_strike", NULL, INQ_CLASS_PALADIN, "Div Strike" },
+    { "defense", NULL, INQ_CLASS_PALADIN, "Defense" },
+    { "smithing", NULL, INQ_CLASS_PALADIN, "Smithing" },
+    { "holy_aura", "saint", INQ_CLASS_PRIEST, "Holy Aura" },
+    { "flagellant", "flagellantism", INQ_CLASS_PRIEST, "Flagellant" },
+    { "authority", NULL, INQ_CLASS_PRIEST, "Authority" },
+    { "wisdom", NULL, INQ_CLASS_PRIEST, "Wisdom" },
+    { "alchemy", NULL, INQ_CLASS_PRIEST, "Alchemy" },
+    { "mana_restore", NULL, INQ_CLASS_PRIEST, "Mana Regen" },
+    { "insight", NULL, INQ_CLASS_PRIEST, "Insight" },
+    { "eloquence", NULL, INQ_CLASS_THIEF, "Eloquence" },
+    { "agility", "swiftness", INQ_CLASS_THIEF, "Agility" },
+    { "ambush", NULL, INQ_CLASS_THIEF, "Ambush" },
+    { "stealth", NULL, INQ_CLASS_THIEF, "Stealth" },
+    { "stealing", NULL, INQ_CLASS_THIEF, "Stealing" },
+    { "magical_attack", NULL, INQ_CLASS_THIEF, "Magic Atk" },
+};
+
+static bool skill_entry_matches_class(const struct skill_entry *entry, const struct inq_world *w)
+{
+    return w && (entry->player_class == INQ_CLASS_COUNT || entry->player_class == w->player_class);
+}
+
+size_t inq_world_class_skill_count(const struct inq_world *w)
+{
+    size_t count = 0u;
+    if (!w)
+        return 0u;
+    for (size_t i = 0u; i < sizeof(skill_entries) / sizeof(skill_entries[0]); ++i) {
+        if (skill_entry_matches_class(&skill_entries[i], w))
+            ++count;
+    }
+    return count;
+}
+
+static const struct skill_entry *class_skill_entry_at(const struct inq_world *w, size_t index)
+{
+    if (!w)
+        return NULL;
+    for (size_t i = 0u; i < sizeof(skill_entries) / sizeof(skill_entries[0]); ++i) {
+        const struct skill_entry *entry = &skill_entries[i];
+        if (skill_entry_matches_class(entry, w)) {
+            if (index == 0u)
+                return entry;
+            --index;
+        }
+    }
+    return NULL;
+}
+
+const char *inq_world_class_skill_key(const struct inq_world *w, size_t index)
+{
+    const struct skill_entry *entry = class_skill_entry_at(w, index);
+    return entry ? entry->key : NULL;
+}
+
+const char *inq_world_class_skill_label(const struct inq_world *w, size_t index)
+{
+    const struct skill_entry *entry = class_skill_entry_at(w, index);
+    return entry ? entry->label : NULL;
+}
+
+static const struct skill_entry *find_skill_entry(const char *name)
+{
+    if (!name)
+        return NULL;
+    for (size_t i = 0u; i < sizeof(skill_entries) / sizeof(skill_entries[0]); ++i) {
+        const struct skill_entry *entry = &skill_entries[i];
+        if (eq_ascii_ci(name, entry->key) || (entry->alias && eq_ascii_ci(name, entry->alias)))
+            return entry;
+    }
+    return NULL;
+}
+
+int32_t inq_world_skill_rank(const struct inq_world *w, const char *skill_name)
+{
+    const struct skill_entry *entry = find_skill_entry(skill_name);
+    return entry ? script_skill_rank(w, entry->key) : 0;
+}
+
+int32_t inq_world_skill_upgrade_cost(int32_t current_rank)
+{
+    return current_rank < 0 || current_rank >= 20 ? 0 : 1 + current_rank / 5;
+}
+
+bool inq_world_add_skill_points(struct inq_world *w, int32_t delta)
+{
+    if (!w)
+        return false;
+    const int64_t points = (int64_t)get_script_var(w, "$player", "skill_points") + delta;
+    return write_dlg_var(w, "$player", "skill_points", clamp_coord(points, 0, INT32_MAX));
+}
+
+bool inq_world_spend_skill(struct inq_world *w, const char *skill_name)
+{
+    if (!w || w->hp <= 0)
+        return false;
+    const struct skill_entry *entry = find_skill_entry(skill_name);
+    if (!entry || !skill_entry_matches_class(entry, w))
+        return false;
+
+    const int32_t rank = script_skill_rank(w, entry->key);
+    const int32_t cost = inq_world_skill_upgrade_cost(rank);
+    if (cost <= 0 || inq_world_skill_points(w) < cost || !reserve_script_vars(w, 2u))
+        return false;
+
+    (void)inq_world_add_skill_points(w, -cost);
+    (void)write_dlg_var(w, "$skill", entry->key, rank + 1);
+    if (strcmp(entry->key, "sturdiness") == 0) {
+        w->max_hp = clamp_coord((int64_t)w->max_hp + 8, 0, INT32_MAX);
+        w->hp = clamp_coord((int64_t)w->hp + 8, 0, w->max_hp);
+        if (rank == 10) {
+            w->max_stamina = clamp_coord((int64_t)w->max_stamina + 5, 0, INT32_MAX);
+            w->stamina = clamp_coord((int64_t)w->stamina + 5, 0, w->max_stamina);
+        }
+    }
+    inq_world_push_audio_cue(w, INQ_SFX_STAT_SPEND, 0u, NULL);
+    return true;
+}
+
+bool inq_world_spend_class_skill(struct inq_world *w, size_t index)
+{
+    const char *key = inq_world_class_skill_key(w, index);
+    return key && inq_world_spend_skill(w, key);
+}
+
+const char *inq_world_player_rank_title(const struct inq_world *w)
+{
+    static const char *const suffixes[INQ_CLASS_COUNT] = {
+        [INQ_CLASS_PALADIN] = "pal", [INQ_CLASS_PRIEST] = "pri", [INQ_CLASS_THIEF] = "thi"
+    };
+    static const char *const titles[INQ_CLASS_COUNT][4] = {
+        [INQ_CLASS_PALADIN] = { "Knight", "Commander", "Master", "Seneschal" },
+        [INQ_CLASS_PRIEST] = { "Investigator", "Prosecutor", "Judge", "Curial Inquisitor" },
+        [INQ_CLASS_THIEF] = { "Squire", "Baron", "Duke", "Grand Duke" }
+    };
+    if (!w)
+        return "";
+
+    const enum inq_player_class cls = (unsigned)w->player_class < INQ_CLASS_COUNT
+        ? w->player_class : INQ_CLASS_PALADIN;
+    int32_t tier = get_script_var(w, "$player", "rank");
+    if (tier < 1 || tier > 4)
+        tier = w->level < 10 ? 1 : (w->level < 20 ? 2 : (w->level < 30 ? 3 : 4));
+    char key[sizeof("rank1_pal")];
+    (void)snprintf(key, sizeof key, "rank%d_%s", (int)tier, suffixes[cls]);
+    return inq_world_ui_text(w, key, titles[cls][tier - 1]);
+}
+
+uint8_t inq_world_combat_stance(const struct inq_world *w)
+{
+    return w ? w->combat_stance : 0u;
+}
+
+const char *inq_world_combat_stance_label(uint8_t stance)
+{
+    static const char *const labels[] = { "Balanced", "Aggressive", "Defensive" };
+    return labels[stance <= 2u ? stance : 0u];
+}
+
+bool inq_world_set_combat_stance(struct inq_world *w, uint8_t stance)
+{
+    if (!w || stance > 2u)
+        return false;
+    w->combat_stance = stance;
+    inq_world_push_log(w, inq_world_combat_stance_label(stance));
+    return true;
+}
+
+bool inq_world_cycle_combat_stance(struct inq_world *w)
+{
+    return inq_world_set_combat_stance(w, (uint8_t)((inq_world_combat_stance(w) + 1u) % 3u));
+}
+
+bool inq_world_toggle_run_mode(struct inq_world *w)
+{
+    if (!w)
+        return false;
+    if (!w->run_mode && (w->exhausted || w->stamina <= 0)) {
+        inq_world_push_log(w, inq_world_ui_text(w, "InsuffStamina", "Not enough Stamina"));
+        return false;
+    }
+    w->run_mode = !w->run_mode;
+    inq_world_push_log(w, w->run_mode ? "Run mode" : "Walk mode");
+    return true;
+}
+
+bool inq_world_toggle_attack_mode(struct inq_world *w)
+{
+    if (!w)
+        return false;
+    w->attack_mode = !w->attack_mode;
+    inq_world_push_log(w, w->attack_mode ? "Attack mode ON" : "Attack mode OFF");
+    return true;
+}
+
+bool inq_world_activate_combat_skill(struct inq_world *w, uint8_t skill_kind)
+{
+    if (!w || w->dlg.active || w->hp <= 0)
+        return false;
+
+    const char *label;
+    if (skill_kind == 0u) {
+        const int32_t rank = inq_world_defense_skill(w);
+        if (w->player_class != INQ_CLASS_PALADIN || rank < 1 || w->stamina < 12)
+            return false;
+        const uint8_t m = inq_world_skill_mastery(rank);
+        w->stamina -= 12;
+        w->defense_skill_ticks = (uint16_t)(180u + m * 60u);
+        label = "Defense active";
+    } else if (skill_kind == 1u) {
+        int32_t rank = 0;
+        if (w->player_class == INQ_CLASS_PALADIN)
+            rank = inq_world_divine_strike_skill(w);
+        else if (w->player_class == INQ_CLASS_THIEF)
+            rank = inq_world_magical_attack_skill(w);
+        if (rank < 1 || w->stamina < 10)
+            return false;
+        const uint8_t m = inq_world_skill_mastery(rank);
+        w->stamina -= 10;
+        w->divine_strike_ticks = (uint16_t)(150u + m * 45u);
+        label = "Combat strike charged";
+    } else {
+        return false;
+    }
+
+    if (w->stamina == 0) {
+        w->exhausted = true;
+        w->run_mode = false;
+    }
+    inq_world_push_log(w, label);
+    return true;
+}
+
 bool inq_world_is_stealth_active(const struct inq_world *w)
 {
     return w && w->stealth_active && w->hp > 0;
@@ -11321,10 +11755,9 @@ static void apply_object_trap_trigger(struct inq_world *w, struct inq_world_obje
 {
     clear_object_trap_state(w, obj);
     int32_t base_damage = obj->trap_damage > 0 ? obj->trap_damage : 25;
-    int32_t damage = clamp_coord((int64_t)base_damage - inq_world_player_armor(w) / 4,
-                                 1, INT32_MAX);
-    w->hp = clamp_coord((int64_t)w->hp - damage, 0, INT32_MAX);
-    inq_world_push_audio_cue(w, w->hp <= 0 ? INQ_SFX_PLAYER_DEATH : INQ_SFX_PLAYER_HURT, 0u, NULL);
+    enum inq_damage_type dmg_type = obj->trap_kind < INQ_DMG_TYPE_COUNT
+        ? (enum inq_damage_type)obj->trap_kind : INQ_DMG_PHYSICAL;
+    int32_t damage = inq_world_combat_damage_player(w, base_damage, dmg_type, false, obj->map_index);
     char line[INQ_WORLD_LOG_LINE_MAX];
     snprintf(line, sizeof(line), "Trap triggered! Took %" PRId32 " damage", damage);
     inq_world_push_log(w, line);
@@ -11418,6 +11851,39 @@ static bool resolve_object_trap_on_open(struct inq_world *w, struct inq_world_ob
     return w->hp > 0;
 }
 
+static bool try_bash_locked_object(struct inq_world *w, struct inq_world_object *obj)
+{
+    if (!w->attack_mode || (obj->kind != INQ_OBJ_DOOR && obj->kind != INQ_OBJ_CONTAINER) ||
+        !obj->locked || obj->script_locked)
+        return false;
+    if (w->stamina < 4) {
+        inq_world_push_log(w, inq_world_ui_text(w, "InsuffStamina", "Not enough Stamina"));
+        return false;
+    }
+
+    w->stamina -= 4;
+    if (w->stamina == 0) {
+        w->exhausted = true;
+        w->run_mode = false;
+    }
+    inq_world_push_audio_cue(w, INQ_SFX_MELEE_SWING, 0u, NULL);
+    (void)inq_world_wear_equip_slot(w, INQ_EQUIP_WEAPON, 1);
+
+    const int32_t diff = obj->lock_difficulty > 0u ? (int32_t)obj->lock_difficulty : 3;
+    const int64_t power = (int64_t)w->str + (int64_t)inq_world_melee_skill(w) * 2;
+    if (power >= (int64_t)diff * 4) {
+        const bool door = obj->kind == INQ_OBJ_DOOR;
+        if (!merge_level_delta_bits(w, door ? 1u : 2u, obj->map_index,
+                                    door ? INQ_DOOR_DELTA_UNLOCKED : INQ_CONT_DELTA_UNLOCKED, 0u))
+            return false;
+        obj->locked = false;
+        inq_world_push_log(w, "Shattered lock!");
+        return true;
+    }
+    inq_world_push_log(w, "Lock held!");
+    return false;
+}
+
 static bool interact_with_object(struct inq_world *w, struct inq_world_object *obj,
                                  uint32_t vw, uint32_t vh)
 {
@@ -11435,6 +11901,9 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
         inq_world_push_log(w, "Cannot travel there");
         break;
     case INQ_OBJ_DOOR: {
+        if (w->attack_mode && obj->locked && !obj->script_locked &&
+            !try_bash_locked_object(w, obj))
+            break;
         if (!try_unlock_object(w, obj))
             break;
         bool opened = !obj->opened;
@@ -11451,6 +11920,9 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
         break;
     }
     case INQ_OBJ_CONTAINER:
+        if (w->attack_mode && obj->locked && !obj->script_locked &&
+            !try_bash_locked_object(w, obj))
+            break;
         if (!try_unlock_object(w, obj))
             break;
         if (!resolve_object_trap_on_open(w, obj))
@@ -11597,7 +12069,7 @@ static bool step_pending_interaction(struct inq_world *w, uint32_t vw, uint32_t 
         int64_t dx = (int64_t)npc->x - w->player_x;
         int64_t dy = (int64_t)npc->y - w->player_y;
         w->player_dir = player_dir_from_delta(dx, dy);
-        if (npc->hostile) {
+        if (npc->hostile || (w->attack_mode && !inq_world_is_party_member(w, idx))) {
             (void)inq_world_combat_attack_npc(w, idx);
             if (!npc->dead && !w->stealth_active)
                 npc->dir = chr_dir_from_delta(-dx, -dy);
@@ -11801,8 +12273,9 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
             ++len_q12;
         if (len_q12 == 0u)
             len_q12 = 1u;
-        const int64_t speed_q28 = (w->stealth_active ? INT64_C(3) : INT64_C(5)) *
-                                  WORLD_Q16 * INT64_C(4096);
+        const int32_t step_speed = (w->stealth_active || w->exhausted) ? 3 :
+                                   (w->run_mode ? (w->cha >= 25 ? 8 : 7) : 5);
+        const int64_t speed_q28 = (int64_t)step_speed * WORLD_Q16 * INT64_C(4096);
         int64_t step_qx = (dx * speed_q28) / (int64_t)len_q12;
         int64_t step_qy = (dy * speed_q28) / (int64_t)len_q12;
         w->player_dir = player_dir_from_delta(dx, dy);
@@ -11869,7 +12342,7 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
                     int64_t wdy = (int64_t)w->path[w->path_index].y - prev_y;
                     int64_t abs_x = llabs(wdx), abs_y = llabs(wdy);
                     int64_t max_d = abs_x > abs_y ? abs_x : abs_y;
-                    int64_t max_s = max_d > 5 ? 5 : max_d;
+                    int64_t max_s = max_d > step_speed ? step_speed : max_d;
                     /* A zero-length vector leaves the loop empty. */
                     for (int64_t s = max_s; s >= 1; --s) {
                         int32_t sx = (int32_t)(prev_x + (wdx * s) / max_d);
@@ -11935,6 +12408,32 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
         return;
     }
     if (w->player_moving) {
+        if (w->run_mode && !w->stealth_active && (w->tick % 10u == 0u)) {
+            const struct inq_item_def *armor = w->has_itm_db ?
+                inq_itm_find(&w->itm_db, w->equip[INQ_EQUIP_ARMOR]) : NULL;
+            const struct inq_item_def *shield = w->has_itm_db ?
+                inq_itm_find(&w->itm_db, w->equip[INQ_EQUIP_SHIELD]) : NULL;
+            int64_t total_rzo = 0;
+            if (armor && armor->rzo_milli > 0)
+                total_rzo += armor->rzo_milli;
+            if (shield && shield->rzo_milli > 0)
+                total_rzo += shield->rzo_milli;
+            int32_t red = inq_world_armor_skill(w) * 3;
+            if (red > 60)
+                red = 60;
+            int32_t armor_pen = (int32_t)(total_rzo * (100 - red) / 100 / 500);
+            if (armor_pen < 0)
+                armor_pen = 0;
+            else if (armor_pen > 2)
+                armor_pen = 2;
+            w->stamina -= 1 + armor_pen;
+            if (w->stamina <= 0) {
+                w->stamina = 0;
+                w->exhausted = true;
+                w->run_mode = false;
+                inq_world_push_log(w, inq_world_ui_text(w, "NegEff_Weak", "Exhaustion"));
+            }
+        }
         if (++w->step_sfx_ticks >= 12u) {
             w->step_sfx_ticks = 0u;
             inq_world_push_audio_cue(w, INQ_SFX_STEP, 0u, NULL);

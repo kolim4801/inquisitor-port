@@ -1841,6 +1841,66 @@ int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32
     return -1;
 }
 
+static struct inq_rect_i32 skill_list_box(const struct inq_lgfx_node *stats_node,
+                                         uint32_t vw, uint32_t vh, int32_t step,
+                                         struct inq_rect_i32 *header)
+{
+    struct inq_rect_i32 box;
+    int32_t bottom;
+    if (stats_node) {
+        struct inq_rect_i32 pane = ui_widget_rect(stats_node, "skillstable_ca_sb",
+                                                 (const int32_t[4]){ 0 }, vw, vh);
+        if (pane.w <= 20u || pane.h <= 16u)
+            return (struct inq_rect_i32){ 0 };
+        box.x = clamp_i32((int64_t)pane.x + 10);
+        box.y = clamp_i32((int64_t)pane.y + 8);
+        box.w = pane.w - 20u;
+        bottom = clamp_i32((int64_t)pane.y + pane.h - 8);
+        int32_t list_y = clamp_i32((int64_t)box.y + 2 * (int64_t)step);
+        if (header) {
+            int32_t header_bottom = list_y < bottom ? list_y : bottom;
+            *header = (struct inq_rect_i32){
+                box.x, box.y, box.w, (uint32_t)((int64_t)header_bottom - box.y)
+            };
+        }
+        box.y = list_y;
+    } else {
+        box = panel_text_column(vw, vh, true);
+        box.y = clamp_i32((int64_t)box.y + 8 * (int64_t)step);
+        bottom = panel_text_bottom(vh);
+    }
+    box.h = bottom > box.y ? (uint32_t)((int64_t)bottom - box.y) : 0u;
+    return box;
+}
+
+int32_t inq_world_skill_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                               int32_t scroll_offset, int32_t x, int32_t y)
+{
+    if (!panel_font_ready(world) || inq_world_skill_points(world) <= 0)
+        return -1;
+
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    const struct inq_lgfx_node *stats_node = find_stats_node(world);
+    int32_t step = panel_font_step(world);
+    struct inq_rect_i32 box = skill_list_box(has_stats_layout(stats_node) ? stats_node : NULL,
+                                           vw, vh, step, NULL);
+    int32_t bottom = (int32_t)((int64_t)box.y + box.h);
+    size_t count = inq_world_class_skill_count(world);
+    size_t visible = panel_visible_rows(box, bottom, step, 0u, count);
+    size_t start = panel_clamped_scroll(panel_scroll_row(scroll_offset), count, visible);
+    for (size_t r = 0; r < visible; ++r) {
+        if (!ui_rect_contains(panel_row_rect(box, bottom, step, r), x, y))
+            continue;
+        size_t i = start + r;
+        const char *key = inq_world_class_skill_key(world, i);
+        int32_t rank = inq_world_skill_rank(world, key);
+        int32_t cost = inq_world_skill_upgrade_cost(rank);
+        return cost > 0 && inq_world_skill_points(world) >= cost ? (int32_t)i : -1;
+    }
+    return -1;
+}
+
 int32_t inq_world_spell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y)
 {
@@ -2137,9 +2197,62 @@ static void push_stats_box(const struct panel_text *text, struct inq_rect_i32 re
                                      x, y, clamp_i32((int64_t)rect.w - 4), bottom, line, color);
 }
 
+static void push_upgrade_row(struct panel_text *col, int32_t step, const char *line, bool can_upgrade)
+{
+    struct panel_text label = *col;
+    if (can_upgrade) {
+        struct inq_rect_i32 button = panel_stat_button(current_panel_row(col, step));
+        push_panel_fallback_button(col->scene, button, true, NULL, NULL, col->atlas);
+        struct panel_text plus = *col;
+        plus.x = clamp_i32((int64_t)button.x + 2);
+        plus.w = button.w > 4u ? (int32_t)button.w - 4 : 0;
+        push_panel_row(&plus, step, "[+]", panel_gold);
+        label.w -= (int32_t)button.w;
+    }
+    push_panel_row(&label, step, line, panel_cream);
+    col->y = label.y;
+}
+
+static void push_skill_rows(struct panel_text *col, const struct inq_world *world,
+                            struct inq_rect_i32 box, size_t scroll, int32_t step)
+{
+    col->x = box.x;
+    col->y = box.y;
+    col->w = clamp_i32(box.w);
+    col->bottom = (int32_t)((int64_t)box.y + box.h);
+    size_t count = inq_world_class_skill_count(world);
+    size_t visible = panel_visible_rows(box, col->bottom, step, 0u, count);
+    size_t start = panel_clamped_scroll(scroll, count, visible);
+    int32_t points = inq_world_skill_points(world);
+    for (size_t i = start; i < count && col->y < col->bottom; ++i) {
+        const char *key = inq_world_class_skill_key(world, i);
+        const char *label = inq_world_class_skill_label(world, i);
+        int32_t rank = inq_world_skill_rank(world, key);
+        int32_t cost = inq_world_skill_upgrade_cost(rank);
+        char line[128];
+        if (cost == 0)
+            snprintf(line, sizeof line, "%s: %" PRId32 " (MAX)", label, rank);
+        else
+            snprintf(line, sizeof line, "%s: %" PRId32 " (c%" PRId32 ")", label, rank, cost);
+        push_upgrade_row(col, step, line, cost > 0 && points >= cost);
+    }
+}
+
+static void push_character_stance(struct panel_text *col, const struct inq_world *world,
+                                  int32_t step)
+{
+    char line[128];
+    snprintf(line, sizeof line, "STANCE: %s%s%s%s",
+             inq_world_combat_stance_label(world->combat_stance),
+             world->run_mode ? " [RUN]" : "",
+             world->attack_mode ? " [ATK]" : "",
+             world->exhausted ? " [EXH]" : "");
+    push_panel_row(col, step, line, panel_cream);
+}
+
 static void push_widget_character_panel(struct panel_text summary, const struct inq_world *world,
-                                        const struct inq_lgfx_node *node, int32_t step,
-                                        uint32_t vw, uint32_t vh)
+                                        const struct inq_lgfx_node *node, size_t scroll,
+                                        int32_t step, uint32_t vw, uint32_t vh)
 {
     const int32_t empty_box[4] = { 0 };
     const struct {
@@ -2147,7 +2260,7 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
     } labels[] = {
         { "stats-name_dw", world->player_name[0] ? world->player_name :
                            inq_player_class_name(world->player_class) },
-        { "stats-rank_dw", "-" },
+        { "stats-rank_dw", inq_world_player_rank_title(world) },
         { "stats-exp-title_dw", "EXP" },
         { "stats-level-title_dw", "LEVEL" },
         { "stats-health-title_dw", "HP" },
@@ -2167,7 +2280,8 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
         { "stats-demage-title_dw", "DMG" },
         { "stats-defense-title_dw", "DEF" },
         { "stats-attrpoints-title_dw", "FREE PTS" },
-        { "stats-skillstable-title_dw", "SUMMARY" }
+        { "stats-skillpoints-title_dw", "SKILL PTS" },
+        { "stats-skillstable-title_dw", "SKILLS" }
     };
     for (size_t i = 0; i < sizeof labels / sizeof labels[0]; ++i) {
         struct inq_rect_i32 rect = ui_widget_rect(node, labels[i].widget, empty_box, vw, vh);
@@ -2192,8 +2306,10 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
         { "stats-int_dw", world->intel },
         { "stats-const_dw", world->con },
         { "stats-speed_dw", world->cha },
-        { "stats-defense_dw", inq_world_player_armor(world) },
-        { "stats-attrpoints_dw", world->stat_points }
+        { "stats-attack_dw", inq_world_player_attack_rating(world) },
+        { "stats-defense_dw", inq_world_player_defense_rating(world) },
+        { "stats-attrpoints_dw", world->stat_points },
+        { "stats-skillpoints_dw", inq_world_skill_points(world) }
     };
     char line[128];
     for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i) {
@@ -2202,14 +2318,20 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
         push_stats_box(&summary, rect, step, line, panel_cream);
     }
 
-    /* The simulation has no independent attack rating or player resistances. */
-    static const char *const unavailable[] = {
-        "stats-attack_dw", "stats-resfire_dw", "stats-resfreeze_dw",
-        "stats-reslightning_dw", "stats-respoison_dw", "stats-resmagic_dw"
+    static const struct {
+        const char *widget;
+        enum inq_damage_type type;
+    } resistances[] = {
+        { "stats-resfire_dw", INQ_DMG_FIRE },
+        { "stats-resfreeze_dw", INQ_DMG_FROST },
+        { "stats-reslightning_dw", INQ_DMG_LIGHTNING },
+        { "stats-respoison_dw", INQ_DMG_POISON },
+        { "stats-resmagic_dw", INQ_DMG_MAGIC }
     };
-    for (size_t i = 0; i < sizeof unavailable / sizeof unavailable[0]; ++i) {
-        struct inq_rect_i32 rect = ui_widget_rect(node, unavailable[i], empty_box, vw, vh);
-        push_stats_box(&summary, rect, step, "-", panel_cream);
+    for (size_t i = 0; i < sizeof resistances / sizeof resistances[0]; ++i) {
+        struct inq_rect_i32 rect = ui_widget_rect(node, resistances[i].widget, empty_box, vw, vh);
+        snprintf(line, sizeof line, "%d%%", (int)inq_world_player_resist(world, resistances[i].type));
+        push_stats_box(&summary, rect, step, line, panel_cream);
     }
 
     int32_t min_dmg, max_dmg;
@@ -2218,46 +2340,27 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
     push_stats_box(&summary, ui_widget_rect(node, "stats-demage_dw", empty_box, vw, vh),
                    step, line, panel_cream);
 
-    struct inq_rect_i32 pane = ui_widget_rect(node, "skillstable_ca_sb", empty_box, vw, vh);
-    if (pane.w <= 20u || pane.h <= 16u)
+    struct inq_rect_i32 header = { 0 };
+    struct inq_rect_i32 box = skill_list_box(node, vw, vh, step, &header);
+    if (box.w == 0u)
         return;
-    summary.x = clamp_i32((int64_t)pane.x + 10);
-    summary.y = clamp_i32((int64_t)pane.y + 8);
-    summary.w = clamp_i32((int64_t)pane.w - 20);
-    summary.bottom = clamp_i32((int64_t)pane.y + pane.h - 8);
-
-    snprintf(line, sizeof line, "GOLD: %" PRId32, world->gold);
-    push_panel_line(&summary, line, panel_cream);
-    snprintf(line, sizeof line, "REPUTATION: %" PRId32, world->reputation);
-    push_panel_line(&summary, line, panel_cream);
-    snprintf(line, sizeof line, "AREA: %s", world->level_name);
-    push_panel_line(&summary, line, panel_cream);
-    bool has_buffs = world->buff_bless_ticks || world->buff_shield_ticks || world->buff_fire_ticks;
-    snprintf(line, sizeof line, "ACTIVE BUFFS:%s%s%s%s",
-             world->buff_bless_ticks ? " Bless" : "",
-             world->buff_shield_ticks ? " Shield" : "",
-             world->buff_fire_ticks ? " Fire" : "",
-             has_buffs ? "" : " None");
-    push_panel_line(&summary, line, panel_cream);
-    snprintf(line, sizeof line, "SKILLS: SM:%" PRId32 " ID:%" PRId32 " AL:%" PRId32 " TH:%" PRId32,
-             inq_world_smithing_skill(world), inq_world_identify_skill(world),
-             inq_world_alchemy_skill(world), inq_world_lockpick_skill(world));
-    push_panel_line(&summary, line, panel_cream);
-    snprintf(line, sizeof line, "STEALTH: ST:%" PRId32 " AM:%" PRId32 " SL:%" PRId32 " PR:%" PRId32,
-             inq_world_stealth_skill(world), inq_world_ambush_skill(world),
-             inq_world_stealing_skill(world), inq_world_perception_skill(world));
-    push_panel_line(&summary, line, panel_cream);
-    if (world->stat_points > 0)
-        push_panel_line(&summary, "Click green [+] to raise stats", panel_gold);
+    summary.x = header.x;
+    summary.y = header.y;
+    summary.w = clamp_i32(header.w);
+    summary.bottom = (int32_t)((int64_t)header.y + header.h);
+    push_character_stance(&summary, world, step);
+    snprintf(line, sizeof line, "GOLD: %" PRId32 "  AREA: %s", world->gold, world->level_name);
+    push_panel_row(&summary, step, line, panel_cream);
+    push_skill_rows(&summary, world, box, scroll, step);
 }
 
 static void push_character_panel(struct panel_text *left, struct panel_text *right,
-                                 const struct inq_world *world, int32_t step,
+                                 const struct inq_world *world, size_t scroll, int32_t step,
                                  uint32_t vw, uint32_t vh)
 {
     const struct inq_lgfx_node *stats_node = find_stats_node(world);
     if (has_stats_layout(stats_node)) {
-        push_widget_character_panel(*right, world, stats_node, step, vw, vh);
+        push_widget_character_panel(*right, world, stats_node, scroll, step, vw, vh);
         return;
     }
 
@@ -2266,6 +2369,8 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
                                                 : inq_player_class_name(world->player_class);
     snprintf(line, sizeof line, "CHARACTER: %s", char_name);
     push_panel_row(left, step, line, panel_gold);
+    snprintf(line, sizeof line, "RANK: %s", inq_world_player_rank_title(world));
+    push_panel_row(left, step, line, panel_cream);
     snprintf(line, sizeof line, "LEVEL: %" PRId32, world->level);
     push_panel_row(left, step, line, panel_cream);
     snprintf(line, sizeof line, "EXP: %" PRId32 " / %" PRId64,
@@ -2279,7 +2384,19 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     push_panel_row(left, step, line, panel_cream);
     snprintf(line, sizeof line, "MANA: %" PRId32 "/%" PRId32, world->mana, world->max_mana);
     push_panel_row(left, step, line, panel_cream);
+    snprintf(line, sizeof line, "ATK: %" PRId32 "  DEF: %" PRId32,
+             inq_world_player_attack_rating(world), inq_world_player_defense_rating(world));
+    push_panel_row(left, step, line, panel_cream);
+    push_character_stance(left, world, step);
     push_combat_stats(left, world, step);
+    snprintf(line, sizeof line, "SKILLS: SM:%" PRId32 " ID:%" PRId32 " AL:%" PRId32 " TH:%" PRId32,
+             inq_world_smithing_skill(world), inq_world_identify_skill(world),
+             inq_world_alchemy_skill(world), inq_world_lockpick_skill(world));
+    push_panel_row(left, step, line, panel_cream);
+    snprintf(line, sizeof line, "STEALTH: ST:%" PRId32 " AM:%" PRId32 " SL:%" PRId32 " PR:%" PRId32,
+             inq_world_stealth_skill(world), inq_world_ambush_skill(world),
+             inq_world_stealing_skill(world), inq_world_perception_skill(world));
+    push_panel_row(left, step, line, panel_cream);
 
     static const char *const attrs[] = { "STR", "DEX", "CON", "INT", "SPD" };
     const int32_t values[] = { world->str, world->dex, world->con, world->intel, world->cha };
@@ -2287,36 +2404,13 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     snprintf(line, sizeof line, "STAT POINTS: %" PRId32, world->stat_points);
     push_panel_row(right, step, line, panel_cream);
     for (size_t i = 0; i < sizeof attrs / sizeof attrs[0] && right->y < right->bottom; ++i) {
-        struct panel_text label = *right;
-        if (world->stat_points > 0) {
-            struct inq_rect_i32 button = panel_stat_button(current_panel_row(right, step));
-            push_panel_fallback_button(right->scene, button, true, NULL, NULL, right->atlas);
-            struct panel_text plus = *right;
-            plus.x = clamp_i32((int64_t)button.x + 2);
-            plus.w = button.w > 4u ? (int32_t)button.w - 4 : 0;
-            push_panel_row(&plus, step, "[+]", panel_gold);
-            label.w -= (int32_t)button.w;
-        }
         snprintf(line, sizeof line, "%s: %" PRId32, attrs[i], values[i]);
-        push_panel_row(&label, step, line, panel_cream);
-        right->y = label.y;
+        push_upgrade_row(right, step, line, world->stat_points > 0);
     }
 
-    if (world->buff_bless_ticks || world->buff_shield_ticks || world->buff_fire_ticks) {
-        snprintf(line, sizeof line, "BUFFS:%s%s%s",
-                 world->buff_bless_ticks ? " Bless" : "",
-                 world->buff_shield_ticks ? " Shield" : "",
-                 world->buff_fire_ticks ? " Fire" : "");
-        push_panel_row(right, step, line, panel_cream);
-    }
-    snprintf(line, sizeof line, "SKILLS: SM:%" PRId32 " ID:%" PRId32 " AL:%" PRId32 " TH:%" PRId32,
-             inq_world_smithing_skill(world), inq_world_identify_skill(world),
-             inq_world_alchemy_skill(world), inq_world_lockpick_skill(world));
+    snprintf(line, sizeof line, "SKILL PTS: %" PRId32, inq_world_skill_points(world));
     push_panel_row(right, step, line, panel_cream);
-    snprintf(line, sizeof line, "STEALTH: ST:%" PRId32 " AM:%" PRId32 " SL:%" PRId32 " PR:%" PRId32,
-             inq_world_stealth_skill(world), inq_world_ambush_skill(world),
-             inq_world_stealing_skill(world), inq_world_perception_skill(world));
-    push_panel_row(right, step, line, panel_cream);
+    push_skill_rows(right, world, skill_list_box(NULL, vw, vh, step, NULL), scroll, step);
 }
 
 static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
@@ -2390,7 +2484,7 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
         push_panel_line(&left, line, panel_gold);
         break;
     case 4:
-        push_character_panel(&left, &right, world, panel_font_step(world), vw, vh);
+        push_character_panel(&left, &right, world, scroll, panel_font_step(world), vw, vh);
         break;
     case 5:
         push_prayer_panel(&left, &right, world, scroll, panel_font_step(world));
@@ -3043,6 +3137,33 @@ static void push_stealth_status_pill(struct inq_scene *scene, struct inq_world *
                         label, panel_gold);
 }
 
+static void push_combat_status_badge(struct inq_scene *scene, struct inq_world *world)
+{
+    const int32_t y = (world->stealth_active || world->steal_mode) ? 40 : 11;
+    const struct inq_rgba8 border = world->exhausted
+        ? (struct inq_rgba8){ 165u, 70u, 70u, 235u }
+        : (struct inq_rgba8){ 145u, 120u, 65u, 235u };
+    (void)inq_scene_push_rect(scene, 3u, 28,
+                              (struct inq_rect_i32){ 11, y, 228u, 24u }, border);
+    (void)inq_scene_push_rect(scene, 3u, 29,
+                              (struct inq_rect_i32){ 12, y + 1, 226u, 22u },
+                              (struct inq_rgba8){ 20u, 18u, 24u, 225u });
+
+    struct panel_text text;
+    if (!load_modal_text(&text, scene, world))
+        return;
+
+    char line[64];
+    snprintf(line, sizeof line, "%s%s%s%s%s%s",
+             inq_world_combat_stance_label(world->combat_stance),
+             world->run_mode ? " [RUN]" : "",
+             world->attack_mode ? " [ATK]" : "",
+             world->exhausted ? " [EXH]" : "",
+             world->defense_skill_ticks > 0u ? " [DEF]" : "",
+             world->divine_strike_ticks > 0u ? " [STR]" : "");
+    push_modal_line(text, (struct inq_rect_i32){ 18, y + 4, 212u, 18u }, line, panel_gold);
+}
+
 static void push_party_status_panel(struct inq_scene *scene, struct inq_world *world,
                                     uint32_t vw)
 {
@@ -3125,6 +3246,10 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
         overlay_fn(scene, overlay_ctx);
     if (ui_screen == 0 && (world->stealth_active || world->steal_mode))
         push_stealth_status_pill(scene, world);
+    if (ui_screen == 0 && (world->combat_stance != 0u || world->run_mode ||
+                          world->attack_mode || world->exhausted ||
+                          world->defense_skill_ticks > 0u || world->divine_strike_ticks > 0u))
+        push_combat_status_badge(scene, world);
     if (ui_screen == 0 && (inq_world_party_count(world) > 0u ||
                           world->party_stance != INQ_PARTY_STANCE_CHARGE ||
                           world->party_forbid_potion))

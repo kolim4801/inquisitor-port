@@ -382,6 +382,7 @@ static int test_world_7b2_containers(void);
 static int test_world_7b3_durability_skills_alchemy(void);
 static int test_world_7b4_stealth_ambush_pickpocket(void);
 static int test_world_7b5_party_companions_summons(void);
+static int test_combat_stances_resistances_skills(void);
 
 int main(void)
 {
@@ -863,6 +864,7 @@ int main(void)
     CHECK(test_world_7b3_durability_skills_alchemy() == 0);
     CHECK(test_world_7b4_stealth_ambush_pickpocket() == 0);
     CHECK(test_world_7b5_party_companions_summons() == 0);
+    CHECK(test_combat_stances_resistances_skills() == 0);
     return 0;
 }
 
@@ -3630,8 +3632,9 @@ static int test_world_gamedata_combat_and_lp2(void)
     legacy_kes.player_y_q16 = w->player_y_q16;
     const int32_t initial_exp = w->exp;
     w->hp = w->max_hp = 2000;
-    w->str = 180;
-    w->intel = 60;
+    w->str = 600;
+    w->dex = 80;
+    w->intel = 120;
     static const int32_t spawn_offsets[][2] = { {-32, 0}, {32, 0}, {0, -32}, {0, 32} };
     bool found_spawn = false;
     for (size_t i = 0u; i < sizeof spawn_offsets / sizeof spawn_offsets[0]; ++i) {
@@ -8332,6 +8335,510 @@ static int test_world_7b5_party_companions_summons(void)
             ++carried_synth;
         CHECK(carried_synth < gw->npc_count);
         CHECK(!gw->npcs[carried_synth].dead && gw->npcs[carried_synth].chr_index >= 0);
+    }
+
+    result = 0;
+cleanup:
+    free(buf);
+    inq_world_save_free(&decoded);
+    inq_world_save_free(&save);
+    inq_world_destroy(gw);
+    free(gw);
+    inq_world_destroy(w2);
+    free(w2);
+    inq_world_destroy(w);
+    free(w);
+#undef CHECK_LOG
+    return result;
+}
+
+static int test_combat_stances_resistances_skills(void)
+{
+    const char *gd = NULL;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_world *w2 = NULL;
+    struct inq_world *gw = NULL;
+    struct inq_world_save save = {0};
+    struct inq_world_save decoded = {0};
+    uint8_t *buf = NULL;
+    size_t buf_len = 0u;
+    int result = 1;
+
+#define CHECK_LOG(message)                                                       \
+    do {                                                                         \
+        bool found = false;                                                      \
+        for (size_t line = 0u; line < w->log_count; ++line)                        \
+            found |= strcmp(w->log_lines[line], (message)) == 0;                  \
+        CHECK(found && (message));                                               \
+    } while (0)
+
+    CHECK(w);
+    strcpy(w->level_name, "testarea");
+    strcpy(w->player_name, "Test Paladin");
+    w->active_npc_index = w->trade_npc_index = w->container_obj_index = w->pending_index = -1;
+    w->world_max_x = w->world_max_y = 512;
+    w->hp = w->max_hp = 200;
+    w->mana = w->max_mana = 200;
+    w->stamina = w->max_stamina = 100;
+    w->str = 80;
+    w->level = 1;
+    w->difficulty = 1u;
+
+    struct inq_input_cmd cmd = {.kind = INQ_CMD_COMBAT_STANCE};
+    CHECK(inq_world_combat_stance(w) == INQ_COMBAT_STANCE_BALANCED);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(inq_world_combat_stance(w) == INQ_COMBAT_STANCE_AGGRESSIVE);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(inq_world_combat_stance(w) == INQ_COMBAT_STANCE_DEFENSIVE);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(inq_world_combat_stance(w) == INQ_COMBAT_STANCE_BALANCED);
+
+    cmd.kind = INQ_CMD_REPAIR;
+    CHECK(!w->run_mode);
+    w->move_dir_x = 1;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 5 && w->stamina == 100);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->run_mode);
+    w->tick = 9u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 12 && w->stamina == 99);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(!w->run_mode);
+    CHECK(inq_world_toggle_run_mode(w));
+    w->cha = 25;
+    w->itm_db.items = calloc(2u, sizeof *w->itm_db.items);
+    CHECK(w->itm_db.items);
+    w->itm_db.count = 2u;
+    w->has_itm_db = true;
+    w->itm_db.items[0] = (struct inq_item_def){
+        .name = "TestArmor", .rzo_milli = 1000,
+    };
+    w->itm_db.items[1] = (struct inq_item_def){
+        .name = "TestSword", .type = 2u, .max_durability = 10, .hit_min = 4, .hit_max = 8,
+    };
+    strcpy(w->equip[INQ_EQUIP_ARMOR], "TestArmor");
+    w->tick = 19u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 20 && w->stamina == 96);
+    w->tick = 39u;
+    w->stamina = 3;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 28 && w->stamina == 0 && w->exhausted && !w->run_mode);
+    CHECK(!inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->player_x == 31);
+    w->move_dir_x = 0;
+    w->equip[INQ_EQUIP_ARMOR][0] = '\0';
+    w->stamina = 19;
+    w->tick = 59u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->stamina == 22 && w->exhausted);
+    w->tick = 89u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->stamina == 25 && !w->exhausted && !w->run_mode);
+    CHECK_LOG("Recovered from exhaustion");
+
+    cmd.kind = INQ_CMD_ATTACK_MODE;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->attack_mode);
+    w->objects = calloc(1u, sizeof *w->objects);
+    CHECK(w->objects);
+    w->object_cap = 1u;
+    w->object_count = 1u;
+    w->objects[0] = (struct inq_world_object){
+        .kind = INQ_OBJ_DOOR, .name = "Test door", .map_index = 1u,
+        .x = w->player_x + 16, .interact_x = w->player_x + 16,
+        .locked = true, .lock_difficulty = 3u,
+    };
+    w->pending_kind = INQ_INTERACT_OBJECT;
+    w->pending_index = 0;
+    inq_world_step(w, 800u, 600u);
+    CHECK(!w->objects[0].locked && w->objects[0].opened && w->stamina == 21);
+    CHECK_LOG("Shattered lock!");
+    w->object_count = 0u;
+
+    const uint8_t run_test_stance = w->combat_stance;
+    w->combat_stance = INQ_COMBAT_STANCE_BALANCED;
+    w->run_mode = true;
+    w->stealth_active = false;
+    w->exhausted = false;
+    w->stamina = 50;
+    w->player_moving = false;
+    w->move_dir_x = 0;
+    w->move_dir_y = 0;
+    w->tick = 29u;
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->tick == 30u && w->run_mode && !w->player_moving && w->stamina == 51);
+    /* Keep tick 30 and isolate passive recovery from movement drain. */
+    w->player_moving = true;
+    w->stamina = 50;
+    inq_world_combat_tick(w);
+    CHECK(w->stamina <= 50);
+    w->run_mode = false;
+    w->player_moving = false;
+    w->combat_stance = run_test_stance;
+
+    w->npc_count = 1u;
+    struct inq_world_npc *npc = &w->npcs[0];
+    const struct inq_world_npc target = {
+        .id = "Target", .map_index = 2u, .chr_index = -1,
+        .x = w->player_x + 40, .x_q16 = (int64_t)(w->player_x + 40) * 65536, .level = 1, .hp = 500, .max_hp = 500, .attack_cd = 100u,
+    };
+    *npc = target;
+    w->pending_kind = INQ_INTERACT_NPC;
+    w->pending_index = 0;
+    inq_world_step(w, 800u, 600u);
+    CHECK(npc->hostile && npc->hp < npc->max_hp);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(!w->attack_mode);
+
+    *npc = target;
+    npc->armor = 1000;
+    strcpy(w->equip[INQ_EQUIP_WEAPON], "TestSword");
+    int32_t dur_before = 0, dur_after = 0;
+    (void)inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur_before, NULL);
+    CHECK(dur_before == 10);
+    w->attack_cd = 0;
+    w->combat_rng = 1u; /* First percentile roll is 65, above the 15% hit floor. */
+    w->log_count = 0u;
+    CHECK(inq_world_player_attack_rating(w) < npc->armor);
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(npc->hp == npc->max_hp);
+    CHECK_LOG("Missed!");
+    CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur_after, NULL));
+    CHECK(dur_after == dur_before - 1);
+    CHECK(inq_world_set_equip_durability(w, INQ_EQUIP_WEAPON, dur_before, dur_before));
+    w->equip[INQ_EQUIP_WEAPON][0] = '\0';
+    npc->armor = 0;
+    w->attack_cd = 0;
+    w->combat_rng = 1u;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(npc->hp < npc->max_hp);
+
+    static const struct {
+        enum inq_player_class player_class;
+        uint32_t spell_id;
+    } attacks[INQ_DMG_TYPE_COUNT] = {
+        [INQ_DMG_PHYSICAL] = {INQ_CLASS_PALADIN, 0u},
+        [INQ_DMG_FIRE] = {INQ_CLASS_PALADIN, 59u},
+        [INQ_DMG_FROST] = {INQ_CLASS_PRIEST, 15u},
+        [INQ_DMG_LIGHTNING] = {INQ_CLASS_PALADIN, 36u},
+        [INQ_DMG_POISON] = {INQ_CLASS_THIEF, 12u},
+        [INQ_DMG_MAGIC] = {INQ_CLASS_PALADIN, 69u},
+    };
+    w->tick = 1u;
+    w->intel = 20;
+    for (size_t type = 0u; type < INQ_DMG_TYPE_COUNT; ++type) {
+        int32_t damage[2];
+        w->player_class = attacks[type].player_class;
+        for (size_t pass = 0u; pass < 2u; ++pass) {
+            *npc = target;
+            npc->hostile = true;
+            npc->combat_state = INQ_NPC_CHASE;
+            npc->resists[type] = pass == 0u ? 0 : 50;
+            w->attack_cd = 0;
+            w->combat_rng = 1u; /* Passes the separate Magic Resist roll at 50 resistance. */
+            if (type == INQ_DMG_PHYSICAL) {
+                CHECK(inq_world_combat_attack_npc(w, 0u));
+            } else {
+                w->mana = w->max_mana;
+                CHECK(inq_world_cast_spell_by_id(w, attacks[type].spell_id, npc->x, npc->y));
+                for (unsigned tick = 0u; tick < 12u; ++tick)
+                    inq_world_combat_tick(w);
+            }
+            damage[pass] = npc->max_hp - npc->hp;
+        }
+        CHECK(damage[0] >= 2 && damage[1] == damage[0] / 2);
+    }
+
+    *npc = target;
+    npc->hostile = true;
+    npc->resists[INQ_DMG_MAGIC] = 100;
+    w->mana = w->max_mana;
+    w->combat_rng = 2u; /* First percentile roll is 10, below the 50% spell evade rate. */
+    w->log_count = 0u;
+    CHECK(inq_world_cast_spell_by_id(w, 36u, npc->x, npc->y));
+    for (unsigned tick = 0u; tick < 12u; ++tick)
+        inq_world_combat_tick(w);
+    CHECK(npc->hp == npc->max_hp);
+    CHECK_LOG("Resisted!");
+
+    inq_world_combat_gain_exp(w, 250);
+    CHECK(w->level == 2 && inq_world_skill_points(w) == 2 && w->max_stamina == 104);
+    CHECK(inq_world_add_skill_points(w, 100));
+    const int32_t base_hp = w->max_hp;
+    const int32_t base_stamina = w->max_stamina;
+    for (int32_t rank = 0; rank < 20; ++rank) {
+        const int32_t points = inq_world_skill_points(w);
+        CHECK(inq_world_spend_skill(w, "sturdiness"));
+        CHECK(inq_world_sturdiness_skill(w) == rank + 1);
+        CHECK(inq_world_skill_points(w) == points - (1 + rank / 5));
+        CHECK(w->max_hp == base_hp + (rank + 1) * 8);
+        CHECK(w->max_stamina == base_stamina + (rank >= 10 ? 5 : 0));
+    }
+    CHECK(!inq_world_spend_skill(w, "sturdiness"));
+    CHECK(!inq_world_spend_skill(w, "wisdom"));
+    CHECK(!inq_world_spend_skill(w, "agility"));
+    CHECK(inq_world_spend_skill(w, "defense"));
+    CHECK(inq_world_spend_skill(w, "divine_strike"));
+
+    struct inq_world_npc attacker = target;
+    attacker.hostile = true;
+    attacker.attack_min = attacker.attack_max = 100;
+    attacker.attack_cd = 0u;
+    attacker.weapon_accuracy = 100;
+    *npc = attacker;
+    w->hp = 2;
+    w->combat_rng = 1u;
+    CHECK(inq_world_activate_combat_skill(w, 0u));
+    const int32_t defense_stamina = w->stamina;
+    w->log_count = 0u;
+    inq_world_combat_tick(w);
+    CHECK(w->hp == 1 && w->stamina == defense_stamina - 8);
+    CHECK_LOG("Deflected fatal blow!");
+    w->defense_skill_ticks = 0u;
+    w->hp = w->max_hp;
+
+    *npc = target;
+    w->attack_cd = 0;
+    w->combat_rng = 1u; /* Second percentile roll is 19, within the 25% critical chance. */
+    CHECK(inq_world_activate_combat_skill(w, 1u));
+    w->log_count = 0u;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(npc->hp < npc->max_hp && npc->state_ticks == 18u);
+    CHECK_LOG("Critical hit!");
+
+    *npc = target;
+    w->divine_strike_ticks = 100u;
+    npc->resists[INQ_DMG_PHYSICAL] = 100;
+    npc->state_ticks = 5u;
+    w->attack_cd = 0;
+    w->combat_rng = 1u; /* Repeat the strike's critical roll against the immune target. */
+    w->log_count = 0u;
+    CHECK(inq_world_combat_attack_npc(w, 0u));
+    CHECK(npc->hp == npc->max_hp);
+    CHECK_LOG("Immune!");
+    CHECK(npc->state_ticks == 5u);
+    w->divine_strike_ticks = 0u;
+
+    w->player_class = INQ_CLASS_PRIEST;
+    CHECK(!inq_world_spend_skill(w, "defense"));
+    CHECK(!inq_world_spend_skill(w, "agility"));
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell(w, 0u, w->player_x, w->player_y));
+    const int32_t base_cost = w->max_mana - w->mana;
+    CHECK(inq_world_spend_skill(w, "wisdom"));
+    w->mana = w->max_mana;
+    CHECK(inq_world_cast_spell(w, 0u, w->player_x, w->player_y));
+    CHECK(base_cost == 10 && w->max_mana - w->mana == 9);
+
+    *npc = attacker;
+    inq_world_combat_tick(w);
+    CHECK(w->hp == w->max_hp - 100);
+    CHECK(inq_world_spend_skill(w, "flagellantism"));
+    *npc = attacker;
+    w->hp = w->max_hp;
+    inq_world_combat_tick(w);
+    CHECK(w->hp == w->max_hp - 99 && npc->hp == npc->max_hp);
+
+    CHECK(inq_world_set_combat_stance(w, INQ_COMBAT_STANCE_DEFENSIVE));
+    attacker.weapon_accuracy = 32;
+    *npc = attacker;
+    w->hp = w->max_hp;
+    w->combat_rng = 2u; /* A roll of 10 falls between the 8% and 12% parry chances. */
+    inq_world_combat_tick(w);
+    CHECK(w->hp < w->max_hp);
+    CHECK(inq_world_spend_skill(w, "holy_aura"));
+    CHECK(inq_world_spend_skill(w, "holy_aura"));
+    *npc = attacker;
+    w->hp = w->max_hp;
+    w->combat_rng = 2u;
+    w->log_count = 0u;
+    inq_world_combat_tick(w);
+    CHECK(w->hp == w->max_hp);
+    CHECK_LOG("Parried!");
+
+    w->player_class = INQ_CLASS_THIEF;
+    CHECK(!inq_world_spend_skill(w, "wisdom"));
+    CHECK(!inq_world_spend_skill(w, "divine_strike"));
+    CHECK(inq_world_spend_skill(w, "agility"));
+    CHECK(inq_world_set_combat_stance(w, INQ_COMBAT_STANCE_BALANCED));
+    attacker.weapon_accuracy = 0;
+    *npc = attacker;
+    w->combat_rng = 2u;
+    w->log_count = 0u;
+    inq_world_combat_tick(w);
+    CHECK(w->hp == w->max_hp && npc->hp == npc->max_hp - 25);
+    CHECK_LOG("Dodged!");
+
+    static const struct {
+        enum inq_player_class player_class;
+        size_t count;
+        const char *key;
+    } class_skills[] = {
+        {INQ_CLASS_PALADIN, 14u, "defense"},
+        {INQ_CLASS_PRIEST, 14u, "wisdom"},
+        {INQ_CLASS_THIEF, 13u, "agility"},
+    };
+    CHECK(inq_world_add_skill_points(w, 3));
+    for (size_t cls = 0u; cls < sizeof class_skills / sizeof class_skills[0]; ++cls) {
+        w->player_class = class_skills[cls].player_class;
+        const size_t count = inq_world_class_skill_count(w);
+        CHECK(count == class_skills[cls].count);
+        size_t skill_index = count;
+        for (size_t i = 0u; i < count; ++i) {
+            const char *key = inq_world_class_skill_key(w, i);
+            CHECK(key && inq_world_class_skill_label(w, i));
+            if (strcmp(key, class_skills[cls].key) == 0)
+                skill_index = i;
+        }
+        CHECK(inq_world_class_skill_key(w, count) == NULL);
+        CHECK(!inq_world_spend_class_skill(w, count));
+        CHECK(skill_index < count);
+        const int32_t rank = inq_world_skill_rank(w, class_skills[cls].key);
+        const int32_t points = inq_world_skill_points(w);
+        CHECK(inq_world_spend_class_skill(w, skill_index));
+        CHECK(inq_world_skill_rank(w, class_skills[cls].key) == rank + 1);
+        CHECK(inq_world_skill_points(w) == points - inq_world_skill_upgrade_cost(rank));
+    }
+
+    w->player_class = INQ_CLASS_PALADIN;
+    CHECK(inq_world_set_combat_stance(w, INQ_COMBAT_STANCE_DEFENSIVE));
+    CHECK(inq_world_toggle_attack_mode(w));
+    CHECK(inq_world_defense_skill(w) >= 1 && inq_world_divine_strike_skill(w) >= 1);
+    w->stamina = w->max_stamina;
+    cmd = (struct inq_input_cmd){.kind = INQ_CMD_SKILL_DEFENSE};
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->defense_skill_ticks > 0u);
+    cmd = (struct inq_input_cmd){.kind = INQ_CMD_SKILL_STRIKE};
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->divine_strike_ticks > 0u);
+    CHECK(inq_world_toggle_run_mode(w));
+    if (w->mana > w->max_mana)
+        w->mana = w->max_mana;
+    if (w->stamina > w->max_stamina)
+        w->stamina = w->max_stamina;
+    w2 = calloc(1u, sizeof *w2);
+    CHECK(w2);
+    strcpy(w2->level_name, w->level_name);
+    w2->world_max_x = w->world_max_x;
+    w2->world_max_y = w->world_max_y;
+    for (size_t pass = 0u; pass < 2u; ++pass) {
+        if (pass == 1u) {
+            CHECK(inq_world_toggle_run_mode(w));
+            w->exhausted = true;
+            w->stamina = 1;
+        }
+        CHECK(inq_world_save_capture(w, &save));
+        CHECK(inq_world_save_encode(&save, NULL, &buf, &buf_len));
+        CHECK(buf && inq_world_save_decode(buf, buf_len, INQ_SAVE_MODE_CLASSIC, &decoded, NULL));
+        CHECK(inq_world_save_restore(w2, &decoded, 800u, 600u));
+        CHECK(w2->combat_stance == INQ_COMBAT_STANCE_DEFENSIVE && w2->attack_mode);
+        CHECK(w2->run_mode == w->run_mode && w2->exhausted == w->exhausted);
+        CHECK(w2->defense_skill_ticks == w->defense_skill_ticks &&
+              w2->divine_strike_ticks == w->divine_strike_ticks);
+        CHECK(w2->stamina == w->stamina && w2->max_stamina == w->max_stamina);
+        free(buf);
+        buf = NULL;
+        inq_world_save_free(&decoded);
+        inq_world_save_free(&save);
+    }
+
+    CHECK(inq_world_set_combat_stance(w, INQ_COMBAT_STANCE_BALANCED));
+    w->defense_skill_ticks = 0u;
+    w->divine_strike_ticks = 0u;
+    w->buff_shield_ticks = 0u;
+    w->exhausted = false;
+    w->dex = 0;
+    CHECK(inq_world_set_skill(w, "flagellant", 0));
+    w->itm_db.items[0].quality = 40;
+    w->itm_db.items[0].max_durability = 10;
+
+    struct inq_world_npc fire_attacker = attacker;
+    fire_attacker.attack_dmg_type = INQ_DMG_FIRE;
+    fire_attacker.weapon_accuracy = 1000;
+    const struct inq_world_object fire_trap = {
+        .kind = INQ_OBJ_CONTAINER, .name = "Fire trap", .map_index = 3u,
+        .trapped = true, .trap_kind = INQ_DMG_FIRE, .trap_damage = 100, .trap_difficulty = 200u,
+    };
+    for (size_t pass = 0u; pass < 2u; ++pass) {
+        const int32_t skill_rank = pass == 0u ? 0 : 5;
+        w->con = pass == 0u ? 0 : 40;
+        w->intel = pass == 0u ? 0 : 30;
+        CHECK(inq_world_set_skill(w, "armor", skill_rank));
+        CHECK(inq_world_set_skill(w, "holy_protection", skill_rank));
+        const int32_t resist[INQ_DMG_TYPE_COUNT] = {
+            [INQ_DMG_PHYSICAL] = 2 * skill_rank,
+            [INQ_DMG_FIRE] = 3 * skill_rank,
+            [INQ_DMG_FROST] = 3 * skill_rank,
+            [INQ_DMG_LIGHTNING] = 3 * skill_rank,
+            [INQ_DMG_POISON] = w->con / 2 + 25, /* Rank 20 Sturdiness. */
+            [INQ_DMG_MAGIC] = w->intel + 3 * skill_rank,
+        };
+        for (size_t armored = 0u; armored < 2u; ++armored) {
+            if (armored == 0u)
+                w->equip[INQ_EQUIP_ARMOR][0] = '\0';
+            else
+                strcpy(w->equip[INQ_EQUIP_ARMOR], "TestArmor");
+            for (enum inq_damage_type dt = INQ_DMG_PHYSICAL; dt <= INQ_DMG_MAGIC; ++dt) {
+                int32_t raw = 100;
+                if (armored != 0u && dt == INQ_DMG_PHYSICAL)
+                    raw -= (40 + skill_rank) / 4;
+                const int32_t expected = raw * (100 - resist[dt]) / 100;
+                w->hp = w->max_hp;
+                CHECK(inq_world_combat_damage_player(w, 100, dt, false, 0u) == expected);
+                CHECK(w->hp == w->max_hp - expected);
+            }
+        }
+
+        const int32_t fire_damage = 100 * (100 - resist[INQ_DMG_FIRE]) / 100;
+        (void)inq_world_get_equip_durability(w, INQ_EQUIP_ARMOR, &dur_before, NULL);
+        CHECK(dur_before == 10);
+        *npc = fire_attacker;
+        w->hp = w->max_hp;
+        w->combat_rng = 1u;
+        w->object_count = 0u;
+        inq_world_combat_tick(w);
+        CHECK(w->hp == w->max_hp - fire_damage);
+        (void)inq_world_get_equip_durability(w, INQ_EQUIP_ARMOR, &dur_after, NULL);
+        CHECK(dur_after == dur_before);
+
+        w->object_count = 1u;
+        w->objects[0] = fire_trap;
+        w->hp = w->max_hp;
+        CHECK(!inq_world_disarm_object_trap(w, 0u));
+        CHECK(!w->objects[0].trapped && w->hp == w->max_hp - fire_damage);
+    }
+    w->equip[INQ_EQUIP_ARMOR][0] = '\0';
+    w->object_count = 0u;
+    w->hp = w->max_hp;
+
+    CHECK(probe_gamedata("01_levels.dat", &gd) == 0);
+    if (gd) {
+        gw = calloc(1u, sizeof *gw);
+        CHECK(gw);
+        CHECK(inq_world_init(gw, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+        CHECK(gw->has_itm_db);
+        bool has_rzo = false;
+        bool has_rza = false;
+        for (size_t i = 0u; i < gw->itm_db.count; ++i) {
+            has_rzo |= gw->itm_db.items[i].rzo_milli != 0;
+            has_rza |= gw->itm_db.items[i].rza_milli != 0;
+        }
+        CHECK(has_rzo && has_rza);
+        static const char *const other_levels[] = {"gatzburg_vychod", "arc1", "kes1a"};
+        bool has_resists = false;
+        for (size_t level = 0u; ; ++level) {
+            for (size_t i = 0u; i < gw->npc_count; ++i) {
+                for (size_t type = 0u; type < INQ_DMG_TYPE_COUNT; ++type)
+                    has_resists |= gw->npcs[i].resists[type] != 0;
+            }
+            if (has_resists || level == sizeof other_levels / sizeof other_levels[0])
+                break;
+            CHECK(inq_world_change_level(gw, other_levels[level], false, 0, 0, 800u, 600u));
+        }
+        CHECK(has_resists);
     }
 
     result = 0;

@@ -67,7 +67,11 @@ enum inq_cmd_kind {
     INQ_CMD_TEXT_CLEAR,
     INQ_CMD_STEALTH_TOGGLE,
     INQ_CMD_STEAL_TOGGLE,
-    INQ_CMD_PARTY_HELP
+    INQ_CMD_PARTY_HELP,
+    INQ_CMD_COMBAT_STANCE,
+    INQ_CMD_ATTACK_MODE,
+    INQ_CMD_SKILL_DEFENSE,
+    INQ_CMD_SKILL_STRIKE
 };
 
 /** Tick-stamped logical command consumed by sim and UI. */
@@ -113,7 +117,11 @@ enum inq_key_code {
     INQ_KEY_DELETE,
     INQ_KEY_E,
     INQ_KEY_H,
-    INQ_KEY_X
+    INQ_KEY_X,
+    INQ_KEY_T,
+    INQ_KEY_V,
+    INQ_KEY_Q,
+    INQ_KEY_W
 };
 
 enum inq_mouse_button {

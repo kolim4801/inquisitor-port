@@ -10,7 +10,7 @@
 enum { INQ_ITM_MAX_DEPTH = 32 };
 
 enum mode { ITEMS, DESCS, PROJECTILES, SPELLS };
-enum field_kind { NAME, FIXED_TEXT, OWNED_TEXT, SIGNED, FLAGS, BOOLEAN };
+enum field_kind { NAME, FIXED_TEXT, OWNED_TEXT, SIGNED, FIXED_MILLI, FLAGS, BOOLEAN };
 
 struct slice {
     const char *str;
@@ -43,6 +43,8 @@ static const struct field type_fields[] = {
     ITEM("HitMin", SIGNED, hit_min),
     ITEM("HitMax", SIGNED, hit_max),
     ITEM("accuracy", SIGNED, accuracy),
+    ITEM("RZO", FIXED_MILLI, rzo_milli),
+    ITEM("RZA", FIXED_MILLI, rza_milli),
     ITEM("TwoHandedness", BOOLEAN, two_handed),
     ITEM("type", SIGNED, potion_type),
     ITEM("MagicType", SIGNED, magic_type),
@@ -347,6 +349,57 @@ static enum inq_fmt_err store_field(const struct field *field, void *record,
         return copy_fixed(dest, value, field->kind == NAME);
     case OWNED_TEXT:
         return replace_text(dest, value);
+    case FIXED_MILLI: {
+        if (!value.len) {
+            return INQ_FMT_ERR_BAD_DATA;
+        }
+        const char *p = value.str;
+        const char *end = p + value.len;
+        bool neg = (*p == '-');
+        if (neg || *p == '+') {
+            ++p;
+        }
+
+        bool has_digits = false;
+        int64_t whole = 0;
+        while (p != end && *p >= '0' && *p <= '9') {
+            has_digits = true;
+            if (whole < 1000) {
+                whole = whole * 10 + (*p - '0');
+                if (whole > 1000) {
+                    whole = 1000;
+                }
+            }
+            ++p;
+        }
+
+        int64_t frac = 0;
+        if (p != end && *p == '.') {
+            ++p;
+            int weight = 100;
+            while (p != end && *p >= '0' && *p <= '9') {
+                has_digits = true;
+                frac += (*p - '0') * weight;
+                weight /= 10;
+                ++p;
+            }
+        }
+        if (!has_digits || p != end) {
+            return INQ_FMT_ERR_BAD_DATA;
+        }
+
+        int64_t milli = whole * 1000 + frac;
+        if (neg) {
+            milli = -milli;
+        }
+        if (milli < -1000000) {
+            milli = -1000000;
+        } else if (milli > 1000000) {
+            milli = 1000000;
+        }
+        *(int32_t *)dest = (int32_t)milli;
+        return INQ_FMT_OK;
+    }
     case FLAGS: {
         char *end;
         int base = value.len > 2u && value.str[0] == '0' &&

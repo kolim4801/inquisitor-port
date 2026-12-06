@@ -161,6 +161,13 @@ struct visual_snapshot {
     uint8_t world_party_stance;
     bool world_party_forbid_potion;
     uint32_t world_party_count;
+    uint8_t world_combat_stance;
+    bool world_run_mode;
+    bool world_attack_mode;
+    bool world_exhausted;
+    bool world_defense_active;
+    bool world_divine_active;
+    int32_t world_skill_points;
     char world_active_movie[64];
     uint64_t video_frame_seq;
     bool video_paused;
@@ -405,6 +412,13 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_party_stance = ctx->world->party_stance;
         v.world_party_forbid_potion = ctx->world->party_forbid_potion;
         v.world_party_count = (uint32_t)inq_world_party_count(ctx->world);
+        v.world_combat_stance = (uint8_t)ctx->world->combat_stance;
+        v.world_run_mode = ctx->world->run_mode;
+        v.world_attack_mode = ctx->world->attack_mode;
+        v.world_exhausted = ctx->world->exhausted;
+        v.world_defense_active = ctx->world->defense_skill_ticks > 0u;
+        v.world_divine_active = ctx->world->divine_strike_ticks > 0u;
+        v.world_skill_points = inq_world_skill_points(ctx->world);
         snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
                  ctx->world->active_movie);
     }
@@ -443,6 +457,13 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_party_stance != b->world_party_stance ||
           a->world_party_forbid_potion != b->world_party_forbid_potion ||
           a->world_party_count != b->world_party_count ||
+          a->world_combat_stance != b->world_combat_stance ||
+          a->world_run_mode != b->world_run_mode ||
+          a->world_attack_mode != b->world_attack_mode ||
+          a->world_exhausted != b->world_exhausted ||
+          a->world_defense_active != b->world_defense_active ||
+          a->world_divine_active != b->world_divine_active ||
+          a->world_skill_points != b->world_skill_points ||
           strcmp(a->world_active_movie, b->world_active_movie) != 0 ||
           a->world_hotbar_slot != b->world_hotbar_slot))) {
         return false;
@@ -1257,6 +1278,8 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
     } else if (ctx->world && ctx->ui_screen == 1) {
         n = ctx->world->inventory_count > INQ_EQUIP_COUNT
             ? ctx->world->inventory_count : INQ_EQUIP_COUNT;
+    } else if (ctx->world && ctx->ui_screen == 4) {
+        n = inq_world_class_skill_count(ctx->world);
     } else if (ctx->world && ctx->ui_screen == 5) {
         n = INQ_WORLD_PALADIN_SPELLS;
     } else if (ctx->world && ctx->ui_screen == 7) {
@@ -1946,7 +1969,8 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         bool modal_list = (ctx->ui_screen == 7 || ctx->ui_screen == 9);
         int64_t next = (int64_t)ctx->scroll_offset + d * (modal_list ? 1 : 8);
         int32_t min_scroll = modal_list || (ctx->world &&
-            (ctx->ui_screen == 1 || ctx->ui_screen == 2 || ctx->ui_screen == 5)) ? 0 : -120;
+            (ctx->ui_screen == 1 || ctx->ui_screen == 2 ||
+             ctx->ui_screen == 4 || ctx->ui_screen == 5)) ? 0 : -120;
         int32_t max_scroll = world_panel_max_scroll(ctx);
         if (next < min_scroll) next = min_scroll;
         else if (next > max_scroll) next = max_scroll;
@@ -2170,6 +2194,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                         ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
                     if (stat_btn >= 0) {
                         (void)inq_world_spend_stat(ctx->world, (uint8_t)stat_btn);
+                        break;
+                    }
+                    int32_t skill_btn = inq_world_skill_btn_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset, cmd->x, cmd->y);
+                    if (skill_btn >= 0) {
+                        (void)inq_world_spend_class_skill(ctx->world, (size_t)skill_btn);
                         break;
                     }
                 }

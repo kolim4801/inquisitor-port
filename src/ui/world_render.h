@@ -66,6 +66,8 @@ int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint
                                 int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                               int32_t x, int32_t y);
+int32_t inq_world_skill_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                               int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_spell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y);
 
