@@ -1063,3 +1063,237 @@ int32_t inq_tree_sway_offset_px(const struct inq_gfx_ini *gfx, uint64_t instance
     double elapsed = (double)(time_ms % (uint64_t)period) / (double)period;
     return (int32_t)lround(((double)amplitude / 1000.0) * sin(phase + 2.0 * M_PI * elapsed));
 }
+
+void inq_d3dparams_ini_defaults(struct inq_d3dparams_ini *out)
+{
+    if (out)
+        *out = (struct inq_d3dparams_ini){
+            .start_windowed = 1,
+            .initial_screen_width = 800u,
+            .initial_screen_height = 600u,
+            .max_refresh_rate = 100u,
+            .allow_non_pow2_textures = 1,
+            .want_motion_blur = 1,
+            .vertex_buffer_flush_num_vertices = 32u,
+            .max_point_primitive_count = 32u,
+            .max_line_primitive_count = 16u,
+            .max_triangle_primitive_count = 8u,
+            .fullscreen_presentation_interval = UINT32_C(0x80000000)
+        };
+}
+
+static bool d3d_u32_field(struct span s, uint32_t *out)
+{
+    s = trim(s);
+    if (!s.len || s.ptr[0] == '+' || s.ptr[0] == '-')
+        return false;
+    if (s.len < 2 || s.ptr[0] != '0' || (s.ptr[1] != 'x' && s.ptr[1] != 'X'))
+        return unsigned_field(s, out);
+    if (s.len == 2)
+        return false;
+
+    uint32_t value = 0;
+    for (size_t i = 2; i < s.len; ++i) {
+        char c = s.ptr[i];
+        uint32_t digit;
+        if (c >= '0' && c <= '9')
+            digit = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            digit = (uint32_t)(c - 'a') + 10u;
+        else if (c >= 'A' && c <= 'F')
+            digit = (uint32_t)(c - 'A') + 10u;
+        else
+            return false;
+        if (value > (UINT32_MAX - digit) / 16u)
+            return false;
+        value = value * 16u + digit;
+    }
+    *out = value;
+    return true;
+}
+
+static bool d3d_ini_line(struct span line, struct inq_d3dparams_ini *parsed, bool *in_section)
+{
+    for (size_t i = 0; i < line.len; ++i) {
+        char c = line.ptr[i];
+        if (c == '#' || c == ';' || (c == '/' && i + 1 < line.len && line.ptr[i + 1] == '/')) {
+            line.len = i;
+            break;
+        }
+    }
+    line = trim(line);
+    if (!line.len)
+        return true;
+    if (line.ptr[0] == '[') {
+        if (line.len <= 2 || line.ptr[line.len - 1] != ']')
+            return false;
+        struct span section = trim((struct span){line.ptr + 1, line.len - 2});
+        if (!section.len)
+            return false;
+        *in_section = equals_ci(section, "D3D") || equals_ci(section, "D3DParams") ||
+                      equals_ci(section, "Display") || equals_ci(section, "Graphics");
+        return true;
+    }
+    if (!*in_section)
+        return true;
+
+    const char *eq = memchr(line.ptr, '=', line.len);
+    if (!eq)
+        return false;
+    size_t key_len = (size_t)(eq - line.ptr);
+    struct span key = trim((struct span){line.ptr, key_len});
+    if (!key.len)
+        return false;
+    struct span value = {eq + 1, line.len - key_len - 1};
+
+    const struct {
+        const char *name;
+        int *field;
+    } signed_keys[] = {
+        {"StartWindowed", &parsed->start_windowed},
+        {"AllowNonPow2Textures", &parsed->allow_non_pow2_textures},
+        {"WantMotionBlur", &parsed->want_motion_blur}
+    };
+    for (size_t i = 0; i < sizeof signed_keys / sizeof signed_keys[0]; ++i) {
+        if (equals_ci(key, signed_keys[i].name)) {
+            int32_t n;
+            if (!signed_field(value, &n))
+                return false;
+            *signed_keys[i].field = n;
+            return true;
+        }
+    }
+
+    const struct {
+        const char *name;
+        uint32_t *field;
+    } unsigned_keys[] = {
+        {"InitialScreenWidth", &parsed->initial_screen_width},
+        {"InitialScreenHeight", &parsed->initial_screen_height},
+        {"MaxRefreshRate", &parsed->max_refresh_rate},
+        {"VertexBufferFlushNumVertices", &parsed->vertex_buffer_flush_num_vertices},
+        {"MaxPointPrimitiveCount", &parsed->max_point_primitive_count},
+        {"MaxLinePrimitiveCount", &parsed->max_line_primitive_count},
+        {"MaxTrianglePrimitiveCount", &parsed->max_triangle_primitive_count},
+        {"FullScreenPresentationInterval", &parsed->fullscreen_presentation_interval}
+    };
+    for (size_t i = 0; i < sizeof unsigned_keys / sizeof unsigned_keys[0]; ++i) {
+        if (equals_ci(key, unsigned_keys[i].name))
+            return d3d_u32_field(value, unsigned_keys[i].field);
+    }
+    return true;
+}
+
+enum inq_fmt_err inq_d3dparams_ini_parse(const uint8_t *buf, size_t len,
+                                        struct inq_d3dparams_ini *out)
+{
+    if (!out)
+        return INQ_FMT_ERR_INVALID_ARG;
+    inq_d3dparams_ini_defaults(out);
+    if (!buf)
+        return INQ_FMT_ERR_INVALID_ARG;
+    if (len > INQ_XML2_MAX_BYTES)
+        return INQ_FMT_ERR_OVERFLOW;
+    if (len >= 3 && buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf) {
+        buf += 3;
+        len -= 3;
+    }
+
+    char *clean = malloc(len + 1u);
+    if (!clean)
+        return INQ_FMT_ERR_OOM;
+
+    bool in_block = false;
+    bool in_line = false;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t c = buf[i];
+        if (c == 0)
+            goto bad_data;
+        if (in_block) {
+            if (i + 1 < len && c == '*' && buf[i + 1] == '/') {
+                clean[i] = ' ';
+                clean[++i] = ' ';
+                in_block = false;
+            } else {
+                clean[i] = (c == '\r' || c == '\n') ? (char)c : ' ';
+            }
+        } else if (in_line) {
+            if (c == '\r' || c == '\n') {
+                in_line = false;
+                clean[i] = (char)c;
+            } else {
+                clean[i] = ' ';
+            }
+        } else if (i + 1 < len && c == '/' && buf[i + 1] == '*') {
+            clean[i] = ' ';
+            clean[++i] = ' ';
+            in_block = true;
+        } else if (c == '#' || c == ';' ||
+                   (i + 1 < len && c == '/' && buf[i + 1] == '/')) {
+            clean[i] = ' ';
+            if (c == '/')
+                clean[++i] = ' ';
+            in_line = true;
+        } else {
+            clean[i] = (char)c;
+        }
+    }
+    if (in_block)
+        goto bad_data;
+    clean[len] = '\0';
+
+    struct inq_d3dparams_ini parsed = *out;
+    bool in_section = true;
+    for (size_t pos = 0; pos < len;) {
+        size_t start = pos;
+        while (pos < len && clean[pos] != '\n' && clean[pos] != '\r')
+            ++pos;
+        struct span line = {clean + start, pos - start};
+        if (!d3d_ini_line(line, &parsed, &in_section))
+            goto bad_data;
+        if (pos < len) {
+            if (clean[pos] == '\r' && pos + 1 < len && clean[pos + 1] == '\n')
+                pos += 2;
+            else
+                ++pos;
+        }
+    }
+
+    free(clean);
+    *out = parsed;
+    return INQ_FMT_OK;
+
+bad_data:
+    free(clean);
+    return INQ_FMT_ERR_BAD_DATA;
+}
+
+bool inq_d3dparams_wants_vsync(const struct inq_d3dparams_ini *d3d)
+{
+    return d3d != NULL && d3d->fullscreen_presentation_interval != 0u &&
+           d3d->fullscreen_presentation_interval != UINT32_C(0x80000000);
+}
+
+void inq_settings_apply_d3dparams(struct inq_settings *cfg,
+                                 const struct inq_d3dparams_ini *d3d,
+                                 bool apply_display)
+{
+    if (!cfg || !d3d || !apply_display)
+        return;
+
+    cfg->fullscreen = (d3d->start_windowed == 0);
+    if (d3d->initial_screen_width > 0u || d3d->initial_screen_height > 0u) {
+        uint32_t w = d3d->initial_screen_width > 0u ? d3d->initial_screen_width : cfg->width;
+        uint32_t h = d3d->initial_screen_height > 0u ? d3d->initial_screen_height : cfg->height;
+        if (w < 800u)
+            w = 800u;
+        else if (w > 7680u)
+            w = 7680u;
+        if (h < 600u)
+            h = 600u;
+        else if (h > 4320u)
+            h = 4320u;
+        cfg->width = w;
+        cfg->height = h;
+    }
+}

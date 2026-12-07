@@ -127,7 +127,8 @@ enum inq_world_ui_action {
     INQ_WORLD_UI_TRADE,
     INQ_WORLD_UI_PLAY_MOVIE,
     INQ_WORLD_UI_QUIT_GAME,
-    INQ_WORLD_UI_CONTAINER
+    INQ_WORLD_UI_CONTAINER,
+    INQ_WORLD_UI_BOOK
 };
 
 struct inq_world_travel_target {
@@ -442,6 +443,12 @@ struct inq_world_pro_entry {
     bool missing;
 };
 
+enum {
+    INQ_AUTOMAP_FOG_W = 32u,
+    INQ_AUTOMAP_FOG_H = 24u,
+    INQ_AUTOMAP_FOG_BYTES = (INQ_AUTOMAP_FOG_W * INQ_AUTOMAP_FOG_H) / 8u
+};
+
 struct inq_world {
     struct inq_vfs *vfs;
     struct inq_img_cache *img_cache;
@@ -624,6 +631,27 @@ struct inq_world {
     uint8_t muc_anim_device;
     uint8_t muc_anim_kind;
     uint16_t hazard_tick_cd;
+    struct inq_gfx_ini gfx_ini;
+    bool has_gfx_ini;
+    bool has_map_mapping;
+    int32_t map_w1x, map_w1y, map_m1x, map_m1y;
+    int32_t map_w2x, map_w2y, map_m2x, map_m2y;
+    uint8_t automap_fog[INQ_AUTOMAP_FOG_BYTES];
+    uint8_t map_mode; /* 0=local automap, 1=Ultherst world map */
+    struct inq_lgfx worldmap_gfx;
+    bool has_worldmap_gfx;
+    bool worldmap_gfx_tried;
+    struct inq_lgfx automap_back_gfx;
+    bool has_automap_back_gfx;
+    uint8_t act_banner; /* 0=none, 1..3=Act I..III chapter banner */
+    bool act_banner_pending;
+    int32_t act_scroll;
+    struct inq_lgfx act_gfx;
+    uint8_t act_gfx_act;
+    bool has_act_gfx;
+    bool book_open;
+    char book_item_id[51];
+    int32_t book_scroll;
 };
 
 struct inq_world_save {
@@ -997,6 +1025,26 @@ bool inq_world_add_skill_points(struct inq_world *w, int32_t delta);
 
 bool inq_world_npc_has_spell(const struct inq_world_npc *npc, uint32_t spell_id);
 bool inq_world_npc_is_fleeing(const struct inq_world_npc *npc);
+
+bool inq_world_load_gfx_ini(struct inq_world *w, const char *path);
+int32_t inq_world_tree_sway_px(const struct inq_world *w, uint64_t instance_seed, uint64_t time_ms);
+bool inq_world_item_is_readable(const struct inq_world *w, size_t inv_idx);
+bool inq_world_open_book(struct inq_world *w, size_t inv_idx);
+void inq_world_close_book(struct inq_world *w);
+const char *inq_world_book_title(const struct inq_world *w);
+const char *inq_world_book_body(const struct inq_world *w);
+void inq_world_automap_world_to_uv(const struct inq_world *w, int32_t wx, int32_t wy,
+                                   int32_t *out_mx, int32_t *out_my);
+void inq_world_reveal_automap(struct inq_world *w, int32_t wx, int32_t wy);
+bool inq_world_automap_cell_revealed(const struct inq_world *w, uint32_t gx, uint32_t gy);
+bool inq_world_ensure_worldmap_gfx(struct inq_world *w);
+bool inq_world_ensure_act_gfx(struct inq_world *w, uint8_t act);
+bool inq_world_open_act_banner(struct inq_world *w, uint8_t act);
+uint8_t inq_world_take_act_banner(struct inq_world *w);
+void inq_world_close_act_banner(struct inq_world *w);
+const char *inq_world_level_display_name(const struct inq_world *w, const char *level_name);
+bool inq_world_travel_to_target(struct inq_world *w, const char *level_name,
+                                uint32_t vw, uint32_t vh);
 
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,

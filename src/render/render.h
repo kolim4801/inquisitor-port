@@ -124,6 +124,9 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
 /** Compute canonical little-endian FNV-1a/64 digest of fb dimensions and pixels. */
 uint64_t inq_sw_fb_digest(const struct inq_sw_fb *fb);
 
+/** Hint SDL render vsync policy before creating a renderer (from d3dparams.ini). */
+void inq_renderer_set_vsync_hint(bool enable);
+
 /** Create GLES2 or software renderer with D-014 800x600 defaults and AUTO fallback. */
 struct inq_renderer *inq_renderer_create(void *native_sdl_window,
                                          enum inq_renderer_backend requested,

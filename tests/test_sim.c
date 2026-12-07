@@ -388,6 +388,7 @@ static int test_enemy_and_companion_ai_and_loot(void);
 static int test_inquisition_torture_and_trials(void);
 static int test_three_class_acts_and_endings(void);
 static int test_map_scripts_switches_hazards_and_minecart(void);
+static int test_l309_books_maps_ini(void);
 
 int main(void)
 {
@@ -875,6 +876,7 @@ int main(void)
     CHECK(test_inquisition_torture_and_trials() == 0);
     CHECK(test_three_class_acts_and_endings() == 0);
     CHECK(test_map_scripts_switches_hazards_and_minecart() == 0);
+    CHECK(test_l309_books_maps_ini() == 0);
     return 0;
 }
 
@@ -10436,6 +10438,176 @@ cleanup:
     inq_world_save_free(&haz_sv);
     inq_world_destroy(gw);
     free(gw);
+    inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static int test_l309_books_maps_ini(void)
+{
+    int result = 1;
+    struct inq_world *w = NULL;
+    struct inq_world *w2 = NULL;
+    struct inq_world_save sv = {0};
+
+    w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    CHECK(!inq_world_load_gfx_ini(NULL, NULL));
+    CHECK(!inq_world_load_gfx_ini(w, "missing-l309-test/GFX.ini"));
+    const int32_t default_sway = inq_world_tree_sway_px(NULL, 1u, 50u);
+    CHECK(inq_world_tree_sway_px(NULL, 1u, 50u) == default_sway);
+    CHECK(!inq_world_automap_cell_revealed(w, INQ_AUTOMAP_FOG_W, 0u));
+    CHECK(!inq_world_open_act_banner(w, 0u));
+    CHECK(!inq_world_open_act_banner(w, 4u));
+    CHECK(inq_world_open_act_banner(w, 2u));
+    CHECK(inq_world_take_act_banner(w) == 2u);
+    CHECK(inq_world_take_act_banner(w) == 0u);
+    CHECK(w->act_banner == 2u);
+    inq_world_close_act_banner(w);
+    CHECK(w->act_banner == 0u);
+    CHECK(strcmp(inq_world_level_display_name(w, NULL), "") == 0);
+
+    w->has_map_mapping = true;
+    w->map_w1x = 100;
+    w->map_w1y = 200;
+    w->map_m1x = 10;
+    w->map_m1y = 20;
+    w->map_w2x = 500;
+    w->map_w2y = 600;
+    w->map_m2x = 410;
+    w->map_m2y = 420;
+    int32_t mx = 0;
+    int32_t my = 0;
+    inq_world_automap_world_to_uv(w, 100, 200, &mx, &my);
+    CHECK(mx == 10 && my == 20);
+    inq_world_automap_world_to_uv(w, 500, 600, &mx, &my);
+    CHECK(mx == 410 && my == 420);
+
+    inq_world_destroy(w);
+    free(w);
+    w = NULL;
+
+    const char *gd = NULL;
+    CHECK(probe_gamedata("01_levels.dat", &gd) == 0);
+    if (!gd) {
+        result = 0;
+        goto cleanup;
+    }
+
+    w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    CHECK(inq_world_init(w, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+    CHECK(w->has_gfx_ini && w->gfx_ini.tree_anim_basic_swing == 14000 &&
+          w->gfx_ini.create_log_file == 0);
+    const int32_t sway = inq_world_tree_sway_px(w, 7u, 1000u);
+    CHECK(inq_world_tree_sway_px(w, 7u, 1000u) == sway);
+    CHECK(inq_world_level_display_name(w, "hillbrandt")[0] != '\0');
+
+    size_t c0 = 0u;
+    for (uint32_t y = 0u; y < INQ_AUTOMAP_FOG_H; ++y) {
+        for (uint32_t x = 0u; x < INQ_AUTOMAP_FOG_W; ++x)
+            c0 += inq_world_automap_cell_revealed(w, x, y);
+    }
+    CHECK(c0 > 0u);
+    inq_world_reveal_automap(w, 200, 200);
+    size_t c1 = 0u;
+    for (uint32_t y = 0u; y < INQ_AUTOMAP_FOG_H; ++y) {
+        for (uint32_t x = 0u; x < INQ_AUTOMAP_FOG_W; ++x)
+            c1 += inq_world_automap_cell_revealed(w, x, y);
+    }
+    CHECK(c1 > c0);
+
+    /* F-010: Lore Book Reader. */
+    CHECK(inq_world_add_inventory(w, "KronikaKillian", NULL, 1u));
+    const size_t idx = w->inventory_count - 1u;
+    CHECK(inq_world_item_is_readable(w, idx));
+    CHECK(inq_world_use_or_equip_inv(w, idx));
+    CHECK(idx < w->inventory_count && w->inventory[idx].count == 1u);
+    CHECK(w->book_open);
+    CHECK(inq_world_take_ui_action(w) == INQ_WORLD_UI_BOOK);
+    CHECK(inq_world_book_title(w)[0] != '\0');
+    CHECK(inq_world_book_body(w)[0] != '\0');
+    inq_world_close_book(w);
+    CHECK(!w->book_open);
+    CHECK(inq_world_set_inv_unidentified(w, idx, true));
+    CHECK(!inq_world_item_is_readable(w, idx) && !inq_world_open_book(w, idx));
+    CHECK(inq_world_set_inv_unidentified(w, idx, false));
+
+    CHECK(inq_world_add_inventory(w, "MagickaKniha1", NULL, 1u));
+    const size_t m_idx = w->inventory_count - 1u;
+    CHECK(inq_world_item_is_readable(w, m_idx));
+    CHECK(inq_world_open_book(w, m_idx));
+    CHECK(w->book_open && m_idx < w->inventory_count && w->inventory[m_idx].count == 1u);
+    inq_world_close_book(w);
+    (void)inq_world_take_ui_action(w);
+    CHECK(!inq_world_magic_school_unlocked(w, INQ_MAGIC_DIVINE));
+    CHECK(inq_world_use_or_equip_inv(w, m_idx));
+    CHECK(inq_world_magic_school_unlocked(w, INQ_MAGIC_DIVINE));
+    CHECK(w->inventory_count == m_idx);
+
+    /* F-025: World map travel, calibration and act banners. */
+    CHECK(!inq_world_travel_to_target(w, "gatzburg_vychod", 800u, 600u));
+    CHECK(inq_world_script_var_set(w, "", "_vislevel_gatzburg_vychod", 1));
+    CHECK(inq_world_travel_to_target(w, "gatzburg_vychod", 800u, 600u));
+    CHECK(strcmp(w->level_name, "gatzburg_vychod") == 0);
+    CHECK(inq_world_current_act(w) == 2u);
+    CHECK(w->pending_ui_action == INQ_WORLD_UI_NONE);
+    CHECK(inq_world_take_act_banner(w) == 2u);
+    CHECK(inq_world_take_act_banner(w) == 0u);
+
+    inq_world_reveal_automap(w, 200, 200);
+    inq_world_reveal_automap(w, 99999, 99999);
+    const uint64_t d2 = inq_world_digest(w);
+    CHECK(inq_world_save_capture(w, &sv));
+    bool has_fog_flag = false;
+    for (size_t i = 0u; i < sv.script_flag_count; ++i)
+        has_fog_flag |= (strcmp(sv.script_flags[i].scope, "$fog") == 0);
+    CHECK(has_fog_flag);
+
+    w2 = calloc(1u, sizeof *w2);
+    CHECK(w2 != NULL);
+    CHECK(inq_world_init_from_save(w2, gd, &sv, 800u, 600u));
+    CHECK(inq_world_digest(w2) == d2 && !w2->act_banner_pending && !w2->book_open);
+    CHECK(memcmp(w2->automap_fog, w->automap_fog, sizeof w->automap_fog) == 0);
+    CHECK(inq_world_automap_cell_revealed(w2, INQ_AUTOMAP_FOG_W - 1u, INQ_AUTOMAP_FOG_H - 1u));
+    for (size_t i = 0u; i < w2->script_flag_count; ++i)
+        CHECK(strcmp(w2->script_flags[i].scope, "$fog") != 0);
+
+    inq_world_destroy(w2);
+    memset(w2, 0, sizeof *w2);
+    CHECK(inq_world_init(w2, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+    memset(w2->automap_fog, 0xffu, sizeof w2->automap_fog);
+    CHECK(inq_world_save_restore(w2, &sv, 800u, 600u));
+    CHECK(inq_world_digest(w2) == d2 && !w2->act_banner_pending && !w2->book_open);
+    CHECK(memcmp(w2->automap_fog, w->automap_fog, sizeof w->automap_fog) == 0);
+    CHECK(inq_world_automap_cell_revealed(w2, INQ_AUTOMAP_FOG_W - 1u, INQ_AUTOMAP_FOG_H - 1u));
+    for (size_t i = 0u; i < w2->script_flag_count; ++i)
+        CHECK(strcmp(w2->script_flags[i].scope, "$fog") != 0);
+
+    inq_world_destroy(w2);
+    free(w2);
+    w2 = NULL;
+    inq_world_save_free(&sv);
+    sv = (struct inq_world_save){0};
+
+    CHECK(inq_world_change_level(w, "gatzburg_zapad", false, 0, 0, 800u, 600u));
+    CHECK(w->has_map_mapping);
+    inq_world_automap_world_to_uv(w, 5192, 1295, &mx, &my);
+    CHECK(mx == 523 && my == 168);
+    inq_world_automap_world_to_uv(w, 9617, 6285, &mx, &my);
+    CHECK(mx == 925 && my == 627);
+
+    CHECK(inq_world_script_var_set(w, "", "_vislevel_alvaron_sz", 1));
+    CHECK(inq_world_travel_to_target(w, "alvaron_sz", 800u, 600u));
+    CHECK(inq_world_current_act(w) == 3u);
+    CHECK(inq_world_take_act_banner(w) == 3u);
+    CHECK(inq_world_take_act_banner(w) == 0u);
+
+    result = 0;
+cleanup:
+    inq_world_save_free(&sv);
+    inq_world_destroy(w2);
+    free(w2);
     inq_world_destroy(w);
     free(w);
     return result;

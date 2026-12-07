@@ -1125,6 +1125,8 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
     }
     enum inq_equip_slot slot = INQ_EQUIP_COUNT;
     if (def != NULL) {
+        if (def->type == 14u && def->desc && def->desc[0] != '\0')
+            return inq_world_open_book(w, inv_idx);
         if (def->req_level > w->level)
             return false;
         slot = slot_for_type(def->type);

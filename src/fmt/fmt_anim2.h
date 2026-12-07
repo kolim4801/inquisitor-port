@@ -179,4 +179,28 @@ enum inq_fmt_err inq_gfx_ini_parse(const uint8_t *buf, size_t len, struct inq_gf
 int32_t inq_tree_sway_offset_px(const struct inq_gfx_ini *gfx, uint64_t instance_seed,
                                uint64_t time_ms);
 
+struct inq_settings;
+
+struct inq_d3dparams_ini {
+    int start_windowed;
+    uint32_t initial_screen_width;
+    uint32_t initial_screen_height;
+    uint32_t max_refresh_rate;
+    int allow_non_pow2_textures;
+    int want_motion_blur;
+    uint32_t vertex_buffer_flush_num_vertices;
+    uint32_t max_point_primitive_count;
+    uint32_t max_line_primitive_count;
+    uint32_t max_triangle_primitive_count;
+    uint32_t fullscreen_presentation_interval;
+};
+
+void inq_d3dparams_ini_defaults(struct inq_d3dparams_ini *out);
+enum inq_fmt_err inq_d3dparams_ini_parse(const uint8_t *buf, size_t len,
+                                         struct inq_d3dparams_ini *out);
+bool inq_d3dparams_wants_vsync(const struct inq_d3dparams_ini *d3d);
+void inq_settings_apply_d3dparams(struct inq_settings *cfg,
+                                  const struct inq_d3dparams_ini *d3d,
+                                  bool apply_display);
+
 #endif /* INQ_FMT_FMT_ANIM2_H */

@@ -169,6 +169,9 @@ struct visual_snapshot {
     bool world_defense_active;
     bool world_divine_active;
     uint8_t world_spellbook_tab, world_selected_catalog_spell;
+    uint8_t world_map_mode, world_act_banner;
+    bool world_book_open;
+    int32_t world_book_scroll, world_act_scroll;
     uint32_t world_magic_buff_mask;
     int32_t world_skill_points;
     char world_active_movie[64];
@@ -182,6 +185,8 @@ struct interactive_ctx {
     struct inq_settings *cfg;
     struct inq_window *win;
     struct inq_renderer *ren;
+    struct inq_d3dparams_ini d3dparams;
+    bool has_d3dparams;
     bool explicit_settings;
     bool settings_load_failed;
     bool can_save_settings;
@@ -423,6 +428,11 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_divine_active = ctx->world->divine_strike_ticks > 0u;
         v.world_spellbook_tab = ctx->world->spellbook_tab;
         v.world_selected_catalog_spell = ctx->world->selected_catalog_spell;
+        v.world_map_mode = ctx->world->map_mode;
+        v.world_act_banner = ctx->world->act_banner;
+        v.world_book_open = ctx->world->book_open;
+        v.world_book_scroll = ctx->world->book_scroll;
+        v.world_act_scroll = ctx->world->act_scroll;
         v.world_magic_buff_mask = inq_world_magic_buff_mask(ctx->world);
         v.world_skill_points = inq_world_skill_points(ctx->world);
         snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
@@ -471,6 +481,11 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_divine_active != b->world_divine_active ||
           a->world_spellbook_tab != b->world_spellbook_tab ||
           a->world_selected_catalog_spell != b->world_selected_catalog_spell ||
+          a->world_map_mode != b->world_map_mode ||
+          a->world_act_banner != b->world_act_banner ||
+          a->world_book_open != b->world_book_open ||
+          a->world_book_scroll != b->world_book_scroll ||
+          a->world_act_scroll != b->world_act_scroll ||
           a->world_magic_buff_mask != b->world_magic_buff_mask ||
           a->world_skill_points != b->world_skill_points ||
           strcmp(a->world_active_movie, b->world_active_movie) != 0 ||
@@ -1234,6 +1249,20 @@ static bool cutscene_audio_draining(const struct interactive_ctx *ctx)
            inq_audio_cutscene_free_frames(ctx->audio) > 0u;
 }
 
+static void poll_world_act_banner(struct interactive_ctx *ctx, uint64_t at_time_ns)
+{
+    if (!ctx || !ctx->world || ctx->ui_screen == 8 || ctx->static_menu_mode ||
+        ctx->has_tick_limit || inq_world_take_act_banner(ctx->world) == 0u)
+        return;
+
+    if (ctx->world->dlg.active) inq_world_dialogue_close(ctx->world);
+    if (ctx->world->book_open) inq_world_close_book(ctx->world);
+    ctx->world->map_mode = 0u;
+    ctx->world->act_scroll = 0;
+    ctx->ui_screen = 11;
+    sync_overlay_state(ctx, at_time_ns);
+}
+
 static void dismiss_world_overlay(struct interactive_ctx *ctx)
 {
     bool quit_after = false;
@@ -1248,6 +1277,12 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
         ctx->world->active_movie_quit_after = false;
     } else if (ctx->world && ctx->ui_screen == 9) {
         inq_world_container_close(ctx->world);
+    } else if (ctx->world && ctx->ui_screen == 10) {
+        inq_world_close_book(ctx->world);
+    } else if (ctx->world && ctx->ui_screen == 11) {
+        inq_world_close_act_banner(ctx->world);
+    } else if (ctx->world && ctx->ui_screen == 3) {
+        ctx->world->map_mode = 0u;
     }
     if (ctx->world) {
         inq_world_inv_mode_reset(ctx->world);
@@ -1263,7 +1298,7 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
 static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
 {
     int32_t next = (ctx->ui_screen == screen_id) ? 0 : screen_id;
-    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 9) {
+    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 11) {
         bool quit_after = ctx->world && ctx->ui_screen == 8 &&
                           ctx->world->active_movie_quit_after;
         dismiss_world_overlay(ctx);
@@ -1273,6 +1308,8 @@ static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
         inq_world_inv_mode_reset(ctx->world);
     if (ctx->world && next != 0)
         ctx->world->steal_mode = false;
+    if (ctx->world && (ctx->ui_screen == 3 || next == 3))
+        ctx->world->map_mode = 0u;
     ctx->ui_screen = next;
     if (ctx->world) reset_world_panel_scroll(ctx);
 }
@@ -1685,7 +1722,7 @@ static enum quickload_result restore_world_from_save_file(
         ctx->prev_frontend_open = false;
     }
     ctx->ui_menu_index = 0;
-    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 9) {
+    if (ctx->ui_screen >= 6 && ctx->ui_screen <= 11) {
         ctx->world->active_movie_quit_after = false;
         dismiss_world_overlay(ctx);
     }
@@ -1721,7 +1758,7 @@ static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
         if (ctx->world) {
             if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
                                         ctx->cfg->width, ctx->cfg->height)) return QL_FAILED;
-            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 9) {
+            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 11) {
                 ctx->world->active_movie_quit_after = false;
                 dismiss_world_overlay(ctx);
             }
@@ -1779,12 +1816,36 @@ static void toggle_inv_mode(struct inq_world *w, uint8_t target_mode)
     w->inv_mode = (w->inv_mode == target_mode) ? 0u : target_mode;
 }
 
+static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_ns);
+
+static void scroll_world_text(struct interactive_ctx *ctx, int64_t delta)
+{
+    int32_t *offset;
+    int32_t max_scroll;
+    if (ctx->ui_screen == 10) {
+        offset = &ctx->world->book_scroll;
+        max_scroll = inq_world_book_max_scroll(ctx->world, ctx->cfg->width, ctx->cfg->height);
+    } else {
+        offset = &ctx->world->act_scroll;
+        max_scroll = inq_world_act_banner_max_scroll(ctx->world, ctx->cfg->width,
+                                                     ctx->cfg->height);
+    }
+    int64_t next = (int64_t)*offset + delta;
+    if (next < 0) next = 0;
+    else if (next > max_scroll) next = max_scroll;
+    *offset = (int32_t)next;
+}
+
 static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
 {
     switch (cmd->kind) {
     case INQ_CMD_MENU_NAV: {
         int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
         if (ctx->ui_screen == 8) break;
+        if (ctx->world && (ctx->ui_screen == 10 || ctx->ui_screen == 11)) {
+            if (step != 0) scroll_world_text(ctx, step);
+            break;
+        }
         if (ctx->world && (ctx->ui_screen == 7 || ctx->ui_screen == 9)) {
             if (step != 0) {
                 int64_t next = (int64_t)ctx->scroll_offset + step;
@@ -1828,7 +1889,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     }
     case INQ_CMD_MENU_CONFIRM:
-        if (ctx->ui_screen == 8) {
+        if (ctx->ui_screen == 8 || ctx->ui_screen == 10 || ctx->ui_screen == 11) {
             dismiss_world_overlay(ctx);
             break;
         }
@@ -1951,18 +2012,22 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_SCREEN_CHARACTER: toggle_screen(ctx, 4); break;
     case INQ_CMD_SCREEN_SPELLS: toggle_screen(ctx, 5); break;
     case INQ_CMD_SCREEN_NEXT_TAB:
-        if (ctx->ui_screen == 8) break;
-        if (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)
+        if (ctx->ui_screen == 8 || ctx->ui_screen == 11) break;
+        if (ctx->ui_screen >= 6 && ctx->ui_screen <= 10)
             dismiss_world_overlay(ctx);
+        if (ctx->world && ctx->ui_screen == 3)
+            ctx->world->map_mode = 0u;
         if (ctx->world && ctx->ui_screen == 1)
             inq_world_inv_mode_reset(ctx->world);
         ctx->ui_screen = (ctx->ui_screen >= 1 && ctx->ui_screen < 5) ? (ctx->ui_screen + 1) : 1;
         if (ctx->world) reset_world_panel_scroll(ctx);
         break;
     case INQ_CMD_SCREEN_PREV_TAB:
-        if (ctx->ui_screen == 8) break;
-        if (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)
+        if (ctx->ui_screen == 8 || ctx->ui_screen == 11) break;
+        if (ctx->ui_screen >= 6 && ctx->ui_screen <= 10)
             dismiss_world_overlay(ctx);
+        if (ctx->world && ctx->ui_screen == 3)
+            ctx->world->map_mode = 0u;
         if (ctx->world && ctx->ui_screen == 1)
             inq_world_inv_mode_reset(ctx->world);
         ctx->ui_screen = (ctx->ui_screen > 1 && ctx->ui_screen <= 5) ? (ctx->ui_screen - 1) : 5;
@@ -1971,6 +2036,10 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_SCROLL: {
         if (ctx->ui_screen == 8) break;
         int64_t d = (cmd->dy != 0) ? (int64_t)cmd->dy : (int64_t)cmd->dx;
+        if (ctx->world && (ctx->ui_screen == 10 || ctx->ui_screen == 11)) {
+            scroll_world_text(ctx, d);
+            break;
+        }
         if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
             scroll_dialogue(ctx, -d);
             break;
@@ -2016,6 +2085,24 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
             if (ctx->world && ctx->ui_screen == 8) {
                 dismiss_world_overlay(ctx);
+                break;
+            }
+            if (ctx->world && ctx->ui_screen == 10) {
+                int32_t btn = inq_world_book_btn_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                if (btn == INQ_BOOK_BTN_PREV || btn == INQ_BOOK_BTN_NEXT) {
+                    int64_t lines = inq_world_book_page_lines(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height);
+                    scroll_world_text(ctx, btn == INQ_BOOK_BTN_PREV ? -lines : lines);
+                } else if (btn == INQ_BOOK_BTN_CLOSE) {
+                    dismiss_world_overlay(ctx);
+                }
+                break;
+            }
+            if (ctx->world && ctx->ui_screen == 11) {
+                if (inq_world_act_banner_ok_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y))
+                    dismiss_world_overlay(ctx);
                 break;
             }
             if (ctx->world && ctx->ui_screen == 7) {
@@ -2167,6 +2254,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                             }
                         } else {
                             (void)inq_world_use_or_equip_inv(ctx->world, (size_t)inv_row);
+                            (void)apply_world_ui_action(ctx, ctx->last_event_ns);
                         }
                         break;
                     }
@@ -2199,6 +2287,32 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                         int32_t pl = inq_world_journal_detail_page_lines(
                             ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
                         scroll_world_journal(ctx, (int64_t)pl, INT64_C(8));
+                        break;
+                    }
+                }
+                if (ctx->ui_screen == 3) {
+                    int32_t btn = inq_world_map_btn_at(
+                        ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                    if (ctx->world->map_mode == 1u) {
+                        if (btn == INQ_MAP_BTN_BACK) {
+                            ctx->world->map_mode = 0u;
+                            break;
+                        }
+                        char level[sizeof ctx->world->level_name];
+                        if (inq_world_worldmap_target_at(ctx->world, ctx->cfg->width,
+                                                         ctx->cfg->height, cmd->x, cmd->y,
+                                                         level, sizeof level) &&
+                            inq_world_travel_to_target(ctx->world, level, ctx->cfg->width,
+                                                       ctx->cfg->height)) {
+                            ctx->world->map_mode = 0u;
+                            ctx->ui_screen = 0;
+                            reset_world_panel_scroll(ctx);
+                            poll_world_act_banner(ctx, ctx->last_event_ns);
+                        }
+                        break;
+                    }
+                    if (btn == INQ_MAP_BTN_WORLDMAP) {
+                        ctx->world->map_mode = 1u;
                         break;
                     }
                 }
@@ -2265,6 +2379,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                                                      ctx->cfg->height, cmd->x, cmd->y);
                 if (tab >= 1 && tab <= 5) {
                     if (tab != 1) inq_world_inv_mode_reset(ctx->world);
+                    if (tab == 3) ctx->world->map_mode = 0u;
                     ctx->ui_screen = tab;
                     reset_world_panel_scroll(ctx);
                 }
@@ -2298,7 +2413,20 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_SECONDARY_ACTION:
         if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
-            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 8) {
+            if (ctx->world && ctx->ui_screen == 1) {
+                int32_t row = inq_world_inv_row_at(ctx->world, ctx->cfg->width,
+                                                   ctx->cfg->height, ctx->scroll_offset,
+                                                   cmd->x, cmd->y);
+                if (row >= 0 && inq_world_open_book(ctx->world, (size_t)row)) {
+                    (void)apply_world_ui_action(ctx, ctx->last_event_ns);
+                    break;
+                }
+            }
+            if (ctx->world && ctx->ui_screen == 3 && ctx->world->map_mode == 1u) {
+                ctx->world->map_mode = 0u;
+                break;
+            }
+            if (ctx->ui_screen >= 6 && ctx->ui_screen <= 11) {
                 dismiss_world_overlay(ctx);
                 ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0, 3);
                 ctx->ui_confirm_count++;
@@ -2337,11 +2465,24 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
     switch (act) {
     case INQ_WORLD_UI_INVENTORY: screen_id = 1; break;
     case INQ_WORLD_UI_JOURNAL:   screen_id = 2; break;
-    case INQ_WORLD_UI_MAP:       screen_id = 3; break;
+    case INQ_WORLD_UI_MAP:
+        if (ctx->world->map_mode == 1u) {
+            ctx->ui_screen = 3;
+            reset_world_panel_scroll(ctx);
+            sync_overlay_state(ctx, at_time_ns);
+            return true;
+        }
+        screen_id = 3;
+        break;
     case INQ_WORLD_UI_CHARACTER: screen_id = 4; break;
     case INQ_WORLD_UI_SPELLS:    screen_id = 5; break;
     case INQ_WORLD_UI_DIALOGUE:
         ctx->ui_screen = 6;
+        sync_overlay_state(ctx, at_time_ns);
+        return true;
+    case INQ_WORLD_UI_BOOK:
+        if (ctx->world->dlg.active) inq_world_dialogue_close(ctx->world);
+        ctx->ui_screen = 10;
         sync_overlay_state(ctx, at_time_ns);
         return true;
     case INQ_WORLD_UI_TRADE: {
@@ -3136,6 +3277,9 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                     dismiss_world_overlay(ctx);
                 }
                 sync_overlay_state(ctx, at_time_ns);
+            } else if (ctx->ui_screen == 11 && cmd.kind == INQ_CMD_STOP_HOLD) {
+                dismiss_world_overlay(ctx);
+                sync_overlay_state(ctx, at_time_ns);
             } else if (cmd.kind == INQ_CMD_STOP_HOLD) {
                 ctx->stop_on_resume = true;
                 ctx->reconcile_pad_on_resume = false;
@@ -3169,6 +3313,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 bool consumed = inq_world_apply_cmd(ctx->world, &cmd,
                                                     ctx->cfg->width, ctx->cfg->height);
                 (void)apply_world_ui_action(ctx, at_time_ns);
+                poll_world_act_banner(ctx, at_time_ns);
                 if (!consumed && cmd.kind != INQ_CMD_NONE) {
                     apply_ui_view_cmd(ctx, &cmd);
                     sync_overlay_state(ctx, at_time_ns);
@@ -3236,6 +3381,7 @@ static void advance_clock_to(struct interactive_ctx *ctx, uint64_t target_ns)
             if (ctx->world) {
                 inq_world_step(ctx->world, ctx->cfg->width, ctx->cfg->height);
                 (void)apply_world_ui_action(ctx, tick_time_ns);
+                poll_world_act_banner(ctx, tick_time_ns);
             } else {
                 inq_sim_step(&ctx->sim);
             }
@@ -3601,6 +3747,10 @@ struct interactive_opts {
     bool settings_load_failed;
     char settings_path[768];
     const char *gamedata_dir;
+    const char *d3dparams_path;
+    const char *gfx_ini_path;
+    struct inq_d3dparams_ini d3dparams;
+    bool has_d3dparams;
     const char *level_name;
     bool has_class;
     enum inq_player_class player_class;
@@ -3689,6 +3839,11 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     if (!win) {
         fputs("inquisitorport: window creation failed\n", stderr);
         goto cleanup;
+    }
+    if (iopts && iopts->has_d3dparams) {
+        ctx->d3dparams = iopts->d3dparams;
+        ctx->has_d3dparams = true;
+        inq_renderer_set_vsync_hint(inq_d3dparams_wants_vsync(&ctx->d3dparams));
     }
     ren = inq_renderer_create(inq_window_native_handle(win), cfg->renderer,
                               cfg->width, cfg->height);
@@ -3793,6 +3948,12 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 fputs("inquisitorport: failed to load GameData or level\n", stderr);
                 goto cleanup;
             }
+        }
+        if (iopts->gfx_ini_path != NULL &&
+            !inq_world_load_gfx_ini(ctx->world, iopts->gfx_ini_path)) {
+            fprintf(stderr, "inquisitorport: failed to load --gfx-ini %s\n",
+                    iopts->gfx_ini_path);
+            goto cleanup;
         }
         if (iopts->save_file_path != NULL) {
             char save_err[96];
@@ -4017,6 +4178,25 @@ cleanup:
     return rc;
 }
 
+static bool load_d3dparams_file(const char *path, struct inq_d3dparams_ini *out)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) return false;
+
+    uint8_t *buf = malloc(INQ_XML2_MAX_BYTES + 1u);
+    if (buf == NULL) {
+        fclose(file);
+        return false;
+    }
+
+    size_t len = fread(buf, 1u, INQ_XML2_MAX_BYTES + 1u, file);
+    bool ok = !ferror(file) && len <= INQ_XML2_MAX_BYTES;
+    if (fclose(file) != 0) ok = false;
+    if (ok) ok = inq_d3dparams_ini_parse(buf, len, out) == INQ_FMT_OK;
+    free(buf);
+    return ok;
+}
+
 int main(int argc, char *argv[])
 {
     if (argc == 1) {
@@ -4039,6 +4219,7 @@ int main(int argc, char *argv[])
             printf("Usage: inquisitorport [--version|--help] "
                    "[--ticks <N>|--replay <N>|--interactive] [--seed <u64>] "
                    "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>] "
+                   "[--d3dparams <path>] [--gfx-ini <path>] "
                    "[--gamedata <dir>] [--menu] [--level <name>] [--spawn <x,y>] "
                    "[--class <paladin|priest|thief>] [--dump-frame <path.ppm>]%s\n",
                    disk_supported ? " [--save-file <path>|--save-dir <dir>] [--load-save <path>]" : "");
@@ -4102,6 +4283,8 @@ int main(int argc, char *argv[])
             }
             settings_path = argv[++i];
         } else if (strcmp(arg, "--gamedata") == 0 ||
+                   strcmp(arg, "--d3dparams") == 0 ||
+                   strcmp(arg, "--gfx-ini") == 0 ||
                    strcmp(arg, "--level") == 0 ||
                    strcmp(arg, "--dump-frame") == 0 ||
                    strcmp(arg, "--save-file") == 0 ||
@@ -4122,6 +4305,8 @@ int main(int argc, char *argv[])
             }
             const char *value = argv[++i];
             if (strcmp(arg, "--gamedata") == 0) iopts.gamedata_dir = value;
+            else if (strcmp(arg, "--d3dparams") == 0) iopts.d3dparams_path = value;
+            else if (strcmp(arg, "--gfx-ini") == 0) iopts.gfx_ini_path = value;
             else if (strcmp(arg, "--level") == 0) iopts.level_name = value;
             else if (strcmp(arg, "--save-file") == 0) iopts.save_file_path = value;
             else if (strcmp(arg, "--save-dir") == 0) iopts.save_dir = value;
@@ -4164,6 +4349,10 @@ int main(int argc, char *argv[])
               stderr);
         return 2;
     }
+    if (iopts.start_menu && iopts.gfx_ini_path) {
+        fputs("inquisitorport: --menu cannot be combined with --gfx-ini\n", stderr);
+        return 2;
+    }
     if (iopts.start_menu && pace_mode == INQ_PACE_EVENT_ONLY) {
         fputs("inquisitorport: --menu cannot be combined with --pace event\n", stderr);
         return 2;
@@ -4174,6 +4363,15 @@ int main(int argc, char *argv[])
     }
     if (!interactive && (iopts.gamedata_dir || iopts.dump_frame_path)) {
         fputs("inquisitorport: --gamedata and --dump-frame require --interactive\n", stderr);
+        return 2;
+    }
+    if (!interactive && (iopts.d3dparams_path || iopts.gfx_ini_path)) {
+        fprintf(stderr, "inquisitorport: %s requires --interactive\n",
+                iopts.d3dparams_path ? "--d3dparams" : "--gfx-ini");
+        return 2;
+    }
+    if (!iopts.gamedata_dir && iopts.gfx_ini_path) {
+        fputs("inquisitorport: --gfx-ini requires --gamedata\n", stderr);
         return 2;
     }
     if (iopts.save_file_path && iopts.save_dir) {
@@ -4266,6 +4464,28 @@ int main(int argc, char *argv[])
         }
     } else {
         inq_settings_defaults(&cfg);
+    }
+
+    if (iopts.d3dparams_path != NULL) {
+        if (!load_d3dparams_file(iopts.d3dparams_path, &iopts.d3dparams)) {
+            fprintf(stderr, "inquisitorport: failed to load --d3dparams %s\n",
+                    iopts.d3dparams_path);
+            return 2;
+        }
+        iopts.has_d3dparams = true;
+        inq_settings_apply_d3dparams(&cfg, &iopts.d3dparams, !iopts.explicit_settings);
+    } else if (iopts.gamedata_dir != NULL) {
+        static const char suffix[] = "/d3dparams.ini";
+        char path[4096];
+        size_t dir_len = strlen(iopts.gamedata_dir);
+        if (dir_len <= sizeof path - sizeof suffix) {
+            memcpy(path, iopts.gamedata_dir, dir_len);
+            memcpy(path + dir_len, suffix, sizeof suffix);
+            if (load_d3dparams_file(path, &iopts.d3dparams)) {
+                iopts.has_d3dparams = true;
+                inq_settings_apply_d3dparams(&cfg, &iopts.d3dparams, false);
+            }
+        }
     }
 
     if (interactive) {

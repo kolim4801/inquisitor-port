@@ -750,6 +750,178 @@ static int test_xml_and_sway(struct inq_hash64 *h)
     return 0;
 }
 
+static int test_d3dparams_ini(void)
+{
+    static const uint8_t ini[] =
+        "\xEF\xBB\xBF"
+        "/** Header\r\n"
+        "InitialScreenWidth=1500\r\n"
+        "*/\r\n"
+        "[D3DParams]\r\n"
+        "InitialScreenWidth=1024 // width\r\n"
+        "InitialScreenHeight=768 ; height\r\n"
+        "StartWindowed=0 # fullscreen\r\n"
+        "FullScreenPresentationInterval=2147483648\r\n"
+        "/* Disabled settings\r\n"
+        "InitialScreenHeight=900\r\n"
+        "*/\r\n"
+        "[Other]\r\n"
+        "StartWindowed=1\r\n"
+        "InitialScreenWidth=1280\r\n";
+    static const uint8_t hex_ini[] = "FullScreenPresentationInterval=0x00000001\n";
+    static const uint8_t hash_comment[] = "# comment /*\n";
+    static const uint8_t semicolon_comment[] = "; comment /*\n";
+    static const uint8_t slash_comment[] = "// comment /*\n";
+    static const uint8_t mixed_comments[] =
+        "// start /*\n"
+        "MaxRefreshRate=120\n"
+        "# end */\n"
+        "WantMotionBlur=0\n";
+    static const uint8_t open_comment[] = "StartWindowed=0\n/* unterminated";
+    static const uint8_t negative[] = "StartWindowed=0\nInitialScreenWidth=-1\n";
+    static const uint8_t overflow[] = "StartWindowed=0\nFullScreenPresentationInterval=4294967296\n";
+    static const uint8_t missing_eq[] = "StartWindowed=0\nInitialScreenWidth 1024\n";
+    const size_t cap = INQ_XML2_MAX_BYTES + 1u;
+    struct inq_d3dparams_ini defaults = {0}, d3d;
+    inq_d3dparams_ini_defaults(&defaults);
+    CHECK(defaults.start_windowed == 1);
+    CHECK(defaults.initial_screen_width == 800u && defaults.initial_screen_height == 600u);
+    CHECK(defaults.max_refresh_rate == 100u);
+    CHECK(defaults.allow_non_pow2_textures == 1 && defaults.want_motion_blur == 1);
+    CHECK(defaults.vertex_buffer_flush_num_vertices == 32u);
+    CHECK(defaults.max_point_primitive_count == 32u);
+    CHECK(defaults.max_line_primitive_count == 16u);
+    CHECK(defaults.max_triangle_primitive_count == 8u);
+    CHECK(defaults.fullscreen_presentation_interval == UINT32_C(0x80000000));
+
+    CHECK(inq_d3dparams_ini_parse(ini, sizeof(ini) - 1u, &d3d) == INQ_FMT_OK);
+    CHECK(d3d.start_windowed == 0);
+    CHECK(d3d.initial_screen_width == 1024u && d3d.initial_screen_height == 768u);
+    CHECK(d3d.fullscreen_presentation_interval == UINT32_C(0x80000000));
+    CHECK(!inq_d3dparams_wants_vsync(&d3d));
+    CHECK(!inq_d3dparams_wants_vsync(NULL));
+
+    struct inq_settings cfg;
+    inq_settings_defaults(&cfg);
+    cfg.width = 1280u;
+    cfg.height = 720u;
+    cfg.fullscreen = false;
+    unsigned char cfg_before[sizeof(cfg)];
+    memcpy(cfg_before, &cfg, sizeof(cfg));
+    inq_settings_apply_d3dparams(&cfg, &d3d, false);
+    CHECK(memcmp(cfg_before, &cfg, sizeof(cfg)) == 0);
+    inq_settings_apply_d3dparams(&cfg, &d3d, true);
+    CHECK(cfg.width == 1024u && cfg.height == 768u && cfg.fullscreen);
+    d3d.initial_screen_width = 640u;
+    d3d.initial_screen_height = 480u;
+    inq_settings_apply_d3dparams(&cfg, &d3d, true);
+    CHECK(cfg.width == 800u && cfg.height == 600u);
+    d3d.initial_screen_width = 9999u;
+    d3d.initial_screen_height = 5000u;
+    inq_settings_apply_d3dparams(&cfg, &d3d, true);
+    CHECK(cfg.width == 7680u && cfg.height == 4320u);
+
+    CHECK(inq_d3dparams_ini_parse(hex_ini, sizeof(hex_ini) - 1u, &d3d) == INQ_FMT_OK);
+    CHECK(d3d.fullscreen_presentation_interval == 1u && inq_d3dparams_wants_vsync(&d3d));
+    d3d.fullscreen_presentation_interval = 2u;
+    CHECK(inq_d3dparams_wants_vsync(&d3d));
+    d3d.fullscreen_presentation_interval = 0u;
+    CHECK(!inq_d3dparams_wants_vsync(&d3d));
+
+    CHECK(inq_d3dparams_ini_parse(hash_comment, sizeof(hash_comment) - 1u, &d3d) == INQ_FMT_OK);
+    CHECK(inq_d3dparams_ini_parse(semicolon_comment, sizeof(semicolon_comment) - 1u, &d3d) == INQ_FMT_OK);
+    CHECK(inq_d3dparams_ini_parse(slash_comment, sizeof(slash_comment) - 1u, &d3d) == INQ_FMT_OK);
+    CHECK(inq_d3dparams_ini_parse(mixed_comments, sizeof(mixed_comments) - 1u, &d3d) == INQ_FMT_OK);
+    CHECK(d3d.max_refresh_rate == 120u && d3d.want_motion_blur == 0);
+
+    CHECK(inq_d3dparams_ini_parse(ini, sizeof(ini) - 1u, NULL) == INQ_FMT_ERR_INVALID_ARG);
+    CHECK(inq_d3dparams_ini_parse(NULL, 0, NULL) == INQ_FMT_ERR_INVALID_ARG);
+    const struct {
+        const uint8_t *buf;
+        size_t len;
+        enum inq_fmt_err expected;
+    } errors[] = {
+        {NULL, 0, INQ_FMT_ERR_INVALID_ARG},
+        {NULL, cap, INQ_FMT_ERR_OVERFLOW},
+        {open_comment, sizeof(open_comment) - 1u, INQ_FMT_ERR_BAD_DATA},
+        {negative, sizeof(negative) - 1u, INQ_FMT_ERR_BAD_DATA},
+        {overflow, sizeof(overflow) - 1u, INQ_FMT_ERR_BAD_DATA},
+        {missing_eq, sizeof(missing_eq) - 1u, INQ_FMT_ERR_BAD_DATA}
+    };
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        uint8_t *oversized = NULL;
+        const uint8_t *buf = errors[i].buf;
+        if (errors[i].expected == INQ_FMT_ERR_OVERFLOW) {
+            oversized = calloc(cap, 1u);
+            CHECK(oversized != NULL);
+            buf = oversized;
+        }
+        d3d = (struct inq_d3dparams_ini){0};
+        enum inq_fmt_err status = inq_d3dparams_ini_parse(buf, errors[i].len, &d3d);
+        free(oversized);
+        CHECK(status == errors[i].expected);
+        CHECK(d3d.start_windowed == defaults.start_windowed);
+        CHECK(d3d.initial_screen_width == defaults.initial_screen_width);
+        CHECK(d3d.initial_screen_height == defaults.initial_screen_height);
+        CHECK(d3d.max_refresh_rate == defaults.max_refresh_rate);
+        CHECK(d3d.allow_non_pow2_textures == defaults.allow_non_pow2_textures);
+        CHECK(d3d.want_motion_blur == defaults.want_motion_blur);
+        CHECK(d3d.vertex_buffer_flush_num_vertices == defaults.vertex_buffer_flush_num_vertices);
+        CHECK(d3d.max_point_primitive_count == defaults.max_point_primitive_count);
+        CHECK(d3d.max_line_primitive_count == defaults.max_line_primitive_count);
+        CHECK(d3d.max_triangle_primitive_count == defaults.max_triangle_primitive_count);
+        CHECK(d3d.fullscreen_presentation_interval == defaults.fullscreen_presentation_interval);
+    }
+
+    const char *dir = getenv("INQ_GAMEDATA");
+    if (!dir || !*dir)
+        dir = getenv("INQUISITOR_GAMEDATA");
+    if (!dir || !*dir)
+        return 0;
+
+    size_t dir_len = strlen(dir);
+    CHECK(dir_len <= SIZE_MAX - sizeof("/d3dparams.ini"));
+    char *path = malloc(dir_len + sizeof("/d3dparams.ini"));
+    CHECK(path != NULL);
+    memcpy(path, dir, dir_len);
+    memcpy(path + dir_len, "/d3dparams.ini", sizeof("/d3dparams.ini"));
+    FILE *d3d_file = fopen(path, "rb");
+    memcpy(path + dir_len, "/gfx.ini", sizeof("/gfx.ini"));
+    FILE *gfx_file = fopen(path, "rb");
+    free(path);
+    if (!d3d_file || !gfx_file) {
+        if (d3d_file)
+            fclose(d3d_file);
+        if (gfx_file)
+            fclose(gfx_file);
+        return 0;
+    }
+
+    uint8_t *buf = malloc(cap);
+    if (!buf) {
+        fclose(d3d_file);
+        fclose(gfx_file);
+        CHECK(buf != NULL);
+    }
+    struct inq_gfx_ini gfx;
+    size_t len = fread(buf, 1u, cap, d3d_file);
+    bool d3d_ok = !ferror(d3d_file) && len < cap &&
+                  inq_d3dparams_ini_parse(buf, len, &d3d) == INQ_FMT_OK;
+    int d3d_close = fclose(d3d_file);
+    len = fread(buf, 1u, cap, gfx_file);
+    bool gfx_ok = !ferror(gfx_file) && len < cap &&
+                  inq_gfx_ini_parse(buf, len, &gfx) == INQ_FMT_OK;
+    int gfx_close = fclose(gfx_file);
+    free(buf);
+    CHECK(d3d_ok && d3d_close == 0);
+    CHECK(gfx_ok && gfx_close == 0);
+    CHECK(d3d.start_windowed == 0);
+    CHECK(d3d.initial_screen_width == 1024u && d3d.initial_screen_height == 768u);
+    CHECK(d3d.fullscreen_presentation_interval == UINT32_C(0x80000000));
+    CHECK(gfx.tree_anim_basic_swing == 14000 && gfx.create_log_file == 0);
+    return 0;
+}
+
 int main(void)
 {
     struct inq_hash64 hash;
@@ -758,6 +930,7 @@ int main(void)
         return 1;
     uint64_t digest = inq_hash64_finish(&hash);
     CHECK(digest != 0);
+    if (test_d3dparams_ini()) return 1;
     printf("FMT2_DIGEST=0x%016llx\n", (unsigned long long)digest);
     return 0;
 }

@@ -394,8 +394,10 @@ struct level_xml {
     const char *name;
     bool active, reading_travel, reading_script, has_travel, has_script;
     bool reading_act;
+    bool reading_map1, reading_map2, has_map1, has_map2;
     uint8_t start_act;
     int32_t x, y;
+    int32_t map1[4], map2[4];
 };
 
 static uint8_t parse_start_act(const char *text, size_t len)
@@ -404,11 +406,13 @@ static uint8_t parse_start_act(const char *text, size_t len)
     return len == 1u && text[0] >= '1' && text[0] <= '3' ? (uint8_t)(text[0] - '0') : 0u;
 }
 
-static bool parse_travel(const char *text, size_t len, int32_t *x, int32_t *y)
+static bool parse_i32_tuple(const char *text, size_t len, size_t n, int32_t *out)
 {
-    int32_t coords[2];
+    int32_t coords[4];
+    if (n > sizeof(coords) / sizeof(coords[0]))
+        return false;
     const char *end = text + len;
-    for (size_t i = 0; i < 2u; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         while (text < end && ascii_space(*text))
             ++text;
         if (text == end)
@@ -426,12 +430,21 @@ static bool parse_travel(const char *text, size_t len, int32_t *x, int32_t *y)
                 return false;
         } while (text < end && *text >= '0' && *text <= '9');
         coords[i] = (int32_t)(negative ? -value : value);
-        if (i == 0u && (text == end || !ascii_space(*text)))
+        if (i + 1u < n && (text == end || !ascii_space(*text)))
             return false;
     }
     while (text < end && ascii_space(*text))
         ++text;
     if (text != end)
+        return false;
+    memcpy(out, coords, n * sizeof(coords[0]));
+    return true;
+}
+
+static bool parse_travel(const char *text, size_t len, int32_t *x, int32_t *y)
+{
+    int32_t coords[2];
+    if (!parse_i32_tuple(text, len, 2u, coords))
         return false;
     *x = coords[0];
     *y = coords[1];
@@ -449,6 +462,10 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
             ctx->has_travel = true;
         if (ctx->reading_act)
             ctx->start_act = parse_start_act(tok->text, tok->text_len);
+        if (ctx->reading_map1 && parse_i32_tuple(tok->text, tok->text_len, 4u, ctx->map1))
+            ctx->has_map1 = true;
+        if (ctx->reading_map2 && parse_i32_tuple(tok->text, tok->text_len, 4u, ctx->map2))
+            ctx->has_map2 = true;
         if (ctx->reading_script) {
             const char *text = tok->text;
             size_t len = tok->text_len;
@@ -462,6 +479,8 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
             ctx->reading_travel = false;
             ctx->reading_script = false;
             ctx->reading_act = false;
+            ctx->reading_map1 = false;
+            ctx->reading_map2 = false;
             return true;
         }
         ctx->active = tok->kind == INQ_XML_TOK_OPEN && attr_is(tok, "name", ctx->name);
@@ -472,6 +491,10 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
             ctx->reading_script = tok->kind == INQ_XML_TOK_OPEN;
         else if (tag_is(tok, "startAct"))
             ctx->reading_act = tok->kind == INQ_XML_TOK_OPEN;
+        else if (tag_is(tok, "mapMapping1"))
+            ctx->reading_map1 = tok->kind == INQ_XML_TOK_OPEN;
+        else if (tag_is(tok, "mapMapping2"))
+            ctx->reading_map2 = tok->kind == INQ_XML_TOK_OPEN;
     }
     return true;
 }
@@ -2266,6 +2289,13 @@ static void reset_runtime_ui_extras(struct inq_world *w)
     w->stealth_active = false;
     w->stealth_ticks = 0u;
     w->steal_mode = false;
+    w->map_mode = 0u;
+    w->act_banner = 0u;
+    w->act_banner_pending = false;
+    w->act_scroll = 0;
+    w->book_open = false;
+    w->book_item_id[0] = '\0';
+    w->book_scroll = 0;
     inq_world_trade_close(w);
     w->container_obj_index = -1;
     inq_world_inv_mode_reset(w);
@@ -2404,9 +2434,25 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
         inq_textxml_scan(xml, xml_len, scan_level, &level);
         free(xml);
     }
+    w->has_map_mapping = false;
+    if (level.has_map1 && level.has_map2 &&
+        level.map1[0] != level.map2[0] && level.map1[1] != level.map2[1]) {
+        w->map_w1x = level.map1[0];
+        w->map_w1y = level.map1[1];
+        w->map_m1x = level.map1[2];
+        w->map_m1y = level.map1[3];
+        w->map_w2x = level.map2[0];
+        w->map_w2y = level.map2[1];
+        w->map_m2x = level.map2[2];
+        w->map_m2y = level.map2[3];
+        w->has_map_mapping = true;
+    }
     if (update_act && level.start_act >= 2u && level.start_act <= 3u &&
-        (int32_t)level.start_act > get_script_var(w, "$player", "act"))
+        (int32_t)level.start_act > get_script_var(w, "$player", "act")) {
         (void)write_dlg_var(w, "$player", "act", (int32_t)level.start_act);
+        if (!push_first_script)
+            (void)inq_world_open_act_banner(w, level.start_act);
+    }
     if (push_first_script && level.has_script && w->str_quest_written[0])
         inq_world_push_log(w, w->str_quest_written);
 
@@ -2431,6 +2477,8 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
     w->player_y = spawn_y;
     w->player_x_q16 = (int64_t)spawn_x * WORLD_Q16;
     w->player_y_q16 = (int64_t)spawn_y * WORLD_Q16;
+    memset(w->automap_fog, 0, sizeof(w->automap_fog));
+    inq_world_reveal_automap(w, w->player_x, w->player_y);
 
     if (!load_npcs(w, update_act))
         return false;
@@ -2674,6 +2722,8 @@ static bool change_level_ex(struct inq_world *w, const char *level_name,
     }
     free(companions);
     inq_world_dialogue_close(w);
+    inq_world_close_book(w);
+    w->map_mode = 0u;
     memset(w->projs, 0, sizeof(w->projs));
     ++w->level_gen;
     w->step_sfx_ticks = 0u;
@@ -2763,6 +2813,12 @@ static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir
     copy_slice(w->player_name, sizeof(w->player_name), name, strlen(name));
     w->active_npc_index = -1;
     copy_slice(w->gamedata_dir, sizeof(w->gamedata_dir), gamedata_dir, strlen(gamedata_dir));
+    inq_gfx_ini_defaults(&w->gfx_ini);
+    w->has_gfx_ini = false;
+    char ini_path[sizeof(w->gamedata_dir) + sizeof("/gfx.ini")];
+    int ini_len = snprintf(ini_path, sizeof(ini_path), "%s/gfx.ini", gamedata_dir);
+    if (ini_len >= 0 && (size_t)ini_len < sizeof(ini_path))
+        (void)inq_world_load_gfx_ini(w, ini_path);
 
     struct inq_vfs_mount_opts opts;
     inq_vfs_mount_opts_default(&opts);
@@ -2977,6 +3033,9 @@ void inq_world_destroy(struct inq_world *w)
     inq_bfi_free(&w->font_main);
     inq_bfi_free(&w->font_small);
     inq_lgfx_free(&w->ui_gfx);
+    inq_lgfx_free(&w->worldmap_gfx);
+    inq_lgfx_free(&w->automap_back_gfx);
+    inq_lgfx_free(&w->act_gfx);
     inq_ui_strings_free(&w->ui_strings);
     inq_img_cache_destroy(w->img_cache);
     inq_vfs_destroy(w->vfs);
@@ -10001,6 +10060,9 @@ static void capture_party_flag(const struct inq_world *w, struct inq_world_scrip
     ++*count;
 }
 
+static void reveal_automap_bits(const struct inq_world *w, int32_t wx, int32_t wy,
+                                uint8_t fog[INQ_AUTOMAP_FOG_BYTES]);
+
 static size_t capture_party_flags(const struct inq_world *w, struct inq_world_script_var *out)
 {
     size_t count = 0u;
@@ -10071,6 +10133,21 @@ static size_t capture_party_flags(const struct inq_world *w, struct inq_world_sc
             capture_party_flag(w, out, &count, "$pt_sx", mi_key, npc->stay_x);
             capture_party_flag(w, out, &count, "$pt_sy", mi_key, npc->stay_y);
         }
+    }
+    uint8_t default_fog[INQ_AUTOMAP_FOG_BYTES] = {0};
+    reveal_automap_bits(w, w->player_x, w->player_y, default_fog);
+    for (size_t gy = 0u; gy < INQ_AUTOMAP_FOG_H; ++gy) {
+        size_t base = gy * 4u;
+        uint32_t row = (uint32_t)(w->automap_fog[base + 0u] & (uint8_t)~default_fog[base + 0u]) |
+                       ((uint32_t)(w->automap_fog[base + 1u] & (uint8_t)~default_fog[base + 1u]) << 8) |
+                       ((uint32_t)(w->automap_fog[base + 2u] & (uint8_t)~default_fog[base + 2u]) << 16) |
+                       ((uint32_t)(w->automap_fog[base + 3u] & (uint8_t)~default_fog[base + 3u]) << 24);
+        if (row == 0u)
+            continue;
+        char row_key[8];
+        snprintf(row_key, sizeof(row_key), "%zu", gy);
+        int32_t val = row <= (uint32_t)INT32_MAX ? (int32_t)row : -1 - (int32_t)(UINT32_MAX - row);
+        capture_party_flag(w, out, &count, "$fog", row_key, val);
     }
     return count;
 }
@@ -10665,6 +10742,7 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     ++w->audio_reset_seq;
     w->step_sfx_ticks = 0u;
     reset_runtime_ui_extras(w);
+    memset(w->automap_fog, 0, sizeof(w->automap_fog));
     for (size_t i = 0u; i < w->npc_count; ++i) {
         w->npcs[i].is_summon = false;
         w->npcs[i].summon_ticks = 0u;
@@ -10795,11 +10873,22 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
                 }
                 break;
             }
+        } else if (strcmp(flag->scope, "$fog") == 0) {
+            size_t gy = 0u;
+            if (parse_decimal_size(flag->name, &gy) && gy < INQ_AUTOMAP_FOG_H) {
+                uint32_t row = (uint32_t)flag->value;
+                size_t base = gy * 4u;
+                w->automap_fog[base + 0u] |= (uint8_t)(row & 0xffu);
+                w->automap_fog[base + 1u] |= (uint8_t)((row >> 8) & 0xffu);
+                w->automap_fog[base + 2u] |= (uint8_t)((row >> 16) & 0xffu);
+                w->automap_fog[base + 3u] |= (uint8_t)((row >> 24) & 0xffu);
+            }
         } else {
             w->script_flags[keep++] = *flag;
         }
     }
     w->script_flag_count = keep;
+    inq_world_reveal_automap(w, w->player_x, w->player_y);
     if (muc_level[0] && muc_ticks > 0) {
         copy_slice(w->muc_timer_level, sizeof(w->muc_timer_level), muc_level,
                    strlen(muc_level));
@@ -12652,6 +12741,7 @@ static bool interact_with_object(struct inq_world *w, struct inq_world_object *o
     char line[INQ_WORLD_LOG_LINE_MAX];
     switch (obj->kind) {
     case INQ_OBJ_WORLDMAP:
+        w->map_mode = 1u;
         w->pending_ui_action = INQ_WORLD_UI_MAP;
         break;
     case INQ_OBJ_PORTAL: {
@@ -13266,7 +13356,9 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
             w->player_x = x;
             w->player_y = y;
         }
-        if (w->player_x == prev_x && w->player_y == prev_y) {
+        if (w->player_x != prev_x || w->player_y != prev_y) {
+            inq_world_reveal_automap(w, w->player_x, w->player_y);
+        } else {
             w->player_moving = false;
             if (w->has_target && w->move_dir_x == 0 && w->move_dir_y == 0) {
                 w->has_target = false;
@@ -13328,6 +13420,262 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
     inq_world_combat_tick(w);
     step_hazards(w);
     inq_world_update_camera(w, vw, vh);
+}
+
+bool inq_world_load_gfx_ini(struct inq_world *w, const char *path)
+{
+    if (!w || !path)
+        return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return false;
+    const size_t cap = INQ_XML2_MAX_BYTES + 1u;
+    uint8_t *buf = malloc(cap);
+    if (!buf) {
+        fclose(fp);
+        return false;
+    }
+    size_t used = fread(buf, 1u, cap, fp);
+    bool read_ok = !ferror(fp) && used < cap;
+    fclose(fp);
+    struct inq_gfx_ini parsed;
+    bool ok = read_ok && inq_gfx_ini_parse(buf, used, &parsed) == INQ_FMT_OK;
+    free(buf);
+    if (ok) {
+        w->gfx_ini = parsed;
+        w->has_gfx_ini = true;
+    }
+    return ok;
+}
+
+int32_t inq_world_tree_sway_px(const struct inq_world *w, uint64_t instance_seed, uint64_t time_ms)
+{
+    return inq_tree_sway_offset_px(w ? &w->gfx_ini : NULL, instance_seed, time_ms);
+}
+
+bool inq_world_item_is_readable(const struct inq_world *w, size_t inv_idx)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (item->count == 0u || item->count <= inq_world_inv_unidentified_count(item))
+        return false;
+    const struct inq_item_def *def = inv_item_def(w, item);
+    return def && def->desc && def->desc[0];
+}
+
+bool inq_world_open_book(struct inq_world *w, size_t inv_idx)
+{
+    if (!inq_world_item_is_readable(w, inv_idx))
+        return false;
+    const char *id = w->inventory[inv_idx].item_id;
+    copy_slice(w->book_item_id, sizeof(w->book_item_id), id, strlen(id));
+    w->book_open = true;
+    w->book_scroll = 0;
+    w->pending_ui_action = INQ_WORLD_UI_BOOK;
+    return true;
+}
+
+void inq_world_close_book(struct inq_world *w)
+{
+    if (!w)
+        return;
+    w->book_open = false;
+    w->book_item_id[0] = '\0';
+    w->book_scroll = 0;
+}
+
+const char *inq_world_book_title(const struct inq_world *w)
+{
+    if (!w || !w->book_open || !w->book_item_id[0])
+        return "";
+    const struct inq_item_def *def = inq_itm_find(&w->itm_db, w->book_item_id);
+    return def && def->vis_name && def->vis_name[0] ? def->vis_name : w->book_item_id;
+}
+
+const char *inq_world_book_body(const struct inq_world *w)
+{
+    if (!w || !w->book_open || !w->book_item_id[0])
+        return "";
+    const struct inq_item_def *def = inq_itm_find(&w->itm_db, w->book_item_id);
+    return def && def->desc ? def->desc : "";
+}
+
+static int32_t automap_axis(int32_t world, int32_t world_first, int32_t world_last,
+                            int32_t map_first, int64_t map_span, int32_t map_limit)
+{
+    int64_t world_span = (int64_t)world_last - world_first;
+    if (world_span == 0)
+        return clamp_coord((int64_t)map_first + map_span / 2, 0, map_limit);
+
+    int64_t offset = (int64_t)world - world_first;
+    bool negative = ((offset < 0) != (map_span < 0)) != (world_span < 0);
+    /* Two int32_t differences can exceed INT64_MAX when multiplied. */
+    uint64_t magnitude = (uint64_t)llabs(offset) * (uint64_t)llabs(map_span) /
+                         (uint64_t)llabs(world_span);
+    if (magnitude > UINT32_MAX)
+        return negative ? 0 : map_limit;
+    int64_t delta = (int64_t)magnitude;
+    return clamp_coord((int64_t)map_first + (negative ? -delta : delta), 0, map_limit);
+}
+
+void inq_world_automap_world_to_uv(const struct inq_world *w, int32_t wx, int32_t wy,
+                                   int32_t *out_mx, int32_t *out_my)
+{
+    if (!w || !out_mx || !out_my) {
+        if (out_mx)
+            *out_mx = 0;
+        if (out_my)
+            *out_my = 0;
+        return;
+    }
+    if (w->has_map_mapping) {
+        *out_mx = automap_axis(wx, w->map_w1x, w->map_w2x, w->map_m1x,
+                              (int64_t)w->map_m2x - w->map_m1x, 1023);
+        *out_my = automap_axis(wy, w->map_w1y, w->map_w2y, w->map_m1y,
+                              (int64_t)w->map_m2y - w->map_m1y, 767);
+        return;
+    }
+
+    const int32_t default_box[4] = {0, 0, 1024, 768};
+    const int32_t *box = default_box;
+    if (w->has_automap_gfx && w->automap_gfx.anims && w->automap_gfx.anim_count >= 2u) {
+        const int32_t *anim_box = w->automap_gfx.anims[1].box;
+        if (anim_box[2] > 0 && anim_box[3] > 0)
+            box = anim_box;
+    }
+    int32_t max_x = w->world_max_x > w->world_min_x ? w->world_max_x : w->world_min_x;
+    int32_t max_y = w->world_max_y > w->world_min_y ? w->world_max_y : w->world_min_y;
+    *out_mx = automap_axis(wx, w->world_min_x, max_x, box[0], box[2] - 1, 1023);
+    *out_my = automap_axis(wy, w->world_min_y, max_y, box[1], box[3] - 1, 767);
+}
+
+static void reveal_automap_bits(const struct inq_world *w, int32_t wx, int32_t wy,
+                                uint8_t fog[INQ_AUTOMAP_FOG_BYTES])
+{
+    int32_t mx, my;
+    inq_world_automap_world_to_uv(w, wx, wy, &mx, &my);
+    int32_t cx = mx * (int32_t)INQ_AUTOMAP_FOG_W / 1024;
+    int32_t cy = my * (int32_t)INQ_AUTOMAP_FOG_H / 768;
+    for (int32_t dy = -2; dy <= 2; ++dy) {
+        for (int32_t dx = -2; dx <= 2; ++dx) {
+            uint32_t gx = (uint32_t)(cx + dx);
+            uint32_t gy = (uint32_t)(cy + dy);
+            if (dx * dx + dy * dy <= 5 && gx < INQ_AUTOMAP_FOG_W && gy < INQ_AUTOMAP_FOG_H) {
+                uint32_t bit = gy * INQ_AUTOMAP_FOG_W + gx;
+                fog[bit / 8u] |= (uint8_t)(1u << (bit % 8u));
+            }
+        }
+    }
+}
+
+void inq_world_reveal_automap(struct inq_world *w, int32_t wx, int32_t wy)
+{
+    if (!w)
+        return;
+    reveal_automap_bits(w, wx, wy, w->automap_fog);
+}
+
+bool inq_world_automap_cell_revealed(const struct inq_world *w, uint32_t gx, uint32_t gy)
+{
+    if (!w || gx >= INQ_AUTOMAP_FOG_W || gy >= INQ_AUTOMAP_FOG_H)
+        return false;
+    uint32_t bit = gy * INQ_AUTOMAP_FOG_W + gx;
+    return (w->automap_fog[bit / 8u] & (1u << (bit % 8u))) != 0u;
+}
+
+bool inq_world_ensure_worldmap_gfx(struct inq_world *w)
+{
+    if (!w || !w->vfs)
+        return false;
+    if (!w->worldmap_gfx_tried) {
+        w->worldmap_gfx_tried = true;
+        w->has_worldmap_gfx = load_asset(w->vfs, "graphics/map_pri.gfx",
+                                         ASSET_GFX, &w->worldmap_gfx);
+        w->has_automap_back_gfx = load_asset(w->vfs, "graphics/ui/automap/automap_back.gfx",
+                                             ASSET_GFX, &w->automap_back_gfx);
+    }
+    return w->has_worldmap_gfx;
+}
+
+bool inq_world_ensure_act_gfx(struct inq_world *w, uint8_t act)
+{
+    if (!w || !w->vfs || act < 1u || act > 3u)
+        return false;
+    if (w->has_act_gfx && w->act_gfx_act == act)
+        return true;
+    char path[sizeof("graphics/ui/act/act1.gfx")];
+    snprintf(path, sizeof(path), "graphics/ui/act/act%u.gfx", (unsigned)act);
+    struct inq_lgfx gfx = {0};
+    if (!load_asset(w->vfs, path, ASSET_GFX, &gfx))
+        return false;
+    inq_lgfx_free(&w->act_gfx);
+    w->act_gfx = gfx;
+    w->act_gfx_act = act;
+    w->has_act_gfx = true;
+    return true;
+}
+
+bool inq_world_open_act_banner(struct inq_world *w, uint8_t act)
+{
+    if (!w || act < 1u || act > 3u)
+        return false;
+    w->act_banner = act;
+    w->act_banner_pending = true;
+    w->act_scroll = 0;
+    return true;
+}
+
+uint8_t inq_world_take_act_banner(struct inq_world *w)
+{
+    if (!w || !w->act_banner_pending)
+        return 0u;
+    w->act_banner_pending = false;
+    return w->act_banner;
+}
+
+void inq_world_close_act_banner(struct inq_world *w)
+{
+    if (!w)
+        return;
+    w->act_banner = 0u;
+    w->act_banner_pending = false;
+    w->act_scroll = 0;
+}
+
+const char *inq_world_level_display_name(const struct inq_world *w, const char *level_name)
+{
+    char id[sizeof("level_") + sizeof(w->level_name) - 1u] = "level_";
+    const size_t prefix_len = sizeof("level_") - 1u;
+    if (!level_name)
+        return "";
+    if (!lower_copy_token(level_name, id + prefix_len, sizeof(id) - prefix_len))
+        return level_name;
+    return inq_world_ui_text(w, id, level_name);
+}
+
+bool inq_world_travel_to_target(struct inq_world *w, const char *level_name,
+                                uint32_t vw, uint32_t vh)
+{
+    if (!w || !level_name || !level_name[0] || w->hp <= 0)
+        return false;
+    struct inq_world_travel_target targets[64];
+    size_t count = inq_world_list_travel_targets(w, targets, 64u);
+    for (size_t i = 0; i < count && i < 64u; ++i) {
+        const struct inq_world_travel_target *target = &targets[i];
+        if (!target->unlocked || !eq_ascii_ci(level_name, target->level_name))
+            continue;
+        if (!inq_world_change_level(w, target->level_name, true,
+                                    target->travel_x, target->travel_y, vw, vh))
+            return false;
+        w->map_mode = 0u;
+        char line[INQ_WORLD_LOG_LINE_MAX];
+        snprintf(line, sizeof(line), "Traveled to %.64s",
+                 inq_world_level_display_name(w, target->level_name));
+        inq_world_push_log(w, line);
+        return true;
+    }
+    return false;
 }
 
 uint64_t inq_world_digest(const struct inq_world *w)

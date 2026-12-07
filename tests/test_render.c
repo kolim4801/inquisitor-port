@@ -2237,6 +2237,122 @@ cleanup:
     return result;
 }
 
+static int test_l309_mounted_render(void)
+{
+    const char *gd = getenv("INQ_GAMEDATA");
+    if (!gd || !gd[0]) gd = getenv("INQUISITOR_GAMEDATA");
+    if (!gd || !gd[0]) return 0;
+
+    char archive[4096];
+    struct stat st;
+    const int len = snprintf(archive, sizeof archive, "%s/01_levels.dat", gd);
+    if (len < 0 || (size_t)len >= sizeof archive ||
+        stat(archive, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return 0;
+    }
+
+    int result = 1;
+    struct inq_scene *scene = malloc(sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK_PIPELINE(scene != NULL && w != NULL);
+    CHECK_PIPELINE(inq_world_init(w, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 800u, 600u));
+
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_base = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_base != 0u);
+
+    CHECK_PIPELINE(inq_world_add_inventory(w, "KronikaKillian", "KronikaKillian", 1u));
+    CHECK_PIPELINE(inq_world_open_book(w, w->inventory_count - 1u));
+    (void)inq_world_take_ui_action(w);
+    CHECK_PIPELINE(inq_world_book_max_scroll(w, 800u, 600u) > 0);
+
+    w->book_scroll = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 10, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_book0 = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_book0 != d_base);
+
+    w->book_scroll = 1;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 10, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_book1 = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_book1 != d_book0);
+    CHECK_PIPELINE(inq_world_book_btn_at(w, 800u, 600u, 201, 495) == INQ_BOOK_BTN_PREV);
+    CHECK_PIPELINE(inq_world_book_btn_at(w, 800u, 600u, 317, 495) == INQ_BOOK_BTN_NEXT);
+    CHECK_PIPELINE(inq_world_book_btn_at(w, 800u, 600u, 595, 495) == INQ_BOOK_BTN_CLOSE);
+    CHECK_PIPELINE(inq_world_book_btn_at(w, 800u, 600u, 10, 10) == INQ_BOOK_BTN_NONE);
+    inq_world_close_book(w);
+
+    w->map_mode = 0u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 3, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_auto0 = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_auto0 != d_base);
+    CHECK_PIPELINE(inq_world_map_btn_at(w, 800u, 600u, 581, 413) == INQ_MAP_BTN_WORLDMAP);
+
+    inq_world_reveal_automap(w, 200, 200);
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 3, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_auto1 = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_auto1 != d_auto0);
+
+    w->map_mode = 1u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 3, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_wmap = inq_sw_fb_digest(&fb);
+    CHECK_PIPELINE(d_wmap != d_auto1);
+    CHECK_PIPELINE(inq_world_map_btn_at(w, 800u, 600u, 40, 580) == INQ_MAP_BTN_BACK);
+
+    char target_lvl[64] = "";
+    CHECK_PIPELINE(inq_world_worldmap_target_at(w, 800u, 600u, 501, 158,
+                                                 target_lvl, sizeof target_lvl));
+    CHECK_PIPELINE(strcmp(target_lvl, "hillbrandt") == 0);
+    CHECK_PIPELINE(!inq_world_worldmap_target_at(w, 800u, 600u, 151, 434,
+                                                  target_lvl, sizeof target_lvl));
+    w->map_mode = 0u;
+
+    uint64_t act_digests[3];
+    for (uint8_t act = 1u; act <= 3u; ++act) {
+        w->act_banner = act;
+        inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 11, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        act_digests[act - 1u] = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(act_digests[act - 1u] != 0u);
+        CHECK_PIPELINE(inq_world_act_banner_ok_at(w, 800u, 600u, 718, 575));
+        CHECK_PIPELINE(!inq_world_act_banner_ok_at(w, 800u, 600u, 10, 10));
+    }
+    const uint64_t d_act1 = act_digests[0];
+    const uint64_t d_act2 = act_digests[1];
+    const uint64_t d_act3 = act_digests[2];
+    CHECK_PIPELINE(d_act1 != d_act2 && d_act2 != d_act3 && d_act1 != d_act3);
+    inq_world_close_act_banner(w);
+
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(inq_sw_fb_digest(&fb) == d_base);
+    result = 0;
+
+cleanup:
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    if (w) {
+        inq_world_destroy(w);
+        free(w);
+    }
+    return result;
+}
+
 #undef CHECK_PIPELINE
 
 int main(void)
@@ -2376,6 +2492,7 @@ int main(void)
     CHECK(test_clipped_glyph_and_degenerate_quad() == 0);
     CHECK(test_blend_modes() == 0);
     CHECK(test_world_render_npc_and_panels() == 0);
+    CHECK(test_l309_mounted_render() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

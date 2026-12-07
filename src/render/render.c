@@ -657,6 +657,11 @@ static bool create_sdl_presenter(SDL_Window *win, int drv_idx, Uint32 flags,
     return true;
 }
 
+void inq_renderer_set_vsync_hint(bool enable)
+{
+    (void)SDL_SetHint(SDL_HINT_RENDER_VSYNC, enable ? "1" : "0");
+}
+
 struct inq_renderer *inq_renderer_create(void *native_sdl_window,
                                          enum inq_renderer_backend requested,
                                          uint32_t logical_w, uint32_t logical_h)

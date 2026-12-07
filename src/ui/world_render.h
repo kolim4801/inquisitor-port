@@ -93,6 +93,34 @@ int32_t inq_world_journal_detail_page_lines(const struct inq_world *world,
                                             uint32_t vw, uint32_t vh,
                                             int32_t scroll_offset);
 
+enum inq_book_btn {
+    INQ_BOOK_BTN_NONE = -1,
+    INQ_BOOK_BTN_PREV = 0,
+    INQ_BOOK_BTN_NEXT = 1,
+    INQ_BOOK_BTN_CLOSE = 2
+};
+
+int32_t inq_world_book_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                              int32_t x, int32_t y);
+int32_t inq_world_book_max_scroll(const struct inq_world *world, uint32_t vw, uint32_t vh);
+int32_t inq_world_book_page_lines(const struct inq_world *world, uint32_t vw, uint32_t vh);
+
+enum inq_map_btn {
+    INQ_MAP_BTN_NONE = -1,
+    INQ_MAP_BTN_WORLDMAP = 0,
+    INQ_MAP_BTN_BACK = 1
+};
+
+int32_t inq_world_map_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                             int32_t x, int32_t y);
+bool inq_world_worldmap_target_at(struct inq_world *world, uint32_t vw, uint32_t vh,
+                                  int32_t x, int32_t y,
+                                  char *out_level, size_t out_cap);
+
+bool inq_world_act_banner_ok_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                int32_t x, int32_t y);
+int32_t inq_world_act_banner_max_scroll(const struct inq_world *world, uint32_t vw, uint32_t vh);
+
 void inq_world_render_scene(struct inq_scene *scene,
                             struct inq_world *world,
                             uint32_t vw, uint32_t vh,
