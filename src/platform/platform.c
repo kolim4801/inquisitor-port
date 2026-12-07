@@ -1625,6 +1625,28 @@ uint64_t inq_platform_event_time_ns(const void *sdl_event_ptr, uint64_t fallback
     return (mapped_ns <= fallback_now_ns) ? mapped_ns : fallback_now_ns;
 }
 
+int inq_platform_keydown_fkey(const void *sdl_event_ptr)
+{
+    if (!sdl_event_ptr || !g_sdl_init) return 0;
+    const SDL_Event *ev = (const SDL_Event *)sdl_event_ptr;
+    if (ev->type != SDL_KEYDOWN || ev->key.repeat != 0) return 0;
+    switch (ev->key.keysym.sym) {
+    case SDLK_F1: return 1;
+    case SDLK_F2: return 2;
+    case SDLK_F3: return 3;
+    case SDLK_F4: return 4;
+    case SDLK_F5: return 5;
+    case SDLK_F6: return 6;
+    case SDLK_F7: return 7;
+    case SDLK_F8: return 8;
+    case SDLK_F9: return 9;
+    case SDLK_F10: return 10;
+    case SDLK_F11: return 11;
+    case SDLK_F12: return 12;
+    default: return 0;
+    }
+}
+
 static bool window_wait_events_impl(struct inq_window *win, int32_t timeout_ms,
                                     inq_platform_event_fn on_event, void *event_ctx,
                                     struct inq_event_wait_result *out,

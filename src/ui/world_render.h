@@ -8,6 +8,7 @@
 
 struct inq_scene;
 struct inq_world;
+struct inq_eternal_state;
 
 typedef void (*inq_world_overlay_fn)(struct inq_scene *scene, void *ctx);
 
@@ -188,5 +189,9 @@ uint64_t inq_world_visible_anim_hash(const struct inq_world *world,
 
 void inq_world_render_cutscene_paused(struct inq_scene *scene, struct inq_world *world,
                                       uint32_t vw, uint32_t vh);
+
+void inq_world_render_eternal_badge(struct inq_scene *scene, struct inq_world *world,
+                                    uint32_t vw, uint32_t vh,
+                                    const struct inq_eternal_state *eternal);
 
 #endif

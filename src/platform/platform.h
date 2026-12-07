@@ -104,6 +104,9 @@ bool inq_window_wait_events(struct inq_window *win, int32_t timeout_ms,
 /** Convert an opaque SDL_Event*'s original timestamp into monotonic nanoseconds (clamped <= fallback_now_ns). */
 uint64_t inq_platform_event_time_ns(const void *sdl_event_ptr, uint64_t fallback_now_ns);
 
+/** Return 1..12 for non-repeat SDL_KEYDOWN F1..F12 events, or 0 otherwise. */
+int inq_platform_keydown_fkey(const void *sdl_event_ptr);
+
 /** Toggle OS text input events when SDL video is active. */
 void inq_platform_set_text_input(bool enabled);
 

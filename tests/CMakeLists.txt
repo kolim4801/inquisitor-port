@@ -115,6 +115,13 @@ if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(test_itm PRIVATE -static)
 endif()
 
+add_executable(test_endgame test_endgame.c)
+target_include_directories(test_endgame PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_endgame PRIVATE inq_endgame inq_sim inq_core m)
+if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(test_endgame PRIVATE -static)
+endif()
+
 if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME components COMMAND test_components)
     add_test(NAME core COMMAND test_core)
@@ -151,6 +158,7 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME fmt6 COMMAND test_fmt6)
     add_test(NAME dlg COMMAND test_dlg)
     add_test(NAME itm COMMAND test_itm)
+    add_test(NAME endgame COMMAND test_endgame)
     if(INQ_ENFORCE_PERF_TESTS)
         add_test(NAME budgets_perf COMMAND test_budgets --enforce-budgets)
         set_tests_properties(budgets_perf PROPERTIES LABELS "perf")
@@ -298,8 +306,26 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         "-DEXPECT_REGEX=cannot be combined"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --menu --pace event)
+    add_test(NAME cli_eternal_smoke COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=0
+        -DSTREAM=STDOUT
+        "-DEXPECT_REGEX=^RESULT mode=ticks ticks=16 seed=0x000000000000002a digest=0x37c44f5c6959c6d6 res=800x600 lang=en eternal_digest=0x[0-9a-f]+ tier=Heretic players=4 iron=1$"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 16 --seed 42 --eternal --eternal-tier heretic --players 4 --iron-inquisitor)
+    add_test(NAME cli_eternal_tier_requires_eternal COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=require --eternal"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --eternal-tier heretic)
+    add_test(NAME cli_eternal_players_bounds COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=invalid --players value"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --eternal --players 9)
     if(CMAKE_CROSSCOMPILING)
-        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_lang_valid cli_lang_invalid cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error cli_class_invalid_error cli_class_requires_gamedata cli_menu_requires_interactive cli_menu_requires_gamedata cli_menu_class_conflict cli_menu_pace_event_conflict PROPERTIES CROSSCOMPILING_EMULATOR "")
+        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_lang_valid cli_lang_invalid cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error cli_class_invalid_error cli_class_requires_gamedata cli_menu_requires_interactive cli_menu_requires_gamedata cli_menu_class_conflict cli_menu_pace_event_conflict cli_eternal_smoke cli_eternal_tier_requires_eternal cli_eternal_players_bounds PROPERTIES CROSSCOMPILING_EMULATOR "")
     endif()
 else()
     message(STATUS "Cross-compiling without CMAKE_CROSSCOMPILING_EMULATOR: skipping target-binary tests")

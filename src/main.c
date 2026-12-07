@@ -10,6 +10,7 @@
 
 #include "audio/audio.h"
 #include "core/core.h"
+#include "endgame/endgame.h"
 #include "input/input.h"
 #include "platform/platform.h"
 #include "render/render.h"
@@ -200,9 +201,29 @@ struct visual_snapshot {
     char world_active_movie[64];
     uint64_t video_frame_seq;
     bool video_paused;
+    bool eternal_active;
+    bool eternal_fallen;
+    uint8_t eternal_players;
+    uint64_t eternal_seed, eternal_kills;
+    uint32_t eternal_prestige;
+    uint64_t eternal_digest;
 };
 
 struct interactive_ctx {
+    enum inq_save_mode save_mode;
+    struct inq_eternal_state *eternal;
+    struct inq_eternal_vault *eternal_vault;
+    struct inq_eternal_vault *quicksave_eternal_vault;
+    bool has_quicksave_eternal_vault;
+    char active_save_path[800];
+    struct inq_eternal_runtime eternal_rt;
+    char eternal_vault_path[800];
+    bool eternal_vault_dirty;
+    bool eternal_enabled;
+    uint64_t eternal_boot_seed;
+    enum inq_eternal_tier cli_eternal_tier;
+    uint8_t cli_eternal_players;
+    bool cli_eternal_iron;
     struct inq_frontend *frontend;
     const char *gamedata_dir;
     struct inq_settings *cfg;
@@ -478,6 +499,15 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         snprintf(v.world_active_movie, sizeof v.world_active_movie, "%.63s",
                  ctx->world->active_movie);
     }
+    if (ctx->eternal) {
+        v.eternal_active = true;
+        v.eternal_fallen = ctx->eternal->fallen;
+        v.eternal_players = ctx->eternal->players;
+        v.eternal_seed = ctx->eternal->seed;
+        v.eternal_kills = ctx->eternal->total_kills;
+        v.eternal_prestige = ctx->eternal->prestige_rank;
+        v.eternal_digest = inq_eternal_digest(ctx->eternal);
+    }
     return v;
 }
 
@@ -554,7 +584,12 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
            a->quicksave_flash == b->quicksave_flash &&
            a->static_menu_mode == b->static_menu_mode &&
            a->fe_open == b->fe_open && a->fe_hash == b->fe_hash &&
-           a->paused == b->paused && a->drag_active == b->drag_active;
+           a->paused == b->paused && a->drag_active == b->drag_active &&
+           a->eternal_active == b->eternal_active && a->eternal_digest == b->eternal_digest &&
+           a->eternal_fallen == b->eternal_fallen &&
+           a->eternal_players == b->eternal_players &&
+           a->eternal_seed == b->eternal_seed && a->eternal_kills == b->eternal_kills &&
+           a->eternal_prestige == b->eternal_prestige;
 }
 
 static void mark_dirty_if_visual_changed(struct interactive_ctx *ctx)
@@ -598,12 +633,13 @@ static bool join_save_slot_path(const char *dir, const char *filename, char *out
     if (!dir || !*dir || !filename || !out || cap == 0u ||
         filename[0] == '.' || strchr(filename, '/'))
         return false;
-    const char suffix[] = ".inqs";
+    const char *suffix = strcmp(filename, "eternal_vault.inqv") == 0 ? ".inqv" : ".inqs";
+    const size_t suffix_len = 5u;
     size_t len = strlen(filename);
-    if (len < sizeof suffix - 1u)
+    if (len < suffix_len)
         return false;
-    const char *ext = filename + len - (sizeof suffix - 1u);
-    for (size_t i = 0u; i < sizeof suffix - 1u; ++i) {
+    const char *ext = filename + len - suffix_len;
+    for (size_t i = 0u; i < suffix_len; ++i) {
         char c = ext[i];
         if (c >= 'A' && c <= 'Z')
             c = (char)(c + ('a' - 'A'));
@@ -612,6 +648,211 @@ static bool join_save_slot_path(const char *dir, const char *filename, char *out
     }
     int written = snprintf(out, cap, "%s/%s", dir, filename);
     return written >= 0 && (size_t)written < cap;
+}
+
+static bool resolve_eternal_vault_path(struct interactive_ctx *ctx)
+{
+    if (ctx->has_save_dir && ctx->save_dir[0])
+        return join_save_slot_path(ctx->save_dir, "eternal_vault.inqv",
+                                  ctx->eternal_vault_path, sizeof ctx->eternal_vault_path);
+    const char *path = ctx->active_save_path[0] ? ctx->active_save_path : ctx->save_file_path;
+    if (!path || !path[0]) {
+        ctx->eternal_vault_path[0] = '\0';
+        return true;
+    }
+    const char *slash = strrchr(path, '/');
+    size_t prefix = slash ? (size_t)(slash - path) + 1u : 0u;
+    static const char name[] = "eternal_vault.inqv";
+    if (prefix > sizeof ctx->eternal_vault_path - sizeof name) return false;
+    if (prefix) memcpy(ctx->eternal_vault_path, path, prefix);
+    memcpy(ctx->eternal_vault_path + prefix, name, sizeof name);
+    return true;
+}
+
+static bool read_eternal_vault(struct interactive_ctx *ctx, struct inq_eternal_vault *vault)
+{
+    if (!resolve_eternal_vault_path(ctx)) return false;
+    inq_eternal_vault_init(vault);
+    if (ctx->eternal_vault_path[0]) {
+        size_t cap = sizeof *vault * 4u + 4096u, len = 0u;
+        uint8_t *buf = malloc(cap);
+        bool found = false;
+        char err[160] = {0};
+        /* Bound the variable-length stash and memorial encoding. */
+        bool ok = buf != NULL;
+        if (ok) ok = inq_platform_read_private_file_optional(
+            ctx->eternal_vault_path, (char *)buf, cap, &len, &found, err, sizeof err);
+        if (ok && found) ok = inq_eternal_vault_decode(buf, len, vault);
+        free(buf);
+        if (!ok) {
+            fprintf(stderr, "inquisitorport: Eternal vault load failed: %s\n",
+                    err[0] ? err : "invalid vault or allocation failure");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool reload_eternal_vault_from_disk(struct interactive_ctx *ctx)
+{
+    struct inq_eternal_vault temp;
+    if (!read_eternal_vault(ctx, &temp)) return false;
+    if (!ctx->eternal_vault) ctx->eternal_vault = malloc(sizeof *ctx->eternal_vault);
+    if (!ctx->eternal_vault) return false;
+    *ctx->eternal_vault = temp;
+    ctx->eternal_vault_dirty = false;
+    return true;
+}
+
+static bool load_eternal_vault(struct interactive_ctx *ctx)
+{
+    return ctx->eternal_vault != NULL || reload_eternal_vault_from_disk(ctx);
+}
+
+static void save_eternal_vault(struct interactive_ctx *ctx)
+{
+    if (!ctx->eternal_vault || !ctx->eternal_vault_path[0]) return;
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    char err[160] = {0};
+    if (!inq_eternal_vault_encode(ctx->eternal_vault, &buf, &len)) {
+        fputs("inquisitorport: Eternal vault encode failed\n", stderr);
+        return;
+    }
+    enum inq_file_write_status status = inq_platform_write_private_file_atomic(
+        ctx->eternal_vault_path, buf, len, true, err, sizeof err);
+    free(buf);
+    if (status == INQ_FILE_WRITE_OK) ctx->eternal_vault_dirty = false;
+    else fprintf(stderr, "inquisitorport: Eternal vault write uncertain or failed: %s\n", err);
+}
+
+static bool init_eternal_for_world(struct interactive_ctx *ctx, struct inq_world *w)
+{
+    if (!ctx->eternal_enabled && ctx->save_mode != INQ_SAVE_MODE_ETERNAL) return true;
+    if (!load_eternal_vault(ctx)) return false;
+    if (!ctx->eternal) ctx->eternal = malloc(sizeof *ctx->eternal);
+    if (!ctx->eternal) return false;
+    inq_eternal_state_init(ctx->eternal, ctx->eternal_boot_seed, ctx->cli_eternal_tier,
+        ctx->cli_eternal_players ? ctx->cli_eternal_players : 1u, ctx->cli_eternal_iron,
+        w ? (uint8_t)w->player_class : 0u,
+        w && w->player_name[0] ? w->player_name : "Inquisitor");
+    ctx->eternal->hero_id = inq_eternal_vault_allocate_hero_id(ctx->eternal_vault,
+        ctx->eternal->seed, ctx->eternal->player_class, ctx->eternal->char_name);
+    (void)inq_eternal_generate_warrant(ctx->eternal);
+    memset(&ctx->eternal_rt, 0, sizeof ctx->eternal_rt);
+    return !w || (inq_eternal_world_store(w, ctx->eternal) &&
+                 inq_eternal_world_apply_scaling(w, ctx->eternal, &ctx->eternal_rt));
+}
+
+static bool sync_eternal_after_world_load(struct interactive_ctx *ctx, struct inq_world *w)
+{
+    if (!ctx->eternal && !ctx->eternal_enabled && ctx->save_mode != INQ_SAVE_MODE_ETERNAL)
+        return true;
+    struct inq_eternal_state loaded_st;
+    bool found = false;
+    if (!inq_eternal_world_load(w, &loaded_st, &found)) return false;
+    if (!ctx->eternal) {
+        if (!found) {
+            if (!init_eternal_for_world(ctx, NULL)) return false;
+        } else {
+            ctx->eternal = malloc(sizeof *ctx->eternal);
+            if (!ctx->eternal) return false;
+        }
+    }
+    if (!load_eternal_vault(ctx)) return false;
+    if (found) {
+        if (loaded_st.iron_inquisitor &&
+            inq_eternal_vault_is_hero_fallen(ctx->eternal_vault, loaded_st.hero_id)) {
+            loaded_st.fallen = true;
+            w->hp = 0;
+            w->player_moving = false;
+            w->has_target = false;
+            w->path_count = 0u;
+            w->path_index = 0u;
+            inq_world_push_log(w, "Iron Inquisitor fallen: permadeath enforced");
+        }
+        *ctx->eternal = loaded_st;
+    }
+    else if (!inq_eternal_world_store(w, ctx->eternal)) return false;
+    memset(&ctx->eternal_rt, 0, sizeof ctx->eternal_rt);
+    ctx->eternal_rt.was_fallen = ctx->eternal->fallen;
+    return inq_eternal_world_apply_scaling(w, ctx->eternal, &ctx->eternal_rt);
+}
+
+static bool sync_eternal_from_disk(struct interactive_ctx *ctx, struct inq_world *w,
+                                   const char *path)
+{
+    if (!ctx->eternal_enabled && ctx->save_mode != INQ_SAVE_MODE_ETERNAL) return true;
+    struct inq_eternal_vault *old_vault = ctx->eternal_vault;
+    struct inq_eternal_state *old_state = ctx->eternal;
+    struct inq_eternal_state state = {0};
+    if (old_state) state = *old_state;
+    struct inq_eternal_runtime runtime = ctx->eternal_rt;
+    bool dirty = ctx->eternal_vault_dirty;
+    char old_path[sizeof ctx->active_save_path];
+    char old_vault_path[sizeof ctx->eternal_vault_path];
+    memcpy(old_path, ctx->active_save_path, sizeof old_path);
+    memcpy(old_vault_path, ctx->eternal_vault_path, sizeof old_vault_path);
+    int n = snprintf(ctx->active_save_path, sizeof ctx->active_save_path, "%s", path);
+    ctx->eternal_vault = NULL;
+    bool ok = n >= 0 && (size_t)n < sizeof ctx->active_save_path &&
+        reload_eternal_vault_from_disk(ctx) && sync_eternal_after_world_load(ctx, w);
+    if (ok) {
+        free(old_vault);
+        return true;
+    }
+    free(ctx->eternal_vault);
+    ctx->eternal_vault = old_vault;
+    if (old_state) *old_state = state;
+    else free(ctx->eternal);
+    ctx->eternal = old_state;
+    ctx->eternal_rt = runtime;
+    ctx->eternal_vault_dirty = dirty;
+    memcpy(ctx->active_save_path, old_path, sizeof old_path);
+    memcpy(ctx->eternal_vault_path, old_vault_path, sizeof old_vault_path);
+    return false;
+}
+
+static void persist_fallen_world_to_disk(struct interactive_ctx *ctx)
+{
+    if (!ctx->active_save_path[0] || !ctx->world || !ctx->eternal) return;
+    struct inq_world_save snap = {0};
+    struct inq_eternal_save_guard guard = {0};
+    if (!inq_eternal_world_begin_save(ctx->world, ctx->eternal, &ctx->eternal_rt, &guard))
+        return;
+    bool captured = inq_world_save_capture(ctx->world, &snap);
+    inq_eternal_world_end_save(ctx->world, &guard);
+    if (captured) {
+        struct inq_save_meta meta = {
+            .mode = ctx->save_mode,
+            .saved_unix_sec = (int64_t)time(NULL),
+            .player_class = snap.player_class,
+            .lang = (uint8_t)ctx->cfg->lang,
+            .level = snap.level, .hp = snap.hp, .max_hp = snap.max_hp,
+            .gold = snap.gold, .tick = snap.tick
+        };
+        memcpy(meta.level_name, snap.level_name, sizeof meta.level_name);
+        (void)snprintf(meta.label, sizeof meta.label, "%.63s", snap.player_name);
+        (void)inq_world_save_write_file_ex(ctx->active_save_path, &snap, &meta,
+                                           true, NULL, NULL);
+    }
+    inq_world_save_free(&snap);
+}
+
+static void commit_eternal_character_save(struct interactive_ctx *ctx, const char *path)
+{
+    (void)snprintf(ctx->active_save_path, sizeof ctx->active_save_path, "%s", path);
+    if (!resolve_eternal_vault_path(ctx)) return;
+    if (ctx->eternal && ctx->eternal_vault) {
+        inq_eternal_vault_record_loot_seq(ctx->eternal_vault,
+            ctx->eternal->hero_id, ctx->eternal->loot_seq);
+        save_eternal_vault(ctx);
+    }
+}
+
+static bool eternal_permadeath_locked(const struct interactive_ctx *ctx)
+{
+    return ctx->eternal && ctx->eternal->iron_inquisitor && ctx->eternal->fallen;
 }
 
 static void set_frontend_scan_status(struct interactive_ctx *ctx, const char *msg)
@@ -855,7 +1096,7 @@ static void start_frontend_save_slot_scan(struct interactive_ctx *ctx, bool allo
     uint64_t io_start_ns = inq_monotonic_ns();
     arm_save_dir_watch(ctx);
     bool effective_revalidate = revalidate_contents || (ctx->slot_cache == NULL);
-    ctx->slot_scan = inq_world_save_scan_begin_cached_ex(ctx->save_dir, INQ_SAVE_MODE_CLASSIC,
+    ctx->slot_scan = inq_world_save_scan_begin_cached_ex(ctx->save_dir, ctx->save_mode,
                                                         ctx->slot_cache, effective_revalidate);
     ctx->slot_scan_revalidating = (ctx->slot_scan != NULL) && effective_revalidate;
     ctx->slot_scan_quiet = ctx->slot_scan != NULL && !allow_pending_status;
@@ -895,7 +1136,7 @@ static enum inq_save_read_status probe_disk_save(struct interactive_ctx *ctx)
 
     uint64_t io_start_ns = inq_monotonic_ns();
     enum inq_save_read_status status = inq_world_save_probe_private_file_cached(
-        ctx->save_file_path, INQ_SAVE_MODE_CLASSIC, &ctx->disk_save_cache);
+        ctx->save_file_path, ctx->save_mode, &ctx->disk_save_cache);
     if (ctx->last_clock_ns != 0u)
         resync_clock_after_io(ctx, io_start_ns);
     return status;
@@ -1503,7 +1744,15 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
         }
         if (ctx->world != NULL) {
             struct inq_world_save snap = {0};
-            if (!inq_world_save_capture(ctx->world, &snap)) {
+            struct inq_eternal_save_guard guard = {0};
+            if (ctx->eternal && !inq_eternal_world_begin_save(
+                    ctx->world, ctx->eternal, &ctx->eternal_rt, &guard)) {
+                copy_quicksave_status(out_status, out_status_cap, "Quicksave failed");
+                return false;
+            }
+            bool captured = inq_world_save_capture(ctx->world, &snap);
+            if (ctx->eternal) inq_eternal_world_end_save(ctx->world, &guard);
+            if (!captured) {
                 const char *status =
                     ctx->world->dlg.active ? "Cannot save during dialogue" : "Quicksave failed";
                 inq_world_push_log(ctx->world, status);
@@ -1513,7 +1762,7 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
             if (ctx->save_file_path != NULL) {
                 /* When --save-file is configured, F5/F9 operate strictly on that disk slot. */
                 struct inq_save_meta meta = {
-                    .mode = INQ_SAVE_MODE_CLASSIC,
+                    .mode = ctx->save_mode,
                     .saved_unix_sec = (int64_t)time(NULL),
                     .player_class = (uint8_t)ctx->world->player_class,
                     .lang = (uint8_t)ctx->cfg->lang,
@@ -1541,7 +1790,7 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
                 } else {
                     char err[96] = {0};
                     bool require_same_class = allow_overwrite && expected_existing == NULL;
-                    (void)inq_world_save_check_path_ex(ctx->save_file_path, INQ_SAVE_MODE_CLASSIC,
+                    (void)inq_world_save_check_path_ex(ctx->save_file_path, ctx->save_mode,
                                                        require_same_class,
                                                        (uint8_t)ctx->world->player_class,
                                                        err, sizeof err);
@@ -1555,10 +1804,22 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
                 resync_clock_after_io(ctx, io_start_ns);
                 inq_world_save_free(&snap);
                 if (write_st == INQ_SAVE_WRITE_OK || write_st == INQ_SAVE_WRITE_UNSYNCED) {
+                    commit_eternal_character_save(ctx, ctx->save_file_path);
                     ctx->quicksave_flash++;
                     return true;
                 }
                 return false;
+            }
+            if (ctx->eternal && ctx->eternal_vault) {
+                if (!ctx->quicksave_eternal_vault)
+                    ctx->quicksave_eternal_vault = malloc(sizeof *ctx->quicksave_eternal_vault);
+                if (!ctx->quicksave_eternal_vault) {
+                    inq_world_save_free(&snap);
+                    copy_quicksave_status(out_status, out_status_cap, "Quicksave failed");
+                    return false;
+                }
+                *ctx->quicksave_eternal_vault = *ctx->eternal_vault;
+                ctx->has_quicksave_eternal_vault = true;
             }
             inq_world_save_free(&ctx->quicksave_world);
             ctx->quicksave_world = snap;
@@ -1755,10 +2016,10 @@ static enum quickload_result restore_world_from_save_file(
     struct inq_world_save disk_snap = {0};
     uint64_t io_start_ns = inq_monotonic_ns();
     enum inq_save_read_status read_status = inq_world_save_read_private_file_id_status(
-        path, INQ_SAVE_MODE_CLASSIC, expected_existing, &disk_snap, NULL);
+        path, ctx->save_mode, expected_existing, &disk_snap, NULL);
     bool read_ok = (read_status == INQ_SAVE_READ_OK);
     bool restored = false;
-    if (had_world) {
+    if (had_world && !ctx->eternal_enabled && ctx->save_mode != INQ_SAVE_MODE_ETERNAL) {
         restored = read_ok && inq_world_save_restore(ctx->world, &disk_snap,
                                                      ctx->cfg->width, ctx->cfg->height);
     } else if (ctx->gamedata_dir && read_ok &&
@@ -1766,13 +2027,19 @@ static enum quickload_result restore_world_from_save_file(
         struct inq_world *next_world = calloc(1u, sizeof *next_world);
         if (next_world &&
             inq_world_init_from_save_lang(next_world, ctx->gamedata_dir, &disk_snap,
-                                          ctx->cfg->lang, ctx->cfg->width, ctx->cfg->height)) {
+                                          ctx->cfg->lang, ctx->cfg->width, ctx->cfg->height) &&
+            sync_eternal_from_disk(ctx, next_world, path)) {
+            if (ctx->world) {
+                inq_world_destroy(ctx->world);
+                free(ctx->world);
+            }
             ctx->world = next_world;
             ctx->ui_screen = 0;
             ctx->manual_paused = false;
             ctx->scroll_offset = 0;
             restored = true;
         } else {
+            if (next_world) inq_world_destroy(next_world);
             free(next_world);
         }
     }
@@ -1819,6 +2086,11 @@ static enum quickload_result restore_world_from_save_file(
 
 static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
 {
+    if (eternal_permadeath_locked(ctx)) {
+        if (ctx->world) inq_world_push_log(ctx->world,
+            "Iron Inquisitor fallen: permadeath locks quickload");
+        return QL_FAILED;
+    }
     if (tick_limit_reached(ctx))
         return QL_FAILED;
     if (ctx->save_file_path != NULL &&
@@ -1826,8 +2098,29 @@ static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
         return restore_world_from_save_file(ctx, ctx->save_file_path, NULL);
     if (ctx->has_quicksave && (!ctx->world || ctx->has_world_quicksave)) {
         if (ctx->world) {
-            if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
-                                        ctx->cfg->width, ctx->cfg->height)) return QL_FAILED;
+            if (ctx->eternal_enabled || ctx->save_mode == INQ_SAVE_MODE_ETERNAL) {
+                struct inq_world *next_world = calloc(1u, sizeof *next_world);
+                bool ok = next_world && ctx->gamedata_dir &&
+                    inq_world_init_from_save_lang(next_world, ctx->gamedata_dir,
+                        &ctx->quicksave_world, ctx->cfg->lang,
+                        ctx->cfg->width, ctx->cfg->height) &&
+                    sync_eternal_after_world_load(ctx, next_world);
+                if (!ok) {
+                    if (next_world) inq_world_destroy(next_world);
+                    free(next_world);
+                    return QL_FAILED;
+                }
+                if (ctx->has_quicksave_eternal_vault && ctx->eternal_vault) {
+                    *ctx->eternal_vault = *ctx->quicksave_eternal_vault;
+                    ctx->eternal_vault_dirty = false;
+                }
+                inq_world_destroy(ctx->world);
+                free(ctx->world);
+                ctx->world = next_world;
+            } else if (!inq_world_save_restore(ctx->world, &ctx->quicksave_world,
+                                               ctx->cfg->width, ctx->cfg->height)) {
+                return QL_FAILED;
+            }
             if (ctx->ui_screen >= 6 && ctx->ui_screen <= 11) {
                 ctx->world->active_movie_quit_after = false;
                 dismiss_world_overlay(ctx);
@@ -3369,6 +3662,10 @@ static void handle_frontend_prompt_save(struct interactive_ctx *ctx)
 
 static void handle_frontend_quickload(struct interactive_ctx *ctx)
 {
+    if (eternal_permadeath_locked(ctx)) {
+        set_frontend_action_status(ctx, "Iron Inquisitor fallen: start a new game");
+        return;
+    }
     if (inq_frontend_has_confirm(ctx->frontend))
         return;
     if (!ctx->world && ctx->save_file_path == NULL) {
@@ -3396,6 +3693,10 @@ static void handle_frontend_quickload(struct interactive_ctx *ctx)
 
 static void handle_frontend_prompt_load(struct interactive_ctx *ctx)
 {
+    if (eternal_permadeath_locked(ctx)) {
+        set_frontend_action_status(ctx, "Iron Inquisitor fallen: start a new game");
+        return;
+    }
     if (inq_frontend_has_confirm(ctx->frontend))
         return;
     if (ctx->static_menu_mode || tick_limit_reached(ctx)) {
@@ -3458,9 +3759,16 @@ static void handle_frontend_save_slot(struct interactive_ctx *ctx,
     struct inq_world_save snap = {0};
     enum inq_save_write_status result = INQ_SAVE_WRITE_FAILED;
     char path[800];
-    if (inq_world_save_capture(ctx->world, &snap)) {
+    struct inq_eternal_save_guard guard = {0};
+    bool captured = !ctx->eternal || inq_eternal_world_begin_save(
+        ctx->world, ctx->eternal, &ctx->eternal_rt, &guard);
+    if (captured) {
+        captured = inq_world_save_capture(ctx->world, &snap);
+        if (ctx->eternal) inq_eternal_world_end_save(ctx->world, &guard);
+    }
+    if (captured) {
         struct inq_save_meta meta = {
-            .mode = INQ_SAVE_MODE_CLASSIC,
+            .mode = ctx->save_mode,
             .saved_unix_sec = (int64_t)time(NULL),
             .player_class = snap.player_class,
             .lang = (uint8_t)ctx->cfg->lang,
@@ -3510,6 +3818,8 @@ static void handle_frontend_save_slot(struct interactive_ctx *ctx,
     resync_clock_after_io(ctx, io_start_ns);
 
     const char *status = "Failed to save game";
+    if (result == INQ_SAVE_WRITE_OK || result == INQ_SAVE_WRITE_UNSYNCED)
+        commit_eternal_character_save(ctx, path);
     switch (result) {
     case INQ_SAVE_WRITE_OK:
         status = "Save succesful";
@@ -3799,6 +4109,15 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
             resync_clock_after_io(ctx, io_start_ns);
             break;
         }
+        if (((ctx->eternal_enabled || ctx->save_mode == INQ_SAVE_MODE_ETERNAL) &&
+             !reload_eternal_vault_from_disk(ctx)) ||
+            !init_eternal_for_world(ctx, next_world)) {
+            inq_world_destroy(next_world);
+            free(next_world);
+            set_frontend_action_status(ctx, "Failed to initialize Eternal game");
+            resync_clock_after_io(ctx, io_start_ns);
+            break;
+        }
         if (ctx->world) {
             inq_world_destroy(ctx->world);
             free(ctx->world);
@@ -3807,6 +4126,9 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         inq_world_save_free(&ctx->quicksave_world);
         ctx->has_quicksave = false;
         ctx->has_world_quicksave = false;
+        ctx->has_quicksave_eternal_vault = false;
+        ctx->active_save_path[0] = '\0';
+        ctx->eternal_vault_dirty = false;
         ctx->ui_screen = 0;
         ctx->manual_paused = false;
         ctx->scroll_offset = 0;
@@ -3841,6 +4163,10 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         break;
     }
     case INQ_FE_ACT_LOAD_SLOT: {
+        if (eternal_permadeath_locked(ctx)) {
+            set_frontend_action_status(ctx, "Iron Inquisitor fallen: start a new game");
+            break;
+        }
         if (!ctx->has_save_dir)
             break;
         char path[800];
@@ -3876,7 +4202,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         uint64_t io_start_ns = inq_monotonic_ns();
         enum inq_save_delete_status del_res = INQ_SAVE_DELETE_FAILED;
         if (join_save_slot_path(ctx->save_dir, act.slot.filename, path, sizeof path))
-            del_res = inq_world_save_delete_private_file(path, INQ_SAVE_MODE_CLASSIC, &act.slot.id);
+            del_res = inq_world_save_delete_private_file(path, ctx->save_mode, &act.slot.id);
         resync_clock_after_io(ctx, io_start_ns);
         ctx->disk_save_cache.valid = false;
         start_frontend_save_slot_scan(ctx, false, UINT64_C(6000000), false);
@@ -3910,6 +4236,11 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
     struct inq_input_cmd cmd;
     while (!tick_limit_reached(ctx) && !ctx->quit_requested &&
            inq_input_pop(ctx->router, &cmd)) {
+        if (ctx->world && eternal_permadeath_locked(ctx) && !is_ui_overlay_open(ctx) &&
+            !(ctx->frontend && inq_frontend_is_open(ctx->frontend)) &&
+            cmd.kind != INQ_CMD_PAUSE_TOGGLE && cmd.kind != INQ_CMD_CURSOR_MOVE &&
+            !is_ui_cmd(cmd.kind))
+            continue;
         if (cmd.kind == INQ_CMD_CURSOR_MOVE || cmd.kind == INQ_CMD_PRIMARY_ACTION ||
             cmd.kind == INQ_CMD_SECONDARY_ACTION || cmd.kind == INQ_CMD_DRAG_BEGIN ||
             cmd.kind == INQ_CMD_DRAG_MOVE || cmd.kind == INQ_CMD_DRAG_END) {
@@ -4097,6 +4428,27 @@ static void advance_clock_to(struct interactive_ctx *ctx, uint64_t target_ns)
         if (stepped > 0u) {
             if (ctx->world) {
                 inq_world_step(ctx->world, ctx->cfg->width, ctx->cfg->height);
+                if (ctx->eternal) {
+                    bool just_fell = false, vdirty = false;
+                    if (!inq_eternal_world_sync_tick(ctx->world, ctx->eternal,
+                            ctx->eternal_vault, &ctx->eternal_rt, &just_fell, &vdirty))
+                        fputs("inquisitorport: Eternal tick sync failed\n", stderr);
+                    if (just_fell) {
+                        ctx->has_quicksave = ctx->has_world_quicksave =
+                            ctx->has_quicksave_eternal_vault = false;
+                        inq_world_save_free(&ctx->quicksave_world);
+                        struct inq_eternal_vault committed;
+                        if (read_eternal_vault(ctx, &committed)) {
+                            (void)inq_eternal_vault_record_martyr(
+                                &committed, ctx->eternal, "Slain in combat");
+                            *ctx->eternal_vault = committed;
+                            ctx->eternal_vault_dirty = true;
+                            save_eternal_vault(ctx);
+                        }
+                        persist_fallen_world_to_disk(ctx);
+                    }
+                    if (vdirty && !just_fell) ctx->eternal_vault_dirty = true;
+                }
                 (void)apply_world_ui_action(ctx, tick_time_ns);
                 poll_world_act_banner(ctx, tick_time_ns);
             } else {
@@ -4135,6 +4487,20 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     if (tick_limit_reached(ctx)) return;
     flush_due_input_timers(ctx, pre_ev_ns);
     if (tick_limit_reached(ctx)) return;
+    if (ctx->eternal && ctx->world && !ctx->static_menu_mode &&
+        !ctx->world->dlg.active && ctx->ui_screen == 0 &&
+        !(ctx->frontend && inq_frontend_is_open(ctx->frontend))) {
+        int fkey = inq_platform_keydown_fkey(ev_ptr);
+        if (fkey == 7 || fkey == 8) {
+            char command[24];
+            if (fkey == 7) (void)snprintf(command, sizeof command, "/seed");
+            else (void)snprintf(command, sizeof command, "/players %u",
+                               (unsigned)(ctx->eternal->players % 8u) + 1u);
+            (void)inq_eternal_world_exec_command(ctx->world, ctx->eternal,
+                                                &ctx->eternal_rt, command);
+            mark_dirty_if_visual_changed(ctx);
+        }
+    }
     if (ev_ns < ctx->last_clock_ns) ev_ns = ctx->last_clock_ns;
     if (ev_ns < ctx->last_event_ns) ev_ns = ctx->last_event_ns;
     uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
@@ -4370,6 +4736,9 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                                vis->cursor_x, vis->cursor_y,
                                vis->ui_screen, vis->paused, vis->scroll_offset,
                                render_world_overlay_cb, &ov);
+        if (ctx->eternal && vis->ui_screen == 0)
+            inq_world_render_eternal_badge(scene, ctx->world, cfg->width, cfg->height,
+                                           ctx->eternal);
         inq_world_render_input_overlay(scene, ctx->world, cfg->width, cfg->height, &focus);
         return;
     }
@@ -4489,17 +4858,33 @@ struct interactive_opts {
     const char *save_file_path;
     const char *save_dir;
     const char *load_save_path;
+    bool eternal_enabled;
+    enum inq_eternal_tier eternal_tier;
+    uint8_t eternal_players;
+    bool eternal_iron;
 };
 
 static bool configure_save_dir(struct interactive_ctx *ctx, const char *dir, bool allow_default)
 {
     struct inq_platform_paths paths;
+    char eternal_dir[512];
     bool explicit_dir = dir != NULL;
     if (!explicit_dir) {
         if (!allow_default || !inq_world_save_disk_supported() ||
             !inq_platform_resolve_paths(&paths))
             return true;
-        dir = paths.save_dir;
+        if (ctx->save_mode == INQ_SAVE_MODE_ETERNAL) {
+            size_t plen = strlen(paths.save_dir);
+            if (plen + sizeof "/eternal" > sizeof eternal_dir) {
+                fputs("inquisitorport: Eternal save directory path too long\n", stderr);
+                return false;
+            }
+            memcpy(eternal_dir, paths.save_dir, plen);
+            memcpy(eternal_dir + plen, "/eternal", sizeof "/eternal");
+            dir = eternal_dir;
+        } else {
+            dir = paths.save_dir;
+        }
     }
 
     size_t len = strlen(dir);
@@ -4510,6 +4895,9 @@ static bool configure_save_dir(struct interactive_ctx *ctx, const char *dir, boo
                                  sizeof ctx->default_quicksave_path);
     }
     if (ctx->has_save_dir) {
+        if (ctx->save_dir[0] && !join_save_slot_path(ctx->save_dir, "eternal_vault.inqv",
+                ctx->eternal_vault_path, sizeof ctx->eternal_vault_path))
+            return false;
         ctx->save_file_path = ctx->default_quicksave_path;
         if (ctx->frontend != NULL) {
             inq_frontend_set_slot_mode(ctx->frontend, true);
@@ -4559,6 +4947,15 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
     int rc = 1;
     uint64_t frames = 0u;
+    ctx->save_mode = (iopts && iopts->eternal_enabled)
+        ? INQ_SAVE_MODE_ETERNAL : INQ_SAVE_MODE_CLASSIC;
+    ctx->eternal_enabled = iopts && iopts->eternal_enabled;
+    ctx->eternal_boot_seed = seed;
+    if (iopts) {
+        ctx->cli_eternal_tier = iopts->eternal_tier;
+        ctx->cli_eternal_players = iopts->eternal_players;
+        ctx->cli_eternal_iron = iopts->eternal_iron;
+    }
     struct inq_settings active_cfg = *cfg;
     struct inq_world_save loaded = {0};
     struct inq_save_meta loaded_meta = {0};
@@ -4586,6 +4983,9 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     ctx->gamedata_dir = iopts ? iopts->gamedata_dir : NULL;
     ctx->dump_frame_path = iopts ? iopts->dump_frame_path : NULL;
     ctx->save_file_path = iopts ? iopts->save_file_path : NULL;
+    if (iopts && iopts->load_save_path)
+        (void)snprintf(ctx->active_save_path, sizeof ctx->active_save_path, "%s",
+                      ctx->save_file_path ? ctx->save_file_path : iopts->load_save_path);
     ctx->static_menu_mode = (pace_mode == INQ_PACE_EVENT_ONLY);
     ctx->explicit_settings = iopts && iopts->explicit_settings;
     ctx->settings_load_failed = iopts && iopts->settings_load_failed;
@@ -4636,10 +5036,11 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         bool have_loaded = iopts->load_save_path != NULL;
         if (have_loaded) {
             bool read_ok = inq_classic_save_probe_path(iopts->load_save_path)
-                               ? inq_classic_save_import_path(iopts->load_save_path, &loaded,
-                                                              &loaded_meta)
+                               ? (ctx->save_mode == INQ_SAVE_MODE_CLASSIC &&
+                                  inq_classic_save_import_path(iopts->load_save_path, &loaded,
+                                                               &loaded_meta))
                                : inq_world_save_read_file(iopts->load_save_path,
-                                                          INQ_SAVE_MODE_CLASSIC, &loaded,
+                                                          ctx->save_mode, &loaded,
                                                           &loaded_meta);
             if (!read_ok ||
                 !inq_world_valid_level_name(loaded.level_name, sizeof loaded.level_name)) {
@@ -4686,7 +5087,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         }
         if (iopts->save_file_path != NULL) {
             char save_err[96];
-            if (!inq_world_save_check_path(iopts->save_file_path, INQ_SAVE_MODE_CLASSIC,
+            if (!inq_world_save_check_path(iopts->save_file_path, ctx->save_mode,
                                            (uint8_t)ctx->world->player_class,
                                            save_err, sizeof save_err)) {
                 fprintf(stderr,
@@ -4698,10 +5099,25 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     }
     if (!ctx->world)
         inq_sim_init(&ctx->sim, seed);
+    if (ctx->eternal_enabled || ctx->save_mode == INQ_SAVE_MODE_ETERNAL) {
+        bool ok = restored_loaded_save
+            ? sync_eternal_from_disk(ctx, ctx->world, iopts->load_save_path)
+            : init_eternal_for_world(ctx, ctx->world);
+        if (!ok) {
+            fputs("inquisitorport: Eternal initialization or save payload invalid\n", stderr);
+            goto cleanup;
+        }
+    }
     /* When --save-file is unset, seed in-memory F9 quickload with the restored
      * --load-save snapshot until the first F5 save. When --save-file is set,
      * F5/F9 operate strictly on that disk slot. */
     if (restored_loaded_save && ctx->save_file_path == NULL) {
+        if (ctx->eternal && ctx->eternal_vault) {
+            ctx->quicksave_eternal_vault = malloc(sizeof *ctx->quicksave_eternal_vault);
+            if (!ctx->quicksave_eternal_vault) goto cleanup;
+            *ctx->quicksave_eternal_vault = *ctx->eternal_vault;
+            ctx->has_quicksave_eternal_vault = true;
+        }
         ctx->quicksave_world = loaded;
         loaded = (struct inq_world_save){0};
         ctx->quicksave_scroll = 0;
@@ -4868,6 +5284,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     rc = 0;
 
 cleanup:
+    free(ctx->quicksave_eternal_vault);
     inq_world_save_scan_destroy(ctx->slot_scan);
     ctx->slot_scan = NULL;
     inq_world_save_free(&loaded);
@@ -4908,6 +5325,8 @@ cleanup:
         inq_world_destroy(ctx->world);
         free(ctx->world);
     }
+    free(ctx->eternal);
+    free(ctx->eternal_vault);
     free(ctx->router);
     free(ctx);
     free(scene);
@@ -4968,6 +5387,7 @@ int main(int argc, char *argv[])
                      "  --dump-frame cannot be combined with --save-file, --save-dir, or --load-save\n"
                      "  --load-save cannot be combined with --level or --spawn");
             }
+            puts("  --eternal [--eternal-tier <penitent|heretic|apocalyptic>] [--players <1..8>] [--iron-inquisitor]: opt-in L6 Eternal Inquisition Mode");
             return 0;
         }
     }
@@ -4975,6 +5395,7 @@ int main(int argc, char *argv[])
     bool have_ticks = false, have_replay = false, interactive = false;
     bool have_pace = false, have_max_ticks = false;
     bool has_lang_override = false;
+    bool have_eternal_tier = false, have_players = false;
     enum inq_lang lang_override = INQ_LANG_EN;
     uint64_t ticks = 0u, max_ticks = 0u, seed = 1u;
     enum inq_pace_mode pace_mode = INQ_PACE_ADAPTIVE;
@@ -5070,6 +5491,24 @@ int main(int argc, char *argv[])
                 return 2;
             }
             has_lang_override = true;
+        } else if (strcmp(arg, "--eternal") == 0) {
+            iopts.eternal_enabled = true;
+        } else if (strcmp(arg, "--eternal-tier") == 0) {
+            if (i + 1 >= argc || !inq_eternal_parse_tier(argv[++i], &iopts.eternal_tier)) {
+                fputs("inquisitorport: invalid --eternal-tier value\n", stderr);
+                return 2;
+            }
+            have_eternal_tier = true;
+        } else if (strcmp(arg, "--players") == 0) {
+            uint64_t pl = 0u;
+            if (i + 1 >= argc || !parse_tick_count(argv[++i], &pl) || pl < 1u || pl > 8u) {
+                fputs("inquisitorport: invalid --players value (expected 1..8)\n", stderr);
+                return 2;
+            }
+            iopts.eternal_players = (uint8_t)pl;
+            have_players = true;
+        } else if (strcmp(arg, "--iron-inquisitor") == 0) {
+            iopts.eternal_iron = true;
         } else {
             fputs("inquisitorport: unknown argument\n", stderr);
             return 2;
@@ -5106,7 +5545,7 @@ int main(int argc, char *argv[])
         fputs("inquisitorport: --class requires --interactive\n", stderr);
         return 2;
     }
-    if (!interactive && (iopts.gamedata_dir || iopts.dump_frame_path)) {
+    if (!interactive && ((iopts.gamedata_dir && !iopts.eternal_enabled) || iopts.dump_frame_path)) {
         fputs("inquisitorport: --gamedata and --dump-frame require --interactive\n", stderr);
         return 2;
     }
@@ -5153,6 +5592,11 @@ int main(int argc, char *argv[])
     }
     if (iopts.load_save_path && iopts.has_class) {
         fputs("inquisitorport: --load-save cannot be combined with --class\n", stderr);
+        return 2;
+    }
+    if (!iopts.eternal_enabled && (have_eternal_tier || have_players || iopts.eternal_iron)) {
+        fputs("inquisitorport: --eternal-tier, --players, and --iron-inquisitor require --eternal\n",
+              stderr);
         return 2;
     }
     if (!have_ticks && !have_replay && !interactive) {
@@ -5245,7 +5689,51 @@ int main(int argc, char *argv[])
         return 1;
     }
     uint64_t digest = 0u;
-    if (have_replay) {
+    struct inq_eternal_state est;
+    if (iopts.eternal_enabled) {
+        inq_eternal_state_init(&est, seed, iopts.eternal_tier,
+            iopts.eternal_players ? iopts.eternal_players : 1u,
+            iopts.eternal_iron,
+            (uint8_t)(iopts.has_class ? iopts.player_class : INQ_CLASS_PALADIN),
+            "Inquisitor");
+        (void)inq_eternal_generate_warrant(&est);
+    }
+    if (iopts.eternal_enabled && iopts.gamedata_dir != NULL) {
+        struct inq_world *w = calloc(1u, sizeof *w);
+        struct inq_eternal_runtime rt = {0};
+        struct inq_world_create_opts wopts = {
+            .lang = cfg.lang,
+            .level_name = iopts.level_name,
+            .player_class = iopts.has_class ? iopts.player_class : INQ_CLASS_PALADIN,
+            .difficulty = 1u,
+            .has_spawn_override = iopts.has_spawn,
+            .spawn_x = iopts.spawn_x,
+            .spawn_y = iopts.spawn_y
+        };
+        bool ok = w != NULL;
+        if (ok)
+            ok = inq_world_init_ex(w, iopts.gamedata_dir, &wopts, cfg.width, cfg.height);
+        if (ok) {
+            est.player_class = (uint8_t)w->player_class;
+            snprintf(est.char_name, sizeof est.char_name, "%s",
+                     w->player_name[0] ? w->player_name : "Inquisitor");
+            ok = inq_eternal_world_store(w, &est) &&
+                 inq_eternal_world_apply_scaling(w, &est, &rt);
+        }
+        for (uint64_t t = 0u; ok && t < ticks; ++t) {
+            inq_world_step(w, cfg.width, cfg.height);
+            bool just_fell = false, vdirty = false;
+            ok = inq_eternal_world_sync_tick(w, &est, NULL, &rt, &just_fell, &vdirty);
+        }
+        if (ok) digest = inq_world_digest(w);
+        if (w) inq_world_destroy(w);
+        free(w);
+        if (!ok) {
+            fputs("inquisitorport: Eternal headless world failed\n", stderr);
+            inq_platform_shutdown();
+            return 1;
+        }
+    } else if (have_replay) {
         if (!inq_sim_run_replay(seed, ticks, &digest)) {
             inq_platform_shutdown();
             return 1;
@@ -5259,10 +5747,22 @@ int main(int argc, char *argv[])
     }
     inq_platform_shutdown();
 
-    printf("RESULT mode=%s ticks=%" PRIu64 " seed=0x%016" PRIx64
-           " digest=0x%016" PRIx64 " res=%ux%u lang=%s\n",
-           have_replay ? "replay" : "ticks",
-           ticks, seed, digest, cfg.width, cfg.height,
-           inq_lang_code(cfg.lang));
+    if (iopts.eternal_enabled) {
+        uint64_t edigest = inq_eternal_digest(&est);
+        printf("RESULT mode=%s ticks=%" PRIu64 " seed=0x%016" PRIx64
+               " digest=0x%016" PRIx64 " res=%ux%u lang=%s"
+               " eternal_digest=0x%016" PRIx64 " tier=%s players=%u%s\n",
+               have_replay ? "replay" : "ticks",
+               ticks, seed, digest, cfg.width, cfg.height,
+               inq_lang_code(cfg.lang), edigest,
+               inq_eternal_tier_name(est.tier), (unsigned)est.players,
+               est.iron_inquisitor ? " iron=1" : "");
+    } else {
+        printf("RESULT mode=%s ticks=%" PRIu64 " seed=0x%016" PRIx64
+               " digest=0x%016" PRIx64 " res=%ux%u lang=%s\n",
+               have_replay ? "replay" : "ticks",
+               ticks, seed, digest, cfg.width, cfg.height,
+               inq_lang_code(cfg.lang));
+    }
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "ui/world_render.h"
 
 #include "core/core.h"
+#include "endgame/endgame.h"
 #include "render/render.h"
 #include "sim/world.h"
 #include "vfs/vfs.h"
@@ -6014,6 +6015,54 @@ uint64_t inq_world_visible_anim_hash(const struct inq_world *world, uint32_t vw,
     }
 
     return inq_hash64_finish(&h);
+}
+
+void inq_world_render_eternal_badge(struct inq_scene *scene, struct inq_world *world,
+                                    uint32_t vw, uint32_t vh,
+                                    const struct inq_eternal_state *eternal)
+{
+    if (!scene || !world || !eternal)
+        return;
+    vw = vw ? vw : 800u;
+    (void)vh;
+
+    struct inq_heresy_zone hz;
+    const bool has_hz = inq_eternal_active_heresy_zone(eternal->seed, eternal->rotation_epoch,
+                                                       eternal->tier, &hz);
+    const size_t party = inq_world_party_count(world);
+    const uint32_t card_w = 244u;
+    const uint32_t card_h = 40u;
+    const int32_t card_x = vw > card_w + 72u ? (int32_t)(vw - card_w - 72u) : 12;
+    const int32_t card_y = party > 0u ? (int32_t)(12u + 16u + (party > 4u ? 4u : party) * 16u + 6u) : 12;
+
+    const struct inq_rgba8 border = eternal->iron_inquisitor
+        ? (struct inq_rgba8){ 185u, 85u, 65u, 235u }
+        : (struct inq_rgba8){ 145u, 120u, 65u, 235u };
+    (void)inq_scene_push_rect(scene, 3u, 28,
+                              (struct inq_rect_i32){ card_x - 1, card_y - 1, card_w + 2u, card_h + 2u },
+                              border);
+    (void)inq_scene_push_rect(scene, 3u, 29,
+                              (struct inq_rect_i32){ card_x, card_y, card_w, card_h },
+                              (struct inq_rgba8){ 20u, 18u, 24u, 225u });
+
+    struct panel_text text;
+    if (!load_modal_text(&text, scene, world))
+        return;
+
+    char line1[96];
+    snprintf(line1, sizeof line1, "Eternal:%s /P%u%s",
+             inq_eternal_tier_name(eternal->tier), (unsigned)eternal->players,
+             eternal->iron_inquisitor ? " [IRON]" : "");
+    push_modal_line(text, (struct inq_rect_i32){ card_x + 6, card_y + 4, card_w - 12u, 18u },
+                    line1, panel_gold);
+
+    char seed_buf[32] = "";
+    (void)inq_eternal_format_seed(eternal->seed, seed_buf, sizeof seed_buf);
+    char line2[96];
+    snprintf(line2, sizeof line2, "HZ:%.12s | %.20s",
+             has_hz ? hz.level_name : "-", seed_buf);
+    push_modal_line(text, (struct inq_rect_i32){ card_x + 6, card_y + 20, card_w - 12u, 18u },
+                    line2, panel_cream);
 }
 
 void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
