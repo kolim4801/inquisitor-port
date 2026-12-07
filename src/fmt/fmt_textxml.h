@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/core.h"
 #include "fmt/fmt_img.h"
 
 #define INQ_FMT_TEXTXML_MAX_BYTES ((size_t)16u * 1024u * 1024u)
@@ -37,6 +38,10 @@ typedef bool (*inq_xml_tok_cb)(const struct inq_xml_tok *tok, void *user);
  */
 enum inq_fmt_err inq_textxml_to_utf8(const uint8_t *buf, size_t len,
                                      char **out_utf8, size_t *out_len);
+
+enum inq_fmt_err inq_textxml_to_utf8_lang(const uint8_t *buf, size_t len,
+                                          enum inq_lang lang,
+                                          char **out_utf8, size_t *out_len);
 
 /** Scan an XML fragment with token slices borrowed from the input buffer.
  *  INQ_FMT_TEXTXML_MAX_UTF8_BYTES (24 MiB) caps the decoded UTF-8 input length,

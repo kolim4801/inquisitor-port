@@ -47,6 +47,7 @@ struct inq_world_create_opts {
     int32_t str, dex, con, intel, cha; /* 5th base attribute (BaseAttrib_5: Speed) */
     bool has_spawn_override;
     int32_t spawn_x, spawn_y;
+    enum inq_lang lang;
 };
 
 enum { INQ_WORLD_AUDIO_QUEUE_MAX = 32u };
@@ -455,6 +456,7 @@ struct inq_world {
     char gamedata_dir[512];
     char level_name[64];
     enum inq_player_class player_class;
+    enum inq_lang lang;
     uint8_t portrait_index;
     uint8_t difficulty;
     char player_name[32];
@@ -733,6 +735,9 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
 bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
                               const struct inq_world_save *save,
                               uint32_t vw, uint32_t vh);
+bool inq_world_init_from_save_lang(struct inq_world *w, const char *gamedata_dir,
+                                   const struct inq_world_save *save,
+                                   enum inq_lang lang, uint32_t vw, uint32_t vh);
 bool inq_world_change_level(struct inq_world *w, const char *level_name,
                             bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
                             uint32_t vw, uint32_t vh);

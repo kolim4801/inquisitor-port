@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/core.h"
 #include "fmt/fmt_img.h"
 
 #define INQ_DLG_MAX_NODES 16384u
@@ -42,6 +43,7 @@ struct inq_dlg {
 };
 
 enum inq_fmt_err inq_dlg_parse(const uint8_t *buf, size_t len, struct inq_dlg *out);
+enum inq_fmt_err inq_dlg_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_dlg *out);
 void inq_dlg_free(struct inq_dlg *dlg);
 int32_t inq_dlg_find_def(const struct inq_dlg *dlg, const char *name);
 
@@ -56,6 +58,7 @@ struct inq_dlt {
 };
 
 enum inq_fmt_err inq_dlt_parse(const uint8_t *buf, size_t len, struct inq_dlt *out);
+enum inq_fmt_err inq_dlt_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_dlt *out);
 const char *inq_dlt_lookup(const struct inq_dlt *dlt, const char *id);
 void inq_dlt_free(struct inq_dlt *dlt);
 
@@ -73,6 +76,7 @@ struct inq_quest_db {
 };
 
 enum inq_fmt_err inq_quests_parse(const uint8_t *buf, size_t len, struct inq_quest_db *out);
+enum inq_fmt_err inq_quests_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_quest_db *out);
 const struct inq_quest_def *inq_quests_find(const struct inq_quest_db *db, const char *id);
 void inq_quests_free(struct inq_quest_db *db);
 
@@ -87,6 +91,7 @@ struct inq_note_db {
 };
 
 enum inq_fmt_err inq_notes_parse(const uint8_t *buf, size_t len, struct inq_note_db *out);
+enum inq_fmt_err inq_notes_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_note_db *out);
 const struct inq_note_def *inq_notes_find(const struct inq_note_db *db, const char *id);
 void inq_notes_free(struct inq_note_db *db);
 

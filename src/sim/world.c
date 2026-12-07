@@ -181,7 +181,7 @@ static char *load_xml(const struct inq_world *w, const char *path, size_t *xml_l
         return NULL;
 
     char *xml = NULL;
-    enum inq_fmt_err err = inq_textxml_to_utf8(raw, len, &xml, xml_len);
+    enum inq_fmt_err err = inq_textxml_to_utf8_lang(raw, len, w->lang, &xml, xml_len);
     free(raw);
     if (err != INQ_FMT_OK) {
         free(xml);
@@ -2801,11 +2801,13 @@ const char *inq_world_ui_text(const struct inq_world *w, const char *id, const c
 
 static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir,
                                    enum inq_player_class cls, uint8_t portrait_idx,
-                                   uint8_t difficulty, const char *player_name)
+                                   uint8_t difficulty, const char *player_name,
+                                   enum inq_lang lang)
 {
     memset(w, 0, sizeof(*w));
     reset_runtime_ui_extras(w);
     w->player_class = ((unsigned)cls < INQ_CLASS_COUNT) ? cls : INQ_CLASS_PALADIN;
+    w->lang = ((unsigned int)lang <= INQ_LANG_ES) ? lang : INQ_LANG_EN;
     w->portrait_index = portrait_idx & 3u;
     w->difficulty = (difficulty <= 2u) ? difficulty : 1u;
     const char *name = (player_name && player_name[0]) ? player_name :
@@ -2836,21 +2838,21 @@ static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir
     if (inq_vfs_read_alloc(w->vfs, "local/texts.txt", &raw, &raw_len) == INQ_VFS_OK) {
         char *xml = NULL;
         size_t xml_len;
-        if (inq_textxml_to_utf8(raw, raw_len, &xml, &xml_len) == INQ_FMT_OK) {
+        if (inq_textxml_to_utf8_lang(raw, raw_len, w->lang, &xml, &xml_len) == INQ_FMT_OK) {
             struct quest_xml quest = { .w = w };
             inq_textxml_scan(xml, xml_len, scan_quest_text, &quest);
         }
         free(xml);
-        w->has_ui_strings = inq_ui_strings_parse(raw, raw_len, &w->ui_strings);
+        w->has_ui_strings = inq_ui_strings_parse_lang(raw, raw_len, w->lang, &w->ui_strings);
     }
     free(raw);
     raw = NULL;
     if (inq_vfs_read_alloc(w->vfs, "local/quests.txt", &raw, &raw_len) == INQ_VFS_OK)
-        w->has_quest_db = inq_quests_parse(raw, raw_len, &w->quest_db) == INQ_FMT_OK;
+        w->has_quest_db = inq_quests_parse_lang(raw, raw_len, w->lang, &w->quest_db) == INQ_FMT_OK;
     free(raw);
     raw = NULL;
     if (inq_vfs_read_alloc(w->vfs, "local/notes.txt", &raw, &raw_len) == INQ_VFS_OK)
-        w->has_note_db = inq_notes_parse(raw, raw_len, &w->note_db) == INQ_FMT_OK;
+        w->has_note_db = inq_notes_parse_lang(raw, raw_len, w->lang, &w->note_db) == INQ_FMT_OK;
     free(raw);
     inq_world_combat_init_data(w);
     inq_world_combat_default_vitals(w->player_class, &w->max_hp, &w->max_stamina, &w->max_mana);
@@ -2922,6 +2924,7 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
     if (!opts)
         opts = &defaults;
     if ((unsigned)opts->player_class >= INQ_CLASS_COUNT ||
+        (unsigned int)opts->lang > INQ_LANG_ES ||
         opts->portrait_index >= 4u || opts->difficulty > 2u ||
         (opts->player_name != NULL &&
          !inq_world_valid_player_name(opts->player_name, sizeof(w->player_name)))) {
@@ -2940,7 +2943,7 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
     lower_string(init_level);
 
     if (!world_init_vfs_and_dbs(w, gamedata_dir, opts->player_class, opts->portrait_index,
-                                opts->difficulty, opts->player_name))
+                                opts->difficulty, opts->player_name, opts->lang))
         goto fail;
     if (opts->has_custom_stats) {
         if (opts->str < 1 || opts->str > 99 || opts->dex < 1 || opts->dex > 99 ||
@@ -2983,8 +2986,16 @@ bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
                               const struct inq_world_save *save,
                               uint32_t vw, uint32_t vh)
 {
+    return inq_world_init_from_save_lang(w, gamedata_dir, save, INQ_LANG_EN, vw, vh);
+}
+
+bool inq_world_init_from_save_lang(struct inq_world *w, const char *gamedata_dir,
+                                   const struct inq_world_save *save,
+                                   enum inq_lang lang, uint32_t vw, uint32_t vh)
+{
     if (!w || !gamedata_dir || !gamedata_dir[0] || !save ||
         save->player_class >= INQ_CLASS_COUNT ||
+        (unsigned int)lang > INQ_LANG_ES ||
         save->portrait_index >= 4u || save->difficulty > 2u ||
         !inq_world_valid_player_name(save->player_name, sizeof(save->player_name)) ||
         !inq_world_valid_level_name(save->level_name, sizeof(save->level_name)) ||
@@ -2996,7 +3007,7 @@ bool inq_world_init_from_save(struct inq_world *w, const char *gamedata_dir,
     lower_string(init_level);
 
     if (!world_init_vfs_and_dbs(w, gamedata_dir, (enum inq_player_class)save->player_class,
-                                save->portrait_index, save->difficulty, save->player_name))
+                                save->portrait_index, save->difficulty, save->player_name, lang))
         goto fail;
     if (!level_gfx_exists(w->vfs, init_level))
         goto fail;
@@ -11331,13 +11342,13 @@ static bool start_dialogue_by_id(struct inq_world *w, const char *raw_dlg_id,
             goto load_failed;
         }
 
-        enum inq_fmt_err err = inq_dlg_parse(dlg_raw, dlg_len, &tree);
+        enum inq_fmt_err err = inq_dlg_parse_lang(dlg_raw, dlg_len, w->lang, &tree);
         free(dlg_raw);
         if (err != INQ_FMT_OK) {
             free(dlt_raw);
             goto load_failed;
         }
-        err = inq_dlt_parse(dlt_raw, dlt_len, &strings);
+        err = inq_dlt_parse_lang(dlt_raw, dlt_len, w->lang, &strings);
         free(dlt_raw);
         if (err != INQ_FMT_OK)
             goto load_failed;

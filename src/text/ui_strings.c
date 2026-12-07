@@ -356,7 +356,8 @@ static bool publish_entries(struct scan_context *ctx, struct inq_ui_strings *out
     return true;
 }
 
-bool inq_ui_strings_parse(const uint8_t *raw, size_t len, struct inq_ui_strings *out)
+static bool ui_strings_parse_impl(const uint8_t *raw, size_t len, bool use_lang,
+                                  enum inq_lang lang, struct inq_ui_strings *out)
 {
     if (!out || (!raw && len > 0u)) {
         return false;
@@ -365,7 +366,8 @@ bool inq_ui_strings_parse(const uint8_t *raw, size_t len, struct inq_ui_strings 
     const uint8_t empty = 0u;
     char *utf8 = NULL;
     size_t utf8_len;
-    if (inq_textxml_to_utf8(raw ? raw : &empty, len, &utf8, &utf8_len) != INQ_FMT_OK) {
+    if ((use_lang ? inq_textxml_to_utf8_lang(raw ? raw : &empty, len, lang, &utf8, &utf8_len)
+                  : inq_textxml_to_utf8(raw ? raw : &empty, len, &utf8, &utf8_len)) != INQ_FMT_OK) {
         return false;
     }
 
@@ -386,6 +388,17 @@ bool inq_ui_strings_parse(const uint8_t *raw, size_t len, struct inq_ui_strings 
         *out = parsed;
     }
     return ok;
+}
+
+bool inq_ui_strings_parse(const uint8_t *raw, size_t len, struct inq_ui_strings *out)
+{
+    return ui_strings_parse_impl(raw, len, false, INQ_LANG_EN, out);
+}
+
+bool inq_ui_strings_parse_lang(const uint8_t *raw, size_t len, enum inq_lang lang,
+                               struct inq_ui_strings *out)
+{
+    return ui_strings_parse_impl(raw, len, true, lang, out);
 }
 
 void inq_ui_strings_free(struct inq_ui_strings *tbl)

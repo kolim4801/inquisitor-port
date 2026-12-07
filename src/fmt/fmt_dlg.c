@@ -599,14 +599,17 @@ static bool scan_token(const struct inq_xml_tok *tok, void *user)
     return p->err == INQ_FMT_OK;
 }
 
-static enum inq_fmt_err parse(const uint8_t *buf, size_t len, struct parser *p)
+static enum inq_fmt_err parse(const uint8_t *buf, size_t len, struct parser *p,
+                              bool use_lang, enum inq_lang lang)
 {
     if (!buf || len == 0u) {
         return INQ_FMT_ERR_BAD_DATA;
     }
     char *utf8;
     size_t utf8_len;
-    enum inq_fmt_err err = inq_textxml_to_utf8(buf, len, &utf8, &utf8_len);
+    enum inq_fmt_err err = use_lang
+        ? inq_textxml_to_utf8_lang(buf, len, lang, &utf8, &utf8_len)
+        : inq_textxml_to_utf8(buf, len, &utf8, &utf8_len);
     if (err != INQ_FMT_OK) {
         return err;
     }
@@ -634,18 +637,29 @@ static enum inq_fmt_err parse(const uint8_t *buf, size_t len, struct parser *p)
     return p->err != INQ_FMT_OK ? p->err : err;
 }
 
-enum inq_fmt_err inq_dlg_parse(const uint8_t *buf, size_t len, struct inq_dlg *out)
+static enum inq_fmt_err dlg_parse_impl(const uint8_t *buf, size_t len, struct inq_dlg *out,
+                                       bool use_lang, enum inq_lang lang)
 {
     if (!out) {
         return INQ_FMT_ERR_BAD_DATA;
     }
     *out = (struct inq_dlg){0};
     struct parser p = {.dlg = out};
-    enum inq_fmt_err err = parse(buf, len, &p);
+    enum inq_fmt_err err = parse(buf, len, &p, use_lang, lang);
     if (err != INQ_FMT_OK) {
         inq_dlg_free(out);
     }
     return err;
+}
+
+enum inq_fmt_err inq_dlg_parse(const uint8_t *buf, size_t len, struct inq_dlg *out)
+{
+    return dlg_parse_impl(buf, len, out, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_dlg_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_dlg *out)
+{
+    return dlg_parse_impl(buf, len, out, true, lang);
 }
 
 void inq_dlg_free(struct inq_dlg *dlg)
@@ -675,18 +689,29 @@ int32_t inq_dlg_find_def(const struct inq_dlg *dlg, const char *name)
     return -1;
 }
 
-enum inq_fmt_err inq_dlt_parse(const uint8_t *buf, size_t len, struct inq_dlt *out)
+static enum inq_fmt_err dlt_parse_impl(const uint8_t *buf, size_t len, struct inq_dlt *out,
+                                       bool use_lang, enum inq_lang lang)
 {
     if (!out) {
         return INQ_FMT_ERR_BAD_DATA;
     }
     *out = (struct inq_dlt){0};
     struct parser p = {.dlt = out};
-    enum inq_fmt_err err = parse(buf, len, &p);
+    enum inq_fmt_err err = parse(buf, len, &p, use_lang, lang);
     if (err != INQ_FMT_OK) {
         inq_dlt_free(out);
     }
     return err;
+}
+
+enum inq_fmt_err inq_dlt_parse(const uint8_t *buf, size_t len, struct inq_dlt *out)
+{
+    return dlt_parse_impl(buf, len, out, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_dlt_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_dlt *out)
+{
+    return dlt_parse_impl(buf, len, out, true, lang);
 }
 
 const char *inq_dlt_lookup(const struct inq_dlt *dlt, const char *id)
@@ -714,18 +739,29 @@ void inq_dlt_free(struct inq_dlt *dlt)
     *dlt = (struct inq_dlt){0};
 }
 
-enum inq_fmt_err inq_quests_parse(const uint8_t *buf, size_t len, struct inq_quest_db *out)
+static enum inq_fmt_err quests_parse_impl(const uint8_t *buf, size_t len, struct inq_quest_db *out,
+                                          bool use_lang, enum inq_lang lang)
 {
     if (!out) {
         return INQ_FMT_ERR_BAD_DATA;
     }
     *out = (struct inq_quest_db){0};
     struct parser p = {.quests = out};
-    enum inq_fmt_err err = parse(buf, len, &p);
+    enum inq_fmt_err err = parse(buf, len, &p, use_lang, lang);
     if (err != INQ_FMT_OK) {
         inq_quests_free(out);
     }
     return err;
+}
+
+enum inq_fmt_err inq_quests_parse(const uint8_t *buf, size_t len, struct inq_quest_db *out)
+{
+    return quests_parse_impl(buf, len, out, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_quests_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_quest_db *out)
+{
+    return quests_parse_impl(buf, len, out, true, lang);
 }
 
 const struct inq_quest_def *inq_quests_find(const struct inq_quest_db *db, const char *id)
@@ -754,18 +790,29 @@ void inq_quests_free(struct inq_quest_db *db)
     *db = (struct inq_quest_db){0};
 }
 
-enum inq_fmt_err inq_notes_parse(const uint8_t *buf, size_t len, struct inq_note_db *out)
+static enum inq_fmt_err notes_parse_impl(const uint8_t *buf, size_t len, struct inq_note_db *out,
+                                         bool use_lang, enum inq_lang lang)
 {
     if (!out) {
         return INQ_FMT_ERR_BAD_DATA;
     }
     *out = (struct inq_note_db){0};
     struct parser p = {.notes = out};
-    enum inq_fmt_err err = parse(buf, len, &p);
+    enum inq_fmt_err err = parse(buf, len, &p, use_lang, lang);
     if (err != INQ_FMT_OK) {
         inq_notes_free(out);
     }
     return err;
+}
+
+enum inq_fmt_err inq_notes_parse(const uint8_t *buf, size_t len, struct inq_note_db *out)
+{
+    return notes_parse_impl(buf, len, out, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_notes_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_note_db *out)
+{
+    return notes_parse_impl(buf, len, out, true, lang);
 }
 
 const struct inq_note_def *inq_notes_find(const struct inq_note_db *db, const char *id)

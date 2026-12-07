@@ -177,6 +177,18 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         "-DEXPECT_REGEX=^RESULT mode=ticks ticks=16 seed=0x000000000000002a digest=0x37c44f5c6959c6d6 res=800x600 lang=cz$"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 16 --seed 42 --settings ${CMAKE_SOURCE_DIR}/tests/fixtures/settings.ini)
+    add_test(NAME cli_lang_valid COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=0
+        -DSTREAM=STDOUT
+        "-DEXPECT_REGEX=^RESULT mode=ticks ticks=4 seed=0x000000000000002a digest=0x[0-9a-f]+ res=800x600 lang=cz$"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --seed 42 --lang cz)
+    add_test(NAME cli_lang_invalid COMMAND ${CMAKE_COMMAND}
+        -DEXPECTED_RC=2
+        -DSTREAM=STDERR
+        "-DEXPECT_REGEX=invalid --lang value"
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
+        -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --ticks 4 --lang de)
     add_test(NAME cli_replay_smoke COMMAND ${CMAKE_COMMAND}
         -DEXPECTED_RC=0
         -DSTREAM=STDOUT
@@ -287,7 +299,7 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --interactive --gamedata /nonexistent --menu --pace event)
     if(CMAKE_CROSSCOMPILING)
-        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error cli_class_invalid_error cli_class_requires_gamedata cli_menu_requires_interactive cli_menu_requires_gamedata cli_menu_class_conflict cli_menu_pace_event_conflict PROPERTIES CROSSCOMPILING_EMULATOR "")
+        set_tests_properties(cli_version cli_usage_error cli_ticks_smoke cli_lang_valid cli_lang_invalid cli_replay_smoke cli_conflict_error cli_interactive_smoke cli_pace_event_smoke cli_pace_event_maxticks_error cli_pace_ticks_error cli_class_invalid_error cli_class_requires_gamedata cli_menu_requires_interactive cli_menu_requires_gamedata cli_menu_class_conflict cli_menu_pace_event_conflict PROPERTIES CROSSCOMPILING_EMULATOR "")
     endif()
 else()
     message(STATUS "Cross-compiling without CMAKE_CROSSCOMPILING_EMULATOR: skipping target-binary tests")

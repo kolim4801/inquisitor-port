@@ -93,6 +93,54 @@ static bool unexpected_token(const struct inq_xml_tok *tok, void *user)
     return false;
 }
 
+static void check_lang_tests(void)
+{
+    static const uint8_t utf16le[] = {
+        0xff, 0xfe, '<', 0, 't', 0, '>', 0, 0x0d, 0x01,
+        '<', 0, '/', 0, 't', 0, '>', 0
+    };
+    static const uint8_t utf8_bom[] = "\xEF\xBB\xBF<t>\xC4\x8D</t>";
+    static const uint8_t utf8[] = "<t>\xC4\x8D</t>";
+    static const uint8_t cp1250[] = "<t>\xE8\xF8\x9A\x9E\xEC\xF9</t>";
+    static const uint8_t cp1252[] = "<t>\xE9\xF1\xBF\xA1\x9C</t>";
+    static const char cz[] = "<t>\xC4\x8D\xC5\x99\xC5\xA1\xC5\xBE\xC4\x9B\xC5\xAF</t>";
+    static const char western[] = "<t>\xC3\xA9\xC3\xB1\xC2\xBF\xC2\xA1\xC5\x93</t>";
+    static const struct {
+        const uint8_t *input;
+        size_t len;
+        enum inq_lang lang;
+        const char *expected;
+    } cases[] = {
+        { utf16le, sizeof utf16le, INQ_LANG_EN, "<t>\xC4\x8D</t>" },
+        { utf8_bom, sizeof utf8_bom - 1u, INQ_LANG_EN, "<t>\xC4\x8D</t>" },
+        { utf8, sizeof utf8 - 1u, INQ_LANG_EN, "<t>\xC4\x8D</t>" },
+        { cp1250, sizeof cp1250 - 1u, INQ_LANG_CZ, cz },
+        { cp1252, sizeof cp1252 - 1u, INQ_LANG_FR, western },
+        { cp1252, sizeof cp1252 - 1u, INQ_LANG_ES, western },
+    };
+    static const uint8_t nul[] = "<t>a\0b</t>";
+    static const uint8_t bad_bom[] = "\xEF\xBB\xBF<t>\xE9</t>";
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        char *output = NULL;
+        size_t len = 0;
+        CHECK(inq_textxml_to_utf8_lang(cases[i].input, cases[i].len, cases[i].lang,
+                                       &output, &len) == INQ_FMT_OK);
+        CHECK(output != NULL && len == strlen(cases[i].expected));
+        CHECK(memcmp(output, cases[i].expected, len) == 0);
+        free(output);
+    }
+
+    char *output = NULL;
+    size_t len = 0;
+    CHECK(inq_textxml_to_utf8_lang(nul, sizeof nul - 1u, INQ_LANG_CZ,
+                                   &output, &len) == INQ_FMT_ERR_BAD_DATA);
+    CHECK(inq_textxml_to_utf8_lang(bad_bom, sizeof bad_bom - 1u, INQ_LANG_FR,
+                                   &output, &len) == INQ_FMT_ERR_BAD_DATA);
+    CHECK(inq_textxml_to_utf8_lang(utf8, sizeof utf8 - 1u, (enum inq_lang)99,
+                                   &output, &len) == INQ_FMT_ERR_INVALID_ARG);
+}
+
 int main(void)
 {
     static const uint8_t utf16[] = {
@@ -192,6 +240,7 @@ int main(void)
     CHECK(inq_textxml_scan(bad_utf8_attr, sizeof bad_utf8_attr - 1u, NULL, NULL) == INQ_FMT_ERR_BAD_DATA);
     CHECK(inq_textxml_scan(ok_utf8_all, sizeof ok_utf8_all - 1u, NULL, NULL) == INQ_FMT_OK);
 
+    check_lang_tests();
     printf("FMT6_DIGEST=0x%016" PRIx64 "\n", inq_hash64_finish(&hash));
     return EXIT_SUCCESS;
 }

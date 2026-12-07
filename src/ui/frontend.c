@@ -532,11 +532,19 @@ static void fe_name_edit_pop_cp(struct inq_frontend *fe)
 
 struct inq_frontend *inq_frontend_create(const char *gamedata_dir)
 {
+    return inq_frontend_create_lang(gamedata_dir, INQ_LANG_EN);
+}
+
+struct inq_frontend *inq_frontend_create_lang(const char *gamedata_dir, enum inq_lang lang)
+{
     if (gamedata_dir && !*gamedata_dir)
+        return NULL;
+    if ((unsigned int)lang > INQ_LANG_ES)
         return NULL;
     struct inq_frontend *fe = calloc(1, sizeof *fe);
     if (!fe)
         return NULL;
+    fe->lang = lang;
     fe->slots_hash = inq_world_save_slots_hash(NULL, 0u);
     inq_frontend_close(fe);
     fe->draft.difficulty = 1;
@@ -563,7 +571,7 @@ struct inq_frontend *inq_frontend_create(const char *gamedata_dir)
     uint8_t *raw = NULL;
     size_t len;
     if (inq_vfs_read_alloc(fe->vfs, "local/texts.txt", &raw, &len) == INQ_VFS_OK)
-        fe->has_ui_strings = inq_ui_strings_parse(raw, len, &fe->ui_strings);
+        fe->has_ui_strings = inq_ui_strings_parse_lang(raw, len, fe->lang, &fe->ui_strings);
     free(raw);
     fe_reset_draft_for_class(fe, INQ_CLASS_PALADIN);
     fe->has_font_main = fe_load_font(fe->vfs, "local/fnt/nosferatu.bfi", &fe->font_main);

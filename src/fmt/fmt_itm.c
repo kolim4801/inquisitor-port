@@ -504,14 +504,17 @@ static bool token(const struct inq_xml_tok *tok, void *user)
     return p->err == INQ_FMT_OK;
 }
 
-static enum inq_fmt_err parse(struct parser *p, const uint8_t *buf, size_t len)
+static enum inq_fmt_err parse(struct parser *p, const uint8_t *buf, size_t len,
+                              bool use_lang, enum inq_lang lang)
 {
     char *utf8;
     size_t utf8_len;
     if (!len) {
         return INQ_FMT_ERR_BAD_DATA;
     }
-    enum inq_fmt_err err = inq_textxml_to_utf8(buf, len, &utf8, &utf8_len);
+    enum inq_fmt_err err = use_lang
+        ? inq_textxml_to_utf8_lang(buf, len, lang, &utf8, &utf8_len)
+        : inq_textxml_to_utf8(buf, len, &utf8, &utf8_len);
     if (err != INQ_FMT_OK) {
         return err;
     }
@@ -568,14 +571,15 @@ void inq_spell_names_free(struct inq_spell_names *out)
     }
 }
 
-enum inq_fmt_err inq_itm_parse(const uint8_t *buf, size_t len, struct inq_itm_db *out)
+static enum inq_fmt_err itm_parse_impl(const uint8_t *buf, size_t len, struct inq_itm_db *out,
+                                       bool use_lang, enum inq_lang lang)
 {
     if (!out) {
         return INQ_FMT_ERR_INVALID_ARG;
     }
     *out = (struct inq_itm_db){0};
     struct parser p = {.mode = ITEMS};
-    enum inq_fmt_err err = parse(&p, buf, len);
+    enum inq_fmt_err err = parse(&p, buf, len, use_lang, lang);
     if (err == INQ_FMT_OK) {
         *out = p.items;
     } else {
@@ -584,14 +588,25 @@ enum inq_fmt_err inq_itm_parse(const uint8_t *buf, size_t len, struct inq_itm_db
     return err;
 }
 
-enum inq_fmt_err inq_proj_details_parse(const uint8_t *buf, size_t len, struct inq_proj_db *out)
+enum inq_fmt_err inq_itm_parse(const uint8_t *buf, size_t len, struct inq_itm_db *out)
+{
+    return itm_parse_impl(buf, len, out, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_itm_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_itm_db *out)
+{
+    return itm_parse_impl(buf, len, out, true, lang);
+}
+
+static enum inq_fmt_err proj_details_parse_impl(const uint8_t *buf, size_t len, struct inq_proj_db *out,
+                                                bool use_lang, enum inq_lang lang)
 {
     if (!out) {
         return INQ_FMT_ERR_INVALID_ARG;
     }
     *out = (struct inq_proj_db){0};
     struct parser p = {.mode = PROJECTILES};
-    enum inq_fmt_err err = parse(&p, buf, len);
+    enum inq_fmt_err err = parse(&p, buf, len, use_lang, lang);
     if (err == INQ_FMT_OK) {
         *out = p.projectiles;
     } else {
@@ -600,20 +615,41 @@ enum inq_fmt_err inq_proj_details_parse(const uint8_t *buf, size_t len, struct i
     return err;
 }
 
-enum inq_fmt_err inq_spell_names_parse(const uint8_t *buf, size_t len, struct inq_spell_names *out)
+enum inq_fmt_err inq_proj_details_parse(const uint8_t *buf, size_t len, struct inq_proj_db *out)
+{
+    return proj_details_parse_impl(buf, len, out, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_proj_details_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_proj_db *out)
+{
+    return proj_details_parse_impl(buf, len, out, true, lang);
+}
+
+static enum inq_fmt_err spell_names_parse_impl(const uint8_t *buf, size_t len, struct inq_spell_names *out,
+                                               bool use_lang, enum inq_lang lang)
 {
     if (!out) {
         return INQ_FMT_ERR_INVALID_ARG;
     }
     *out = (struct inq_spell_names){0};
     struct parser p = {.mode = SPELLS};
-    enum inq_fmt_err err = parse(&p, buf, len);
+    enum inq_fmt_err err = parse(&p, buf, len, use_lang, lang);
     if (err == INQ_FMT_OK) {
         *out = p.spells;
     } else {
         inq_spell_names_free(&p.spells);
     }
     return err;
+}
+
+enum inq_fmt_err inq_spell_names_parse(const uint8_t *buf, size_t len, struct inq_spell_names *out)
+{
+    return spell_names_parse_impl(buf, len, out, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_spell_names_parse_lang(const uint8_t *buf, size_t len, enum inq_lang lang, struct inq_spell_names *out)
+{
+    return spell_names_parse_impl(buf, len, out, true, lang);
 }
 
 const struct inq_item_def *inq_itm_find(const struct inq_itm_db *db, const char *name)
@@ -636,13 +672,14 @@ const struct inq_proj_detail *inq_proj_details_find(const struct inq_proj_db *db
     return NULL;
 }
 
-enum inq_fmt_err inq_itm_apply_descs(struct inq_itm_db *db, const uint8_t *buf, size_t len)
+static enum inq_fmt_err apply_descs_impl(struct inq_itm_db *db, const uint8_t *buf, size_t len,
+                                         bool use_lang, enum inq_lang lang)
 {
     if (!db || (db->count && !db->items)) {
         return INQ_FMT_ERR_INVALID_ARG;
     }
     struct parser p = {.mode = DESCS};
-    enum inq_fmt_err err = parse(&p, buf, len);
+    enum inq_fmt_err err = parse(&p, buf, len, use_lang, lang);
     struct inq_itm_db updates = {0};
     size_t *buckets = NULL;
     size_t *next = NULL;
@@ -710,4 +747,14 @@ enum inq_fmt_err inq_itm_apply_descs(struct inq_itm_db *db, const uint8_t *buf, 
     inq_itm_free(&updates);
     inq_itm_free(&p.items);
     return err;
+}
+
+enum inq_fmt_err inq_itm_apply_descs(struct inq_itm_db *db, const uint8_t *buf, size_t len)
+{
+    return apply_descs_impl(db, buf, len, false, INQ_LANG_EN);
+}
+
+enum inq_fmt_err inq_itm_apply_descs_lang(struct inq_itm_db *db, const uint8_t *buf, size_t len, enum inq_lang lang)
+{
+    return apply_descs_impl(db, buf, len, true, lang);
 }

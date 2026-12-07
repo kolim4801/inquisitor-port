@@ -213,6 +213,143 @@ static bool decode_utf8_cp(const char **pos, const char *end, uint32_t *out_cp)
     return true;
 }
 
+static bool valid_nul_free_utf8(const uint8_t *buf, size_t len)
+{
+    const char *pos = (const char *)buf;
+    const char *end = pos + len;
+    while (pos < end) {
+        uint32_t cp;
+        if (!decode_utf8_cp(&pos, end, &cp) || cp == 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static enum inq_fmt_err copy_utf8(const uint8_t *buf, size_t len,
+                                  char **out_utf8, size_t *out_len)
+{
+    if (len > INQ_FMT_TEXTXML_MAX_UTF8_BYTES) {
+        return INQ_FMT_ERR_OVERFLOW;
+    }
+    char *result = malloc(len + 1u);
+    if (!result) {
+        return INQ_FMT_ERR_OOM;
+    }
+    memcpy(result, buf, len);
+    result[len] = '\0';
+    *out_utf8 = result;
+    if (out_len) {
+        *out_len = len;
+    }
+    return INQ_FMT_OK;
+}
+
+static uint32_t decode_windows_byte(enum inq_lang lang, uint8_t byte)
+{
+    static const uint16_t cp1252_hi[32] = {
+        0x20ACu, 0xFFFDu, 0x201Au, 0x0192u, 0x201Eu, 0x2026u, 0x2020u, 0x2021u,
+        0x02C6u, 0x2030u, 0x0160u, 0x2039u, 0x0152u, 0xFFFDu, 0x017Du, 0xFFFDu,
+        0xFFFDu, 0x2018u, 0x2019u, 0x201Cu, 0x201Du, 0x2022u, 0x2013u, 0x2014u,
+        0x02DCu, 0x2122u, 0x0161u, 0x203Au, 0x0153u, 0xFFFDu, 0x017Eu, 0x0178u
+    };
+    static const uint16_t cp1250_tbl[128] = {
+        0x20ACu, 0xFFFDu, 0x201Au, 0xFFFDu, 0x201Eu, 0x2026u, 0x2020u, 0x2021u,
+        0xFFFDu, 0x2030u, 0x0160u, 0x2039u, 0x015Au, 0x0164u, 0x017Du, 0x0179u,
+        0xFFFDu, 0x2018u, 0x2019u, 0x201Cu, 0x201Du, 0x2022u, 0x2013u, 0x2014u,
+        0xFFFDu, 0x2122u, 0x0161u, 0x203Au, 0x015Bu, 0x0165u, 0x017Eu, 0x017Au,
+        0x00A0u, 0x02C7u, 0x02D8u, 0x0141u, 0x00A4u, 0x0104u, 0x00A6u, 0x00A7u,
+        0x00A8u, 0x00A9u, 0x015Eu, 0x00ABu, 0x00ACu, 0x00ADu, 0x00AEu, 0x017Bu,
+        0x00B0u, 0x00B1u, 0x02DBu, 0x0142u, 0x00B4u, 0x00B5u, 0x00B6u, 0x00B7u,
+        0x00B8u, 0x0105u, 0x015Fu, 0x00BBu, 0x013Du, 0x02DDu, 0x013Eu, 0x017Cu,
+        0x0154u, 0x00C1u, 0x00C2u, 0x0102u, 0x00C4u, 0x0139u, 0x0106u, 0x00C7u,
+        0x010Cu, 0x00C9u, 0x0118u, 0x00CBu, 0x011Au, 0x00CDu, 0x00CEu, 0x010Eu,
+        0x0110u, 0x0143u, 0x0147u, 0x00D3u, 0x00D4u, 0x0150u, 0x00D6u, 0x00D7u,
+        0x0158u, 0x016Eu, 0x00DAu, 0x0170u, 0x00DCu, 0x00DDu, 0x0162u, 0x00DFu,
+        0x0155u, 0x00E1u, 0x00E2u, 0x0103u, 0x00E4u, 0x013Au, 0x0107u, 0x00E7u,
+        0x010Du, 0x00E9u, 0x0119u, 0x00EBu, 0x011Bu, 0x00EDu, 0x00EEu, 0x010Fu,
+        0x0111u, 0x0144u, 0x0148u, 0x00F3u, 0x00F4u, 0x0151u, 0x00F6u, 0x00F7u,
+        0x0159u, 0x016Fu, 0x00FAu, 0x0171u, 0x00FCu, 0x00FDu, 0x0163u, 0x02D9u
+    };
+    if (byte < 0x80u) {
+        return byte;
+    }
+    if (lang == INQ_LANG_CZ) {
+        return cp1250_tbl[byte - 0x80u];
+    }
+    return (byte < 0xA0u) ? cp1252_hi[byte - 0x80u] : byte;
+}
+
+static enum inq_fmt_err convert_windows_text(const uint8_t *buf, size_t len,
+                                              enum inq_lang lang,
+                                              char **out_utf8, size_t *out_len)
+{
+    size_t utf8_len = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        size_t width = utf8_width(decode_windows_byte(lang, buf[i]));
+        if (width > INQ_FMT_TEXTXML_MAX_UTF8_BYTES - utf8_len) {
+            return INQ_FMT_ERR_OVERFLOW;
+        }
+        utf8_len += width;
+    }
+    char *result = malloc(utf8_len + 1u);
+    if (!result) {
+        return INQ_FMT_ERR_OOM;
+    }
+    size_t offset = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        uint32_t cp = decode_windows_byte(lang, buf[i]);
+        size_t width = utf8_width(cp);
+        write_utf8((unsigned char *)result + offset, cp, width);
+        offset += width;
+    }
+    result[utf8_len] = '\0';
+    *out_utf8 = result;
+    if (out_len) {
+        *out_len = utf8_len;
+    }
+    return INQ_FMT_OK;
+}
+
+enum inq_fmt_err inq_textxml_to_utf8_lang(const uint8_t *buf, size_t len,
+                                          enum inq_lang lang,
+                                          char **out_utf8, size_t *out_len)
+{
+    if (out_utf8) {
+        *out_utf8 = NULL;
+    }
+    if (out_len) {
+        *out_len = 0u;
+    }
+    if (!buf || !out_utf8 || (unsigned int)lang > INQ_LANG_ES) {
+        return INQ_FMT_ERR_INVALID_ARG;
+    }
+    if (len > INQ_FMT_TEXTXML_MAX_BYTES) {
+        return INQ_FMT_ERR_OVERFLOW;
+    }
+    if (len >= 2u && buf[0] == 0xFFu && buf[1] == 0xFEu) {
+        return convert_utf16le(buf, len, out_utf8, out_len);
+    }
+    if (len >= 3u && buf[0] == 0xEFu && buf[1] == 0xBBu && buf[2] == 0xBFu) {
+        if (!valid_nul_free_utf8(buf + 3u, len - 3u)) {
+            return INQ_FMT_ERR_BAD_DATA;
+        }
+        return copy_utf8(buf + 3u, len - 3u, out_utf8, out_len);
+    }
+
+    bool ascii = true;
+    for (size_t i = 0u; i < len; ++i) {
+        if (buf[i] == 0u) {
+            return INQ_FMT_ERR_BAD_DATA;
+        }
+        ascii = ascii && buf[i] < 0x80u;
+    }
+    if (ascii || valid_nul_free_utf8(buf, len)) {
+        return copy_utf8(buf, len, out_utf8, out_len);
+    }
+    return convert_windows_text(buf, len, lang, out_utf8, out_len);
+}
+
 static bool valid_xml_name(const char *begin, const char *end)
 {
     bool first = true;

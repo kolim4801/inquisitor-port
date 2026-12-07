@@ -64,6 +64,8 @@ struct inq_ui_strings {
  * contents are freed and replaced, and on failure *out is left unchanged.
  */
 bool inq_ui_strings_parse(const uint8_t *raw, size_t len, struct inq_ui_strings *out);
+bool inq_ui_strings_parse_lang(const uint8_t *raw, size_t len, enum inq_lang lang,
+                               struct inq_ui_strings *out);
 
 /** Free all entries and strings owned by tbl and reset it to zero. */
 void inq_ui_strings_free(struct inq_ui_strings *tbl);

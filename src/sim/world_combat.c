@@ -217,24 +217,24 @@ void inq_world_combat_init_data(struct inq_world *w)
     size_t len = 0u;
     if (!w->has_itm_db) {
         if (inq_vfs_read_alloc(w->vfs, "data/main.itm", &raw, &len) == INQ_VFS_OK)
-            w->has_itm_db = inq_itm_parse(raw, len, &w->itm_db) == INQ_FMT_OK;
+            w->has_itm_db = inq_itm_parse_lang(raw, len, w->lang, &w->itm_db) == INQ_FMT_OK;
         free(raw);
         raw = NULL;
         if (w->has_itm_db &&
             inq_vfs_read_alloc(w->vfs, "local/itdesc.txt", &raw, &len) == INQ_VFS_OK)
-            (void)inq_itm_apply_descs(&w->itm_db, raw, len);
+            (void)inq_itm_apply_descs_lang(&w->itm_db, raw, len, w->lang);
         free(raw);
         raw = NULL;
     }
     if (!w->has_proj_db) {
         if (inq_vfs_read_alloc(w->vfs, "data/projdetails.txt", &raw, &len) == INQ_VFS_OK)
-            w->has_proj_db = inq_proj_details_parse(raw, len, &w->proj_db) == INQ_FMT_OK;
+            w->has_proj_db = inq_proj_details_parse_lang(raw, len, w->lang, &w->proj_db) == INQ_FMT_OK;
         free(raw);
         raw = NULL;
     }
     if (!w->has_spell_names) {
         if (inq_vfs_read_alloc(w->vfs, "local/texts.txt", &raw, &len) == INQ_VFS_OK)
-            w->has_spell_names = inq_spell_names_parse(raw, len, &w->spell_names) == INQ_FMT_OK;
+            w->has_spell_names = inq_spell_names_parse_lang(raw, len, w->lang, &w->spell_names) == INQ_FMT_OK;
         free(raw);
     }
 }

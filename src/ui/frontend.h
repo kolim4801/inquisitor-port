@@ -93,6 +93,7 @@ struct inq_frontend;
  * gamedata_dir fails to mount or on OOM. If gamedata_dir == NULL, creates
  * an asset-less frontend for headless unit testing. */
 struct inq_frontend *inq_frontend_create(const char *gamedata_dir);
+struct inq_frontend *inq_frontend_create_lang(const char *gamedata_dir, enum inq_lang lang);
 void inq_frontend_destroy(struct inq_frontend *fe);
 void inq_frontend_open(struct inq_frontend *fe, enum inq_fe_screen screen,
                        bool has_active_world);

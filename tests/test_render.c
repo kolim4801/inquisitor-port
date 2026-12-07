@@ -2474,6 +2474,101 @@ cleanup:
     return result;
 }
 
+static int test_l401_bfi_diacritics(void)
+{
+    int result = 1;
+    struct inq_scene *scene = NULL;
+    struct inq_sw_fb fb = { 0 };
+    struct inq_bfi_font font_ascii = { 0 };
+    struct inq_bfi_font font_cz = { 0 };
+    const struct inq_rgba8 black = { 0u, 0u, 0u, 255u };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    const struct inq_rgba8 yellow = { 255u, 255u, 0u, 255u };
+    static const uint8_t quadrant_rgba[2][2][4] = {
+        { { 0u, 255u, 0u, 255u }, { 0u, 0u, 255u, 255u } },
+        { { 255u, 255u, 0u, 255u }, { 0u, 0u, 0u, 0u } },
+    };
+    uint8_t atlas_pixels[8u * 8u * 4u];
+    for (size_t y = 0u; y < 8u; ++y) {
+        for (size_t x = 0u; x < 8u; ++x) {
+            memcpy(&atlas_pixels[(y * 8u + x) * 4u], quadrant_rgba[y / 4u][x / 4u], 4u);
+        }
+    }
+    const struct inq_surface_view atlas = { atlas_pixels, 8u, 8u, 32u };
+
+#define BFI_METRICS " WidthA=0 WidthB=4 WidthC=0" \
+                    " ScreenRectLeft=0 ScreenRectTop=0 ScreenRectRight=4 ScreenRectBottom=4\n"
+#define BFI_GREEN " u1=0.0 v1=0.0 u2=0.5 v2=0.5" BFI_METRICS
+    static const char ascii_text[] =
+        "FileVersion=1.0\nFontSize=8\nLineGap=10\nDefaultChar='?'\n"
+        "Character='C'" BFI_GREEN
+        "Character='c'" BFI_GREEN
+        "Character='r'" BFI_GREEN
+        "Character='e'" BFI_GREEN
+        "Character='n'" BFI_GREEN
+        "Character='!'" BFI_GREEN
+        "Character='?' u1=0.5 v1=0.0 u2=1.0 v2=0.5" BFI_METRICS;
+    static const char exact_row[] =
+        "Character='c' u1=0.0 v1=0.5 u2=0.5 v2=1.0" BFI_METRICS;
+#undef BFI_GREEN
+#undef BFI_METRICS
+    enum { ascii_bfi_size = 2u * sizeof ascii_text };
+    uint8_t bfi[ascii_bfi_size + 2u * (sizeof exact_row - 1u)] = { 0xffu, 0xfeu };
+    for (size_t i = 0u; i < sizeof ascii_text - 1u; ++i) {
+        put_u16_le(bfi + 2u + i * 2u, (uint8_t)ascii_text[i]);
+    }
+    CHECK_PIPELINE(inq_bfi_parse(bfi, ascii_bfi_size, &font_ascii) == INQ_FMT_OK);
+    for (size_t i = 0u; i < sizeof exact_row - 1u; ++i) {
+        put_u16_le(bfi + ascii_bfi_size + i * 2u, (uint8_t)exact_row[i]);
+    }
+    put_u16_le(bfi + ascii_bfi_size + 2u * (sizeof "Character='" - 1u), 0x010Du);
+    CHECK_PIPELINE(inq_bfi_parse(bfi, sizeof bfi, &font_cz) == INQ_FMT_OK);
+
+    scene = calloc(1u, sizeof *scene);
+    CHECK_PIPELINE(scene != NULL);
+    inq_scene_init(scene, black);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 32u, 8u));
+
+    enum { FOLDED, ASCII, DEFAULTS, EXACT, BASE_C, DEFAULT_CHAR };
+    const struct {
+        const struct inq_bfi_font *font;
+        const char *text;
+    } cases[] = {
+        [FOLDED] = { &font_ascii, "\xC4\x8C\xC5\x99\xC3\xA9\xC3\xB1\xC2\xA1\xC2\xBF" },
+        [ASCII] = { &font_ascii, "Cren!?" },
+        [DEFAULTS] = { &font_ascii, "??????" },
+        [EXACT] = { &font_cz, "\xC4\x8D" },
+        [BASE_C] = { &font_cz, "c" },
+        [DEFAULT_CHAR] = { &font_cz, "?" },
+    };
+    uint64_t digests[sizeof cases / sizeof *cases];
+    for (size_t i = 0u; i < sizeof cases / sizeof *cases; ++i) {
+        inq_scene_clear(scene, black);
+        inq_render_draw_bfi_text(scene, 0u, 0, cases[i].font, atlas, 0, 0, 0, cases[i].text, white);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        digests[i] = inq_sw_fb_digest(&fb);
+        if (i == EXACT) {
+            for (size_t y = 0u; y < 4u; ++y) {
+                for (size_t x = 0u; x < 4u; ++x) {
+                    CHECK_PIPELINE(pixel_is(&fb, x, y, yellow));
+                }
+            }
+        }
+    }
+    CHECK_PIPELINE(digests[FOLDED] == digests[ASCII]);
+    CHECK_PIPELINE(digests[FOLDED] != digests[DEFAULTS]);
+    CHECK_PIPELINE(digests[EXACT] != digests[BASE_C]);
+    CHECK_PIPELINE(digests[EXACT] != digests[DEFAULT_CHAR]);
+    result = 0;
+
+cleanup:
+    inq_bfi_free(&font_cz);
+    inq_bfi_free(&font_ascii);
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    return result;
+}
+
 #undef CHECK_PIPELINE
 
 int main(void)
@@ -2615,6 +2710,7 @@ int main(void)
     CHECK(test_world_render_npc_and_panels() == 0);
     CHECK(test_l309_mounted_render() == 0);
     CHECK(test_l310_input_overlay() == 0);
+    CHECK(test_l401_bfi_diacritics() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

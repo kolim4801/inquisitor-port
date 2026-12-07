@@ -40,6 +40,7 @@ struct inq_frontend {
     bool has_assets;
     struct inq_vfs *vfs;
     struct inq_img_cache *img_cache;
+    enum inq_lang lang;
     struct inq_ui_strings ui_strings;
     bool has_ui_strings;
     struct inq_bfi_font font_main, font_small;

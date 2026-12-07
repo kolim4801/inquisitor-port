@@ -60,6 +60,21 @@ static bool parse_player_class(const char *s, enum inq_player_class *out)
     return false;
 }
 
+static bool parse_lang_arg(const char *s, enum inq_lang *out)
+{
+    if (!s || !out || !s[0] || !s[1] || s[2] != '\0') return false;
+    char code[3] = {s[0], s[1], '\0'};
+    for (size_t i = 0u; i < 2u; ++i) {
+        if (code[i] >= 'A' && code[i] <= 'Z')
+            code[i] = (char)(code[i] + ('a' - 'A'));
+    }
+    if (strcmp(code, "en") == 0) { *out = INQ_LANG_EN; return true; }
+    if (strcmp(code, "cz") == 0) { *out = INQ_LANG_CZ; return true; }
+    if (strcmp(code, "fr") == 0) { *out = INQ_LANG_FR; return true; }
+    if (strcmp(code, "es") == 0) { *out = INQ_LANG_ES; return true; }
+    return false;
+}
+
 static bool parse_seed_u64(const char *s, uint64_t *out)
 {
     if (!s || s[0] < '0' || s[0] > '9') return false;
@@ -1735,8 +1750,9 @@ static enum quickload_result restore_world_from_save_file(
     } else if (ctx->gamedata_dir && read_ok &&
                inq_world_valid_level_name(disk_snap.level_name, sizeof disk_snap.level_name)) {
         struct inq_world *next_world = calloc(1u, sizeof *next_world);
-        if (next_world && inq_world_init_from_save(next_world, ctx->gamedata_dir, &disk_snap,
-                                                   ctx->cfg->width, ctx->cfg->height)) {
+        if (next_world &&
+            inq_world_init_from_save_lang(next_world, ctx->gamedata_dir, &disk_snap,
+                                          ctx->cfg->lang, ctx->cfg->width, ctx->cfg->height)) {
             ctx->world = next_world;
             ctx->ui_screen = 0;
             ctx->manual_paused = false;
@@ -3587,6 +3603,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
         uint64_t io_start_ns = inq_monotonic_ns();
         struct inq_world *next_world = calloc(1u, sizeof *next_world);
         struct inq_world_create_opts wopts = {
+            .lang = ctx->cfg->lang,
             .player_class = act.new_game.player_class,
             .portrait_index = act.new_game.portrait_index,
             .difficulty = act.new_game.difficulty,
@@ -4411,7 +4428,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     ctx->tick_limit = max_ticks;
     bool boot_to_menu = iopts && iopts->gamedata_dir && iopts->start_menu;
     if (iopts && iopts->gamedata_dir && (boot_to_menu || iopts->dump_frame_path == NULL)) {
-        ctx->frontend = inq_frontend_create(iopts->gamedata_dir);
+        ctx->frontend = inq_frontend_create_lang(iopts->gamedata_dir, active_cfg.lang);
         if (!ctx->frontend) {
             if (boot_to_menu) {
                 fputs("inquisitorport: failed to load GameData or frontend\n", stderr);
@@ -4456,8 +4473,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             goto cleanup;
         }
         if (have_loaded) {
-            if (!inq_world_init_from_save(ctx->world, iopts->gamedata_dir, &loaded,
-                                          cfg->width, cfg->height)) {
+            if (!inq_world_init_from_save_lang(ctx->world, iopts->gamedata_dir, &loaded,
+                                               active_cfg.lang, cfg->width, cfg->height)) {
                 fprintf(stderr, "inquisitorport: failed to load save file: %s\n",
                         iopts->load_save_path);
                 goto cleanup;
@@ -4465,6 +4482,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             restored_loaded_save = true;
         } else {
             struct inq_world_create_opts wopts = {
+                .lang = active_cfg.lang,
                 .level_name = iopts->level_name,
                 .player_class = iopts->has_class ? iopts->player_class : INQ_CLASS_PALADIN,
                 .portrait_index = 0u,
@@ -4751,7 +4769,8 @@ int main(int argc, char *argv[])
                    "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>] "
                    "[--d3dparams <path>] [--gfx-ini <path>] "
                    "[--gamedata <dir>] [--menu] [--level <name>] [--spawn <x,y>] "
-                   "[--class <paladin|priest|thief>] [--dump-frame <path.ppm>]%s\n",
+                   "[--class <paladin|priest|thief>] [--lang <en|cz|fr|es>] "
+                   "[--dump-frame <path.ppm>]%s\n",
                    disk_supported ? " [--save-file <path>|--save-dir <dir>] [--load-save <path>]" : "");
             puts("  --pace event: static menu/UI session (0 sim ticks; Esc/Space exits root menu)");
             if (disk_supported) {
@@ -4767,6 +4786,8 @@ int main(int argc, char *argv[])
 
     bool have_ticks = false, have_replay = false, interactive = false;
     bool have_pace = false, have_max_ticks = false;
+    bool has_lang_override = false;
+    enum inq_lang lang_override = INQ_LANG_EN;
     uint64_t ticks = 0u, max_ticks = 0u, seed = 1u;
     enum inq_pace_mode pace_mode = INQ_PACE_ADAPTIVE;
     const char *settings_path = NULL;
@@ -4855,6 +4876,12 @@ int main(int argc, char *argv[])
                 return 2;
             }
             iopts.has_class = true;
+        } else if (strcmp(arg, "--lang") == 0) {
+            if (i + 1 >= argc || !parse_lang_arg(argv[++i], &lang_override)) {
+                fputs("inquisitorport: invalid --lang value\n", stderr);
+                return 2;
+            }
+            has_lang_override = true;
         } else {
             fputs("inquisitorport: unknown argument\n", stderr);
             return 2;
@@ -5017,6 +5044,9 @@ int main(int argc, char *argv[])
             }
         }
     }
+
+    if (has_lang_override)
+        cfg.lang = lang_override;
 
     if (interactive) {
         return run_interactive(&cfg, seed, pace_mode, have_max_ticks, max_ticks, &iopts);

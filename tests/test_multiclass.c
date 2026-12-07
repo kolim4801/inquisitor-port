@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "fmt/fmt_dlg.h"
+#include "fmt/fmt_itm.h"
 #include "text/text.h"
 #include "sim/world.h"
 #include "sim/world_save_io.h"
@@ -69,6 +71,77 @@ static int test_ui_strings(void)
 
 cleanup:
     inq_ui_strings_free(&fresh);
+    inq_ui_strings_free(&strings);
+    return result;
+}
+
+static int test_locale_xml_parsers(void)
+{
+    static const uint8_t ui_cz[] = "<string id=\"btn\">\xD8\xE8</string>";
+    static const uint8_t ui_fr[] = "<string id=\"fr\">\x9C\xE9</string>";
+    static const uint8_t ui_es[] = "<string id=\"es\">\xA1\xF1\xBF</string>";
+    static const uint8_t dlg_xml[] =
+        "<dlg><vars><var><name>v</name><value>0</value></var></vars>"
+        "<def name=\"start\"><n><text id=\"L1\"/><action>\xD8\xE8</action></n></def></dlg>";
+    static const uint8_t dlt_xml[] = "<strings><string id=\"L1\">\xD8\xE8</string></strings>";
+    static const uint8_t quest_xml[] =
+        "<quests><quest><id>q1</id><title>\xD8\xE8</title>"
+        "<desc>\xE8</desc></quest></quests>";
+    static const uint8_t note_xml[] =
+        "<notes><note><id>n1</id><text>\x9C\xE9</text></note></notes>";
+    static const uint8_t item_xml[] =
+        "<items><item type=\"0\"><name>item-\xE9</name></item></items>";
+    static const uint8_t desc_xml[] =
+        "<descs><item><name>item-\xE9</name><visname>\x9C\xE9</visname>"
+        "<desc>\xA1\xF1\xBF</desc></item></descs>";
+    struct inq_ui_strings strings = {0};
+    struct inq_dlg dlg = {0};
+    struct inq_dlt dlt = {0};
+    struct inq_quest_db quests = {0};
+    struct inq_note_db notes = {0};
+    struct inq_itm_db items = {0};
+    int result = EXIT_FAILURE;
+
+    CHECK(inq_ui_strings_parse_lang(ui_cz, sizeof ui_cz - 1u, INQ_LANG_CZ, &strings));
+    CHECK(streq(inq_ui_strings_get(&strings, "btn", NULL), "\xC5\x98\xC4\x8D"));
+    CHECK(inq_ui_strings_parse_lang(ui_fr, sizeof ui_fr - 1u, INQ_LANG_FR, &strings));
+    CHECK(streq(inq_ui_strings_get(&strings, "fr", NULL), "\xC5\x93\xC3\xA9"));
+    CHECK(inq_ui_strings_parse_lang(ui_es, sizeof ui_es - 1u, INQ_LANG_ES, &strings));
+    CHECK(streq(inq_ui_strings_get(&strings, "es", NULL), "\xC2\xA1\xC3\xB1\xC2\xBF"));
+
+    CHECK(inq_dlg_parse_lang(dlg_xml, sizeof dlg_xml - 1u, INQ_LANG_CZ, &dlg) == INQ_FMT_OK);
+    CHECK(dlg.var_count == 1u && streq(dlg.vars[0].name, "v") && dlg.vars[0].init_value == 0);
+    int32_t def = inq_dlg_find_def(&dlg, "start");
+    CHECK(def >= 0);
+    uint32_t child = dlg.nodes[def].first_child;
+    CHECK(child < dlg.node_count && dlg.nodes[child].kind == INQ_DLG_NPC);
+    CHECK(streq(dlg.nodes[child].text_id, "L1"));
+    CHECK(streq(dlg.nodes[child].action, "\xC5\x98\xC4\x8D"));
+    CHECK(inq_dlt_parse_lang(dlt_xml, sizeof dlt_xml - 1u, INQ_LANG_CZ, &dlt) == INQ_FMT_OK);
+    CHECK(streq(inq_dlt_lookup(&dlt, dlg.nodes[child].text_id), "\xC5\x98\xC4\x8D"));
+
+    CHECK(inq_quests_parse_lang(quest_xml, sizeof quest_xml - 1u, INQ_LANG_CZ, &quests) == INQ_FMT_OK);
+    const struct inq_quest_def *quest = inq_quests_find(&quests, "q1");
+    CHECK(quest && streq(quest->title, "\xC5\x98\xC4\x8D") && streq(quest->desc, "\xC4\x8D"));
+    CHECK(inq_notes_parse_lang(note_xml, sizeof note_xml - 1u, INQ_LANG_FR, &notes) == INQ_FMT_OK);
+    const struct inq_note_def *note = inq_notes_find(&notes, "n1");
+    CHECK(note && streq(note->text, "\xC5\x93\xC3\xA9"));
+
+    CHECK(inq_itm_parse_lang(item_xml, sizeof item_xml - 1u, INQ_LANG_FR, &items) == INQ_FMT_OK);
+    const struct inq_item_def *item = inq_itm_find(&items, "item-\xC3\xA9");
+    CHECK(item != NULL);
+    CHECK(inq_itm_apply_descs_lang(&items, desc_xml, sizeof desc_xml - 1u, INQ_LANG_ES) == INQ_FMT_OK);
+    item = inq_itm_find(&items, "item-\xC3\xA9");
+    CHECK(item && streq(item->vis_name, "\xC5\x93\xC3\xA9"));
+    CHECK(streq(item->desc, "\xC2\xA1\xC3\xB1\xC2\xBF"));
+    result = EXIT_SUCCESS;
+
+cleanup:
+    inq_itm_free(&items);
+    inq_notes_free(&notes);
+    inq_quests_free(&quests);
+    inq_dlt_free(&dlt);
+    inq_dlg_free(&dlg);
     inq_ui_strings_free(&strings);
     return result;
 }
@@ -452,6 +525,8 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     if (test_ui_strings() || test_class_helpers_and_spells() || test_save_player_class_roundtrip())
+        return EXIT_FAILURE;
+    if (test_locale_xml_parsers())
         return EXIT_FAILURE;
     if (argc == 1) {
         int status = test_mounted_multiclass();

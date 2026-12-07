@@ -996,9 +996,50 @@ static const struct inq_bfi_glyph *bfi_resolve_glyph(const struct inq_bfi_font *
 
     uint32_t fallback;
     switch (cp) {
+    case 0x00C0u: case 0x00C1u: case 0x00C2u: case 0x00C3u:
+    case 0x00C4u: case 0x00C5u: case 0x0102u: case 0x0104u:
+    case 0x00C6u: fallback = 'A'; break;
+    case 0x00E0u: case 0x00E1u: case 0x00E2u: case 0x00E3u:
+    case 0x00E4u: case 0x00E5u: case 0x0103u: case 0x0105u:
+    case 0x00E6u: fallback = 'a'; break;
+    case 0x00C7u: case 0x0106u: case 0x010Cu: fallback = 'C'; break;
+    case 0x00E7u: case 0x0107u: case 0x010Du: fallback = 'c'; break;
+    case 0x010Eu: case 0x0110u: fallback = 'D'; break;
+    case 0x010Fu: case 0x0111u: fallback = 'd'; break;
+    case 0x00C8u: case 0x00C9u: case 0x00CAu: case 0x00CBu:
+    case 0x0118u: case 0x011Au: case 0x20ACu: fallback = 'E'; break;
+    case 0x00E8u: case 0x00E9u: case 0x00EAu: case 0x00EBu:
+    case 0x0119u: case 0x011Bu: fallback = 'e'; break;
+    case 0x00CCu: case 0x00CDu: case 0x00CEu: case 0x00CFu: fallback = 'I'; break;
+    case 0x00ECu: case 0x00EDu: case 0x00EEu: case 0x00EFu: fallback = 'i'; break;
+    case 0x0139u: case 0x013Du: case 0x0141u: fallback = 'L'; break;
+    case 0x013Au: case 0x013Eu: case 0x0142u: fallback = 'l'; break;
+    case 0x00D1u: case 0x0143u: case 0x0147u: fallback = 'N'; break;
+    case 0x00F1u: case 0x0144u: case 0x0148u: fallback = 'n'; break;
+    case 0x00D2u: case 0x00D3u: case 0x00D4u: case 0x00D5u:
+    case 0x00D6u: case 0x00D8u: case 0x0150u: case 0x0152u: fallback = 'O'; break;
+    case 0x00F2u: case 0x00F3u: case 0x00F4u: case 0x00F5u:
+    case 0x00F6u: case 0x00F8u: case 0x0151u: case 0x0153u: fallback = 'o'; break;
+    case 0x0154u: case 0x0158u: fallback = 'R'; break;
+    case 0x0155u: case 0x0159u: fallback = 'r'; break;
+    case 0x015Au: case 0x015Eu: case 0x0160u: fallback = 'S'; break;
+    case 0x00DFu: case 0x015Bu: case 0x015Fu: case 0x0161u: fallback = 's'; break;
+    case 0x0162u: case 0x0164u: fallback = 'T'; break;
+    case 0x0163u: case 0x0165u: fallback = 't'; break;
+    case 0x00D9u: case 0x00DAu: case 0x00DBu: case 0x00DCu:
+    case 0x016Eu: case 0x0170u: fallback = 'U'; break;
+    case 0x00F9u: case 0x00FAu: case 0x00FBu: case 0x00FCu:
+    case 0x016Fu: case 0x0171u: fallback = 'u'; break;
+    case 0x00DDu: case 0x0178u: fallback = 'Y'; break;
+    case 0x00FDu: case 0x00FFu: fallback = 'y'; break;
+    case 0x0179u: case 0x017Bu: case 0x017Du: fallback = 'Z'; break;
+    case 0x017Au: case 0x017Cu: case 0x017Eu: fallback = 'z'; break;
+    case 0x00A1u: fallback = '!'; break;
+    case 0x00BFu: fallback = '?'; break;
+    case 0x00ABu: case 0x00BBu: case 0x201Cu: case 0x201Du:
+    case 0x201Eu: fallback = '"'; break;
+    case 0x2018u: case 0x2019u: case 0x2039u: case 0x203Au: fallback = '\''; break;
     case 0x2013u: case 0x2014u: fallback = '-'; break;
-    case 0x2018u: case 0x2019u: fallback = '\''; break;
-    case 0x201cu: case 0x201du: fallback = '"'; break;
     case 0x2026u: fallback = '.'; break;
     default: return g;
     }
