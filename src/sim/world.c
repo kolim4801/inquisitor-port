@@ -1400,7 +1400,8 @@ static void init_synthetic_npc(struct inq_world *w, struct inq_world_npc *npc,
     *npc = (struct inq_world_npc){
         .dir = 6u, .chr_index = -1, .map_index = map_index, .is_synthetic = true,
         .level = 1, .max_hp = 40, .hp = 40, .attack_min = 3, .attack_max = 6,
-        .vis_range = 320, .vis_speed_pct = 100u, .combat_state = INQ_NPC_IDLE
+        .vis_range = 320, .vis_speed_pct = 100u, .combat_state = INQ_NPC_IDLE,
+        .nav_poly = SIZE_MAX
     };
     set_script_npc_position(w, npc, x, y);
     copy_slice(npc->id, sizeof(npc->id), npc_id, strlen(npc_id));
@@ -1544,7 +1545,8 @@ static bool load_npcs(struct inq_world *w, bool spawn_party)
             .x = src->x, .y = src->y, .dir = 6u, .chr_index = -1,
             .x_q16 = (int64_t)src->x * WORLD_Q16, .y_q16 = (int64_t)src->y * WORLD_Q16,
             .map_index = i, .level = 1, .max_hp = 40, .hp = 40,
-            .attack_min = 3, .attack_max = 6, .vis_range = 320, .combat_state = INQ_NPC_IDLE
+            .attack_min = 3, .attack_max = 6, .vis_range = 320, .combat_state = INQ_NPC_IDLE,
+            .nav_poly = SIZE_MAX
         };
         copy_slice(npc->id, sizeof(npc->id), src->id, strlen(src->id));
         copy_slice(npc->vis_name, sizeof(npc->vis_name), src->id, strlen(src->id));
@@ -3864,9 +3866,21 @@ bool inq_world_npc_in_custody(const struct inq_world *w, const char *npc_id)
            get_script_var(w, "$custody", id_lower) != 0;
 }
 
+static bool world_has_any_party_flag(const struct inq_world *w)
+{
+    if (!w)
+        return false;
+    for (size_t i = 0u; i < w->script_flag_count; ++i) {
+        const struct inq_world_script_var *var = &w->script_flags[i];
+        if (var->value != 0 && strcmp(var->scope, "$party") == 0)
+            return true;
+    }
+    return false;
+}
+
 static int32_t npc_party_status(const struct inq_world *w, const struct inq_world_npc *npc)
 {
-    if (!w || !npc || npc->is_summon || w->script_flag_count == 0u)
+    if (!w || !npc || npc->is_summon || !world_has_any_party_flag(w))
         return 0;
     char id_lower[48];
     if (lower_copy_token(npc->id, id_lower, sizeof(id_lower)) &&
@@ -3975,8 +3989,10 @@ bool inq_world_is_party_member(const struct inq_world *w, size_t npc_index)
 size_t inq_world_party_count(const struct inq_world *w)
 {
     size_t count = 0u;
+    const bool any_party = world_has_any_party_flag(w);
     for (size_t i = 0u; w && i < w->npc_count; ++i)
-        count += inq_world_is_party_member(w, i);
+        count += (size_t)(w->npcs[i].is_summon ||
+                          (any_party && npc_party_status(w, &w->npcs[i]) == 1));
     return count;
 }
 
@@ -7076,10 +7092,31 @@ cleanup:
     return walkable;
 }
 
+static bool segment_walkable_hint(const struct inq_mps *mps, int32_t x0, int32_t y0,
+                                  int32_t x1, int32_t y1, size_t *io_poly_hint)
+{
+    size_t p0 = SIZE_MAX;
+    if (io_poly_hint && *io_poly_hint < mps->poly_count &&
+        inq_mps_point_in_poly(mps, *io_poly_hint, x0, y0)) {
+        p0 = *io_poly_hint;
+    } else if (!inq_mps_point_walkable(mps, x0, y0, &p0)) {
+        return false;
+    }
+    if (io_poly_hint)
+        *io_poly_hint = p0;
+    if (x0 == x1 && y0 == y1)
+        return true;
+    if (inq_mps_point_in_poly(mps, p0, x1, y1) &&
+        segment_walkable_range(mps, p0, p0 + 1u, true, x0, y0, x1, y1)) {
+        return true;
+    }
+    return segment_walkable_range(mps, 0u, mps->poly_count, false, x0, y0, x1, y1);
+}
+
 static bool segment_walkable(const struct inq_mps *mps, int32_t x0, int32_t y0,
                              int32_t x1, int32_t y1)
 {
-    return segment_walkable_range(mps, 0u, mps->poly_count, false, x0, y0, x1, y1);
+    return segment_walkable_hint(mps, x0, y0, x1, y1, NULL);
 }
 
 static bool segment_blocked_by_door(const struct inq_world *w, int32_t x0, int32_t y0,
@@ -7105,12 +7142,19 @@ static bool segment_blocked_by_door(const struct inq_world *w, int32_t x0, int32
     return false;
 }
 
-static bool world_segment_walkable(const struct inq_world *w, int32_t x0, int32_t y0,
-                                    int32_t x1, int32_t y1, int32_t ignore_obj_idx)
+static bool world_segment_walkable_hint(const struct inq_world *w, int32_t x0, int32_t y0,
+                                        int32_t x1, int32_t y1, int32_t ignore_obj_idx,
+                                        size_t *io_poly_hint)
 {
     return (!w->has_level_mps || w->level_mps.poly_count == 0u ||
-            segment_walkable(&w->level_mps, x0, y0, x1, y1)) &&
+            segment_walkable_hint(&w->level_mps, x0, y0, x1, y1, io_poly_hint)) &&
            !segment_blocked_by_door(w, x0, y0, x1, y1, ignore_obj_idx);
+}
+
+static bool world_segment_walkable(const struct inq_world *w, int32_t x0, int32_t y0,
+                                   int32_t x1, int32_t y1, int32_t ignore_obj_idx)
+{
+    return world_segment_walkable_hint(w, x0, y0, x1, y1, ignore_obj_idx, NULL);
 }
 
 bool inq_world_segment_walkable(const struct inq_world *w, int32_t x0, int32_t y0,
@@ -13303,11 +13347,20 @@ static bool step_pending_interaction(struct inq_world *w, uint32_t vw, uint32_t 
 static void step_npcs(struct inq_world *w)
 {
     char nx_scope[48];
-    bool has_nx_scope = w->script_flag_count > 0u &&
-                        format_level_scope(nx_scope, "$nx:", w->level_name);
+    bool has_nx_scope = false;
+    if (w->script_flag_count > 0u && format_level_scope(nx_scope, "$nx:", w->level_name)) {
+        for (size_t i = 0u; i < w->script_flag_count; ++i) {
+            const struct inq_world_script_var *var = &w->script_flags[i];
+            if (var->value > 0 && strcmp(var->scope, nx_scope) == 0) {
+                has_nx_scope = true;
+                break;
+            }
+        }
+    }
+    const bool any_party = world_has_any_party_flag(w);
     for (size_t i = 0; i < w->npc_count; ++i) {
         struct inq_world_npc *npc = &w->npcs[i];
-        if (inq_world_is_party_member(w, i))
+        if (npc->is_summon || (any_party && npc_party_status(w, npc) == 1))
             continue;
         if (npc->dead || (npc->hostile &&
             (npc->combat_state == INQ_NPC_CHASE || npc->combat_state == INQ_NPC_ATTACK ||
@@ -13334,7 +13387,8 @@ static void step_npcs(struct inq_world *w)
         struct inq_map_point wp = src->waypoints[npc->wp_index % src->waypoint_count];
         int64_t dx = (int64_t)wp.x - npc->x, dy = (int64_t)wp.y - npc->y;
         if (within_radius(dx, dy, 4)) {
-            if (world_segment_walkable(w, npc->x, npc->y, wp.x, wp.y, -1)) {
+            if (world_segment_walkable_hint(w, npc->x, npc->y, wp.x, wp.y, -1,
+                                            &npc->nav_poly)) {
                 npc->x = wp.x;
                 npc->y = wp.y;
                 npc->x_q16 = (int64_t)wp.x * WORLD_Q16;
@@ -13367,7 +13421,8 @@ static void step_npcs(struct inq_world *w)
             if (nqy > lim_hi) nqy = lim_hi;
             npc->dir = chr_dir_from_delta(dx, dy);
             int32_t nx = q16_to_px(nqx), ny = q16_to_px(nqy);
-            if (world_segment_walkable(w, npc->x, npc->y, nx, ny, -1)) {
+            if (world_segment_walkable_hint(w, npc->x, npc->y, nx, ny, -1,
+                                            &npc->nav_poly)) {
                 npc->x_q16 = nqx;
                 npc->y_q16 = nqy;
                 npc->x = nx;
@@ -13684,11 +13739,16 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
     } else {
         w->step_sfx_ticks = 0u;
     }
-    w->anim_elapsed_ms += 33u;
-    uint32_t frame_ms = w->player_moving ? 80u : 160u;
-    if (w->anim_elapsed_ms >= frame_ms) {
-        w->anim_elapsed_ms -= frame_ms;
-        ++w->anim_frame;
+    if (w->player_moving) {
+        w->anim_elapsed_ms += 33u;
+        const uint32_t frame_ms = 80u;
+        if (w->anim_elapsed_ms >= frame_ms) {
+            w->anim_elapsed_ms -= frame_ms;
+            ++w->anim_frame;
+        }
+    } else {
+        w->anim_elapsed_ms = 0u;
+        w->anim_frame = 0u;
     }
     step_npcs(w);
     inq_world_combat_tick(w);

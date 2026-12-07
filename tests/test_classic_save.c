@@ -738,21 +738,26 @@ static int test_classic_disk_and_probes(void)
     CHECK(inq_classic_save_export_dir(tmp.slot, &src, NULL));
     CHECK(inq_classic_save_probe_path(tmp.slot) && inq_classic_save_probe_path(tmp.dpk));
     CHECK(inq_drpk_open(tmp.dpk, &arc) == INQ_VFS_OK);
+    CHECK(inq_drpk_entry_count(arc) == 3u);
+    char prev[128] = "";
     for (size_t i = 0u; i < inq_drpk_entry_count(arc); ++i) {
         char path[128];
         size_t len = 0u;
         CHECK(inq_drpk_entry_path(arc, i, path, sizeof path) == INQ_VFS_OK);
-        if (strcmp(path, "main_save_data.dat") == 0)
-            found |= 1u;
-        else if (strcmp(path, "being_0.stt") == 0)
-            found |= 2u;
-        else
-            continue;
+        if (i > 0u)
+            CHECK(strcmp(prev, path) < 0);
+        strcpy(prev, path);
         CHECK(inq_drpk_read_entry(arc, i, &entry, &len, NULL) == INQ_VFS_OK && len > 0u);
+        if (strcmp(path, "being_0.stt") == 0)
+            found |= 1u;
+        else if (strcmp(path, "level_.sta") == 0)
+            found |= 2u;
+        else if (strcmp(path, "main_save_data.dat") == 0)
+            found |= 4u;
         free(entry);
         entry = NULL;
     }
-    CHECK(found == 3u);
+    CHECK(found == 7u);
     CHECK(inq_classic_save_import_path(tmp.slot, &dst, NULL) && dst.player_x == src.player_x);
     CHECK(dst.hp == src.hp && dst.max_hp == src.max_hp &&
           dst.stamina == src.stamina && dst.max_stamina == src.max_stamina &&

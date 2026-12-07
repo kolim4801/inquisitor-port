@@ -686,7 +686,7 @@ static void fe_render_load_save(struct inq_scene *scene, const struct inq_fronte
             comment = "Create a new save slot";
         } else {
             const struct inq_save_slot_entry *s = &fe->slots[is_save ? row - 1 : row];
-            char date[32];
+            char date[40];
             fe_format_unix_time(s->meta.saved_unix_sec, date, sizeof date);
             title = s->meta.label[0] ? s->meta.label : s->filename;
             snprintf(comment_buf, sizeof comment_buf, "%s Lv.%" PRId32 "%s%s%s%s",

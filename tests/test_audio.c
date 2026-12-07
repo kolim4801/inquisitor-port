@@ -856,7 +856,7 @@ static int test_category_mix(void)
 
     for (unsigned int i = 0u; i < BURST_COUNT; ++i) {
         char vpath[sizeof "audio/environment/" + sizeof burst_names[0] - 1u];
-        (void)snprintf(vpath, sizeof vpath, "audio/environment/%s", burst_names[i]);
+        (void)snprintf(vpath, sizeof vpath, "audio/environment/%.15s", burst_names[i]);
         CHECK(inq_audio_play_sfx_path_cat(live, vpath, 100u, INQ_AUDIO_CAT_UI));
     }
     for (unsigned int i = 0u; i < 4u; ++i)

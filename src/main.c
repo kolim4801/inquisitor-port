@@ -159,8 +159,7 @@ struct visual_snapshot {
     char world_player_name[32];
     bool world_moving;
     uint32_t world_anim_frame;
-    uint64_t world_level_phase;
-    uint64_t world_npc_phase;
+    uint64_t world_vis_anim_hash;
     int32_t world_cam_x;
     int32_t world_cam_y;
     uint32_t world_log_seq;
@@ -434,8 +433,7 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         snprintf(v.world_player_name, sizeof v.world_player_name, "%s", ctx->world->player_name);
         v.world_moving = ctx->world->player_moving;
         v.world_anim_frame = ctx->world->anim_frame;
-        v.world_level_phase = ctx->world->has_multi_fx ? ctx->world->tick : (ctx->world->tick / 4u);
-        v.world_npc_phase = ctx->world->tick / 6u;
+        v.world_vis_anim_hash = inq_world_visible_anim_hash(ctx->world, ctx->cfg->width, ctx->cfg->height);
         v.world_cam_x = ctx->world->cam_x;
         v.world_cam_y = ctx->world->cam_y;
         v.world_log_seq = ctx->world->log_seq;
@@ -493,8 +491,7 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_portrait_index != b->world_portrait_index ||
           strcmp(a->world_player_name, b->world_player_name) != 0 ||
           a->world_anim_frame != b->world_anim_frame ||
-          a->world_level_phase != b->world_level_phase ||
-          a->world_npc_phase != b->world_npc_phase ||
+          a->world_vis_anim_hash != b->world_vis_anim_hash ||
           a->world_cam_x != b->world_cam_x || a->world_cam_y != b->world_cam_y ||
           a->world_log_seq != b->world_log_seq || a->world_log_scroll != b->world_log_scroll ||
           a->world_level_gen != b->world_level_gen ||
@@ -4121,7 +4118,6 @@ static void advance_clock_to(struct interactive_ctx *ctx, uint64_t target_ns)
     if (ctx->pacer.mode != INQ_PACE_EVENT_ONLY) {
         sync_pacer_next_tick(ctx, ctx->last_clock_ns);
     }
-    mark_dirty_if_visual_changed(ctx);
 }
 
 static void on_interactive_event(const void *ev_ptr, void *opaque)
@@ -4745,6 +4741,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
     for (;;) {
         if (inq_pacer_should_render(&ctx->pacer)) {
+            bool cold_first_frame = !ctx->have_rendered && ctx->ticks_executed == 0u;
             struct visual_snapshot vis = compute_visual_snapshot(ctx);
             render_interactive_scene(scene, &active_cfg, ctx, &vis);
             bool presented = inq_renderer_present(ren, scene);
@@ -4760,6 +4757,12 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             ctx->have_rendered = true;
             inq_pacer_note_rendered(&ctx->pacer);
             frames++;
+            if (cold_first_frame) {
+                ctx->last_clock_ns = inq_monotonic_ns();
+                ctx->last_event_ns = ctx->last_clock_ns;
+                ctx->clock.accum_sub_ns = 0u;
+                sync_pacer_next_tick(ctx, ctx->last_clock_ns);
+            }
             if (tick_limit_reached(ctx)) break;
         }
 

@@ -344,23 +344,18 @@ static bool valid_classic_sta_entry(const uint8_t *dpk_buf, size_t dpk_len,
     return ok;
 }
 
-static void drpk_write(struct bytes *dpk, const struct bytes *xml, const struct bytes *being,
-                       const char *level)
+static void drpk_write(struct bytes *dpk, const struct bytes *xml, const struct bytes *being)
 {
     uint8_t state[274] = {0};
-    uint8_t primary[64] = {0};
-    char level_file[sizeof "level__pri.sta" + 64u];
-    (void)snprintf(level_file, sizeof level_file, "level_%s_pri.sta", level);
     put_le(state, 1u, 2u);
     put_le(state + 0x22u, 216u, 4u);
-    put_le(primary, 1u, 2u);
-    const char *names[] = {"main_save_data.dat", "being_0.stt", "level_.sta", level_file};
-    const uint8_t *data[] = {xml->data, being->data, state, primary};
-    size_t sizes[] = {xml->len, being->len, sizeof state, sizeof primary};
-    uint8_t entries[4][DRPK_ENTRY] = {{0}};
+    const char *names[] = {"being_0.stt", "level_.sta", "main_save_data.dat"};
+    const uint8_t *data[] = {being->data, state, xml->data};
+    size_t sizes[] = {being->len, sizeof state, xml->len};
+    uint8_t entries[3][DRPK_ENTRY] = {{0}};
     size_t name_size = 0u, max_size = 0u;
     bytes_add(dpk, drpk_magic, sizeof drpk_magic);
-    for (size_t i = 0u; i < 4u; ++i) {
+    for (size_t i = 0u; i < 3u; ++i) {
         size_t start = dpk->len;
         for (size_t pos = 0u; pos < sizes[i];) {
             size_t chunk = sizes[i] - pos;
@@ -385,9 +380,9 @@ static void drpk_write(struct bytes *dpk, const struct bytes *xml, const struct 
             max_size = sizes[i];
     }
     bytes_add(dpk, entries, sizeof entries);
-    for (size_t i = 0u; i < 4u; ++i)
+    for (size_t i = 0u; i < 3u; ++i)
         bytes_add(dpk, names[i], strlen(names[i]) + 1u);
-    bytes_le(dpk, 4u, 4u);
+    bytes_le(dpk, 3u, 4u);
     bytes_le(dpk, 0u, 4u);
     bytes_le(dpk, (uint32_t)name_size, 4u);
     bytes_le(dpk, (uint32_t)max_size, 4u);
@@ -2320,7 +2315,7 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
     bool ok = xml_encode(save, mis_game_time, ai_act_time, &xml) &&
               being_encode(save, eq, inv_mods, &being);
     if (ok)
-        drpk_write(&dpk, &xml, &being, info.level_name);
+        drpk_write(&dpk, &xml, &being);
     free(xml.data);
     free(being.data);
     if (!ok || dpk.failed) {

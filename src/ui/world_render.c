@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "ui/world_render.h"
 
+#include "core/core.h"
 #include "render/render.h"
 #include "sim/world.h"
 #include "vfs/vfs.h"
@@ -403,6 +404,19 @@ static const struct inq_world_object *find_object_for_widget(const struct inq_wo
     return NULL;
 }
 
+static bool widget_references_anim(const struct inq_lgfx_widget *widget, size_t anim_idx)
+{
+    if (!widget->anim_indices || widget->anim_index_count == 0u)
+        return false;
+    const uint32_t *indices = widget->anim_indices;
+    if (widget->anim_index_count == 5u)
+        return anim_idx == indices[0] || anim_idx == indices[1];
+    if (widget->anim_index_count == 10u)
+        return anim_idx == indices[0] || anim_idx == indices[1] ||
+               anim_idx == indices[2] || anim_idx == indices[4];
+    return anim_idx == indices[0];
+}
+
 static void object_anim_state(const struct inq_world *world, const char *node_name,
                               const struct inq_lgfx_widget *widgets, size_t widget_count,
                               size_t anim_idx, bool *out_hide, bool *out_use_last_frame)
@@ -411,8 +425,10 @@ static void object_anim_state(const struct inq_world *world, const char *node_na
     *out_use_last_frame = false;
     for (size_t i = 0; i < widget_count; ++i) {
         const struct inq_lgfx_widget *widget = &widgets[i];
+        if (!widget_references_anim(widget, anim_idx))
+            continue;
         const struct inq_world_object *obj = find_object_for_widget(world, node_name, widget->name);
-        if (!obj || !widget->anim_indices || widget->anim_index_count == 0u)
+        if (!obj)
             continue;
 
         const uint32_t *indices = widget->anim_indices;
@@ -442,6 +458,8 @@ static void push_level_anim_entry(struct inq_scene *scene, struct inq_world *wor
                                   uint8_t layer, int32_t y_sort, int64_t off_x, int64_t off_y,
                                   uint32_t vw, uint32_t vh)
 {
+    if (!ani->enabled || ani->frame_count == 0u)
+        return;
     bool hide, use_last_frame;
     object_anim_state(world, node_name, widgets, widget_count, anim_idx, &hide, &use_last_frame);
     if (hide)
@@ -452,6 +470,80 @@ static void push_level_anim_entry(struct inq_scene *scene, struct inq_world *wor
                        off_x, off_y, vw, vh);
     } else {
         push_ani(scene, world, layer, y_sort, ani, off_x, off_y, vw, vh);
+    }
+}
+
+static uint8_t level_node_muc_filter(const struct inq_world *world, const struct inq_lgfx_node *node,
+                                     size_t *out_primary_idx)
+{
+    uint8_t muc_grp = 0u, muc_dev = 0u;
+    size_t primary_idx = SIZE_MAX;
+    uint8_t filter = 0u;
+    if (classify_muc_lgfx_node(node->name, &muc_grp, &muc_dev) && muc_dev != 0u) {
+        if (node->widget_count > 0u && node->widgets[0].primary_anim_idx >= 0 &&
+            (size_t)node->widgets[0].primary_anim_idx < node->anim_count)
+            primary_idx = (size_t)node->widgets[0].primary_anim_idx;
+        bool playing = world->muc_anim_ticks > 0u &&
+                       world->muc_anim_device == muc_dev &&
+                       primary_idx != SIZE_MAX;
+        filter = playing ? 2u : 1u;
+    }
+    *out_primary_idx = primary_idx;
+    return filter;
+}
+
+static bool level_anim_visible(const struct inq_ani *ani, size_t fidx,
+                               int64_t off_x, int64_t off_y, uint32_t vw, uint32_t vh)
+{
+    const struct inq_ani_frame *frame = &ani->frames[fidx];
+    int64_t bx = (int64_t)ani->box[0] + off_x;
+    int64_t by = (int64_t)ani->box[1] + off_y;
+    int64_t bw = ani->box[2];
+    int64_t bh = ani->box[3];
+    if (frame->has_quad) {
+        int64_t corners[8];
+        for (size_t k = 0; k < 8u; k += 2u) {
+            corners[k] = bx + frame->quad[k];
+            corners[k + 1u] = by + frame->quad[k + 1u];
+        }
+        return quad_visible(corners, vw, vh);
+    }
+    if (bw > 0 && bh > 0)
+        return !(bx + bw <= 0 || bx >= (int64_t)vw || by + bh <= 0 || by >= (int64_t)vh);
+    return !(bx >= (int64_t)vw || by >= (int64_t)vh || bx + 1024 <= 0 || by + 1024 <= 0);
+}
+
+static void hash_level_anims(struct inq_hash64 *h, const struct inq_world *world,
+                             uint32_t node_tag, const char *node_name,
+                             const struct inq_lgfx_widget *widgets, size_t widget_count,
+                             const struct inq_ani *anims, size_t anim_count,
+                             uint8_t muc_filter, size_t muc_primary_idx,
+                             int64_t off_x, int64_t off_y, uint32_t vw, uint32_t vh)
+{
+    for (size_t i = 0; i < anim_count; ++i) {
+        if (muc_filter == 1u && anims[i].frame_count > 1u)
+            continue;
+        if (muc_filter == 2u && anims[i].frame_count > 1u && i != muc_primary_idx)
+            continue;
+        const struct inq_ani *ani = &anims[i];
+        bool multi_fx = ani->has_fx_color && ani->fx_keyframes && ani->fx_keyframe_count > 1u;
+        if (!ani->enabled || ani->frame_count == 0u || (ani->frame_count <= 1u && !multi_fx))
+            continue;
+        bool hide, use_last_frame;
+        object_anim_state(world, node_name, widgets, widget_count, i, &hide, &use_last_frame);
+        if (hide)
+            continue;
+        size_t fidx = 0u;
+        if (ani->frame_count > 1u)
+            fidx = use_last_frame ? (ani->frame_count - 1u)
+                                  : (size_t)((world->tick / 4u) % ani->frame_count);
+        if (!level_anim_visible(ani, fidx, off_x, off_y, vw, vh))
+            continue;
+        size_t fx_idx = select_fx_keyframe(ani, world->tick);
+        inq_hash64_u32_le(h, node_tag);
+        inq_hash64_u32_le(h, (uint32_t)i);
+        inq_hash64_u32_le(h, (uint32_t)fidx);
+        inq_hash64_u32_le(h, (uint32_t)fx_idx);
     }
 }
 
@@ -512,18 +604,8 @@ static void push_level(struct inq_scene *scene, struct inq_world *world,
         if (!active[c])
             continue;
         const struct inq_lgfx_node *node = &gfx->children[c];
-        uint8_t muc_grp = 0u, muc_dev = 0u;
-        uint8_t muc_filter = 0u;
         size_t muc_primary_idx = SIZE_MAX;
-        if (classify_muc_lgfx_node(node->name, &muc_grp, &muc_dev) && muc_dev != 0u) {
-            if (node->widget_count > 0u && node->widgets[0].primary_anim_idx >= 0 &&
-                (size_t)node->widgets[0].primary_anim_idx < node->anim_count)
-                muc_primary_idx = (size_t)node->widgets[0].primary_anim_idx;
-            bool playing = world->muc_anim_ticks > 0u &&
-                           world->muc_anim_device == muc_dev &&
-                           muc_primary_idx != SIZE_MAX;
-            muc_filter = playing ? 2u : 1u;
-        }
+        uint8_t muc_filter = level_node_muc_filter(world, node, &muc_primary_idx);
         push_level_anims(scene, world, node->name, node->widgets, node->widget_count,
                          node->anims, node->anim_count, node->visible_anim_count,
                          muc_filter, muc_primary_idx,
@@ -828,9 +910,8 @@ static void push_actors(struct inq_scene *scene, struct inq_world *world,
             continue;
         int64_t sx = (int64_t)npc->x - world->cam_x;
         int64_t sy = (int64_t)npc->y - world->cam_y;
-        if (sx < -(int64_t)(INQ_RENDER_MAX_DIM / 2u) - SHADOW_DX ||
-            sx >= (int64_t)vw + (int64_t)(INQ_RENDER_MAX_DIM / 2u) ||
-            sy <= -8 || sy >= (int64_t)vh + (int64_t)INQ_RENDER_MAX_DIM)
+        if (sx < -200 || sx >= (int64_t)vw + 200 ||
+            sy < -160 || sy >= (int64_t)vh + 260)
             continue;
         bool flip_x = false;
         const char *path = npc_combat_frame_path(&world->chrs[npc->chr_index].chr, npc,
@@ -1112,7 +1193,10 @@ static void unescape_text_newlines(const char *src, char *dst, size_t cap)
         char ch = *src++;
         if (ch == '\r')
             continue;
-        if (ch == '\\' && *src == 'n') {
+        if (ch == '\\' && *src == '\\' && src[1] == 'n') {
+            ch = '\n';
+            src += 2;
+        } else if (ch == '\\' && *src == 'n') {
             ch = '\n';
             ++src;
         }
@@ -4635,20 +4719,37 @@ static void push_modal_action_btn(struct inq_scene *scene, struct panel_text tex
     push_modal_line(text, rect, label, active ? panel_gold : (available ? panel_cream : muted));
 }
 
-static void push_column_panel_backdrop(struct inq_scene *scene, struct inq_world *world,
-                                       uint32_t vw, uint32_t vh, struct trade_layout layout,
-                                       const char *background, const char *right_background)
+static void push_column_panel_backdrop(struct inq_scene *scene,
+                                       uint32_t vw, uint32_t vh, struct trade_layout layout)
 {
     struct inq_rect_i32 backdrop = scale_ui_rect((const int32_t[4]){ 96, 128, 832, 496 }, vw, vh);
-    const struct inq_rgba8 dark = { 20u, 18u, 24u, 255u };
-    (void)inq_scene_push_rect(scene, 3u, 4, backdrop, dark);
-    push_scaled_lgfx_node(scene, world, find_panel_node(world, background),
-                          3u, 5, vw, vh, SIZE_MAX);
-    if (right_background)
-        push_scaled_lgfx_node(scene, world, find_panel_node(world, right_background),
-                              3u, 6, vw, vh, SIZE_MAX);
-    for (size_t side = 0u; side < 2u; ++side)
-        (void)inq_scene_push_rect(scene, 3u, 28, layout.columns[side], dark);
+    struct inq_rect_i32 frame = {
+        clamp_i32((int64_t)backdrop.x - 2), clamp_i32((int64_t)backdrop.y - 2),
+        backdrop.w + 4u, backdrop.h + 4u
+    };
+    const struct inq_rgba8 bronze = { 116u, 92u, 54u, 240u };
+    const struct inq_rgba8 bronze_hdr = { 116u, 92u, 54u, 175u };
+    const struct inq_rgba8 bronze_mid = { 116u, 92u, 54u, 150u };
+    const struct inq_rgba8 fill = { 24u, 20u, 22u, 242u };
+    const struct inq_rgba8 col_border = { 56u, 46u, 38u, 210u };
+    const struct inq_rgba8 col_well = { 16u, 14u, 18u, 232u };
+    (void)inq_scene_push_rect(scene, 3u, 3, frame, bronze);
+    (void)inq_scene_push_rect(scene, 3u, 4, backdrop, fill);
+    (void)inq_scene_push_rect(scene, 3u, 5,
+                              scale_ui_rect((const int32_t[4]){ 112, 222, 800, 2 }, vw, vh),
+                              bronze_hdr);
+    (void)inq_scene_push_rect(scene, 3u, 5,
+                              scale_ui_rect((const int32_t[4]){ 511, 142, 2, 404 }, vw, vh),
+                              bronze_mid);
+    for (size_t side = 0u; side < 2u; ++side) {
+        struct inq_rect_i32 col = layout.columns[side];
+        struct inq_rect_i32 border = {
+            clamp_i32((int64_t)col.x - 1), clamp_i32((int64_t)col.y - 1),
+            col.w + 2u, col.h + 2u
+        };
+        (void)inq_scene_push_rect(scene, 3u, 27, border, col_border);
+        (void)inq_scene_push_rect(scene, 3u, 28, col, col_well);
+    }
 }
 
 static void push_column_panel_headers(struct panel_text text, uint32_t vw, uint32_t vh,
@@ -4674,7 +4775,7 @@ static void push_trade_panel(struct inq_scene *scene, struct inq_world *world,
     const size_t stock_count =
         inq_world_trade_list_stock(world, stock_rows, INQ_WORLD_TRADE_MAX_STOCK);
     struct trade_layout layout = trade_layout(world, vw, vh);
-    push_column_panel_backdrop(scene, world, vw, vh, layout, "shoppingbg_uic", NULL);
+    push_column_panel_backdrop(scene, vw, vh, layout);
 
     struct panel_text text = { 0 };
     if (!load_modal_text(&text, scene, world))
@@ -4816,7 +4917,7 @@ static void push_container_panel(struct inq_scene *scene, struct inq_world *worl
     struct inq_world_container_row rows[INQ_WORLD_CONTAINER_MAX_ROWS];
     size_t item_count = inq_world_container_list(world, rows, INQ_WORLD_CONTAINER_MAX_ROWS);
     struct trade_layout layout = trade_layout(world, vw, vh);
-    push_column_panel_backdrop(scene, world, vw, vh, layout, "chestbg_uic", "bagbg-right_uic");
+    push_column_panel_backdrop(scene, vw, vh, layout);
 
     struct panel_text text = { 0 };
     if (!load_modal_text(&text, scene, world))
@@ -5143,20 +5244,22 @@ static void push_worldmap_panel(struct inq_scene *scene, struct inq_world *world
         push_panel_fallback_button(scene, back, ui_rect_contains(back, cursor_x, cursor_y),
                                    "[BACK]", has_text ? text.font : NULL, text.atlas);
 
-    struct inq_rect_i32 info = scale_ui_rect((const int32_t[4]){ 200, 718, 620, 42 }, vw, vh);
-    (void)inq_scene_push_rect(scene, 3u, 25, info, dark);
+    struct inq_rect_i32 border = scale_ui_rect((const int32_t[4]){ 199, 705, 622, 58 }, vw, vh);
+    struct inq_rect_i32 info = scale_ui_rect((const int32_t[4]){ 200, 706, 620, 56 }, vw, vh);
+    (void)inq_scene_push_rect(scene, 3u, 24, border, (struct inq_rgba8){ 116u, 92u, 54u, 220u });
+    (void)inq_scene_push_rect(scene, 3u, 25, info, (struct inq_rgba8){ 20u, 18u, 24u, 232u });
     if (has_text) {
         const char *act = act_roman_label(inq_world_current_act(world));
         const char *current = inq_world_level_display_name(world, world->level_name);
         char line[256];
         snprintf(line, sizeof line, "%s | %s", act, current);
-        push_modal_line(text, scale_ui_rect((const int32_t[4]){ 208, 720, 604, 18 }, vw, vh),
+        push_modal_line(text, scale_ui_rect((const int32_t[4]){ 210, 710, 600, 26 }, vw, vh),
                         line, panel_gold);
         if (hovered_level[0]) {
             snprintf(line, sizeof line, "%s | %s",
                      inq_world_level_display_name(world, hovered_level),
                      hovered_unlocked ? "Unlocked" : "Locked");
-            push_modal_line(text, scale_ui_rect((const int32_t[4]){ 208, 740, 604, 18 }, vw, vh),
+            push_modal_line(text, scale_ui_rect((const int32_t[4]){ 210, 736, 600, 26 }, vw, vh),
                             line, panel_cream);
         }
     }
@@ -5327,7 +5430,7 @@ static char *act_banner_body_alloc(const struct inq_world *world, uint8_t act)
         if (!part || !*part)
             continue;
         size_t len = strlen(part);
-        size_t separator = count > 0u ? 2u : 0u;
+        size_t separator = count > 0u ? 1u : 0u;
         if (cap > SIZE_MAX - separator || len > SIZE_MAX - separator - cap)
             return NULL;
         cap += separator + len;
@@ -5340,12 +5443,13 @@ static char *act_banner_body_alloc(const struct inq_world *world, uint8_t act)
     char *body = malloc(cap);
     if (!body)
         return NULL;
+    body[0] = '\0';
     char *out = body;
     for (size_t i = 0u; i < count; ++i) {
-        if (i > 0u) {
-            *out++ = '\n';
-            *out++ = '\n';
-        }
+        if (i > 0u && out > body &&
+            out[-1] != ' ' && out[-1] != '\n' && out[-1] != '\t' &&
+            parts[i][0] != ' ' && parts[i][0] != '\n' && parts[i][0] != '\t')
+            *out++ = ' ';
         unescape_text_newlines(parts[i], out, cap - (size_t)(out - body));
         out += strlen(out);
     }
@@ -5402,7 +5506,8 @@ static void push_act_banner_panel(struct inq_scene *scene, struct inq_world *wor
                 has_ok = push_scaled_ui_ani(scene, world, ani, 3u, 27, act_ok_rect(world, vw, vh));
             else
                 push_scaled_ui_ani(scene, world, ani, 3u, 5 + (int32_t)i,
-                                   i == 0u ? full : scale_ui_rect(ani->box, vw, vh));
+                                   (ani->box[2] > 0 && ani->box[3] > 0)
+                                       ? scale_ui_rect(ani->box, vw, vh) : full);
         }
     }
     struct inq_rect_i32 card = scale_ui_rect((const int32_t[4]){ 297, 124, 453, 484 }, vw, vh);
@@ -5796,6 +5901,119 @@ static void push_party_status_panel(struct inq_scene *scene, struct inq_world *w
         push_modal_line(text, (struct inq_rect_i32){ card_x + 8, y, card_w - 16u, 16u },
                         line, color);
     }
+}
+
+static void npc_anim_phase(const struct inq_chr *chr, const struct inq_world_npc *npc,
+                           uint64_t tick, uint32_t *out_mode, uint32_t *out_step)
+{
+    *out_mode = 0u;
+    *out_step = 0u;
+    if (npc->dead || npc->combat_state == INQ_NPC_DEAD)
+        return;
+
+    if (npc->combat_state == INQ_NPC_ATTACK || npc->combat_state == INQ_NPC_HIT) {
+        size_t base = npc->combat_state == INQ_NPC_HIT ? 24u : 16u;
+        size_t slot_idx = base + (npc->dir & 7u);
+        if (slot_idx < chr->slot_count) {
+            size_t len = npc_slot_length(&chr->slots[slot_idx]);
+            if (len > 0u) {
+                *out_mode = npc->combat_state == INQ_NPC_HIT ? 4u : 3u;
+                *out_step = (uint32_t)((tick / 3u) % len);
+                return;
+            }
+        }
+    }
+
+    size_t d = (size_t)(npc->dir & 7u);
+    if (npc->moving) {
+        size_t s8_len = npc_slot_length(8u + d < chr->slot_count ? &chr->slots[8u + d] : NULL);
+        size_t s16_len = npc_slot_length(16u + d < chr->slot_count ? &chr->slots[16u + d] : NULL);
+        if (s8_len + s16_len > 0u) {
+            *out_mode = 1u;
+            *out_step = (uint32_t)((tick / 4u) % (s8_len + s16_len));
+            return;
+        }
+        size_t idle_len = npc_slot_length(d < chr->slot_count ? &chr->slots[d] : NULL);
+        if (idle_len > 0u) {
+            *out_mode = 1u;
+            *out_step = (uint32_t)((tick / 4u) % idle_len);
+        }
+        return;
+    }
+
+    for (size_t s = d; s < chr->slot_count; s += 8u) {
+        const struct inq_chr_slot *slot = &chr->slots[s];
+        size_t len = npc_slot_length(slot);
+        for (size_t f = 0; f < len; ++f) {
+            bool flip = false;
+            const char *path = npc_slot_frame(slot, f, &flip);
+            if (path && strstr(path, "loiter")) {
+                *out_mode = 2u;
+                *out_step = (uint32_t)((tick / 8u) % len);
+                return;
+            }
+        }
+    }
+}
+
+uint64_t inq_world_visible_anim_hash(const struct inq_world *world, uint32_t vw, uint32_t vh)
+{
+    struct inq_hash64 h;
+    inq_hash64_init(&h);
+    if (!world)
+        return inq_hash64_finish(&h);
+
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    int64_t off_x = -(int64_t)world->cam_x;
+    int64_t off_y = -(int64_t)world->cam_y;
+
+    inq_hash64_u32_le(&h, world->muc_anim_ticks > 0u ? (uint32_t)world->muc_anim_device : 0u);
+
+    const struct inq_lgfx *gfx = &world->level_gfx;
+    if (gfx->anim_count > 0u) {
+        hash_level_anims(&h, world, UINT32_MAX, gfx->root_name, gfx->widgets,
+                         gfx->widget_count, gfx->anims, gfx->anim_count,
+                         0u, SIZE_MAX, off_x, off_y, vw, vh);
+    }
+    size_t count = gfx->child_count;
+    if (count > 0u) {
+        bool stack_active[256] = { false };
+        bool *heap_active = count > 256u ? calloc(count, sizeof *heap_active) : NULL;
+        if (heap_active || count <= 256u) {
+            bool *active = heap_active ? heap_active : stack_active;
+            select_level_children(world, count, vw, vh, active);
+            for (size_t c = 0; c < count; ++c) {
+                if (!active[c])
+                    continue;
+                const struct inq_lgfx_node *node = &gfx->children[c];
+                size_t muc_primary_idx = SIZE_MAX;
+                uint8_t muc_filter = level_node_muc_filter(world, node, &muc_primary_idx);
+                hash_level_anims(&h, world, (uint32_t)c, node->name, node->widgets,
+                                 node->widget_count, node->anims, node->anim_count,
+                                 muc_filter, muc_primary_idx, off_x, off_y, vw, vh);
+            }
+            free(heap_active);
+        }
+    }
+
+    for (size_t n = 0; n < world->npc_count; ++n) {
+        const struct inq_world_npc *npc = &world->npcs[n];
+        if (npc->chr_index < 0 || (size_t)npc->chr_index >= world->chr_count)
+            continue;
+        int64_t sx = (int64_t)npc->x - world->cam_x;
+        int64_t sy = (int64_t)npc->y - world->cam_y;
+        if (sx < -200 || sx >= (int64_t)vw + 200 ||
+            sy < -160 || sy >= (int64_t)vh + 260)
+            continue;
+        uint32_t mode = 0u, step = 0u;
+        npc_anim_phase(&world->chrs[npc->chr_index].chr, npc, world->tick, &mode, &step);
+        inq_hash64_u32_le(&h, (uint32_t)n);
+        inq_hash64_u32_le(&h, mode);
+        inq_hash64_u32_le(&h, step);
+    }
+
+    return inq_hash64_finish(&h);
 }
 
 void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,

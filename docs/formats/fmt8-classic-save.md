@@ -16,7 +16,7 @@ Each `Inquisitor_SaveGames/<slot>/` contains `info.dat` and `save.dpk`. Binary i
 
 The calendar fields are `wYear`, `wMonth`, `wDayOfWeek`, `wDay`, `wHour`, `wMinute`, `wSecond`, and `wMilliseconds`, in that order. `wDayOfWeek` runs from `0` (Sunday) to `6` (Saturday). The timestamp can represent UTC or local wall-clock time. The record carries no timezone indicator.
 
-`save.dpk` is a root-only [FMT-1 DRPK container](drpk.md). Its unmasked header is `DRPK\0\0`. The body, tables, and footer are XOR-masked with `0x4A`. After unmasking, `dir_table_size == 0` and every entry has `dir_offset == 0xFFFFFFFF`. Root entries include:
+`save.dpk` is a root-only [FMT-1 DRPK container](drpk.md). Its unmasked header is `DRPK\0\0`. The body, tables, and footer are XOR-masked with `0x4A`. After unmasking, `dir_table_size == 0` and every entry has `dir_offset == 0xFFFFFFFF`. Binary lookup requires entries to be sorted by name in ascending ASCII lexicographical order. Root entries include:
 
 - `main_save_data.dat`
 - `being_0.stt`
@@ -89,6 +89,8 @@ The following skip sizes exclude the tag byte.
 ## Native Classic mapping
 
 The Classic adapter translates decoded records into `struct inq_world_save`.
+
+Classic export emits `being_0.stt`, `level_.sta`, and `main_save_data.dat` in that order. It omits unpopulated `level_<level>_pri.sta` entries to avoid truncated state records.
 
 | Classic source | Native destination |
 | --- | --- |

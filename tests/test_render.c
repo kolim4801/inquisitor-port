@@ -2947,6 +2947,358 @@ cleanup:
     return result;
 }
 
+static int test_l503_fast_paths_and_anim_hash(void)
+{
+    int result = 1;
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb_fast = { 0 };
+    struct inq_sw_fb fb_ref = { 0 };
+    struct inq_world *w = calloc(1u, sizeof *w);
+
+    static const uint8_t spr_4x2[4u * 2u * 4u] = {
+        /* row 0: opaque, premul zero-alpha glow, colorkey magenta, translucent */
+        200u, 100u, 50u, 255u,   40u, 20u, 10u, 0u,
+        255u, 0u, 255u, 255u,    180u, 90u, 45u, 128u,
+        /* row 1: zero pixel, semitransparent shadow, white, dark */
+        0u, 0u, 0u, 0u,          0u, 0u, 0u, 76u,
+        255u, 255u, 255u, 255u,  20u, 60u, 100u, 200u
+    };
+    uint8_t spr_4x4[4u * 4u * 4u];
+    memcpy(spr_4x4 + 0u * 16u, spr_4x2, 16u);
+    memcpy(spr_4x4 + 1u * 16u, spr_4x2, 16u);
+    memcpy(spr_4x4 + 2u * 16u, spr_4x2 + 16u, 16u);
+    memcpy(spr_4x4 + 3u * 16u, spr_4x2 + 16u, 16u);
+
+    const struct inq_surface_view sv_1x1 = { spr_4x2, 4u, 2u, 16u };
+    const struct inq_surface_view sv_ref = { spr_4x4, 4u, 4u, 16u };
+    const struct inq_rgba8 bg = { 90u, 110u, 130u, 200u };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+
+    static const enum inq_blend_mode modes[] = {
+        INQ_BLEND_ALPHA, INQ_BLEND_PREMUL, INQ_BLEND_COLORKEY,
+        INQ_BLEND_SHADOW_MUL, INQ_BLEND_ADDITIVE, INQ_BLEND_ADD_ONE,
+        INQ_BLEND_LIGHT_MUL, INQ_BLEND_ADD_SRCCOLOR, INQ_BLEND_MODULATE
+    };
+
+    CHECK_PIPELINE(scene != NULL && w != NULL);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb_fast, 8u, 6u));
+    CHECK_PIPELINE(inq_sw_fb_create(&fb_ref, 8u, 6u));
+
+    /* 1. Unscaled 1:1 sprite fast path vs generic scaled path across blend modes & flip_x */
+    for (size_t m = 0u; m < sizeof modes / sizeof modes[0]; ++m) {
+        for (int flip = 0; flip <= 1; ++flip) {
+            inq_scene_clear(scene, bg);
+            CHECK_PIPELINE(inq_scene_push_sprite(scene, 0u, 0, sv_1x1,
+                                                (struct inq_rect_i32){ 0, 0, 4u, 2u },
+                                                (struct inq_rect_i32){ 2, 1, 4u, 2u },
+                                                white, flip != 0));
+            inq_scene_set_last_blend(scene, modes[m]);
+            CHECK_PIPELINE(inq_scene_push_sprite(scene, 0u, 1, sv_1x1,
+                                                (struct inq_rect_i32){ 0, 0, 4u, 2u },
+                                                (struct inq_rect_i32){ -1, 4, 4u, 2u },
+                                                white, flip != 0));
+            inq_scene_set_last_blend(scene, modes[m]);
+            CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_fast, scene));
+
+            inq_scene_clear(scene, bg);
+            CHECK_PIPELINE(inq_scene_push_sprite(scene, 0u, 0, sv_ref,
+                                                (struct inq_rect_i32){ 0, 0, 4u, 4u },
+                                                (struct inq_rect_i32){ 2, 1, 4u, 2u },
+                                                white, flip != 0));
+            inq_scene_set_last_blend(scene, modes[m]);
+            CHECK_PIPELINE(inq_scene_push_sprite(scene, 0u, 1, sv_ref,
+                                                (struct inq_rect_i32){ 0, 0, 4u, 4u },
+                                                (struct inq_rect_i32){ -1, 4, 4u, 2u },
+                                                white, flip != 0));
+            inq_scene_set_last_blend(scene, modes[m]);
+            CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_ref, scene));
+
+            CHECK_PIPELINE(inq_sw_fb_digest(&fb_fast) == inq_sw_fb_digest(&fb_ref));
+        }
+    }
+
+    /* 2. Bounded fast-path quad (uniform & per-corner gradient) and extreme quad fallback */
+    static const uint8_t tex_4px[16] = {
+        200u, 100u, 50u, 255u,   40u, 200u, 80u, 255u,
+        60u, 120u, 220u, 255u,   240u, 220u, 40u, 255u
+    };
+    const struct inq_surface_view qsv = { tex_4px, 2u, 2u, 8u };
+    const struct inq_rgba8 shadow_c[4] = {
+        { 255u, 255u, 255u, 255u }, { 255u, 255u, 255u, 255u },
+        { 255u, 255u, 255u, 255u }, { 255u, 255u, 255u, 255u }
+    };
+    const int32_t rect_quad[8] = { 2, 1, 5, 1, 2, 4, 5, 4 };
+    inq_scene_clear(scene, bg);
+    CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, qsv, rect_quad, shadow_c));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_fast, scene));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 2u, 1u, (struct inq_rgba8){ 200u, 100u, 50u, 255u }));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 5u, 1u, (struct inq_rgba8){ 40u, 200u, 80u, 255u }));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 2u, 4u, (struct inq_rgba8){ 60u, 120u, 220u, 255u }));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 5u, 4u, (struct inq_rgba8){ 240u, 220u, 40u, 255u }));
+
+    const struct inq_rgba8 grad_c[4] = {
+        { 255u, 0u, 0u, 255u }, { 0u, 255u, 0u, 255u },
+        { 0u, 0u, 255u, 255u }, { 255u, 255u, 255u, 255u }
+    };
+    static const uint8_t white_tex[16] = {
+        255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u,
+        255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u
+    };
+    const struct inq_surface_view wsv = { white_tex, 2u, 2u, 8u };
+    inq_scene_clear(scene, bg);
+    CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, wsv, rect_quad, grad_c));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_fast, scene));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 2u, 1u, grad_c[0]));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 5u, 1u, grad_c[1]));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 2u, 4u, grad_c[2]));
+    CHECK_PIPELINE(pixel_is(&fb_fast, 5u, 4u, grad_c[3]));
+
+    const int32_t huge_quad[8] = { -100000, 0, 100000, 0, -100000, 100000, 100000, 100000 };
+    inq_scene_clear(scene, bg);
+    CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, wsv, huge_quad, grad_c));
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_fast, scene));
+
+    /* 3. Visible animation hash invariance and exact tick-transition sensitivity */
+    struct inq_ani_frame frames[2] = { 0 };
+    struct inq_ani anim = {
+        .enabled = true,
+        .frame_count = 2u,
+        .frames = frames,
+        .box = { 100, 100, 32, 32 }
+    };
+    w->level_gfx.anims = &anim;
+    w->level_gfx.anim_count = 1u;
+    w->tick = 0u;
+    const uint64_t h0 = inq_world_visible_anim_hash(w, 800u, 600u);
+    w->tick = 1u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) == h0);
+    w->tick = 3u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) == h0);
+    w->tick = 4u;
+    const uint64_t h4 = inq_world_visible_anim_hash(w, 800u, 600u);
+    CHECK_PIPELINE(h4 != h0);
+
+    w->cam_x = 2000;
+    w->cam_y = 2000;
+    w->tick = 0u;
+    const uint64_t h_off = inq_world_visible_anim_hash(w, 800u, 600u);
+    w->tick = 4u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) == h_off);
+
+    struct inq_ani_fx_keyframe fx_kf[2] = {
+        { .delay_ms = 132u }, { .delay_ms = 132u }
+    };
+    anim.frame_count = 1u;
+    anim.has_fx_color = true;
+    anim.fx_keyframes = fx_kf;
+    anim.fx_keyframe_count = 2u;
+    w->cam_x = 0;
+    w->cam_y = 0;
+    w->tick = 0u;
+    const uint64_t fx0 = inq_world_visible_anim_hash(w, 800u, 600u);
+    w->tick = 3u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) == fx0);
+    w->tick = 4u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) != fx0);
+
+    w->level_gfx.anims = NULL;
+    w->level_gfx.anim_count = 0u;
+    struct inq_chr_slot chr_slots[16];
+    memset(chr_slots, 0, sizeof chr_slots);
+    static const char *const walk_paths[2] = { "walk0.tga", "walk1.tga" };
+    static const char *const idle_paths[1] = { "idle0.tga" };
+    chr_slots[0].present = true;
+    chr_slots[0].paths = (char **)idle_paths;
+    chr_slots[0].path_count = 1u;
+    chr_slots[8].present = true;
+    chr_slots[8].paths = (char **)walk_paths;
+    chr_slots[8].path_count = 2u;
+    w->chr_count = 1u;
+    w->chrs[0].chr.slot_count = 16u;
+    w->chrs[0].chr.slots = chr_slots;
+    w->npc_count = 1u;
+    w->npcs[0].chr_index = 0;
+    w->npcs[0].x = 200;
+    w->npcs[0].y = 200;
+    w->tick = 0u;
+    const uint64_t n_idle = inq_world_visible_anim_hash(w, 800u, 600u);
+    w->tick = 10u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) == n_idle);
+    w->npcs[0].moving = true;
+    w->tick = 0u;
+    const uint64_t n_move0 = inq_world_visible_anim_hash(w, 800u, 600u);
+    w->tick = 4u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) != n_move0);
+
+    w->npc_count = 0u;
+    w->chr_count = 0u;
+    w->chrs[0].chr.slots = NULL;
+    result = 0;
+
+cleanup:
+    if (w) {
+        w->level_gfx.anims = NULL;
+        w->chrs[0].chr.slots = NULL;
+    }
+    free(w);
+    inq_sw_fb_destroy(&fb_ref);
+    inq_sw_fb_destroy(&fb_fast);
+    free(scene);
+    return result;
+}
+
+static int test_l503_modal_visual_fixes(void)
+{
+    int result = 1;
+    struct inq_vfs *vfs = NULL;
+    struct inq_img_cache *cache = NULL;
+    struct inq_world *w = NULL;
+    struct inq_scene *scene = NULL;
+    struct inq_sw_fb fb_a = { 0 };
+    struct inq_sw_fb fb_b = { 0 };
+    char dir[4096];
+    char archive[sizeof dir + sizeof "/01_data.dat"];
+    bool dir_created = false;
+    bool archive_attempted = false;
+
+    const char *root = getenv("TMPDIR");
+    if (is_disallowed_tmp(root))
+        root = is_writable_dir("/srv/storage/tmp") ? "/srv/storage/tmp" : ".";
+    int len = snprintf(dir, sizeof dir, "%s/inq_modal_test_%ld", root, (long)getpid());
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof dir);
+    CHECK_PIPELINE(mkdir(dir, 0700) == 0);
+    dir_created = true;
+    len = snprintf(archive, sizeof archive, "%s/01_data.dat", dir);
+    CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof archive);
+    archive_attempted = true;
+    CHECK_PIPELINE(write_synth_drpk(archive));
+
+    vfs = inq_vfs_create();
+    CHECK_PIPELINE(vfs != NULL);
+    CHECK_PIPELINE(inq_vfs_mount_gamedata(vfs, dir, NULL) == 0);
+    cache = inq_img_cache_create(65536u, 8u);
+    CHECK_PIPELINE(cache != NULL);
+
+    w = calloc(1u, sizeof *w);
+    scene = calloc(1u, sizeof *scene);
+    CHECK_PIPELINE(w != NULL && scene != NULL);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb_a, 800u, 600u));
+    CHECK_PIPELINE(inq_sw_fb_create(&fb_b, 800u, 600u));
+
+    w->vfs = vfs;
+    w->img_cache = cache;
+    static struct inq_bfi_glyph glyphs[] = {
+        { .codepoint = ' ', .width_b = 4, .rect_right = 4, .rect_bottom = 16 },
+        { .codepoint = 'A', .u2 = 1.0f, .v2 = 0.25f, .width_b = 4,
+          .rect_right = 4, .rect_bottom = 16 },
+        { .codepoint = 'I', .u2 = 1.0f, .v2 = 0.25f, .width_b = 4,
+          .rect_right = 4, .rect_bottom = 16 },
+    };
+    w->font_main = (struct inq_bfi_font){
+        .glyphs = glyphs,
+        .glyph_count = sizeof glyphs / sizeof *glyphs,
+        .line_gap = 16,
+        .default_char = 'A',
+    };
+    w->has_font_main = true;
+    w->has_font_small = false;
+
+    /* 1. Act banner header keeps {0, 0, 1024, 124} box (not fullscreen-stretched)
+     *    and Act1_Intro double-backslash newlines unescape identically to LF. */
+    struct inq_ani_frame act_hdr_frame = { .path = "tex/hero.tga" };
+    struct inq_ani act_anims[1] = {
+        { .enabled = true, .box = { 0, 0, 1024, 124 },
+          .frame_count = 1u, .frames = &act_hdr_frame }
+    };
+    w->act_gfx = (struct inq_lgfx){ .anims = act_anims, .anim_count = 1u };
+    w->act_gfx_act = 1u;
+    w->has_act_gfx = true;
+    w->act_banner = 1u;
+
+    struct inq_ui_string_entry esc_entries[2] = {
+        { .id = "Act1_Intro_01", .text = "AAA\\\\n\\\\n" },
+        { .id = "Act1_Intro_02", .text = "AAA" },
+    };
+    w->ui_strings = (struct inq_ui_strings){ .entries = esc_entries, .count = 2u };
+    w->has_ui_strings = true;
+    inq_world_render_scene(scene, w, 800u, 600u, 10, 10, 11, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_a, scene));
+
+    /* Header sprite pixel (400, 10) must be opaque red; outer margin (100, 200) must stay clear. */
+    const uint8_t *hdr_px = fb_a.rgba + (10u * fb_a.w + 400u) * 4u;
+    const uint8_t *bg_px = fb_a.rgba + (200u * fb_a.w + 100u) * 4u;
+    CHECK_PIPELINE(hdr_px[0] == 255u && hdr_px[1] == 0u && hdr_px[2] == 0u);
+    CHECK_PIPELINE(bg_px[0] == 16u && bg_px[1] == 13u && bg_px[2] == 19u);
+
+    struct inq_ui_string_entry lf_entries[2] = {
+        { .id = "Act1_Intro_01", .text = "AAA\n\n" },
+        { .id = "Act1_Intro_02", .text = "AAA" },
+    };
+    w->ui_strings.entries = lf_entries;
+    inq_world_render_scene(scene, w, 800u, 600u, 10, 10, 11, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_b, scene));
+    CHECK_PIPELINE(inq_sw_fb_digest(&fb_a) == inq_sw_fb_digest(&fb_b));
+
+    struct inq_ui_string_entry split_entries[2] = {
+        { .id = "Act1_Intro_01", .text = "AAA" },
+        { .id = "Act1_Intro_02", .text = "AAA" },
+    };
+    struct inq_ui_string_entry joined_entry[1] = {
+        { .id = "Act1_Intro_01", .text = "AAA AAA" },
+    };
+    w->ui_strings = (struct inq_ui_strings){ .entries = split_entries, .count = 2u };
+    inq_world_render_scene(scene, w, 800u, 600u, 10, 10, 11, false, 0, NULL, NULL);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_a, scene));
+    w->ui_strings = (struct inq_ui_strings){ .entries = joined_entry, .count = 1u };
+    inq_world_render_scene(scene, w, 800u, 600u, 10, 10, 11, false, 0, NULL, NULL);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_b, scene));
+    CHECK_PIPELINE(inq_sw_fb_digest(&fb_a) == inq_sw_fb_digest(&fb_b));
+
+    /* 2. Worldmap status bar renders visible glyph pixels inside line 1 rect at 800x600. */
+    w->act_banner = 0u;
+    w->map_mode = 1u;
+    strcpy(w->level_name, "hillbrandt");
+    inq_world_render_scene(scene, w, 800u, 600u, 10, 10, 3, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_a, scene));
+    bool saw_text = false;
+    for (uint32_t y = 554u; y < 575u && !saw_text; ++y) {
+        for (uint32_t x = 164u; x < 320u; ++x) {
+            const uint8_t *p = fb_a.rgba + ((size_t)y * fb_a.w + x) * 4u;
+            if (p[0] > 40u || p[1] > 40u || p[2] > 40u) {
+                saw_text = true;
+                break;
+            }
+        }
+    }
+    CHECK_PIPELINE(saw_text);
+    result = 0;
+
+cleanup:
+    if (w) {
+        w->has_act_gfx = false;
+        w->act_gfx = (struct inq_lgfx){ 0 };
+        w->font_main.glyphs = NULL;
+        w->has_font_main = false;
+        w->ui_strings.entries = NULL;
+        w->ui_strings.count = 0u;
+        w->has_ui_strings = false;
+        w->img_cache = NULL;
+        w->vfs = NULL;
+        free(w);
+    }
+    inq_sw_fb_destroy(&fb_a);
+    inq_sw_fb_destroy(&fb_b);
+    free(scene);
+    inq_img_cache_destroy(cache);
+    inq_vfs_destroy(vfs);
+    if (archive_attempted) (void)unlink(archive);
+    if (dir_created) (void)rmdir(dir);
+    return result;
+}
+
 #undef CHECK_PIPELINE
 
 int main(void)
@@ -3090,6 +3442,8 @@ int main(void)
     CHECK(test_l310_input_overlay() == 0);
     CHECK(test_l401_bfi_diacritics() == 0);
     CHECK(test_l502b_gfx_panels() == 0);
+    CHECK(test_l503_fast_paths_and_anim_hash() == 0);
+    CHECK(test_l503_modal_visual_fixes() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

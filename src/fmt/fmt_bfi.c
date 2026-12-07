@@ -192,7 +192,7 @@ enum inq_fmt_err inq_bfi_parse(const uint8_t *buf, size_t len, struct inq_bfi_fo
             line[n++] = c > 0 && c <= 0x7f ? (char)c : '\x7f';
         }
         line[n] = '\0';
-        if (strncmp(line, "Character='", 11) != 0) {
+        if (n < 11u || memcmp(line, "Character='", 11u) != 0) {
             if (!header_field(line, units, n, out)) goto fail;
             continue;
         }

@@ -303,6 +303,7 @@ struct inq_world_npc {
     bool alerted;
     char sfx_call_help[64];
     char sfx_enemy_seen[64];
+    size_t nav_poly;
 };
 
 struct inq_world_projectile {

@@ -2852,9 +2852,9 @@ int32_t inq_world_combat_damage_player(struct inq_world *w, int32_t raw_dmg,
     return clamp_i32(dmg);
 }
 
-static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
+static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx, bool may_have_party)
 {
-    if (inq_world_is_party_member(w, *io_npc_idx))
+    if (may_have_party && inq_world_is_party_member(w, *io_npc_idx))
         return;
     struct inq_world_npc *npc = &w->npcs[*io_npc_idx];
     if (npc->dead)
@@ -2900,7 +2900,7 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         return;
     }
 
-    const bool has_party = inq_world_party_count(w) > 0u;
+    const bool has_party = may_have_party && inq_world_party_count(w) > 0u;
     bool player_target = w->hp > 0;
     if (w->buff_spiritual_shield_ticks > 0u && inq_world_magic_is_undead_or_demon(npc->id)) {
         if (!has_party) {
@@ -2923,7 +2923,7 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         size_t target = w->npc_count;
         for (size_t j = 0u; j < w->npc_count; ++j) {
             const struct inq_world_npc *other = &w->npcs[j];
-            if (j == *io_npc_idx || other->dead || inq_world_is_party_member(w, j))
+            if (j == *io_npc_idx || other->dead || (has_party && inq_world_is_party_member(w, j)))
                 continue;
             int64_t dist = distance_sq_in_radius((int64_t)other->x - npc->x,
                                                  (int64_t)other->y - npc->y, vis_range);
@@ -3018,11 +3018,16 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
     int64_t ty = (int64_t)ty_pos - npc->y;
     int64_t target_dist_sq = has_target ? distance_sq_in_radius(tx, ty, vis_range) : INT64_MAX;
     bool target_in_range = has_target && target_dist_sq != INT64_MAX;
-    bool target_los = has_target &&
+    bool target_los = (target_in_range || (has_target && within_radius(tx, ty, 56))) &&
                       inq_world_segment_walkable(w, npc->x, npc->y, tx_pos, ty_pos);
     if (target_in_range && !npc->alerted && target_los)
         npc_alert_allies(w, *io_npc_idx, false);
 
+    bool need_heal_potion = npc->potion_cd == 0u && npc->max_hp > 0 && npc->hp > 0 &&
+                            (int64_t)npc->hp * 100 <= (int64_t)npc->max_hp * 35;
+    bool need_summon_room = target_in_range && target_los && npc->spell_cd == 0u &&
+                            (npc->spell_flags_lo != 0u || npc->spell_flags_hi != 0u) &&
+                            target_dist_sq >= 0 && target_dist_sq <= INT64_C(280) * 280;
     struct inq_ai_npc_view view = {
         .hp = npc->hp,
         .max_hp = npc->max_hp,
@@ -3037,12 +3042,12 @@ static void tick_npc_combat(struct inq_world *w, size_t *io_npc_idx)
         .arch_type = npc->arch_type,
         .cowardice = npc->cowardice,
         .slowed = npc->debuff_slow_ticks > 0u,
-        .has_heal_potion = npc_find_heal_potion_idx(w, npc) < npc->shop_item_count,
+        .has_heal_potion = need_heal_potion && npc_find_heal_potion_idx(w, npc) < npc->shop_item_count,
         .has_buff_active = npc->buff_armor_ticks > 0u || npc->buff_reflect_ticks > 0u,
         .has_target = target_in_range,
         .target_los = target_los,
         .is_companion = false,
-        .summon_room = hostile_summon_count(w) < 4u,
+        .summon_room = need_summon_room && hostile_summon_count(w) < 4u,
         .target_dist_sq = target_dist_sq
     };
     struct inq_ai_decision dec = inq_ai_decide(&view);
@@ -3224,13 +3229,17 @@ void inq_world_combat_tick(struct inq_world *w)
     }
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i)
         tick_projectile(w, &w->projs[i]);
-    for (size_t i = 0; i < w->npc_count;) {
-        if (inq_world_is_party_member(w, i) && tick_party_member(w, i))
-            continue;
-        ++i;
+    bool has_party = inq_world_party_count(w) > 0u;
+    if (has_party) {
+        for (size_t i = 0; i < w->npc_count;) {
+            if (inq_world_is_party_member(w, i) && tick_party_member(w, i))
+                continue;
+            ++i;
+        }
+        has_party = inq_world_party_count(w) > 0u;
     }
     for (size_t i = 0; i < w->npc_count; ++i)
-        tick_npc_combat(w, &i);
+        tick_npc_combat(w, &i, has_party);
 }
 
 static bool combat_state_dirty(const struct inq_world *w)
