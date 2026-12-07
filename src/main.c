@@ -172,6 +172,7 @@ struct visual_snapshot {
     uint64_t world_combat_hash;
     uint8_t world_journal_tab;
     int32_t world_journal_detail_scroll;
+    int32_t world_spellbook_detail_scroll;
     int32_t world_gold;
     uint32_t world_inv_count;
     uint32_t world_hotbar_slot;
@@ -191,6 +192,7 @@ struct visual_snapshot {
     bool world_defense_active;
     bool world_divine_active;
     uint8_t world_spellbook_tab, world_selected_catalog_spell;
+    uint8_t world_spellbook_mode, world_selected_skill_row;
     uint8_t world_map_mode, world_act_banner;
     bool world_book_open;
     int32_t world_book_scroll, world_act_scroll;
@@ -315,6 +317,7 @@ static bool is_ui_cmd(enum inq_cmd_kind kind)
     case INQ_CMD_SCREEN_MAP:
     case INQ_CMD_SCREEN_CHARACTER:
     case INQ_CMD_SCREEN_SPELLS:
+    case INQ_CMD_SCREEN_SKILLS:
     case INQ_CMD_SCREEN_NEXT_TAB:
     case INQ_CMD_SCREEN_PREV_TAB:
     case INQ_CMD_QUICKSAVE:
@@ -444,6 +447,7 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_combat_hash = inq_world_combat_hash(ctx->world);
         v.world_journal_tab = ctx->world->journal_tab;
         v.world_journal_detail_scroll = ctx->world->journal_detail_scroll;
+        v.world_spellbook_detail_scroll = ctx->world->spellbook_detail_scroll;
         v.world_gold = ctx->world->gold;
         v.world_inv_count = (uint32_t)ctx->world->inventory_count;
         v.world_hotbar_slot = ctx->world->hotbar_slot;
@@ -463,6 +467,8 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         v.world_defense_active = ctx->world->defense_skill_ticks > 0u;
         v.world_divine_active = ctx->world->divine_strike_ticks > 0u;
         v.world_spellbook_tab = ctx->world->spellbook_tab;
+        v.world_spellbook_mode = ctx->world->spellbook_mode;
+        v.world_selected_skill_row = ctx->world->selected_skill_row;
         v.world_selected_catalog_spell = ctx->world->selected_catalog_spell;
         v.world_map_mode = ctx->world->map_mode;
         v.world_act_banner = ctx->world->act_banner;
@@ -498,6 +504,7 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_combat_hash != b->world_combat_hash ||
           a->world_journal_tab != b->world_journal_tab ||
           a->world_journal_detail_scroll != b->world_journal_detail_scroll ||
+          a->world_spellbook_detail_scroll != b->world_spellbook_detail_scroll ||
           a->world_gold != b->world_gold ||
           a->world_inv_count != b->world_inv_count ||
           a->world_trade_npc != b->world_trade_npc ||
@@ -516,6 +523,8 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_defense_active != b->world_defense_active ||
           a->world_divine_active != b->world_divine_active ||
           a->world_spellbook_tab != b->world_spellbook_tab ||
+          a->world_spellbook_mode != b->world_spellbook_mode ||
+          a->world_selected_skill_row != b->world_selected_skill_row ||
           a->world_selected_catalog_spell != b->world_selected_catalog_spell ||
           a->world_map_mode != b->world_map_mode ||
           a->world_act_banner != b->world_act_banner ||
@@ -1260,6 +1269,7 @@ static void reset_world_panel_scroll(struct interactive_ctx *ctx)
     ctx->scroll_offset = 0;
     ctx->ui_menu_index = 0;
     if (ctx->world) ctx->world->journal_detail_scroll = 0;
+    if (ctx->world) ctx->world->spellbook_detail_scroll = 0;
 }
 
 static void close_cutscene_player(struct interactive_ctx *ctx)
@@ -1389,8 +1399,11 @@ static int32_t world_panel_max_scroll(const struct interactive_ctx *ctx)
     } else if (ctx->world && ctx->ui_screen == 4) {
         n = inq_world_class_skill_count(ctx->world);
     } else if (ctx->world && ctx->ui_screen == 5) {
-        n = (ctx->world->spellbook_tab >= 1u &&
-             ctx->world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT) ? 10u : INQ_WORLD_CLASS_SPELLS;
+        if (ctx->world->spellbook_mode != 0u)
+            n = inq_world_char_skill_count(ctx->world);
+        else
+            n = (ctx->world->spellbook_tab >= 1u &&
+                 ctx->world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT) ? 10u : INQ_WORLD_CLASS_SPELLS;
     } else if (ctx->world && ctx->ui_screen == 7) {
         n = inq_world_trade_stock_count(ctx->world);
         if (n < ctx->world->inventory_count) n = ctx->world->inventory_count;
@@ -1908,8 +1921,12 @@ static void clamp_ui_focus(struct interactive_ctx *ctx, bool scroll_to_focus)
     case 1: count = col == 0 ? w->inventory_count : INQ_EQUIP_COUNT; break;
     case 4: count = col == 0 ? 5u : inq_world_class_skill_count(w); break;
     case 5:
-        count = (w->spellbook_tab >= 1u && w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
-            ? 10u : INQ_WORLD_CLASS_SPELLS;
+        if (w->spellbook_mode != 0u)
+            count = inq_world_char_skill_count(w);
+        else if (w->spellbook_tab >= 1u && w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+            count = 10u;
+        else
+            count = inq_world_has_ssbook_layout(w) ? 0u : INQ_WORLD_CLASS_SPELLS;
         break;
     case 7:
         count = col == 0 ? inq_world_trade_stock_count(w) : w->inventory_count;
@@ -2110,7 +2127,8 @@ static void apply_controller_overlay_action(struct interactive_ctx *ctx)
         clamp_and_scroll_focus(ctx);
         break;
     case 5:
-        if (w->spellbook_tab >= 1u && w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+        if (w->spellbook_mode == 0u &&
+            w->spellbook_tab >= 1u && w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
             (void)inq_world_spend_magic_school(w, (enum inq_magic_school)(w->spellbook_tab - 1u));
         break;
     case 6: confirm_dialogue_choice(ctx); break;
@@ -2152,6 +2170,26 @@ static void spend_char_skill_button(struct inq_world *w, int32_t skill_btn)
         (void)inq_world_spend_class_skill(w, (size_t)skill_btn);
 }
 
+static bool activate_skillbook_utility(struct interactive_ctx *ctx, int32_t skill_id)
+{
+    uint8_t mode;
+    switch (skill_id) {
+    case 24: mode = 1u; break;
+    case 32: mode = 2u; break;
+    case 15: mode = 3u; break;
+    default: return false;
+    }
+
+    inq_world_inv_mode_reset(ctx->world);
+    toggle_inv_mode(ctx->world, mode);
+    if (ctx->world->inv_mode == mode) {
+        ctx->ui_screen = 1;
+        reset_world_panel_scroll(ctx);
+        reset_ui_focus(ctx);
+    }
+    return true;
+}
+
 static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
 {
     struct inq_world *w = ctx->world;
@@ -2181,9 +2219,19 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         }
         if (w && ctx->ui_screen == 5) {
             if (cmd->dx != 0) {
-                int32_t tabs = INQ_MAGIC_SCHOOL_COUNT + 1;
-                w->spellbook_tab = (uint8_t)((w->spellbook_tab + tabs +
-                                             (cmd->dx > 0 ? 1 : -1)) % tabs);
+                const int32_t schools = INQ_MAGIC_SCHOOL_COUNT;
+                const int32_t tab_step = cmd->dx > 0 ? 1 : -1;
+                w->spellbook_mode = 0u;
+                if (inq_world_has_ssbook_layout(w)) {
+                    if (w->spellbook_tab == 0u)
+                        w->spellbook_tab = cmd->dx > 0 ? 1u : (uint8_t)schools;
+                    else
+                        w->spellbook_tab = (uint8_t)((w->spellbook_tab - 1 + schools +
+                                                     tab_step) % schools + 1);
+                } else {
+                    const int32_t tabs = schools + 1;
+                    w->spellbook_tab = (uint8_t)((w->spellbook_tab + tabs + tab_step) % tabs);
+                }
                 reset_world_panel_scroll(ctx);
             }
             ctx->ui_focus_row += cmd->dy;
@@ -2262,12 +2310,27 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 else spend_char_skill_button(w, inq_world_skill_btn_for_row(w, row));
                 return;
             case 5:
-                if (w->spellbook_tab == 0u) {
-                    inq_world_select_spell(w, (uint8_t)row);
+                if (w->spellbook_mode != 0u) {
+                    if (row < 254u) {
+                        if (w->selected_skill_row == (uint8_t)(row + 1u) &&
+                            activate_skillbook_utility(ctx, inq_world_skillbook_skill_id(w, row)))
+                            return;
+                        if (w->selected_skill_row != (uint8_t)(row + 1u))
+                            w->spellbook_detail_scroll = 0;
+                        w->selected_skill_row = (uint8_t)(row + 1u);
+                    }
+                } else if (w->spellbook_tab == 0u) {
+                    if (inq_world_has_ssbook_layout(w)) {
+                        w->spellbook_tab = 1u;
+                        reset_world_panel_scroll(ctx);
+                    } else {
+                        inq_world_select_spell(w, (uint8_t)row);
+                    }
                 } else if (w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT) {
                     enum inq_magic_school school = (enum inq_magic_school)(w->spellbook_tab - 1u);
                     uint32_t spell_id = inq_world_magic_school_spell_id(school, row);
                     inq_world_select_catalog_spell(w, spell_id);
+                    w->spellbook_detail_scroll = 0;
                 }
                 return;
             case 7:
@@ -2384,7 +2447,29 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_SCREEN_JOURNAL: toggle_screen(ctx, 2); break;
     case INQ_CMD_SCREEN_MAP: toggle_screen(ctx, 3); break;
     case INQ_CMD_SCREEN_CHARACTER: toggle_screen(ctx, 4); break;
-    case INQ_CMD_SCREEN_SPELLS: toggle_screen(ctx, 5); break;
+    case INQ_CMD_SCREEN_SPELLS:
+        if (ctx->world && ctx->ui_screen == 5 && ctx->world->spellbook_mode != 0u) {
+            ctx->world->spellbook_mode = 0u;
+            reset_world_panel_scroll(ctx);
+        } else {
+            toggle_screen(ctx, 5);
+            if (ctx->ui_screen == 5 && ctx->world)
+                ctx->world->spellbook_mode = 0u;
+        }
+        break;
+    case INQ_CMD_SCREEN_SKILLS:
+        if (ctx->world && ctx->ui_screen == 5 && ctx->world->spellbook_mode == 0u) {
+            ctx->world->spellbook_mode = 1u;
+            ctx->world->selected_skill_row = 0u;
+            reset_world_panel_scroll(ctx);
+        } else {
+            toggle_screen(ctx, 5);
+            if (ctx->ui_screen == 5 && ctx->world) {
+                ctx->world->spellbook_mode = 1u;
+                ctx->world->selected_skill_row = 0u;
+            }
+        }
+        break;
     case INQ_CMD_SCREEN_NEXT_TAB:
         if (ctx->ui_screen == 8 || ctx->ui_screen == 11) break;
         reset_ui_focus(ctx);
@@ -2422,6 +2507,16 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         }
         if (ctx->world && ctx->ui_screen == 2) {
             scroll_world_journal(ctx, d, d * INT64_C(8));
+            break;
+        }
+        if (ctx->world && ctx->ui_screen == 5 &&
+            (inq_world_has_ssbook_layout(ctx->world) || ctx->world->spellbook_mode != 0u) &&
+            cmd->x >= (int32_t)(ctx->cfg->width / 2u)) {
+            int32_t max_d = inq_world_spellbook_detail_max_scroll(
+                ctx->world, ctx->cfg->width, ctx->cfg->height);
+            int32_t cur = clamp_i32_local(ctx->world->spellbook_detail_scroll, 0, max_d);
+            int64_t next = (int64_t)cur + d;
+            ctx->world->spellbook_detail_scroll = next < 0 ? 0 : (next > max_d ? max_d : (int32_t)next);
             break;
         }
         bool modal_list = (ctx->ui_screen == 7 || ctx->ui_screen == 9);
@@ -2853,9 +2948,66 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 if (ctx->ui_screen == 5) {
                     int32_t sbt = inq_world_spellbook_tab_at(
                         ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
-                    if (sbt >= 0) {
+                    if (sbt == INQ_SPELLBOOK_TAB_SKILLS) {
+                        ctx->world->spellbook_mode = ctx->world->spellbook_mode ? 0u : 1u;
+                        ctx->world->selected_skill_row = 0u;
+                        reset_world_panel_scroll(ctx);
+                        break;
+                    }
+                    if (sbt == INQ_SPELLBOOK_PAGE_UP || sbt == INQ_SPELLBOOK_PAGE_DN) {
+                        size_t vis = inq_world_panel_visible_rows(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height, 5, 0);
+                        /* The spellbook uses 8 scroll units per row. */
+                        int32_t page_step = (vis > 0u && vis <= (size_t)(INT32_MAX / 8))
+                            ? (int32_t)(vis * 8u) : 8;
+                        size_t total = ctx->world->spellbook_mode != 0u
+                            ? inq_world_char_skill_count(ctx->world)
+                            : (ctx->world->spellbook_tab >= 1u &&
+                               ctx->world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT ? 10u : 0u);
+                        size_t max_start = total > vis ? total - vis : 0u;
+                        int32_t max_scroll = max_start <= (size_t)(INT32_MAX / 8)
+                            ? (int32_t)(max_start * 8u) : INT32_MAX;
+                        int32_t scroll = clamp_i32_local(ctx->scroll_offset, 0, max_scroll);
+                        if (sbt == INQ_SPELLBOOK_PAGE_UP)
+                            ctx->scroll_offset = scroll >= page_step ? scroll - page_step : 0;
+                        else
+                            ctx->scroll_offset = page_step <= max_scroll - scroll
+                                ? scroll + page_step : max_scroll;
+                        break;
+                    }
+                    if (sbt == INQ_SPELLBOOK_DETAIL_UP || sbt == INQ_SPELLBOOK_DETAIL_DN) {
+                        int32_t max_d = inq_world_spellbook_detail_max_scroll(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height);
+                        int32_t page_d = inq_world_spellbook_detail_page_lines(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height);
+                        int32_t step = page_d > 1 ? page_d - 1 : 1;
+                        int32_t cur = clamp_i32_local(ctx->world->spellbook_detail_scroll, 0, max_d);
+                        if (sbt == INQ_SPELLBOOK_DETAIL_UP)
+                            ctx->world->spellbook_detail_scroll = cur >= step ? cur - step : 0;
+                        else
+                            ctx->world->spellbook_detail_scroll = step <= max_d - cur
+                                ? cur + step : max_d;
+                        break;
+                    }
+                    if (sbt >= 0 && sbt <= INQ_MAGIC_SCHOOL_COUNT) {
+                        ctx->world->spellbook_mode = 0u;
                         ctx->world->spellbook_tab = (uint8_t)sbt;
                         reset_world_panel_scroll(ctx);
+                        break;
+                    }
+                    if (ctx->world->spellbook_mode != 0u) {
+                        int32_t sp_row = inq_world_spell_row_at(
+                            ctx->world, ctx->cfg->width, ctx->cfg->height,
+                            ctx->scroll_offset, cmd->x, cmd->y);
+                        if (sp_row >= 0 && sp_row < 254) {
+                            if (ctx->world->selected_skill_row == (uint8_t)(sp_row + 1) &&
+                                activate_skillbook_utility(ctx, inq_world_skillbook_skill_id(
+                                    ctx->world, (size_t)sp_row)))
+                                break;
+                            if (ctx->world->selected_skill_row != (uint8_t)(sp_row + 1))
+                                ctx->world->spellbook_detail_scroll = 0;
+                            ctx->world->selected_skill_row = (uint8_t)(sp_row + 1);
+                        }
                         break;
                     }
                     if (ctx->world->spellbook_tab >= 1u &&
@@ -2874,6 +3026,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                             uint32_t spell_id =
                                 inq_world_magic_school_spell_id(school, (size_t)sp_row);
                             inq_world_select_catalog_spell(ctx->world, spell_id);
+                            ctx->world->spellbook_detail_scroll = 0;
                             const struct inq_spell_info *info = inq_world_spell_catalog_info(spell_id);
                             if (info != NULL && info->target_kind == INQ_SPELL_TGT_SELF) {
                                 (void)inq_world_cast_spell_by_id(ctx->world, spell_id,
@@ -2881,7 +3034,9 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                             }
                             break;
                         }
-                    } else if (ctx->world->spellbook_tab == 0u) {
+                    } else if (ctx->world->spellbook_tab == 0u &&
+                               !inq_world_has_ssbook_layout(ctx->world)) {
+                        /* The HUD 1..5 hotbar handles quick class spells in ssbook_uic. */
                         int32_t sp_row = inq_world_spell_row_at(
                             ctx->world, ctx->cfg->width, ctx->cfg->height,
                             ctx->scroll_offset, cmd->x, cmd->y);
@@ -2951,6 +3106,14 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0, 3);
                 ctx->ui_confirm_count++;
                 break;
+            }
+            if (ctx->world && ctx->ui_screen == 5 && ctx->world->spellbook_mode != 0u) {
+                int32_t sp_row = inq_world_spell_row_at(
+                    ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset,
+                    cmd->x, cmd->y);
+                if (sp_row >= 0 && activate_skillbook_utility(
+                        ctx, inq_world_skillbook_skill_id(ctx->world, (size_t)sp_row)))
+                    break;
             }
             if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
                 inq_world_inv_mode_reset(ctx->world);

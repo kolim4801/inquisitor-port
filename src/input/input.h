@@ -55,6 +55,7 @@ enum inq_cmd_kind {
     INQ_CMD_SCREEN_MAP,
     INQ_CMD_SCREEN_CHARACTER,
     INQ_CMD_SCREEN_SPELLS,
+    INQ_CMD_SCREEN_SKILLS,
     INQ_CMD_SCREEN_NEXT_TAB,
     INQ_CMD_SCREEN_PREV_TAB,
     INQ_CMD_REPAIR,
@@ -122,7 +123,7 @@ enum inq_key_code {
     INQ_KEY_T,
     INQ_KEY_V,
     INQ_KEY_Q,
-    INQ_KEY_W
+    INQ_KEY_W, INQ_KEY_K
 };
 
 enum inq_mouse_button {

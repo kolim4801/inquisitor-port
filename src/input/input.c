@@ -348,6 +348,7 @@ static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_ev
     case INQ_KEY_D: kind = INQ_CMD_IDENTIFY; break;
     case INQ_KEY_C: kind = INQ_CMD_SCREEN_CHARACTER; break;
     case INQ_KEY_B: kind = INQ_CMD_SCREEN_SPELLS; break;
+    case INQ_KEY_K: kind = INQ_CMD_SCREEN_SKILLS; break;
     case INQ_KEY_H: kind = INQ_CMD_STEALTH_TOGGLE; break;
     case INQ_KEY_E: kind = INQ_CMD_STEAL_TOGGLE; break;
     case INQ_KEY_ESCAPE: kind = INQ_CMD_PAUSE_TOGGLE; break;
@@ -1247,6 +1248,7 @@ static enum inq_key_code map_sdl_key(SDL_Keycode sym)
     case SDLK_v: return INQ_KEY_V;
     case SDLK_q: return INQ_KEY_Q;
     case SDLK_w: return INQ_KEY_W;
+    case SDLK_k: return INQ_KEY_K;
     case SDLK_z: return INQ_KEY_Z;
     case SDLK_ESCAPE: return INQ_KEY_ESCAPE;
     case SDLK_SPACE: return INQ_KEY_SPACE;

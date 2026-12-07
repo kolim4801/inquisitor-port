@@ -2274,6 +2274,9 @@ static void reset_runtime_ui_extras(struct inq_world *w)
 {
     for (size_t i = 0u; i < sizeof magic_save_fields / sizeof magic_save_fields[0]; ++i)
         set_magic_save_field(w, &magic_save_fields[i], 0);
+    w->spellbook_mode = 0u;
+    w->spellbook_detail_scroll = 0;
+    w->selected_skill_row = 0u;
     w->holy_ground_level[0] = '\0';
     w->combat_stance = 0u;
     w->run_mode = false;
@@ -2808,6 +2811,125 @@ const char *inq_world_skill_localized_name(const struct inq_world *w, int32_t sk
     char key[sizeof("SkillName_32")];
     snprintf(key, sizeof(key), "SkillName_%d", (int)skill_id);
     return inq_world_ui_text(w, key, default_name);
+}
+
+const char *inq_world_skill_localized_desc(const struct inq_world *w, int32_t skill_id,
+                                           const char *fallback)
+{
+    const char *default_desc = fallback ? fallback : "";
+    if (!w || skill_id < 0 || skill_id > 32)
+        return default_desc;
+    char key[sizeof("SkillDesc_32")];
+    snprintf(key, sizeof(key), "SkillDesc_%d", (int)skill_id);
+    return inq_world_ui_text(w, key, default_desc);
+}
+
+size_t inq_world_format_desc(const char *raw, int32_t x_value, char *out, size_t out_cap)
+{
+    if (!out || out_cap == 0u)
+        return 0u;
+    out[0] = '\0';
+    if (!raw)
+        return 0u;
+
+    size_t used = 0u;
+    for (size_t i = 0u; raw[i] && used < out_cap - 1u;) {
+        if (strncmp(&raw[i], "$$X$$", 5u) == 0) {
+            char value[sizeof("-2147483648")];
+            snprintf(value, sizeof(value), "%d", (int)x_value);
+            size_t len = strlen(value);
+            size_t available = out_cap - 1u - used;
+            if (len > available)
+                len = available;
+            memcpy(out + used, value, len);
+            used += len;
+            i += 5u;
+        } else if (raw[i] == '\\' && raw[i + 1u] == '\\' && raw[i + 2u] == 'n') {
+            out[used++] = '\n';
+            i += 3u;
+        } else if (raw[i] == '\\' && raw[i + 1u] == 'n') {
+            out[used++] = '\n';
+            i += 2u;
+        } else if (raw[i] == '\r') {
+            i += 1u;
+        } else {
+            out[used++] = raw[i++];
+        }
+    }
+    out[used] = '\0';
+    return used;
+}
+
+static bool copy_icon_path(const char *path, size_t len, char *out_path, size_t out_cap)
+{
+    if (len >= out_cap)
+        return false;
+    memcpy(out_path, path, len + 1u);
+    return true;
+}
+
+bool inq_world_item_icon_path(const struct inq_world *w, const char *item_id,
+                              char *out_path, size_t out_cap)
+{
+    if (!out_path || out_cap == 0u)
+        return false;
+    out_path[0] = '\0';
+    if (!w || !w->vfs || !item_id || !item_id[0])
+        return false;
+
+    char cand[160];
+    if (strlen(item_id) >= 4u && slice_equal(item_id, 4u, "pot_")) {
+        char slug[64] = "";
+        if (!item_id[4] || lower_copy_token(item_id + 4, slug, sizeof(slug))) {
+            int len = snprintf(cand, sizeof(cand), "graphics/items/potions/i_itempot_%s.tga", slug);
+            if (len >= 0 && (size_t)len < sizeof(cand) && inq_vfs_exists(w->vfs, cand))
+                return copy_icon_path(cand, (size_t)len, out_path, out_cap);
+        }
+    }
+
+    const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, item_id) : NULL;
+    if (!def)
+        return false;
+    if (def->type == 3u) {
+        const char *suffix = def->potion_type == 1 ? "man" : def->potion_type == 2 ? "sta" : "hea";
+        int len = snprintf(cand, sizeof(cand), "graphics/items/potions/i_itempot_%s_k1.tga", suffix);
+        if (len >= 0 && (size_t)len < sizeof(cand) && inq_vfs_exists(w->vfs, cand))
+            return copy_icon_path(cand, (size_t)len, out_path, out_cap);
+    }
+    if (def->type == 16u && !def->picture1[0]) {
+        static const char path[] = "graphics/items/various/i_svitekmagicky1_v1_k1.tga";
+        return inq_vfs_exists(w->vfs, path) &&
+               copy_icon_path(path, sizeof(path) - 1u, out_path, out_cap);
+    }
+
+    char pic[64];
+    if (!lower_copy_token(def->picture1, pic, sizeof(pic)))
+        return false;
+
+    static const char dirs[][8] = {"weapons", "armours", "various", "quests", "potions"};
+    static const char suffixes[][11] = {"_v1_k1.tga", "_k1.tga", ".tga"};
+    size_t priority = 2u;
+    if (def->type == 1u || def->type == 2u)
+        priority = 0u;
+    else if (def->type == 3u)
+        priority = 4u;
+    else if (def->type >= 4u && def->type <= 10u)
+        priority = 1u;
+    else if (def->type >= 12u && def->type <= 15u)
+        priority = 3u;
+
+    for (size_t i = 0u; i <= sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        size_t dir = i == 0u ? priority : i - 1u;
+        if (i != 0u && dir == priority)
+            continue;
+        for (size_t j = 0u; j < sizeof(suffixes) / sizeof(suffixes[0]); ++j) {
+            int len = snprintf(cand, sizeof(cand), "graphics/items/%s/%s%s",
+                               dirs[dir], pic, suffixes[j]);
+            if (len >= 0 && (size_t)len < sizeof(cand) && inq_vfs_exists(w->vfs, cand))
+                return copy_icon_path(cand, (size_t)len, out_path, out_cap);
+        }
+    }
+    return false;
 }
 
 static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir,

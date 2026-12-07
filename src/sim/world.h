@@ -614,6 +614,8 @@ struct inq_world {
     uint16_t defense_skill_ticks;
     uint16_t divine_strike_ticks;
     uint8_t spellbook_tab, selected_catalog_spell;
+    uint8_t spellbook_mode, selected_skill_row;
+    int32_t spellbook_detail_scroll;
     uint16_t seal_cd;
     uint16_t buff_endurance_ticks, buff_solid_faith_ticks, buff_protection_ticks;
     uint16_t buff_spiritual_shield_ticks;
@@ -733,6 +735,11 @@ void inq_player_class_portrait_path(enum inq_player_class cls, uint8_t portrait_
 const char *inq_world_ui_text(const struct inq_world *w, const char *id, const char *fallback);
 const char *inq_world_skill_localized_name(const struct inq_world *w, int32_t skill_id,
                                            const char *fallback);
+const char *inq_world_skill_localized_desc(const struct inq_world *w, int32_t skill_id,
+                                           const char *fallback);
+bool inq_world_item_icon_path(const struct inq_world *w, const char *item_id,
+                              char *out_path, size_t out_cap);
+size_t inq_world_format_desc(const char *raw, int32_t x_value, char *out, size_t out_cap);
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
                     const char *level_name, bool has_spawn_override,
                     int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh);
@@ -984,6 +991,7 @@ bool inq_world_learn_next_eligible_spell(struct inq_world *w);
 const struct inq_spell_info *inq_world_spell_catalog_info(uint32_t spell_id);
 uint32_t inq_world_magic_school_spell_id(enum inq_magic_school school, size_t index);
 const char *inq_world_spell_catalog_name(const struct inq_world *w, uint32_t spell_id);
+const char *inq_world_spell_localized_desc(const struct inq_world *w, uint32_t spell_id);
 int32_t inq_world_spell_catalog_cost(const struct inq_world *w, uint32_t spell_id);
 void inq_world_select_catalog_spell(struct inq_world *w, uint32_t spell_id);
 bool inq_world_cast_seal(struct inq_world *w, size_t inv_idx, int32_t target_x, int32_t target_y);

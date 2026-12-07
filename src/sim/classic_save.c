@@ -1191,9 +1191,9 @@ static const struct {
     const char *id;
     uint8_t mod;
 } classic_potions[] = {
-    {"LektvarZivota", 0xf6u},
-    {"LektvarMany", 0xf7u},
-    {"LektvarStaminy", 0xf5u}
+    {"LektvarZivota", 0xf5u},
+    {"LektvarMany", 0xf6u},
+    {"LektvarStaminy", 0xf7u}
 };
 
 static const char *disambiguate_classic_item(const char *id, uint8_t mod0)

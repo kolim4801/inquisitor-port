@@ -9379,6 +9379,51 @@ static int test_magic_schools_70_spells_and_seals(void)
         for (size_t id = 0; id < 70u; ++id)
             CHECK(gw->spell_names.names[id] != NULL && gw->spell_names.names[id][0] != '\0');
     }
+
+    char desc[32] = "unchanged";
+    CHECK(inq_world_format_desc("Text", 0, NULL, sizeof desc) == 0u);
+    CHECK(inq_world_format_desc("Text", 0, desc, 0u) == 0u);
+    CHECK(strcmp(desc, "unchanged") == 0);
+    CHECK(inq_world_format_desc(NULL, 0, desc, sizeof desc) == 0u);
+    CHECK(desc[0] == '\0');
+    const char expected_desc[] = "Value -42\nNext\nLast";
+    CHECK(inq_world_format_desc("Value $$X$$\\\\nNext\\n\rLast", -42,
+                                desc, sizeof desc) == sizeof expected_desc - 1u);
+    CHECK(strcmp(desc, expected_desc) == 0);
+    char short_desc[] = "xxxxx";
+    CHECK(inq_world_format_desc("A$$X$$", 123, short_desc, 4u) == 3u);
+    CHECK(memcmp(short_desc, "A12", 4u) == 0 && short_desc[4] == 'x');
+
+    char icon_path[32] = "sentinel";
+    CHECK(!inq_world_item_icon_path(NULL, "TestItem", icon_path, sizeof icon_path));
+    CHECK(icon_path[0] == '\0');
+    CHECK(!inq_world_item_icon_path(w, "TestItem", NULL, sizeof icon_path));
+    CHECK(!inq_world_item_icon_path(w, "TestItem", icon_path, 0u));
+    CHECK(icon_path[0] == '\0');
+
+    struct inq_vfs *icon_vfs = inq_vfs_create();
+    CHECK(icon_vfs != NULL);
+    struct inq_vfs *saved_vfs = w2->vfs;
+    struct inq_itm_db saved_db = w2->itm_db;
+    bool saved_has_db = w2->has_itm_db;
+    struct inq_item_def icon_item = { .name = "TestItem" };
+    w2->vfs = icon_vfs;
+    w2->itm_db = (struct inq_itm_db){ .items = &icon_item, .count = 1u };
+    w2->has_itm_db = true;
+    char empty_id_path[32] = "sentinel";
+    char unknown_id_path[32] = "sentinel";
+    bool empty_id_found = inq_world_item_icon_path(w2, "", empty_id_path, sizeof empty_id_path);
+    bool unknown_id_found = inq_world_item_icon_path(w2, "UnknownItem", unknown_id_path,
+                                                     sizeof unknown_id_path);
+    w2->vfs = saved_vfs;
+    w2->itm_db = saved_db;
+    w2->has_itm_db = saved_has_db;
+    inq_vfs_destroy(icon_vfs);
+    CHECK(!empty_id_found && empty_id_path[0] == '\0');
+    CHECK(!unknown_id_found && unknown_id_path[0] == '\0');
+    CHECK(strcmp(inq_world_skill_localized_desc(w, -1, "Fallback"), "Fallback") == 0);
+    CHECK(strcmp(inq_world_spell_localized_desc(w, 999u), "") == 0);
+
     result = 0;
 cleanup:
     free(buf);

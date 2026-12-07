@@ -1257,6 +1257,16 @@ static struct inq_rect_i32 panel_widget_rect(const struct inq_lgfx_node *node,
     return panel_ui_rect(anim ? anim->box : fallback, vw, vh);
 }
 
+static const char *path_basename(const char *path)
+{
+    const char *base = path;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    }
+    return base;
+}
+
 static void push_stats_lgfx_node(struct inq_scene *scene, struct inq_world *world,
                                  const struct inq_lgfx_node *node, uint32_t vw, uint32_t vh)
 {
@@ -1310,11 +1320,7 @@ static void push_stats_lgfx_node(struct inq_scene *scene, struct inq_world *worl
             if (i == find_widget_anim_idx(node, scroll_widgets[k]))
                 y_sort = k == 3u ? 23 : 22;
         }
-        const char *base = ani->frames[0].path;
-        for (const char *p = base; *p; ++p) {
-            if (*p == '/' || *p == '\\')
-                base = p + 1;
-        }
+        const char *base = path_basename(ani->frames[0].path);
         for (size_t k = 0u; k < sizeof scroll_sprites / sizeof scroll_sprites[0]; ++k) {
             if (prefix_eq_ci(base, scroll_sprites[k], strlen(scroll_sprites[k])))
                 y_sort = 22;
@@ -1344,6 +1350,47 @@ static const char *journal_btn_name(size_t idx)
         "questbook_btn", "notebook_btn", "provebook_btn", "prevpage_btr", "nextpage_btr"
     };
     return names[idx];
+}
+
+static const struct inq_lgfx_node *find_journal_node(const struct inq_world *world)
+{
+    const struct inq_lgfx_node *unislots = find_panel_node(world, "unislots_uic");
+    const struct inq_lgfx_node *node = unislots
+        ? inq_world_find_ui_child(unislots->children, unislots->child_count, "journal_uic") : NULL;
+    return node ? node : find_panel_node(world, "journal_uic");
+}
+
+static bool has_journal_layout(const struct inq_lgfx_node *node)
+{
+    return node != NULL && ui_node_has_widget(node, "journal-leftpage_dw") &&
+           ui_node_has_widget(node, "journal-rightpage_dw");
+}
+
+static void push_journal_lgfx_node(struct inq_scene *scene, struct inq_world *world,
+                                   const struct inq_lgfx_node *node, uint32_t vw, uint32_t vh)
+{
+    size_t button_anims[JOURNAL_BTN_COUNT];
+    for (size_t k = 0u; k < JOURNAL_BTN_COUNT; ++k)
+        button_anims[k] = find_widget_anim_idx(node, journal_btn_name(k));
+
+    for (size_t i = 0u; i < node->anim_count; ++i) {
+        const struct inq_ani *ani = &node->anims[i];
+        int32_t y_sort = 5;
+        size_t frame = 0u;
+        size_t k = 0u;
+        while (k < JOURNAL_BTN_COUNT && i != button_anims[k])
+            ++k;
+        if (k < JOURNAL_BTN_COUNT) {
+            bool active = k < 3u && world->journal_tab == k;
+            y_sort = 24;
+            frame = find_ani_frame_ci(ani, active ? "-lock." : "-normal.");
+        } else if (ani->frame_count > 0u &&
+                   prefix_eq_ci(path_basename(ani->frames[0].path), "diary-left-side-upgrade03", 25u)) {
+            y_sort = 22;
+        }
+        push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, y_sort,
+                          panel_ui_rect(ani->box, vw, vh));
+    }
 }
 
 static struct inq_rect_i32 journal_btn_rect(const struct inq_lgfx_node *node, size_t idx,
@@ -1383,11 +1430,7 @@ int32_t inq_world_journal_btn_at(const struct inq_world *world,
 {
     if (!world)
         return -1;
-    const struct inq_lgfx_node *unislots = find_panel_node(world, "unislots_uic");
-    const struct inq_lgfx_node *node = unislots
-        ? inq_world_find_ui_child(unislots->children, unislots->child_count, "journal_uic") : NULL;
-    if (!node)
-        node = find_panel_node(world, "journal_uic");
+    const struct inq_lgfx_node *node = find_journal_node(world);
 
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
@@ -1865,9 +1908,247 @@ static int32_t panel_scrolled_row_at(const struct inq_world *world, uint32_t vw,
     return row >= 0 ? (int32_t)(start + (size_t)row) : -1;
 }
 
+static const struct inq_lgfx_node *find_inv_left_node(const struct inq_world *world)
+{
+    return find_panel_node(world, "mapcharbg-left_uic");
+}
+
+static const struct inq_lgfx_node *find_inv_right_node(const struct inq_world *world)
+{
+    return find_panel_node(world, "bagbg-right_uic");
+}
+
+static const char inv_bag_widget[] = "#x0_#y0_#r_#2_bag_ia";
+static const char inv_cash_widget[] = "cashcounterbagright_dw";
+
+static bool has_inv_gfx_layout(const struct inq_world *world)
+{
+    const struct inq_lgfx_node *left = find_inv_left_node(world);
+    const struct inq_lgfx_node *right = find_inv_right_node(world);
+    return left != NULL && right != NULL &&
+           ui_node_has_widget(left, "#l_#2_mapchar_body_ia") &&
+           ui_node_has_widget(left, "#l_#2_mapchar_weapons_ia") &&
+           ui_node_has_widget(right, inv_bag_widget) &&
+           ui_node_has_widget(right, inv_cash_widget);
+}
+
+static const char *inv_equip_widget_for_slot(enum inq_equip_slot slot)
+{
+    static const char *const widgets[INQ_EQUIP_COUNT] = {
+        [INQ_EQUIP_ARMOR] = "#l_#2_mapchar_body_ia",
+        [INQ_EQUIP_WEAPON] = "#l_#2_mapchar_weapons_ia",
+        [INQ_EQUIP_SHIELD] = "#l_#2_mapchar_shield_ia",
+        [INQ_EQUIP_HELM] = "#l_#2_mapchar_head_ia",
+        [INQ_EQUIP_BOOTS] = "#l_#2_mapchar_feet_ia",
+        [INQ_EQUIP_GLOVES] = "#l_#2_mapchar_hands_ia",
+        [INQ_EQUIP_AMULET] = "#l_#2_mapchar_neck_ia",
+        [INQ_EQUIP_RING] = "#l_#2_mapchar_ring1_ia",
+        [INQ_EQUIP_BELT] = "#l_#2_mapchar_belt_ia"
+    };
+    return widgets[slot];
+}
+
+enum {
+    INV_BAG_COLS = 8,
+    INV_BAG_ROWS = 11,
+    INV_BAG_CELLS = INV_BAG_COLS * INV_BAG_ROWS
+};
+
+_Static_assert(INQ_WORLD_MAX_INVENTORY <= INV_BAG_CELLS, "8x11 bag grid fits all inventory stacks");
+
+static size_t inv_bag_item_count(const struct inq_world *world)
+{
+    /* The 88 bag cells fit all 64 inventory stacks on one page without scrolling or truncation. */
+    return world->inventory_count < INQ_WORLD_MAX_INVENTORY
+        ? world->inventory_count : INQ_WORLD_MAX_INVENTORY;
+}
+
+static void inv_bag_anchor(const struct inq_lgfx_node *right, int32_t box[4])
+{
+    const struct inq_ani *anim = find_widget_anim(right, inv_bag_widget);
+    const int32_t *raw = anim ? anim->box : (const int32_t[4]){ 551, 154, 32, 32 };
+    box[0] = raw[0];
+    box[1] = raw[1];
+    box[2] = raw[2];
+    box[3] = raw[3];
+    if (box[2] <= 0 || box[3] <= 0) {
+        box[2] = 32;
+        box[3] = 32;
+    }
+}
+
+static struct inq_rect_i32 inv_bag_cell_rect(const struct inq_lgfx_node *right,
+                                             size_t cell_idx, uint32_t vw, uint32_t vh)
+{
+    int32_t box[4];
+    inv_bag_anchor(right, box);
+    int64_t col = (int64_t)(cell_idx % INV_BAG_COLS);
+    int64_t row = (int64_t)(cell_idx / INV_BAG_COLS);
+    box[0] = clamp_i32(box[0] + col * box[2]);
+    box[1] = clamp_i32(box[1] + row * box[3]);
+    return panel_ui_rect(box, vw, vh);
+}
+
+static struct inq_rect_i32 inv_equip_slot_rect(const struct inq_lgfx_node *left,
+                                               enum inq_equip_slot slot, uint32_t vw, uint32_t vh)
+{
+    return panel_widget_rect(left, inv_equip_widget_for_slot(slot),
+                             (const int32_t[4]){ 0 }, vw, vh);
+}
+
+static struct inq_rect_i32 fit_item_sprite_rect(struct inq_rect_i32 slot, uint32_t sw,
+                                                 uint32_t sh, uint32_t vw, uint32_t vh)
+{
+    if (slot.w == 0u || slot.h == 0u || sw == 0u || sh == 0u)
+        return (struct inq_rect_i32){ 0 };
+
+    uint32_t tw = sw, th = sh;
+    if (vw < 800u || vh < 600u) {
+        tw = (uint32_t)((uint64_t)sw * vw / 1024u);
+        th = (uint32_t)((uint64_t)sh * vh / 768u);
+        tw = tw > 0u ? tw : 1u;
+        th = th > 0u ? th : 1u;
+    }
+    if (tw > slot.w) {
+        th = (uint32_t)((uint64_t)th * slot.w / tw);
+        tw = slot.w;
+    }
+    if (th > slot.h) {
+        tw = (uint32_t)((uint64_t)tw * slot.h / th);
+        th = slot.h;
+    }
+    tw = tw > 0u ? tw : 1u;
+    th = th > 0u ? th : 1u;
+    return (struct inq_rect_i32){
+        clamp_i32((int64_t)slot.x + (int64_t)(slot.w - tw) / 2),
+        clamp_i32((int64_t)slot.y + (int64_t)(slot.h - th) / 2),
+        tw, th
+    };
+}
+
+static bool push_inv_item_icon(struct inq_scene *scene, struct inq_world *world,
+                                const char *item_id, struct inq_rect_i32 slot,
+                                uint32_t vw, uint32_t vh)
+{
+    char icon_path[INQ_VFS_PATH_MAX];
+    struct inq_surface_view sv;
+    if (!inq_world_item_icon_path(world, item_id, icon_path, sizeof icon_path) ||
+        !load_sprite(world, icon_path, false, &sv))
+        return false;
+    push_full_sprite(scene, 3u, 8, sv, fit_item_sprite_rect(slot, sv.w, sv.h, vw, vh));
+    return true;
+}
+
+static void push_inv_tab_strip(struct inq_scene *scene, struct inq_world *world,
+                                const char *node_name, const char *active_widget,
+                                uint32_t vw, uint32_t vh)
+{
+    const struct inq_lgfx_node *node = find_panel_node(world, node_name);
+    if (!node)
+        return;
+    size_t active = find_widget_anim_idx(node, active_widget);
+    for (size_t i = 0u; i < node->anim_count; ++i) {
+        const struct inq_ani *ani = &node->anims[i];
+        size_t frame = find_ani_frame_ci(ani, i == active ? "-!lock." : "-normal.");
+        push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, 25,
+                          panel_ui_rect(ani->box, vw, vh));
+    }
+}
+
+static bool is_inv_paperdoll_slot_anim(const struct inq_lgfx_node *left, size_t anim_idx)
+{
+    if (!left->widgets)
+        return false;
+    for (size_t i = 0u; i < left->widget_count; ++i) {
+        const struct inq_lgfx_widget *widget = &left->widgets[i];
+        int32_t idx = widget->anim_index_count > 0u && widget->anim_indices
+            ? (int32_t)widget->anim_indices[0] : widget->primary_anim_idx;
+        if (idx >= 0 && (size_t)idx == anim_idx) {
+            size_t len = strlen(widget->name);
+            if (len >= 3u && strcmp(widget->name + len - 3u, "_ia") == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool load_modal_text(struct panel_text *text, struct inq_scene *scene,
+                            struct inq_world *world);
+static const char *panel_item_name(const struct inq_world *world, const char *item_id);
+static void push_inv_item_fallback(struct inq_scene *scene, const struct panel_text *text,
+                                   bool has_text, const char *label, struct inq_rect_i32 cell,
+                                   uint32_t vw, uint32_t vh);
+
+static void push_inv_left_lgfx_node(struct inq_scene *scene, struct inq_world *world,
+                                     const struct inq_lgfx_node *left, uint32_t vw, uint32_t vh)
+{
+    size_t equip_anim[INQ_EQUIP_COUNT];
+    for (size_t slot = 0u; slot < INQ_EQUIP_COUNT; ++slot)
+        equip_anim[slot] = find_widget_anim_idx(left, inv_equip_widget_for_slot((enum inq_equip_slot)slot));
+    size_t q1 = find_widget_anim_idx(left, "lqweapon1_btn");
+    size_t q2 = find_widget_anim_idx(left, "lqweapon2_btn");
+    size_t q3 = find_widget_anim_idx(left, "lqweapon3_btn");
+    struct panel_text text = { 0 };
+    bool loaded_text = false, has_text = false;
+
+    for (size_t i = 0u; i < left->anim_count; ++i) {
+        const struct inq_ani *ani = &left->anims[i];
+        struct inq_rect_i32 dst = panel_ui_rect(ani->box, vw, vh);
+        size_t slot = 0u;
+        while (slot < INQ_EQUIP_COUNT && (i != equip_anim[slot] || !world->equip[slot][0]))
+            ++slot;
+        if (i == q1 || i == q2 || i == q3) {
+            size_t frame = find_ani_frame_ci(ani, i == q1 ? "-!lock." : "-normal.");
+            push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, 22, dst);
+        } else if (slot < INQ_EQUIP_COUNT) {
+            push_scaled_ui_ani(scene, world, ani, 3u, 6, dst);
+            if (!push_inv_item_icon(scene, world, world->equip[slot], dst, vw, vh)) {
+                if (!loaded_text) {
+                    has_text = load_modal_text(&text, scene, world);
+                    loaded_text = true;
+                }
+                struct inq_rect_i32 box = fit_item_sprite_rect(dst, 32u, 32u, vw, vh);
+                push_inv_item_fallback(scene, &text, has_text,
+                                       panel_item_name(world, world->equip[slot]), box, vw, vh);
+            }
+        } else if (is_inv_paperdoll_slot_anim(left, i)) {
+            continue;
+        } else {
+            push_scaled_ui_ani(scene, world, ani, 3u, i == 0u ? 5 : 6, dst);
+        }
+    }
+}
+
+static void push_inv_right_lgfx_node(struct inq_scene *scene, struct inq_world *world,
+                                      const struct inq_lgfx_node *right, uint32_t vw, uint32_t vh)
+{
+    size_t drop_idx = find_widget_anim_idx(right, "rdropitem_bt2");
+    for (size_t i = 0u; i < right->anim_count; ++i) {
+        const struct inq_ani *ani = &right->anims[i];
+        struct inq_rect_i32 dst = panel_ui_rect(ani->box, vw, vh);
+        if (i == drop_idx) {
+            size_t frame = find_ani_frame_ci(ani, "-normal.");
+            push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, 7, dst);
+        } else {
+            push_scaled_ui_ani(scene, world, ani, 3u, 6, dst);
+        }
+    }
+}
+
 int32_t inq_world_inv_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                              int32_t scroll_offset, int32_t x, int32_t y)
 {
+    if (has_inv_gfx_layout(world)) {
+        vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+        vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+        const struct inq_lgfx_node *right = find_inv_right_node(world);
+        size_t count = inv_bag_item_count(world);
+        for (size_t i = 0u; i < count; ++i) {
+            if (ui_rect_contains(inv_bag_cell_rect(right, i, vw, vh), x, y))
+                return (int32_t)i;
+        }
+        return -1;
+    }
     return panel_scrolled_row_at(world, vw, vh, false, 2u,
                                  world ? world->inventory_count : 0u, scroll_offset, x, y);
 }
@@ -1935,7 +2216,10 @@ int32_t inq_world_inv_action_btn_at(const struct inq_world *world,
                                     uint32_t vw, uint32_t vh,
                                     int32_t x, int32_t y)
 {
-    if (!world)
+    /* GFX Inventory omits [R]/[D]/[A] buttons for 1:1 bagbg-right_uic parity.
+       Right-click or re-click the selected Skillbook row for Repair (24),
+       Identification (32), or Alchemy (15). R/D/A and controller [X] also work. */
+    if (!world || has_inv_gfx_layout(world))
         return INQ_INV_BTN_NONE;
     for (int btn = INQ_INV_BTN_REPAIR; btn <= INQ_INV_BTN_ALCHEMY; ++btn) {
         if (ui_rect_contains(inv_action_rect(vw ? vw : 800u, vh ? vh : 600u, btn), x, y))
@@ -2053,6 +2337,20 @@ int32_t inq_world_container_store_row_at(const struct inq_world *world, uint32_t
 int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                 int32_t scroll_offset, int32_t x, int32_t y)
 {
+    if (has_inv_gfx_layout(world)) {
+        vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+        vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+        const struct inq_lgfx_node *left = find_inv_left_node(world);
+        for (size_t i = 0u; i < INQ_EQUIP_COUNT; ++i) {
+            if (ui_rect_contains(inv_equip_slot_rect(left, (enum inq_equip_slot)i, vw, vh), x, y))
+                return (int32_t)i;
+            if (i == INQ_EQUIP_RING &&
+                ui_rect_contains(panel_widget_rect(left, "#l_#2_mapchar_ring2_ia",
+                                                  (const int32_t[4]){ 0 }, vw, vh), x, y))
+                return INQ_EQUIP_RING;
+        }
+        return -1;
+    }
     return panel_scrolled_row_at(world, vw, vh, true, 1u, INQ_EQUIP_COUNT, scroll_offset, x, y);
 }
 
@@ -2144,6 +2442,29 @@ static size_t collect_char_skills(const struct inq_world *world,
     return count;
 }
 
+/* texts.txt assigns SkillName_0..6 and SkillDesc_0..6 to the seven magic
+ * schools (enum inq_magic_school values 0..6) and 7..32 to non-magic class skills.
+ */
+static const char *char_skill_row_name(const struct inq_world *world,
+                                       const struct char_skill_row *row)
+{
+    if (row->is_magic)
+        return row->school < INQ_MAGIC_SCHOOL_COUNT
+            ? inq_world_skill_localized_name(world, (int32_t)row->school, row->fallback_label)
+            : row->fallback_label;
+    return inq_world_skill_localized_name(world, row->skill_id, row->fallback_label);
+}
+
+static const char *char_skill_row_desc(const struct inq_world *world,
+                                       const struct char_skill_row *row)
+{
+    if (row->is_magic)
+        return row->school < INQ_MAGIC_SCHOOL_COUNT
+            ? inq_world_skill_localized_desc(world, (int32_t)row->school, "")
+            : "";
+    return inq_world_skill_localized_desc(world, row->skill_id, "");
+}
+
 static int32_t char_skill_button(const struct char_skill_row *row)
 {
     if (!row->can_upgrade)
@@ -2157,6 +2478,13 @@ size_t inq_world_char_skill_count(const struct inq_world *world)
         return inq_world_class_skill_count(world);
     struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
     return collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+}
+
+int32_t inq_world_skillbook_skill_id(const struct inq_world *world, size_t row)
+{
+    struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+    size_t count = collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+    return (row < count && !rows[row].is_magic) ? rows[row].skill_id : -1;
 }
 
 int32_t inq_world_skill_btn_for_row(const struct inq_world *world, size_t row)
@@ -2270,11 +2598,202 @@ static struct inq_rect_i32 spellbook_tab_rect(uint32_t vw, uint32_t vh, size_t t
                          vw ? vw : INQ_RENDER_DEFAULT_W, vh ? vh : INQ_RENDER_DEFAULT_H);
 }
 
+static const struct inq_lgfx_node *find_ssbook_node(const struct inq_world *world)
+{
+    return find_panel_node(world, "ssbook_uic");
+}
+
+static bool has_ssbook_layout(const struct inq_lgfx_node *node)
+{
+    return node != NULL && ui_node_has_widget(node, "fire_btn") &&
+           ui_node_has_widget(node, "human_btn") &&
+           ui_node_has_widget(node, "skillbook_bt2") &&
+           ui_node_has_widget(node, "ssbookleft_ca_sb") &&
+           ui_node_has_widget(node, "ssbookright_ca_sb");
+}
+
+bool inq_world_has_ssbook_layout(const struct inq_world *world)
+{
+    return has_ssbook_layout(find_ssbook_node(world));
+}
+
+struct ssbook_school_meta {
+    const char *widget;
+    uint8_t k_idx;
+};
+
+static const struct ssbook_school_meta ssbook_schools[INQ_MAGIC_SCHOOL_COUNT] = {
+    [INQ_MAGIC_DIVINE] = { "human_btn", 4u },
+    [INQ_MAGIC_TRUE_FAITH] = { "water_btn", 5u },
+    [INQ_MAGIC_MIRACLES] = { "body_btn", 7u },
+    [INQ_MAGIC_INQUISITORIAL] = { "air_btn", 3u },
+    [INQ_MAGIC_HERETICAL] = { "earth_btn", 2u },
+    [INQ_MAGIC_PAGAN] = { "fire_btn", 6u },
+    [INQ_MAGIC_INFERNAL] = { "magic_btn", 1u }
+};
+
+static void push_ssbook_lgfx_node(struct inq_scene *scene, struct inq_world *world,
+                                  const struct inq_lgfx_node *node, uint32_t vw, uint32_t vh)
+{
+    size_t skill_idx = find_widget_anim_idx(node, "skillbook_bt2");
+    size_t pg_anims[4] = {
+        find_widget_anim_idx(node, "ssbookleft_btnup_sb"),
+        find_widget_anim_idx(node, "ssbookleft_btndn_sb"),
+        find_widget_anim_idx(node, "ssbookright_btnup_sb"),
+        find_widget_anim_idx(node, "ssbookright_btndn_sb")
+    };
+    size_t school_anims[INQ_MAGIC_SCHOOL_COUNT];
+    for (size_t s = 0u; s < INQ_MAGIC_SCHOOL_COUNT; ++s)
+        school_anims[s] = find_widget_anim_idx(node, ssbook_schools[s].widget);
+
+    for (size_t i = 0u; i < node->anim_count; ++i) {
+        const struct inq_ani *ani = &node->anims[i];
+        int32_t y_sort = 5;
+        size_t frame = SIZE_MAX;
+        if (ani->frame_count > 0u &&
+            prefix_eq_ci(path_basename(ani->frames[0].path), "ssbook_bck_ico", 14u)) {
+            y_sort = 22;
+        } else if (i == skill_idx) {
+            y_sort = 24;
+            frame = find_ani_frame_ci(ani, world->spellbook_mode != 0u ? "-lock." : "-normal.");
+        } else if (i == pg_anims[0] || i == pg_anims[1] ||
+                   i == pg_anims[2] || i == pg_anims[3]) {
+            y_sort = 24;
+            frame = find_ani_frame_ci(ani, "-normal.");
+        } else {
+            for (size_t s = 0u; s < INQ_MAGIC_SCHOOL_COUNT; ++s) {
+                if (i != school_anims[s])
+                    continue;
+                bool active = world->spellbook_mode == 0u &&
+                              world->spellbook_tab == (uint8_t)(s + 1u);
+                y_sort = 24;
+                frame = find_ani_frame_ci(ani, active ? "-lock." : "-normal.");
+                break;
+            }
+        }
+        push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, y_sort,
+                          panel_ui_rect(ani->box, vw, vh));
+    }
+}
+
+static bool ssbook_skill_icon_path(int32_t skill_id, bool is_magic, char *out, size_t cap)
+{
+    if (is_magic) {
+        if ((unsigned)skill_id >= INQ_MAGIC_SCHOOL_COUNT)
+            return false;
+        snprintf(out, cap, "graphics/icons/!k%u_a.tga", (unsigned)ssbook_schools[skill_id].k_idx);
+        return true;
+    }
+
+    const char *icon;
+    switch (skill_id) {
+    case 7: icon = "d1"; break;
+    case 8: icon = "d2"; break;
+    case 9: icon = "d3"; break;
+    case 32: icon = "d5"; break;
+    case 10: icon = "d4"; break;
+    case 11: icon = "ch1_d1"; break;
+    case 12: icon = "ch1_d2"; break;
+    case 13: icon = "ch1_d5"; break;
+    case 14: icon = "ch1_d3"; break;
+    case 15: icon = "ch1_d4"; break;
+    case 16: icon = "ch1_d6"; break;
+    case 17: icon = "ch1_d7"; break;
+    case 18: icon = "ch2_d2"; break;
+    case 19: icon = "ch2_d3"; break;
+    case 20: icon = "ch2_d1"; break;
+    case 21: icon = "ch2_d4"; break;
+    case 22: icon = "ch2_d5"; break;
+    case 23: icon = "ch2_d7"; break;
+    case 24: icon = "ch2_d6"; break;
+    case 25: icon = "ch3_d1"; break;
+    case 26: icon = "ch3_d2"; break;
+    case 27: icon = "ch3_d5"; break;
+    case 28: icon = "ch3_d3"; break;
+    case 29: icon = "ch3_d4"; break;
+    case 30: icon = "ch3_d6"; break;
+    case 31: icon = "ch3_d7"; break;
+    default: return false;
+    }
+    snprintf(out, cap, "graphics/icons/%s_a.tga", icon);
+    return true;
+}
+
+static void ssbook_left_box(const struct inq_lgfx_node *node, int32_t box[4])
+{
+    static const int32_t fallback[4] = { 183, 147, 304, 443 };
+    const struct inq_ani *anim = find_widget_anim(node, "ssbookleft_ca_sb");
+    memcpy(box, anim ? anim->box : fallback, sizeof fallback);
+}
+
+static void ssbook_right_box(const struct inq_lgfx_node *node, int32_t box[4])
+{
+    static const int32_t fallback[4] = { 531, 148, 302, 441 };
+    const struct inq_ani *anim = find_widget_anim(node, "ssbookright_ca_sb");
+    memcpy(box, anim ? anim->box : fallback, sizeof fallback);
+}
+
+enum { SSBOOK_VISIBLE_ROWS = 7, SSBOOK_ROW_PITCH = 65 };
+
+static struct inq_rect_i32 ssbook_icon_rect(const struct inq_lgfx_node *node, size_t row,
+                                           uint32_t vw, uint32_t vh)
+{
+    int32_t raw[4];
+    ssbook_left_box(node, raw);
+    return panel_ui_rect((const int32_t[4]){
+        raw[0] + 16, raw[1] + 21 + (int32_t)row * SSBOOK_ROW_PITCH, 45, 45
+    }, vw, vh);
+}
+
+static struct inq_rect_i32 ssbook_label_rect(const struct inq_lgfx_node *node, size_t row,
+                                            uint32_t vw, uint32_t vh)
+{
+    int32_t raw[4];
+    ssbook_left_box(node, raw);
+    return panel_ui_rect((const int32_t[4]){
+        raw[0] + 69, raw[1] + 21 + (int32_t)row * SSBOOK_ROW_PITCH + 14, 200, 20
+    }, vw, vh);
+}
+
+static struct inq_rect_i32 ssbook_row_rect(const struct inq_lgfx_node *node, size_t row,
+                                          uint32_t vw, uint32_t vh)
+{
+    int32_t raw[4];
+    ssbook_left_box(node, raw);
+    int32_t y0 = raw[1] + 21 + (int32_t)row * SSBOOK_ROW_PITCH;
+    int32_t max_b = raw[1] + 443;
+    if (y0 >= max_b)
+        return (struct inq_rect_i32){ 0 };
+    int32_t h = max_b - y0 < 45 ? max_b - y0 : 45;
+    return panel_ui_rect((const int32_t[4]){ raw[0] + 14, y0, 260, h }, vw, vh);
+}
+
 int32_t inq_world_spellbook_tab_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                   int32_t x, int32_t y)
 {
     if (!world)
         return -1;
+    const struct inq_lgfx_node *node = find_ssbook_node(world);
+    if (has_ssbook_layout(node)) {
+        vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+        vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+        const int32_t empty_box[4] = { 0 };
+        if (ui_rect_contains(panel_widget_rect(node, "skillbook_bt2", empty_box, vw, vh), x, y))
+            return INQ_SPELLBOOK_TAB_SKILLS;
+        if (ui_rect_contains(panel_widget_rect(node, "ssbookleft_btnup_sb", empty_box, vw, vh), x, y))
+            return INQ_SPELLBOOK_PAGE_UP;
+        if (ui_rect_contains(panel_widget_rect(node, "ssbookleft_btndn_sb", empty_box, vw, vh), x, y))
+            return INQ_SPELLBOOK_PAGE_DN;
+        if (ui_rect_contains(panel_widget_rect(node, "ssbookright_btnup_sb", empty_box, vw, vh), x, y))
+            return INQ_SPELLBOOK_DETAIL_UP;
+        if (ui_rect_contains(panel_widget_rect(node, "ssbookright_btndn_sb", empty_box, vw, vh), x, y))
+            return INQ_SPELLBOOK_DETAIL_DN;
+        for (size_t s = 0u; s < INQ_MAGIC_SCHOOL_COUNT; ++s) {
+            if (ui_rect_contains(panel_widget_rect(node, ssbook_schools[s].widget, empty_box, vw, vh), x, y))
+                return (int32_t)(s + 1u);
+        }
+        return -1;
+    }
     for (size_t tab = 0u; tab < 8u; ++tab) {
         if (ui_rect_contains(spellbook_tab_rect(vw, vh, tab), x, y))
             return (int32_t)tab;
@@ -2295,7 +2814,11 @@ static bool spellbook_can_train(const struct inq_world *world, enum inq_magic_sc
 bool inq_world_spellbook_train_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                   int32_t x, int32_t y)
 {
-    if (!panel_font_ready(world) || world->spellbook_tab < 1u ||
+    /* Original ssbook_uic has no training button. Train magic schools on the
+       Character sheet (stats_uic / inq_world_skill_btn_at) or with controller [X]. */
+    if (has_ssbook_layout(find_ssbook_node(world)))
+        return false;
+    if (!panel_font_ready(world) || world->spellbook_mode != 0u || world->spellbook_tab < 1u ||
         world->spellbook_tab > INQ_MAGIC_SCHOOL_COUNT)
         return false;
     if (!spellbook_can_train(world, (enum inq_magic_school)(world->spellbook_tab - 1u)))
@@ -2311,9 +2834,128 @@ bool inq_world_spellbook_train_at(const struct inq_world *world, uint32_t vw, ui
 int32_t inq_world_spell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y)
 {
+    const struct inq_lgfx_node *node = find_ssbook_node(world);
+    if (has_ssbook_layout(node)) {
+        vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+        vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+        size_t count;
+        if (world->spellbook_mode != 0u)
+            count = inq_world_char_skill_count(world);
+        else if (world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+            count = 10u;
+        /* In ssbook_uic (paladin.gfx/knez.gfx/zlodej.gfx), spell mode with tab 0
+           is the original blank spread. There is no Quick-spell tab. Select one
+           of the seven school gems or Skillbook. */
+        else
+            return -1;
+        size_t visible = count < SSBOOK_VISIBLE_ROWS ? count : SSBOOK_VISIBLE_ROWS;
+        size_t start = panel_clamped_scroll(panel_scroll_row(scroll_offset), count, visible);
+        for (size_t r = 0u; r < visible; ++r) {
+            if (ui_rect_contains(ssbook_row_rect(node, r, vw, vh), x, y))
+                return (int32_t)(start + r);
+        }
+        return -1;
+    }
     size_t count = world && world->spellbook_tab >= 1u &&
         world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT ? 10u : INQ_WORLD_CLASS_SPELLS;
+    if (world && world->spellbook_mode != 0u)
+        count = inq_world_char_skill_count(world);
     return panel_scrolled_row_at(world, vw, vh, false, 1u, count, scroll_offset, x, y);
+}
+
+static int32_t reader_line_height(const struct inq_bfi_font *font);
+
+static struct inq_rect_i32 journal_page_rect(const struct inq_lgfx_node *node, bool right_page,
+                                             uint32_t vw, uint32_t vh)
+{
+    static const int32_t left[4] = { 183, 147, 304, 443 };
+    static const int32_t right[4] = { 531, 148, 302, 441 };
+    const char *widget = right_page ? "journal-rightpage_dw" : "journal-leftpage_dw";
+    const struct inq_ani *anim = find_widget_anim(node, widget);
+    const int32_t *raw = anim ? anim->box : (right_page ? right : left);
+    const int32_t inner[4] = {
+        clamp_i32((int64_t)raw[0] + 21), clamp_i32((int64_t)raw[1] + (right_page ? 18 : 19)),
+        raw[2] > 56 ? raw[2] - 56 : 1, raw[3] > 56 ? raw[3] - 56 : 1
+    };
+    return panel_ui_rect(inner, vw, vh);
+}
+
+static char *journal_gfx_body_alloc(const struct inq_world *world)
+{
+    bool is_log = world->journal_tab == 2u;
+    bool is_notes = world->journal_tab == 1u;
+    size_t count = is_log ? world->log_count : (is_notes ? world->note_count : world->quest_count);
+    const char *separator = is_log ? "\n" : "\n\n";
+    size_t len = 0u;
+    size_t cap = 1u;
+    char *buf = malloc(cap);
+    if (!buf)
+        return NULL;
+    buf[0] = '\0';
+
+    for (size_t i = 0u; i < count; ++i) {
+        const char *raw;
+        if (is_log) {
+            raw = world->log_lines[count - 1u - i];
+        } else if (is_notes) {
+            const char *id = world->notes[i].id;
+            const struct inq_note_def *def = inq_notes_find(&world->note_db, id);
+            raw = def && def->text && def->text[0] ? def->text : id;
+        } else {
+            const char *id = world->quests[i].id;
+            const struct inq_quest_def *def = inq_quests_find(&world->quest_db, id);
+            raw = def && def->desc && def->desc[0] ? def->desc :
+                  (def && def->title && def->title[0] ? def->title : id);
+        }
+
+        size_t sep_len = i == 0u ? 0u : (is_log ? 1u : 2u);
+        size_t raw_len = strlen(raw);
+        if (raw_len >= SIZE_MAX - sep_len || len > SIZE_MAX - raw_len - sep_len - 1u)
+            goto fail;
+        size_t needed = len + sep_len + raw_len + 1u;
+        if (needed > cap) {
+            size_t new_cap = cap <= SIZE_MAX / 2u ? cap * 2u : needed;
+            if (new_cap < needed)
+                new_cap = needed;
+            char *grown = realloc(buf, new_cap);
+            if (!grown)
+                goto fail;
+            buf = grown;
+            cap = new_cap;
+        }
+        memcpy(buf + len, separator, sep_len);
+        len += sep_len;
+        if (is_log) {
+            memcpy(buf + len, raw, raw_len + 1u);
+            len += raw_len;
+        } else {
+            /* Formatting with a value of 1 can only preserve or reduce the byte length. */
+            len += inq_world_format_desc(raw, 1, buf + len, raw_len + 1u);
+        }
+    }
+    return buf;
+
+fail:
+    free(buf);
+    return NULL;
+}
+
+static struct journal_detail_layout measure_journal_gfx_detail(const struct inq_bfi_font *font,
+                                                               struct inq_rect_i32 left_rect,
+                                                               const char *body)
+{
+    int32_t line_h = reader_line_height(font);
+    int32_t page_lines = left_rect.h >= (uint32_t)line_h
+        ? clamp_i32(left_rect.h / (uint32_t)line_h) : 1;
+    int64_t body_h = inq_render_measure_bfi_height(font, clamp_i32(left_rect.w), body);
+    int64_t two_page_h = (int64_t)page_lines * line_h * 2;
+    return (struct journal_detail_layout){
+        .font = font,
+        .line_h = line_h,
+        .page_lines = page_lines,
+        .max_detail_scroll = body_h <= two_page_h ? 0 :
+            (int32_t)((body_h - two_page_h + line_h - 1) / line_h)
+    };
 }
 
 static struct journal_detail_layout measure_journal_detail(
@@ -2325,12 +2967,21 @@ static struct journal_detail_layout measure_journal_detail(
 
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    const struct inq_lgfx_node *jnode = find_journal_node(world);
+    detail.font = world->has_font_small ? &world->font_small :
+                  (world->has_font_main ? &world->font_main : NULL);
+    if (has_journal_layout(jnode)) {
+        struct inq_rect_i32 left_rect = journal_page_rect(jnode, false, vw, vh);
+        char *body = detail.font ? journal_gfx_body_alloc(world) : NULL;
+        detail = measure_journal_gfx_detail(detail.font, left_rect, body);
+        free(body);
+        return detail;
+    }
+
     struct inq_rect_i32 columns = panel_text_columns(vw, vh);
     int32_t bottom = panel_text_bottom(vw, vh);
     detail.right_x = panel_text_column(vw, vh, true).x;
     detail.body_y = columns.y;
-    detail.font = world->has_font_small ? &world->font_small :
-                  (world->has_font_main ? &world->font_main : NULL);
     if (!detail.font)
         return detail;
 
@@ -2446,6 +3097,40 @@ log_lines:
         push_panel_line(right, world->log_lines[world->log_count - 1u - i], panel_cream);
 }
 
+static void push_widget_journal(struct inq_scene *scene, struct inq_world *world,
+                                const struct inq_lgfx_node *jnode, uint32_t vw, uint32_t vh)
+{
+    struct panel_text text = { 0 };
+    if (!load_modal_text(&text, scene, world))
+        return;
+    char *body = journal_gfx_body_alloc(world);
+    if (!body)
+        return;
+
+    struct inq_rect_i32 left_rect = journal_page_rect(jnode, false, vw, vh);
+    struct inq_rect_i32 right_rect = journal_page_rect(jnode, true, vw, vh);
+    struct journal_detail_layout detail = measure_journal_gfx_detail(text.font, left_rect, body);
+    int32_t detail_scroll = world->journal_detail_scroll;
+    if (detail_scroll < 0)
+        detail_scroll = 0;
+    if (detail_scroll > detail.max_detail_scroll)
+        detail_scroll = detail.max_detail_scroll;
+    int64_t page_px = (int64_t)detail.page_lines * detail.line_h;
+    int64_t hidden_px = (int64_t)detail_scroll * detail.line_h;
+    /* Both windows use the measured wrap width to preserve the same line breaks. */
+    int32_t wrap_w = clamp_i32(left_rect.w);
+    const struct inq_rgba8 ivory = { 235u, 224u, 200u, 255u };
+    inq_render_draw_bfi_text_window(scene, 3u, 30, text.font, text.atlas,
+                                    left_rect.x, clamp_i32((int64_t)left_rect.y - hidden_px),
+                                    wrap_w, left_rect.y, clamp_i32((int64_t)left_rect.y + page_px),
+                                    body, ivory);
+    inq_render_draw_bfi_text_window(scene, 3u, 30, text.font, text.atlas,
+                                    right_rect.x, clamp_i32((int64_t)right_rect.y - hidden_px - page_px),
+                                    wrap_w, right_rect.y, clamp_i32((int64_t)right_rect.y + page_px),
+                                    body, ivory);
+    free(body);
+}
+
 static void push_panel_row(struct panel_text *col, int32_t step,
                            const char *line, struct inq_rgba8 color)
 {
@@ -2497,6 +3182,79 @@ static void push_modal_action_btn(struct inq_scene *scene, struct panel_text tex
                                   struct inq_rect_i32 rect, const char *label,
                                   bool active, bool available);
 
+static void format_inv_dur_tag(char *tag, size_t cap,
+                               int32_t min_dur, int32_t next_dur, int32_t max_dur)
+{
+    if (min_dur == 0)
+        snprintf(tag, cap, "[BRK]");
+    else
+        format_dur_tag(tag, cap, min_dur, next_dur, max_dur);
+}
+
+static bool format_equip_dur_tag(const struct inq_world *world, enum inq_equip_slot slot,
+                                 char *tag, size_t cap, int32_t *dur)
+{
+    int32_t max_dur;
+    if (!inq_world_get_equip_durability(world, slot, dur, &max_dur) ||
+        max_dur <= 0 || *dur >= max_dur)
+        return false;
+    format_inv_dur_tag(tag, cap, *dur, *dur, max_dur);
+    return true;
+}
+
+static const char *format_bag_item_label(const struct inq_world *world,
+                                         const struct inq_world_inv_item *item,
+                                         char *line, size_t cap)
+{
+    const char *name = panel_inv_item_label(world, item);
+    const uint32_t unid = inq_world_inv_unidentified_count(item);
+    const uint32_t id_count = item->count - unid;
+    const uint32_t worn_id = inq_world_inv_worn_id_count(item);
+    if (unid < item->count && worn_id > 0u) {
+        char tag[38];
+        int32_t min_d = inq_world_inv_min_worn_durability(item, worn_id);
+        int32_t next_d = inq_world_inv_next_worn_durability(item);
+        format_inv_dur_tag(tag, sizeof tag, min_d, next_d, item->max_durability);
+
+        if (unid > 0u)
+            snprintf(line, cap, "%.62s %.37s x%" PRIu32 " (+%" PRIu32 "?)",
+                     name, tag, id_count, unid);
+        else if (item->count > 1u)
+            snprintf(line, cap, "%.77s %.37s x%" PRIu32, name, tag, item->count);
+        else
+            snprintf(line, cap, "%.89s %.37s", name, tag);
+    } else if (unid > 0u && id_count > 0u) {
+        snprintf(line, cap, "%.100s x%" PRIu32 " (+%" PRIu32 "?)", name, id_count, unid);
+    } else if (item->count > 1u) {
+        snprintf(line, cap, "%.115s x%" PRIu32, name, item->count);
+    } else {
+        return name;
+    }
+    return line;
+}
+
+static bool format_inv_tooltip_text(const struct inq_world *world, int32_t bag_idx,
+                                    int32_t eq_slot, char *out, size_t cap)
+{
+    if (bag_idx >= 0 && (size_t)bag_idx < inv_bag_item_count(world)) {
+        const char *label = format_bag_item_label(world, &world->inventory[bag_idx], out, cap);
+        if (label != out)
+            snprintf(out, cap, "%s", label);
+        return out[0] != '\0';
+    }
+    if (eq_slot >= 0 && eq_slot < INQ_EQUIP_COUNT && world->equip[eq_slot][0]) {
+        const char *name = panel_item_name(world, world->equip[eq_slot]);
+        char tag[38];
+        int32_t dur;
+        if (format_equip_dur_tag(world, (enum inq_equip_slot)eq_slot, tag, sizeof tag, &dur))
+            snprintf(out, cap, "%.89s %.37s", name, tag);
+        else
+            snprintf(out, cap, "%s", name);
+        return out[0] != '\0';
+    }
+    return false;
+}
+
 static void push_inventory_panel(struct panel_text *left, struct panel_text *right,
                                  const struct inq_world *world, size_t scroll, int32_t step,
                                  uint32_t vw, uint32_t vh)
@@ -2513,35 +3271,7 @@ static void push_inventory_panel(struct panel_text *left, struct panel_text *rig
         left->bottom, step, 0u, world->inventory_count);
     size_t inv_start = panel_clamped_scroll(scroll, world->inventory_count, inv_visible);
     for (size_t i = inv_start; i < world->inventory_count && left->y < left->bottom; ++i) {
-        const struct inq_world_inv_item *item = &world->inventory[i];
-        const char *name = panel_inv_item_label(world, item);
-        const uint32_t unid = inq_world_inv_unidentified_count(item);
-        const uint32_t id_count = item->count - unid;
-        const uint32_t worn_id = inq_world_inv_worn_id_count(item);
-        if (unid < item->count && worn_id > 0u) {
-            char tag[38];
-            int32_t min_d = inq_world_inv_min_worn_durability(item, worn_id);
-            int32_t next_d = inq_world_inv_next_worn_durability(item);
-            if (min_d == 0)
-                snprintf(tag, sizeof tag, "[BRK]");
-            else
-                format_dur_tag(tag, sizeof tag, min_d, next_d, item->max_durability);
-
-            if (unid > 0u)
-                snprintf(line, sizeof line, "%.62s %.37s x%" PRIu32 " (+%" PRIu32 "?)",
-                         name, tag, id_count, unid);
-            else if (item->count > 1u)
-                snprintf(line, sizeof line, "%.77s %.37s x%" PRIu32, name, tag, item->count);
-            else
-                snprintf(line, sizeof line, "%.89s %.37s", name, tag);
-            name = line;
-        } else if (unid > 0u && id_count > 0u) {
-            snprintf(line, sizeof line, "%.100s x%" PRIu32 " (+%" PRIu32 "?)", name, id_count, unid);
-            name = line;
-        } else if (item->count > 1u) {
-            snprintf(line, sizeof line, "%.115s x%" PRIu32, name, item->count);
-            name = line;
-        }
+        const char *name = format_bag_item_label(world, &world->inventory[i], line, sizeof line);
         bool selected = world->inv_mode == 3u && (int32_t)i == world->alchemy_slot_a;
         if (selected)
             (void)inq_scene_push_rect(left->scene, 3u, 29, current_panel_row(left, step),
@@ -2557,14 +3287,9 @@ static void push_inventory_panel(struct panel_text *left, struct panel_text *rig
     for (size_t i = eq_start; i < INQ_EQUIP_COUNT && right->y < right->bottom; ++i) {
         const char *id = world->equip[i];
         const char *name = id[0] ? panel_item_name(world, id) : "-";
-        int32_t dur = 0, max_dur = 0;
-        (void)inq_world_get_equip_durability(world, (enum inq_equip_slot)i, &dur, &max_dur);
-        if (id[0] && max_dur > 0 && dur < max_dur) {
-            char tag[38];
-            if (dur == 0)
-                snprintf(tag, sizeof tag, "[BRK]");
-            else
-                format_dur_tag(tag, sizeof tag, dur, dur, max_dur);
+        char tag[38];
+        int32_t dur;
+        if (format_equip_dur_tag(world, (enum inq_equip_slot)i, tag, sizeof tag, &dur)) {
             snprintf(line, sizeof line, "%s: %.93s %.25s", slots[i], name, tag);
             push_panel_row(right, step, line,
                            dur == 0 ? (struct inq_rgba8){ 220u, 85u, 85u, 255u } : panel_cream);
@@ -2724,8 +3449,9 @@ static int32_t bfi_text_width(const struct inq_bfi_font *font, const char *utf8_
     return (int32_t)(width > widest ? width : widest);
 }
 
-static void push_stats_box(const struct panel_text *text, struct inq_rect_i32 rect,
-                           int32_t step, int align, const char *line, struct inq_rgba8 color)
+static void push_box_text_at(const struct panel_text *text, struct inq_rect_i32 rect,
+                             int32_t step, int align, int32_t y_sort, const char *line,
+                             struct inq_rgba8 color)
 {
     if (rect.w == 0u || rect.h == 0u)
         return;
@@ -2742,8 +3468,134 @@ static void push_stats_box(const struct panel_text *text, struct inq_rect_i32 re
         return;
     int32_t y = clamp_i32((int64_t)rect.y + ((int64_t)rect.h - line_h) / 2);
     int32_t max_y = clamp_i32((int64_t)y + line_h);
-    inq_render_draw_bfi_text_clipped(text->scene, 3u, 30, text->font, text->atlas,
+    inq_render_draw_bfi_text_clipped(text->scene, 3u, y_sort, text->font, text->atlas,
                                      x, y, max_w, max_y, line, color);
+}
+
+static void push_stats_box(const struct panel_text *text, struct inq_rect_i32 rect,
+                           int32_t step, int align, const char *line, struct inq_rgba8 color)
+{
+    push_box_text_at(text, rect, step, align, 30, line, color);
+}
+
+static int32_t inv_tooltip_axis(int64_t pos, uint32_t span, uint32_t size)
+{
+    int32_t margin = span > 16u ? 8 : 0;
+    int64_t end = (int64_t)span - size - margin;
+    if (pos < margin)
+        pos = margin;
+    return clamp_i32(pos > end ? end : pos);
+}
+
+static void push_inv_tooltip(struct inq_scene *scene, const struct panel_text *text,
+                             const char *label, int32_t anchor_x, int32_t anchor_y,
+                             uint32_t vw, uint32_t vh, int32_t y_sort)
+{
+    const struct inq_rgba8 ivory = { 235u, 224u, 200u, 255u };
+    uint32_t tw = (uint32_t)bfi_text_width(text->font, label) + 12u;
+    uint32_t th = (uint32_t)reader_line_height(text->font) + 8u;
+    uint32_t max_w = vw > 16u ? vw - 16u : vw;
+    uint32_t max_h = vh > 16u ? vh - 16u : vh;
+    uint32_t w = tw < max_w ? tw : max_w;
+    uint32_t h = th < max_h ? th : max_h;
+    struct inq_rect_i32 box = {
+        inv_tooltip_axis((int64_t)anchor_x + 12, vw, w),
+        inv_tooltip_axis((int64_t)anchor_y - h - 6, vh, h),
+        w, h
+    };
+    (void)inq_scene_push_rect(scene, 3u, y_sort, box, panel_gold);
+    if (w > 2u && h > 2u) {
+        struct inq_rect_i32 inner = {
+            clamp_i32((int64_t)box.x + 1), clamp_i32((int64_t)box.y + 1), w - 2u, h - 2u
+        };
+        (void)inq_scene_push_rect(scene, 3u, y_sort + 1, inner,
+                                  (struct inq_rgba8){ 20u, 18u, 24u, 238u });
+        push_box_text_at(text, inner, 16, 1, y_sort + 2, label, ivory);
+    }
+}
+
+static void push_inv_item_fallback(struct inq_scene *scene, const struct panel_text *text,
+                                   bool has_text, const char *label, struct inq_rect_i32 cell,
+                                   uint32_t vw, uint32_t vh)
+{
+    const struct inq_rgba8 ivory = { 235u, 224u, 200u, 255u };
+    if (has_text) {
+        const char *end = label;
+        for (unsigned cp = 0u; cp < 3u && *end; ++cp)
+            (void)bfi_decode_utf8(&end);
+        char tag[3u * 4u + 1u];
+        size_t len = (size_t)(end - label);
+        memcpy(tag, label, len);
+        tag[len] = '\0';
+
+        struct inq_rect_i32 inset = cell;
+        if (inset.w > 4u && inset.h > 4u) {
+            inset.x = clamp_i32((int64_t)inset.x + 2);
+            inset.y = clamp_i32((int64_t)inset.y + 2);
+            inset.w -= 4u;
+            inset.h -= 4u;
+        }
+        (void)inq_scene_push_rect(scene, 3u, 8, inset,
+                                  (struct inq_rgba8){ 26u, 22u, 28u, 210u });
+        push_box_text_at(text, cell, 16, 1, 9, tag, ivory);
+    } else {
+        struct inq_rect_i32 tag = fit_item_sprite_rect(cell, 10u, 6u, vw, vh);
+        (void)inq_scene_push_rect(scene, 3u, 8, tag, ivory);
+    }
+}
+
+static void push_widget_inventory_panel(struct inq_scene *scene, struct inq_world *world,
+                                         const struct inq_lgfx_node *right, uint32_t vw, uint32_t vh,
+                                         int32_t cursor_x, int32_t cursor_y)
+{
+    const struct inq_rgba8 ivory = { 235u, 224u, 200u, 255u };
+    struct panel_text text = { 0 };
+    bool has_text = load_modal_text(&text, scene, world);
+    uint32_t line_h = has_text ? (uint32_t)reader_line_height(text.font) : 0u;
+    size_t count = inv_bag_item_count(world);
+    char line[16];
+    for (size_t i = 0u; i < count; ++i) {
+        const struct inq_world_inv_item *item = &world->inventory[i];
+        struct inq_rect_i32 cell = inv_bag_cell_rect(right, i, vw, vh);
+        if (world->inv_mode == 3u && (int32_t)i == world->alchemy_slot_a)
+            (void)inq_scene_push_rect(scene, 3u, 7, cell,
+                                      (struct inq_rgba8){ 105u, 77u, 36u, 115u });
+        if (!push_inv_item_icon(scene, world, item->item_id, cell, vw, vh))
+            push_inv_item_fallback(scene, &text, has_text, panel_inv_item_label(world, item),
+                                   cell, vw, vh);
+        if (has_text && item->count > 1u) {
+            struct inq_rect_i32 band = cell;
+            band.h = cell.h < line_h ? cell.h : line_h;
+            band.y = clamp_i32((int64_t)cell.y + cell.h - band.h);
+            snprintf(line, sizeof line, "%" PRIu32, item->count);
+            push_stats_box(&text, band, 16, 2, line, ivory);
+        }
+    }
+
+    if (has_text) {
+        struct inq_rect_i32 gold_rect = panel_widget_rect(
+            right, inv_cash_widget, (const int32_t[4]){ 575, 533, 77, 15 }, vw, vh);
+        gold_rect.w = gold_rect.w > 4u ? gold_rect.w - 3u : gold_rect.w;
+        snprintf(line, sizeof line, "%" PRId32, world->gold);
+        push_stats_box(&text, gold_rect, 16, 2, line, ivory);
+    }
+
+    if (has_text && world->inv_mode != 0u) {
+        const char *mode_msg = world->inv_mode == 1u ? "REPAIR: click item" :
+            (world->inv_mode == 2u ? "IDENTIFY: click item" : "ALCHEMY: click 2 potions");
+        struct inq_rect_i32 banner = panel_ui_rect((const int32_t[4]){ 548, 507, 262, 18 }, vw, vh);
+        (void)inq_scene_push_rect(scene, 3u, 28, banner,
+                                  (struct inq_rgba8){ 20u, 18u, 24u, 225u });
+        push_stats_box(&text, banner, 16, 1, mode_msg, panel_gold);
+    }
+
+    if (has_text) {
+        int32_t h_bag = inq_world_inv_row_at(world, vw, vh, 0, cursor_x, cursor_y);
+        int32_t h_eq = h_bag < 0 ? inq_world_equip_slot_at(world, vw, vh, 0, cursor_x, cursor_y) : -1;
+        char tip[128];
+        if (format_inv_tooltip_text(world, h_bag, h_eq, tip, sizeof tip))
+            push_inv_tooltip(scene, &text, tip, cursor_x, cursor_y, vw, vh, 32);
+    }
 }
 
 static void push_upgrade_row(struct panel_text *col, int32_t step, const char *line, bool can_upgrade)
@@ -2936,8 +3788,7 @@ static void push_widget_character_panel(struct panel_text summary, struct inq_wo
             row->can_upgrade ? "stats-float-box-label-butt-increase-normal.tga" :
                                "stats-float-box-label-butt-increase-unuse.tga",
             skill_row_subrect(node, r, 204, 2, 17, 19, vw, vh), 7);
-        const char *label = inq_world_skill_localized_name(world, row->skill_id,
-                                                           row->fallback_label);
+        const char *label = char_skill_row_name(world, row);
         push_stats_box(&summary, skill_row_subrect(node, r, 12, 5, 138, 16, vw, vh),
                        step, 0, label, ivory);
         snprintf(line, sizeof line, "%" PRId32, row->rank);
@@ -3006,6 +3857,315 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     snprintf(line, sizeof line, "SKILL PTS: %" PRId32, inq_world_skill_points(world));
     push_panel_row(right, step, line, panel_cream);
     push_skill_rows(right, world, skill_list_box(NULL, vw, vh, step), scroll, step);
+}
+
+static void push_ssbook_icon(struct inq_scene *scene, struct inq_world *world,
+                             const char *path, struct inq_rect_i32 slot, int32_t y_sort,
+                             struct inq_rgba8 tint, uint32_t vw, uint32_t vh,
+                             int32_t clip_bottom)
+{
+    struct inq_surface_view sprite;
+    if (!load_sprite(world, path, false, &sprite))
+        return;
+    struct inq_rect_i32 src = { 0, 0, sprite.w, sprite.h };
+    struct inq_rect_i32 dst = fit_item_sprite_rect(slot, sprite.w, sprite.h, vw, vh);
+    if (dst.w == 0u || dst.h == 0u)
+        return;
+    if (clip_bottom > 0) {
+        if (dst.y >= clip_bottom)
+            return;
+        if ((int64_t)dst.y + (int64_t)dst.h > (int64_t)clip_bottom) {
+            uint32_t new_h = (uint32_t)((int64_t)clip_bottom - (int64_t)dst.y);
+            uint32_t src_h =
+                (uint32_t)(((uint64_t)new_h * (uint64_t)sprite.h + dst.h / 2u) / dst.h);
+            if (src_h < 1u)
+                src_h = 1u;
+            if (src_h > sprite.h)
+                src_h = sprite.h;
+            src.h = src_h;
+            dst.h = new_h;
+        }
+    }
+    (void)inq_scene_push_sprite(scene, 3u, y_sort, sprite, src, dst, tint, false);
+}
+
+static size_t ssbook_selected_skill_index(const struct inq_world *world)
+{
+    return world->selected_skill_row >= 1u
+        ? (size_t)(world->selected_skill_row - 1u) : SIZE_MAX;
+}
+
+static const struct inq_spell_info *ssbook_selected_spell(const struct inq_world *world,
+                                                          enum inq_magic_school school)
+{
+    const struct inq_spell_info *selected = world->selected_catalog_spell >= 1u
+        ? inq_world_spell_catalog_info(world->selected_catalog_spell - 1u) : NULL;
+    if (!selected || selected->school != school)
+        selected = inq_world_spell_catalog_info(inq_world_magic_school_spell_id(school, 0u));
+    return selected;
+}
+
+static bool ssbook_selected_detail_desc(const struct inq_world *world, char *out, size_t cap)
+{
+    if (!world || !out || cap == 0u)
+        return false;
+    out[0] = '\0';
+
+    const char *raw;
+    int32_t rank;
+    if (world->spellbook_mode != 0u) {
+        size_t sel = ssbook_selected_skill_index(world);
+        if (sel == SIZE_MAX)
+            return false;
+        struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+        size_t count = collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+        if (sel >= count)
+            return false;
+        raw = char_skill_row_desc(world, &rows[sel]);
+        rank = rows[sel].rank;
+    } else {
+        if (world->spellbook_tab < 1u || world->spellbook_tab > INQ_MAGIC_SCHOOL_COUNT)
+            return false;
+        enum inq_magic_school school = (enum inq_magic_school)(world->spellbook_tab - 1u);
+        const struct inq_spell_info *selected = ssbook_selected_spell(world, school);
+        if (!selected)
+            return false;
+        raw = inq_world_spell_localized_desc(world, selected->id);
+        rank = inq_world_magic_school_rank(world, school);
+    }
+    inq_world_format_desc(raw, rank > 0 ? rank : 1, out, cap);
+    return true;
+}
+
+static void ssbook_detail_inner_box(const struct inq_lgfx_node *node, int32_t in[4])
+{
+    int32_t rb[4];
+    ssbook_right_box(node, rb);
+    in[0] = rb[0] + 21;
+    in[1] = rb[1] + 20;
+    in[2] = rb[2] > 38 ? rb[2] - 38 : 1;
+    in[3] = rb[3] > 60 ? rb[3] - 60 : 1;
+}
+
+static void measure_text_window_scroll(const struct inq_bfi_font *font, int32_t width,
+                                       int32_t body_y, int32_t body_bottom, const char *desc_buf,
+                                       int32_t *out_line_h, int32_t *out_page_lines,
+                                       int32_t *out_max_scroll)
+{
+    int32_t line_h = reader_line_height(font);
+    int64_t pane_h = (int64_t)body_bottom - body_y;
+    int32_t page_lines = font && pane_h >= line_h ? clamp_i32(pane_h / line_h) : 1;
+    int32_t max_scroll = 0;
+    if (font && desc_buf && desc_buf[0] && pane_h > 0 && width > 0) {
+        int64_t body_h = inq_render_measure_bfi_height(font, width, desc_buf);
+        if (body_h > pane_h)
+            max_scroll = (int32_t)((body_h - pane_h + line_h - 1) / line_h);
+    }
+    if (out_line_h)
+        *out_line_h = line_h;
+    if (out_page_lines)
+        *out_page_lines = page_lines;
+    if (out_max_scroll)
+        *out_max_scroll = max_scroll;
+}
+
+static void ssbook_measure_detail(const struct inq_lgfx_node *node, uint32_t vw, uint32_t vh,
+                                  const struct inq_bfi_font *font, const char *desc_buf,
+                                  struct inq_rect_i32 *out_right, int32_t *out_body_y,
+                                  int32_t *out_body_bottom, int32_t *out_line_h,
+                                  int32_t *out_page_lines, int32_t *out_max_scroll)
+{
+    int32_t in[4];
+    ssbook_detail_inner_box(node, in);
+    struct inq_rect_i32 right_rect = panel_ui_rect(in, vw, vh);
+    int32_t body_y = panel_ui_rect((const int32_t[4]){ 0, in[1] + 55, 0, 0 }, vw, vh).y;
+    int32_t body_bottom = clamp_i32((int64_t)right_rect.y + right_rect.h);
+    if (out_right)
+        *out_right = right_rect;
+    if (out_body_y)
+        *out_body_y = body_y;
+    if (out_body_bottom)
+        *out_body_bottom = body_bottom;
+    measure_text_window_scroll(font, (int32_t)right_rect.w, body_y, body_bottom, desc_buf,
+                               out_line_h, out_page_lines, out_max_scroll);
+}
+
+static void fallback_skillbook_measure_detail(const struct inq_world *world, uint32_t vw,
+                                              uint32_t vh, const struct inq_bfi_font *font,
+                                              const char *desc_buf, int32_t *out_line_h,
+                                              int32_t *out_page_lines, int32_t *out_max_scroll)
+{
+    struct inq_rect_i32 col = panel_text_column(vw, vh, true);
+    int32_t step = panel_font_step(world);
+    int32_t body_y = clamp_i32((int64_t)col.y + 2 * (int64_t)step);
+    int32_t bottom = panel_text_bottom(vw, vh);
+    measure_text_window_scroll(font, (int32_t)col.w, body_y, bottom, desc_buf,
+                               out_line_h, out_page_lines, out_max_scroll);
+}
+
+static const struct inq_bfi_font *ssbook_detail_font(const struct inq_world *world)
+{
+    return world->has_font_small ? &world->font_small :
+           world->has_font_main ? &world->font_main : NULL;
+}
+
+int32_t inq_world_spellbook_detail_page_lines(const struct inq_world *world, uint32_t vw, uint32_t vh)
+{
+    if (!world)
+        return 1;
+    const struct inq_lgfx_node *node = find_ssbook_node(world);
+    const struct inq_bfi_font *font = ssbook_detail_font(world);
+    int32_t page_lines;
+    if (has_ssbook_layout(node))
+        ssbook_measure_detail(node, vw, vh, font, NULL,
+                              NULL, NULL, NULL, NULL, &page_lines, NULL);
+    else if (world->spellbook_mode != 0u)
+        fallback_skillbook_measure_detail(world, vw, vh, font, NULL, NULL, &page_lines, NULL);
+    else
+        return 1;
+    return page_lines;
+}
+
+int32_t inq_world_spellbook_detail_max_scroll(const struct inq_world *world, uint32_t vw, uint32_t vh)
+{
+    if (!world)
+        return 0;
+    const struct inq_lgfx_node *node = find_ssbook_node(world);
+    bool ssbook = has_ssbook_layout(node);
+    if (!ssbook && world->spellbook_mode == 0u)
+        return 0;
+    char desc_buf[2048];
+    if (!ssbook_selected_detail_desc(world, desc_buf, sizeof desc_buf))
+        return 0;
+    int32_t max_scroll;
+    const struct inq_bfi_font *font = ssbook_detail_font(world);
+    if (ssbook)
+        ssbook_measure_detail(node, vw, vh, font, desc_buf,
+                              NULL, NULL, NULL, NULL, NULL, &max_scroll);
+    else
+        fallback_skillbook_measure_detail(world, vw, vh, font, desc_buf, NULL, NULL, &max_scroll);
+    return max_scroll;
+}
+
+static void push_widget_ssbook(struct inq_scene *scene, struct inq_world *world,
+                               const struct inq_lgfx_node *node, size_t scroll,
+                               uint32_t vw, uint32_t vh)
+{
+    /* In ssbook_uic (paladin.gfx/knez.gfx/zlodej.gfx), spell mode with tab 0
+       shows the original blank spread. There is no Quick-spell tab. Select one
+       of the seven school gems or Skillbook. */
+    if (world->spellbook_mode == 0u &&
+        (world->spellbook_tab == 0u || world->spellbook_tab > INQ_MAGIC_SCHOOL_COUNT))
+        return;
+
+    int32_t lb[4];
+    ssbook_left_box(node, lb);
+    struct inq_rect_i32 left_clip = panel_ui_rect((const int32_t[4]){
+        lb[0], lb[1], lb[2], lb[3] > 1 ? lb[3] - 1 : lb[3]
+    }, vw, vh);
+    int32_t left_bottom = clamp_i32((int64_t)left_clip.y + (int64_t)left_clip.h);
+
+    const struct inq_rgba8 ivory = { 235u, 224u, 200u, 255u };
+    const struct inq_rgba8 muted = { 145u, 138u, 126u, 255u };
+    struct panel_text text = { 0 };
+    bool has_text = load_modal_text(&text, scene, world);
+    int32_t step = has_text ? reader_line_height(text.font) : 16;
+    char icon_path[INQ_VFS_PATH_MAX];
+    const char *title;
+    char stat_line[128];
+
+    if (world->spellbook_mode != 0u) {
+        struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+        size_t count = collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+        size_t visible = count < SSBOOK_VISIBLE_ROWS ? count : SSBOOK_VISIBLE_ROWS;
+        size_t start = panel_clamped_scroll(scroll, count, visible);
+        size_t sel = ssbook_selected_skill_index(world);
+        for (size_t r = 0u; r < visible; ++r) {
+            const struct char_skill_row *row = &rows[start + r];
+            if (ssbook_skill_icon_path(row->is_magic ? (int32_t)row->school : row->skill_id,
+                                       row->is_magic, icon_path, sizeof icon_path))
+                push_ssbook_icon(scene, world, icon_path, ssbook_icon_rect(node, r, vw, vh),
+                                 10, white, vw, vh, left_bottom);
+            if (has_text) {
+                const char *label = char_skill_row_name(world, row);
+                push_box_text_at(&text, ssbook_label_rect(node, r, vw, vh), step, 0, 15,
+                                 label, start + r == sel ? panel_gold : ivory);
+            }
+        }
+        if (sel >= count || !has_text)
+            return;
+
+        const struct char_skill_row *row = &rows[sel];
+        if (!ssbook_skill_icon_path(row->is_magic ? (int32_t)row->school : row->skill_id,
+                                   row->is_magic, icon_path, sizeof icon_path))
+            icon_path[0] = '\0';
+        title = char_skill_row_name(world, row);
+        snprintf(stat_line, sizeof stat_line, "%s: %" PRId32,
+                 inq_world_ui_text(world, "Level", "Rank"), row->rank);
+    } else {
+        enum inq_magic_school school = (enum inq_magic_school)(world->spellbook_tab - 1u);
+        unsigned k_idx = ssbook_schools[school].k_idx;
+        const struct inq_spell_info *selected = ssbook_selected_spell(world, school);
+        size_t start = panel_clamped_scroll(scroll, 10u, SSBOOK_VISIBLE_ROWS);
+        for (size_t r = 0u; r < SSBOOK_VISIBLE_ROWS; ++r) {
+            size_t idx = start + r;
+            uint32_t spell_id = inq_world_magic_school_spell_id(school, idx);
+            bool avail = inq_world_spell_is_available(world, spell_id);
+            snprintf(icon_path, sizeof icon_path, "graphics/icons/k%u_s%02u_a.tga",
+                     k_idx, (unsigned)(idx + 1u));
+            struct inq_rgba8 tint = avail ? white : (struct inq_rgba8){ 140u, 135u, 130u, 220u };
+            push_ssbook_icon(scene, world, icon_path, ssbook_icon_rect(node, r, vw, vh),
+                             10, tint, vw, vh, left_bottom);
+            if (has_text) {
+                struct inq_rgba8 color = selected && spell_id == selected->id
+                    ? panel_gold : (avail ? ivory : muted);
+                push_box_text_at(&text, ssbook_label_rect(node, r, vw, vh), step, 0, 15,
+                                 inq_world_spell_catalog_name(world, spell_id), color);
+            }
+        }
+        if (!selected || !has_text)
+            return;
+
+        snprintf(icon_path, sizeof icon_path, "graphics/icons/k%u_s%02u_a.tga",
+                 k_idx, (unsigned)(selected->id % 10u + 1u));
+        title = inq_world_spell_catalog_name(world, selected->id);
+        snprintf(stat_line, sizeof stat_line, "%s: %" PRId32,
+                 inq_world_ui_text(world, "Mana", "Mana"),
+                 inq_world_spell_catalog_cost(world, selected->id));
+    }
+
+    int32_t in[4];
+    ssbook_detail_inner_box(node, in);
+    struct inq_rect_i32 icon_rect = panel_ui_rect((const int32_t[4]){ in[0], in[1], 45, 45 },
+                                                 vw, vh);
+    push_ssbook_icon(scene, world, icon_path, icon_rect, 15, white, vw, vh, 0);
+
+    int32_t title_w = in[2] > 53 ? in[2] - 53 : 1;
+    struct inq_rect_i32 title_rect = panel_ui_rect((const int32_t[4]){
+        in[0] + 53, in[1], title_w, 20
+    }, vw, vh);
+    struct inq_rect_i32 stat_rect = panel_ui_rect((const int32_t[4]){
+        in[0] + 53, in[1] + 22, title_w, 20
+    }, vw, vh);
+    push_box_text_at(&text, title_rect, step, 0, 15, title, panel_gold);
+    push_box_text_at(&text, stat_rect, step, 0, 15, stat_line, ivory);
+
+    char desc_buf[2048];
+    if (!ssbook_selected_detail_desc(world, desc_buf, sizeof desc_buf))
+        return;
+    struct inq_rect_i32 right_rect;
+    int32_t body_y, body_bottom, line_h, max_dscroll;
+    ssbook_measure_detail(node, vw, vh, text.font, desc_buf, &right_rect, &body_y,
+                          &body_bottom, &line_h, NULL, &max_dscroll);
+    int32_t dscroll = world->spellbook_detail_scroll;
+    if (dscroll < 0)
+        dscroll = 0;
+    else if (dscroll > max_dscroll)
+        dscroll = max_dscroll;
+    int32_t draw_y = clamp_i32((int64_t)body_y - (int64_t)dscroll * line_h);
+    inq_render_draw_bfi_text_window(scene, 3u, 15, text.font, text.atlas,
+                                    right_rect.x, draw_y, (int32_t)right_rect.w,
+                                    body_y, body_bottom, desc_buf, ivory);
 }
 
 static void push_quick_spells(struct panel_text *left, struct panel_text *right,
@@ -3099,13 +4259,67 @@ static void push_school_spells(struct panel_text *left, struct panel_text *right
     push_panel_row(right, step, "Right-click: cast", panel_cream);
 }
 
+static void push_fallback_skillbook(struct panel_text *left, struct panel_text *right,
+                                   const struct inq_world *world, size_t scroll, int32_t step)
+{
+    struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+    size_t count = collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+    char line[128];
+    push_panel_row(left, step, "SKILLS", panel_gold);
+    size_t visible = panel_visible_rows(
+        (struct inq_rect_i32){ left->x, left->y, (uint32_t)left->w, 0u },
+        left->bottom, step, 0u, count);
+    size_t start = panel_clamped_scroll(scroll, count, visible);
+    size_t sel = world->selected_skill_row >= 1u
+        ? (size_t)(world->selected_skill_row - 1u) : SIZE_MAX;
+    for (size_t i = start; i < count && left->y < left->bottom; ++i) {
+        const struct char_skill_row *row = &rows[i];
+        if (i == sel)
+            (void)inq_scene_push_rect(left->scene, 3u, 29, current_panel_row(left, step),
+                                      (struct inq_rgba8){ 105u, 77u, 36u, 115u });
+        snprintf(line, sizeof line, "%s (%" PRId32 ")",
+                 char_skill_row_name(world, row),
+                 row->rank);
+        push_panel_row(left, step, line, i == sel ? panel_gold : panel_cream);
+    }
+
+    if (sel < count) {
+        const struct char_skill_row *row = &rows[sel];
+        push_panel_row(right, step,
+                       char_skill_row_name(world, row),
+                       panel_gold);
+        snprintf(line, sizeof line, "Level: %" PRId32, row->rank);
+        push_panel_row(right, step, line, panel_cream);
+        char desc_buf[2048];
+        inq_world_format_desc(char_skill_row_desc(world, row),
+                              row->rank > 0 ? row->rank : 1, desc_buf, sizeof desc_buf);
+        int32_t line_h, max_dscroll;
+        measure_text_window_scroll(right->font, right->w, right->y, right->bottom, desc_buf,
+                                   &line_h, NULL, &max_dscroll);
+        int32_t dscroll = world->spellbook_detail_scroll;
+        if (dscroll < 0)
+            dscroll = 0;
+        if (dscroll > max_dscroll)
+            dscroll = max_dscroll;
+        int32_t draw_y = clamp_i32((int64_t)right->y - (int64_t)dscroll * line_h);
+        inq_render_draw_bfi_text_window(right->scene, 3u, 30, right->font, right->atlas,
+                                        right->x, draw_y, right->w, right->y, right->bottom,
+                                        desc_buf, panel_cream);
+    } else {
+        push_panel_row(right, step, "Click a skill to inspect", panel_cream);
+        push_panel_row(right, step, "[B] Spells  [K] Skills", panel_cream);
+    }
+}
+
 static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
                               const struct inq_world *world, size_t scroll, int32_t step,
                               uint32_t vw, uint32_t vh)
 {
     static const char *const labels[] = { "Quick", "Div", "TF", "Mir", "Inq", "Her", "Pag", "Inf" };
     struct panel_text tab_text = *left;
-    if (world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+    if (world->spellbook_mode != 0u)
+        push_fallback_skillbook(left, right, world, scroll, step);
+    else if (world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
         push_school_spells(left, right, world, scroll, step,
                            (enum inq_magic_school)(world->spellbook_tab - 1u));
     else
@@ -3115,13 +4329,35 @@ static void push_prayer_panel(struct panel_text *left, struct panel_text *right,
         bool available = i == 0u ||
             inq_world_magic_school_unlocked(world, (enum inq_magic_school)(i - 1u));
         push_modal_action_btn(left->scene, tab_text, spellbook_tab_rect(vw, vh, i),
-                              labels[i], i == world->spellbook_tab, available);
+                              labels[i], i == world->spellbook_tab && world->spellbook_mode == 0u,
+                              available);
     }
 }
 
 static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
-                            uint32_t vw, uint32_t vh, int32_t ui_screen, int32_t scroll_offset)
+                            uint32_t vw, uint32_t vh, int32_t ui_screen, int32_t scroll_offset,
+                            int32_t cursor_x, int32_t cursor_y)
 {
+    if (ui_screen == 1 && has_inv_gfx_layout(world)) {
+        push_widget_inventory_panel(scene, world, find_inv_right_node(world), vw, vh,
+                                    cursor_x, cursor_y);
+        return;
+    }
+    if (ui_screen == 2) {
+        const struct inq_lgfx_node *jnode = find_journal_node(world);
+        if (has_journal_layout(jnode)) {
+            push_widget_journal(scene, world, jnode, vw, vh);
+            return;
+        }
+    }
+    if (ui_screen == 5) {
+        const struct inq_lgfx_node *snode = find_ssbook_node(world);
+        if (has_ssbook_layout(snode)) {
+            push_widget_ssbook(scene, world, snode, panel_scroll_row(scroll_offset), vw, vh);
+            return;
+        }
+    }
+
     const struct inq_bfi_font *font = world->has_font_small ? &world->font_small : &world->font_main;
     const char *atlas_path = world->has_font_small
         ? "local/fnt/nosferatus.bmp" : "local/fnt/nosferatu.bmp";
@@ -4408,24 +5644,38 @@ static void push_panel(struct inq_scene *scene, struct inq_world *world,
     }
 
     const char *name = names[ui_screen - 1];
-    const struct inq_lgfx_node *node = unislots
-        ? inq_world_find_ui_child(unislots->children, unislots->child_count, name) : NULL;
+    bool widget_inventory = ui_screen == 1 && has_inv_gfx_layout(world);
+    const struct inq_lgfx_node *node = NULL;
+    if (widget_inventory)
+        node = find_inv_left_node(world);
+    else if (unislots)
+        node = inq_world_find_ui_child(unislots->children, unislots->child_count, name);
     if (!node)
         node = find_panel_node(world, name);
     if (!node)
         (void)inq_scene_push_rect(scene, 3u, 0, panel, (struct inq_rgba8){ 20u, 18u, 24u, 240u });
-    if (ui_screen == 4 && has_stats_layout(node))
+    bool widget_journal = ui_screen == 2 && has_journal_layout(node);
+    if (widget_inventory) {
+        push_inv_left_lgfx_node(scene, world, node, vw, vh);
+        push_inv_tab_strip(scene, world, "invbtns-left_uic", "lmapchar_btn", vw, vh);
+        push_inv_right_lgfx_node(scene, world, find_inv_right_node(world), vw, vh);
+        push_inv_tab_strip(scene, world, "invbtns-right_uic", "rbag1_btn", vw, vh);
+    } else if (ui_screen == 4 && has_stats_layout(node))
         push_stats_lgfx_node(scene, world, node, vw, vh);
+    else if (widget_journal)
+        push_journal_lgfx_node(scene, world, node, vw, vh);
+    else if (ui_screen == 5 && has_ssbook_layout(node))
+        push_ssbook_lgfx_node(scene, world, node, vw, vh);
     else
         push_panel_lgfx_node(scene, world, node, 3u, 5, vw, vh, SIZE_MAX);
-    if (ui_screen == 1) {
-        const struct inq_lgfx_node *right = find_panel_node(world, "bagbg-right_uic");
+    if (ui_screen == 1 && !widget_inventory) {
+        const struct inq_lgfx_node *right = find_inv_right_node(world);
         push_panel_lgfx_node(scene, world, right, 3u, 6, vw, vh, SIZE_MAX);
     }
 
     const struct inq_lgfx_node *frame = find_panel_node(world, "frame_uic");
     size_t skip = ui_screen == 4 ? 5u : SIZE_MAX;
-    push_panel_lgfx_node(scene, world, frame, 3u, 20, vw, vh, skip);
+    push_panel_lgfx_node(scene, world, frame, 3u, 4, vw, vh, skip);
 
     const struct inq_lgfx_node *tabs = find_panel_node(world, "framebtns_uic");
     if (tabs) {
@@ -4440,9 +5690,9 @@ static void push_panel(struct inq_scene *scene, struct inq_world *world,
         }
     }
 
-    if (ui_screen == 2)
+    if (ui_screen == 2 && !widget_journal)
         push_journal_fallback_buttons(scene, world, node, vw, vh);
-    push_panel_text(scene, world, vw, vh, ui_screen, scroll_offset);
+    push_panel_text(scene, world, vw, vh, ui_screen, scroll_offset, cursor_x, cursor_y);
 }
 
 static void push_stealth_status_pill(struct inq_scene *scene, struct inq_world *world)
@@ -4630,6 +5880,19 @@ int32_t inq_world_inv_drop_zone_at(const struct inq_world *world, uint32_t vw, u
         return 0;
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    if (has_inv_gfx_layout(world)) {
+        const struct inq_lgfx_node *left = find_inv_left_node(world);
+        const int32_t *page = left->anim_count > 0u ? left->anims[0].box :
+            (const int32_t[4]){ 183, 139, 304, 450 };
+        if (ui_rect_contains(panel_ui_rect(page, vw, vh), x, y))
+            return 2;
+
+        int32_t grid[4];
+        inv_bag_anchor(find_inv_right_node(world), grid);
+        grid[2] = clamp_i32((int64_t)grid[2] * INV_BAG_COLS);
+        grid[3] = clamp_i32((int64_t)grid[3] * INV_BAG_ROWS);
+        return ui_rect_contains(panel_ui_rect(grid, vw, vh), x, y) ? 1 : 0;
+    }
     struct inq_rect_i32 left = panel_text_column(vw, vh, false);
     struct inq_rect_i32 right = panel_text_column(vw, vh, true);
     int32_t bottom = panel_text_bottom(vw, vh);
@@ -4694,6 +5957,8 @@ static size_t panel_focus_metrics(const struct inq_world *world, uint32_t vw, ui
 {
     switch (ui_screen) {
     case 1:
+        if (has_inv_gfx_layout(world))
+            return right ? INQ_EQUIP_COUNT : inv_bag_item_count(world);
         metrics->first_row = right ? 1u : 2u;
         metrics->count = right ? INQ_EQUIP_COUNT : world->inventory_count;
         break;
@@ -4706,9 +5971,15 @@ static size_t panel_focus_metrics(const struct inq_world *world, uint32_t vw, ui
     case 5:
         if (right)
             return 0u;
+        if (has_ssbook_layout(find_ssbook_node(world))) {
+            size_t count = world->spellbook_mode != 0u ? inq_world_char_skill_count(world) :
+                SSBOOK_VISIBLE_ROWS;
+            return count < SSBOOK_VISIBLE_ROWS ? count : SSBOOK_VISIBLE_ROWS;
+        }
         metrics->first_row = 1u;
-        metrics->count = world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT
-            ? 10u : INQ_WORLD_CLASS_SPELLS;
+        metrics->count = world->spellbook_mode != 0u ? inq_world_char_skill_count(world) :
+            (world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT
+             ? 10u : INQ_WORLD_CLASS_SPELLS);
         break;
     default:
         return 0u;
@@ -4761,6 +6032,16 @@ static struct inq_rect_i32 input_focus_rect(const struct inq_world *world, uint3
     bool right = focus->focus_col == 1;
     size_t row = (size_t)focus->focus_row;
     int32_t scroll = focus->scroll_offset;
+    if (focus->ui_screen == 1 && has_inv_gfx_layout(world)) {
+        if (right) {
+            if (row >= INQ_EQUIP_COUNT)
+                return empty;
+            return inv_equip_slot_rect(find_inv_left_node(world), (enum inq_equip_slot)row, vw, vh);
+        }
+        if (row >= inv_bag_item_count(world))
+            return empty;
+        return inv_bag_cell_rect(find_inv_right_node(world), row, vw, vh);
+    }
     if (focus->ui_screen == 7 || focus->ui_screen == 9) {
         struct trade_layout layout = trade_layout(world, vw, vh);
         struct inq_rect_i32 rect = layout.columns[right];
@@ -4785,6 +6066,21 @@ static struct inq_rect_i32 input_focus_rect(const struct inq_world *world, uint3
                                   (const int32_t[4]){ 0 }, vw, vh);
         return panel_row_rect(panel_text_column(vw, vh, true), panel_text_bottom(vw, vh),
                               panel_font_step(world), 2u + row);
+    }
+
+    if (focus->ui_screen == 5) {
+        const struct inq_lgfx_node *node = find_ssbook_node(world);
+        if (has_ssbook_layout(node)) {
+            if (right)
+                return empty;
+            size_t count = world->spellbook_mode != 0u ? inq_world_char_skill_count(world) :
+                (world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT ? 10u : 0u);
+            size_t visible = count < SSBOOK_VISIBLE_ROWS ? count : SSBOOK_VISIBLE_ROWS;
+            size_t start = panel_clamped_scroll(panel_scroll_row(scroll), count, visible);
+            if (row < start || row >= count || row - start >= visible)
+                return empty;
+            return ssbook_row_rect(node, row - start, vw, vh);
+        }
     }
 
     struct panel_focus_metrics metrics;
@@ -4824,8 +6120,12 @@ static const char *input_prompt(const struct inq_world *world,
                        ? "[A] Travel  [B] Local map  [X] Next target"
                        : "[A] World map  [B] Close  [X] World map";
     case 4: return "[A] Upgrade  [B] Close  [X] Change column";
-    case 5: return (world->spellbook_tab >= 1u &&
-                    world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+    case 5:
+        if (world->spellbook_mode != 0u)
+            return "[A] Select skill  [B] Close";
+        if (world->spellbook_tab == 0u && has_ssbook_layout(find_ssbook_node(world)))
+            return "[Left/Right] School  [B] Close";
+        return (world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
                        ? "[A] Select spell  [B] Close  [X] Train school"
                        : "[A] Select spell  [B] Close  [Left/Right] School";
     case 6: return "[A] Choose  [B] Close  [X] Choose";
@@ -4873,8 +6173,18 @@ void inq_world_render_input_overlay(struct inq_scene *scene, struct inq_world *w
         }
     }
 
-    if (focus->controller_active)
-        push_input_outline(scene, input_focus_rect(world, vw, vh, focus), 57);
+    struct inq_rect_i32 focus_rect = { 0 };
+    if (focus->controller_active) {
+        focus_rect = input_focus_rect(world, vw, vh, focus);
+        push_input_outline(scene, focus_rect, 57);
+        if (has_text && focus->ui_screen == 1 && has_inv_gfx_layout(world) && focus_rect.w > 0u) {
+            char tip[128];
+            if (format_inv_tooltip_text(world, focus->focus_col == 0 ? focus->focus_row : -1,
+                                        focus->focus_col == 1 ? focus->focus_row : -1,
+                                        tip, sizeof tip))
+                push_inv_tooltip(scene, &text, tip, focus_rect.x, focus_rect.y, vw, vh, 58);
+        }
+    }
 
     const struct inq_rgba8 dark = { 20u, 18u, 24u, 220u };
     if (show_prompt) {

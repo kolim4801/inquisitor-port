@@ -162,7 +162,7 @@ static uint8_t *raw_write_item(uint8_t *dst, const struct raw_item *item)
         raw_u32(dst + 4u, (uint32_t)item->max);
         dst[8] = item->flags;
         dst[9] = item->mod0;
-        uint32_t v0 = (!item->custom_mods && item->mod0 == 0xf6u && item->val0 == 0)
+        uint32_t v0 = (!item->custom_mods && item->mod0 >= 0xf5u && item->mod0 <= 0xf7u && item->val0 == 0)
                           ? 1u : (uint32_t)item->val0;
         raw_u32(dst + 10u, v0);
         for (size_t m = 0u; m < 4u; ++m) {
@@ -266,7 +266,7 @@ static int test_classic_buf_roundtrip_all_classes(void)
         {"", "_var_a", 42}, {"", "_neg", -7},
         {"$eq_max", "1", 28}, {"$eq_dur", "1", 16}, {"$eq_max", "0", 40},
         {"$eq_mt0", "1", 0x02}, {"$eq_mv0", "1", 5},
-        {"$inv_mt0", "lektvarmany", 0xf7}, {"$inv_mv0", "lektvarmany", 3},
+        {"$inv_mt0", "lektvarmany", 0xf6}, {"$inv_mv0", "lektvarmany", 3},
         {"$cl_time", "mis0", 0x9abc}, {"$cl_time", "mis1", 0x5678},
         {"$cl_time", "mis2", 0x1234}, {"$cl_time", "mis3", 0},
         {"$cl_time", "ai0", 0xc5b1}, {"$cl_time", "ai1", 0},
@@ -370,7 +370,7 @@ static int test_classic_buf_roundtrip_all_classes(void)
               find_var(&dst, "$eq_max", "1", 28) && find_var(&dst, "$eq_dur", "1", 16) &&
               find_var(&dst, "$eq_max", "0", 40));
         CHECK(find_var(&dst, "$eq_mt0", "1", 0x02) && find_var(&dst, "$eq_mv0", "1", 5) &&
-              find_var(&dst, "$inv_mt0", "lektvarmany", 0xf7) &&
+              find_var(&dst, "$inv_mt0", "lektvarmany", 0xf6) &&
               find_var(&dst, "$inv_mv0", "lektvarmany", 3));
         for (size_t j = 0u; j < sizeof inv_flags / sizeof inv_flags[0]; ++j) {
             const struct inq_world_script_var *flag = &inv_flags[j];
@@ -400,7 +400,7 @@ static int test_classic_buf_roundtrip_all_classes(void)
               find_var(&dst, "$eq_max", "1", 28) && find_var(&dst, "$eq_dur", "1", 16) &&
               find_var(&dst, "$eq_max", "0", 40));
         CHECK(find_var(&dst, "$eq_mt0", "1", 0x02) && find_var(&dst, "$eq_mv0", "1", 5) &&
-              find_var(&dst, "$inv_mt0", "lektvarmany", 0xf7) &&
+              find_var(&dst, "$inv_mt0", "lektvarmany", 0xf6) &&
               find_var(&dst, "$inv_mv0", "lektvarmany", 3));
         free(dpk2);
         dpk2 = NULL;
@@ -531,7 +531,7 @@ static int test_classic_equip_spill_and_durability(void)
         [0] = {.id = "Sipy", .cur = 20, .max = 20, .flags = 0x18, .mod0 = 0xff},
         [1] = {.id = "Prsten1", .cur = 20, .max = 20, .flags = 0x18, .mod0 = 0xff},
         [2] = {.id = "Prsten2", .cur = 10, .max = 20, .flags = 0x08, .mod0 = 0xff},
-        [11] = {.id = "Lektvar", .flags = 0x18, .mod0 = 0xf6}
+        [11] = {.id = "Lektvar", .flags = 0x18, .mod0 = 0xf5}
     };
     const struct raw_item worn_eq[RAW_EQUIP_SLOTS] = {
         [9] = {.id = "Tesak", .cur = 15, .max = 28, .flags = 0x18, .mod0 = 0xff}
@@ -587,14 +587,14 @@ static int test_classic_equip_spill_and_durability(void)
     };
     const struct raw_item mod_bp[2] = {
         {"MagickySvitek", 0, 0, 0x18, 0xfd, 32, false, {0}, {0}},
-        {"Lektvar", 0, 0, 0x18, 0xf7, 3, true, {0xff, 0xff, 0xff, 0xff}, {0}}
+        {"Lektvar", 0, 0, 0x18, 0xf6, 3, true, {0xff, 0xff, 0xff, 0xff}, {0}}
     };
     const struct inq_world_script_var mod_flags[] = {
         {"$eq_max", "1", 28}, {"$eq_dur", "1", 16},
         {"$eq_mt0", "1", 0x02}, {"$eq_mv0", "1", 5},
         {"$eq_mt1", "1", 0x14}, {"$eq_mv1", "1", -3},
         {"$inv_mt0", "magickysvitek", 0xfd}, {"$inv_mv0", "magickysvitek", 32},
-        {"$inv_mt0", "lektvarmany", 0xf7}, {"$inv_mv0", "lektvarmany", 3}
+        {"$inv_mt0", "lektvarmany", 0xf6}, {"$inv_mv0", "lektvarmany", 3}
     };
     CHECK(import_raw_inventory(worn_mod_eq, mod_bp, 2u, &dst));
     for (size_t i = 0u; i < sizeof mod_flags / sizeof mod_flags[0]; ++i) {
@@ -611,8 +611,8 @@ static int test_classic_equip_spill_and_durability(void)
     }
 
     const struct raw_item mixed_pot[2] = {
-        {.id = "lektvar", .flags = 0x18, .mod0 = 0xf6},
-        {.id = "LEKTVAR", .flags = 0x18, .mod0 = 0xf6}
+        {.id = "lektvar", .flags = 0x18, .mod0 = 0xf5},
+        {.id = "LEKTVAR", .flags = 0x18, .mod0 = 0xf5}
     };
     CHECK(import_raw_inventory(empty, mixed_pot, sizeof mixed_pot / sizeof mixed_pot[0], &dst));
     CHECK(dst.inventory_count == 1u && strcmp(dst.inventory[0].item_id, "LektvarZivota") == 0 &&
@@ -962,13 +962,16 @@ static int test_classic_real_fixture(void)
           strcmp(save.equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
     CHECK(find_var(&save, "$eq_max", "1", 28) && find_var(&save, "$eq_max", "2", 20));
     CHECK(save.inventory_count == 5u);
+    CHECK(strcmp(save.inventory[0].item_id, "LektvarMany") == 0 &&
+          strcmp(save.inventory[1].item_id, "LektvarStaminy") == 0 &&
+          strcmp(save.inventory[2].item_id, "LektvarZivota") == 0);
     for (size_t i = 0u; i < sizeof items / sizeof items[0]; ++i)
         CHECK(find_item(&save, items[i]));
     CHECK(has_var(&save, "_vislevel_hillbrandt", 1));
-    CHECK(find_var(&save, "$inv_mt0", "lektvarmany", 0xf7) &&
-          find_var(&save, "$inv_mv0", "lektvarmany", 3));
-    CHECK(find_var(&save, "$inv_mt0", "lektvarstaminy", 0xf5) &&
+    CHECK(find_var(&save, "$inv_mt0", "lektvarstaminy", 0xf7) &&
           find_var(&save, "$inv_mv0", "lektvarstaminy", 3));
+    CHECK(find_var(&save, "$inv_mt0", "lektvarzivota", 0xf5) &&
+          find_var(&save, "$inv_mv0", "lektvarzivota", 3));
     CHECK(find_var(&save, "$inv_mt0", "magickysvitek", 0xfd) &&
           find_var(&save, "$inv_mv0", "magickysvitek", 32));
     CHECK(inq_classic_save_export_buf(&save, &meta, &dpk, &len, info));
@@ -985,10 +988,14 @@ static int test_classic_real_fixture(void)
     CHECK(find_var(&save2, "$cl_time", "ai0", 0xc5b1) && find_var(&save2, "$cl_time", "ai1", 0) &&
           find_var(&save2, "$cl_time", "ai2", 0) && find_var(&save2, "$cl_time", "ai3", 0));
     CHECK(find_var(&save2, "$eq_max", "1", 28) && find_var(&save2, "$eq_max", "2", 20));
-    CHECK(find_var(&save2, "$inv_mt0", "lektvarmany", 0xf7) &&
-          find_var(&save2, "$inv_mv0", "lektvarmany", 3));
-    CHECK(find_var(&save2, "$inv_mt0", "lektvarstaminy", 0xf5) &&
+    CHECK(save2.inventory_count >= 3u &&
+          strcmp(save2.inventory[0].item_id, "LektvarMany") == 0 &&
+          strcmp(save2.inventory[1].item_id, "LektvarStaminy") == 0 &&
+          strcmp(save2.inventory[2].item_id, "LektvarZivota") == 0);
+    CHECK(find_var(&save2, "$inv_mt0", "lektvarstaminy", 0xf7) &&
           find_var(&save2, "$inv_mv0", "lektvarstaminy", 3));
+    CHECK(find_var(&save2, "$inv_mt0", "lektvarzivota", 0xf5) &&
+          find_var(&save2, "$inv_mv0", "lektvarzivota", 3));
     CHECK(find_var(&save2, "$inv_mt0", "magickysvitek", 0xfd) &&
           find_var(&save2, "$inv_mv0", "magickysvitek", 32));
     if (gd) {

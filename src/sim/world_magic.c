@@ -165,6 +165,17 @@ const char *inq_world_spell_catalog_name(const struct inq_world *w, uint32_t spe
     return info->name;
 }
 
+const char *inq_world_spell_localized_desc(const struct inq_world *w, uint32_t spell_id)
+{
+    const struct inq_spell_info *info = inq_world_spell_catalog_info(spell_id);
+    if (!info)
+        return "";
+    const char *fallback = info->desc ? info->desc : "";
+    char key[sizeof("SpellDesc_4294967295")];
+    snprintf(key, sizeof(key), "SpellDesc_%u", (unsigned)spell_id);
+    return inq_world_ui_text(w, key, fallback);
+}
+
 int32_t inq_world_magic_school_rank(const struct inq_world *w, enum inq_magic_school school)
 {
     if (!w || !valid_school(school))

@@ -1138,6 +1138,28 @@ int main(void)
         CHECK(!inq_input_pop(&r, &c));
     }
 
+    inq_input_init(&r, 800u, 600u);
+    sev = (SDL_Event){0};
+    sev.type = SDL_KEYDOWN;
+    sev.key.keysym.sym = SDLK_k;
+    inq_input_set_ui_mode(&r, false);
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2611u, 6015u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCREEN_SKILLS);
+    CHECK(!inq_input_pop(&r, &c));
+    inq_input_set_ui_mode(&r, true);
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2612u, 6016u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCREEN_SKILLS);
+    CHECK(!inq_input_pop(&r, &c));
+
+    raw = (struct inq_raw_event){ .kind = INQ_RAW_KEY_DOWN, .code = INQ_KEY_K };
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCREEN_SKILLS);
+    CHECK(!inq_input_pop(&r, &c));
+    inq_input_set_text_mode(&r, true);
+    CHECK(inq_input_push_raw(&r, &raw));
+    CHECK(!inq_input_pop(&r, &c));
+    inq_input_set_text_mode(&r, false);
+
     printf("INPUT_DIGEST=0x%016llx\n", (unsigned long long)d1);
     return 0;
 }

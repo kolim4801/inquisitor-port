@@ -73,10 +73,21 @@ size_t inq_world_char_skill_count(const struct inq_world *world);
 int32_t inq_world_skill_btn_for_row(const struct inq_world *world, size_t row);
 int32_t inq_world_spell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y);
+enum {
+    INQ_SPELLBOOK_TAB_SKILLS = 8,
+    INQ_SPELLBOOK_PAGE_UP = 9,
+    INQ_SPELLBOOK_PAGE_DN = 10,
+    INQ_SPELLBOOK_DETAIL_UP = 11,
+    INQ_SPELLBOOK_DETAIL_DN = 12
+};
 int32_t inq_world_spellbook_tab_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                    int32_t x, int32_t y);
 bool inq_world_spellbook_train_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                   int32_t x, int32_t y);
+bool inq_world_has_ssbook_layout(const struct inq_world *world);
+int32_t inq_world_skillbook_skill_id(const struct inq_world *world, size_t row);
+int32_t inq_world_spellbook_detail_max_scroll(const struct inq_world *world, uint32_t vw, uint32_t vh);
+int32_t inq_world_spellbook_detail_page_lines(const struct inq_world *world, uint32_t vw, uint32_t vh);
 
 int32_t inq_world_dialogue_choice_at(const struct inq_world *world,
                                     uint32_t vw, uint32_t vh,

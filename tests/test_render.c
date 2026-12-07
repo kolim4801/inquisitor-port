@@ -2614,6 +2614,339 @@ cleanup:
     return result;
 }
 
+static int test_l502b_gfx_panels(void)
+{
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    struct inq_bfi_glyph glyphs[] = {
+        { .codepoint = ' ', .width_b = 4, .rect_right = 4, .rect_bottom = 16 },
+        { .codepoint = 'A', .width_b = 4, .rect_right = 4, .rect_bottom = 16 },
+        { .codepoint = 'M', .width_b = 4, .rect_right = 4, .rect_bottom = 16 },
+    };
+    struct inq_lgfx_widget paperdoll_widgets[] = {
+        { .name = "#l_#2_mapchar_body_ia", .primary_anim_idx = 1 },
+        { .name = "#l_#2_mapchar_weapons_ia", .primary_anim_idx = 2 },
+        { .name = "#l_#2_mapchar_shield_ia", .primary_anim_idx = 3 },
+        { .name = "#l_#2_mapchar_ring2_ia", .primary_anim_idx = 4 },
+    };
+    struct inq_ani paperdoll_anims[] = {
+        { .enabled = true, .box = { 183, 139, 304, 450 } },
+        { .enabled = true, .box = { 289, 277, 75, 89 } },
+        { .enabled = true, .box = { 203, 321, 62, 138 } },
+        { .enabled = true, .box = { 399, 314, 56, 99 } },
+        { .enabled = true, .box = { 439, 484, 31, 28 } },
+    };
+    struct inq_lgfx_widget bag_widgets[] = {
+        { .name = "#x0_#y0_#r_#2_bag_ia", .primary_anim_idx = 0 },
+        { .name = "cashcounterbagright_dw", .primary_anim_idx = 1 },
+    };
+    struct inq_ani bag_anims[] = {
+        { .enabled = true, .box = { 551, 154, 32, 32 } },
+        { .enabled = true, .box = { 575, 533, 77, 15 } },
+    };
+    struct inq_lgfx_widget spellbook_widgets[] = {
+        { .name = "human_btn", .primary_anim_idx = 0 },
+        { .name = "water_btn", .primary_anim_idx = 1 },
+        { .name = "body_btn", .primary_anim_idx = 2 },
+        { .name = "air_btn", .primary_anim_idx = 3 },
+        { .name = "earth_btn", .primary_anim_idx = 4 },
+        { .name = "fire_btn", .primary_anim_idx = 5 },
+        { .name = "magic_btn", .primary_anim_idx = 6 },
+        { .name = "skillbook_bt2", .primary_anim_idx = 7 },
+        { .name = "ssbookleft_btnup_sb", .primary_anim_idx = 8 },
+        { .name = "ssbookleft_btndn_sb", .primary_anim_idx = 9 },
+        { .name = "ssbookright_btnup_sb", .primary_anim_idx = 10 },
+        { .name = "ssbookright_btndn_sb", .primary_anim_idx = 11 },
+        { .name = "ssbookleft_ca_sb", .primary_anim_idx = 12 },
+        { .name = "ssbookright_ca_sb", .primary_anim_idx = 13 },
+    };
+    struct inq_ani spellbook_anims[] = {
+        { .enabled = true, .box = { 381, 125, 30, 21 } },
+        { .enabled = true, .box = { 298, 125, 30, 22 } },
+        { .enabled = true, .box = { 328, 126, 30, 21 } },
+        { .enabled = true, .box = { 269, 125, 30, 23 } },
+        { .enabled = true, .box = { 242, 125, 30, 24 } },
+        { .enabled = true, .box = { 219, 125, 30, 24 } },
+        { .enabled = true, .box = { 354, 125, 30, 23 } },
+        { .enabled = true, .box = { 415, 125, 55, 18 } },
+        { .enabled = true, .box = { 447, 547, 20, 21 } },
+        { .enabled = true, .box = { 447, 568, 20, 21 } },
+        { .enabled = true, .box = { 804, 545, 20, 21 } },
+        { .enabled = true, .box = { 804, 566, 20, 21 } },
+        { .enabled = true, .box = { 183, 147, 304, 443 } },
+        { .enabled = true, .box = { 531, 148, 302, 441 } },
+    };
+    struct inq_lgfx_widget journal_widgets[] = {
+        { .name = "journal-leftpage_dw", .primary_anim_idx = 0 },
+        { .name = "journal-rightpage_dw", .primary_anim_idx = 1 },
+    };
+    struct inq_ani journal_anims[] = {
+        { .enabled = true, .box = { 183, 147, 304, 443 } },
+        { .enabled = true, .box = { 531, 148, 302, 441 } },
+    };
+    struct inq_lgfx_node panels[] = {
+        {
+            .name = "mapcharbg-left_uic",
+            .widgets = paperdoll_widgets, .widget_count = sizeof paperdoll_widgets / sizeof *paperdoll_widgets,
+            .anims = paperdoll_anims, .anim_count = sizeof paperdoll_anims / sizeof *paperdoll_anims,
+        },
+        {
+            .name = "bagbg-right_uic",
+            .widgets = bag_widgets, .widget_count = sizeof bag_widgets / sizeof *bag_widgets,
+            .anims = bag_anims, .anim_count = sizeof bag_anims / sizeof *bag_anims,
+        },
+        {
+            .name = "ssbook_uic",
+            .widgets = spellbook_widgets, .widget_count = sizeof spellbook_widgets / sizeof *spellbook_widgets,
+            .anims = spellbook_anims, .anim_count = sizeof spellbook_anims / sizeof *spellbook_anims,
+        },
+        {
+            .name = "journal_uic",
+            .widgets = journal_widgets, .widget_count = sizeof journal_widgets / sizeof *journal_widgets,
+            .anims = journal_anims, .anim_count = sizeof journal_anims / sizeof *journal_anims,
+        },
+    };
+    struct inq_lgfx_node unislots = {
+        .name = "unislots_uic", .children = panels, .child_count = sizeof panels / sizeof *panels,
+    };
+    enum { QUEST_LINES = 55 };
+    char desc[QUEST_LINES * (sizeof "AAAA\n" - 1u) + 1u] = { 0 };
+    struct inq_world_quest quest = { .id = "Q1", .state = 1u };
+    struct inq_quest_def quest_def = { .id = "Q1", .desc = desc };
+    const uint32_t viewports[][2] = { { 800u, 600u }, { 640u, 480u } };
+    const struct {
+        int32_t x, y, slot;
+    } equip_hits[] = {
+        { 203 + 20, 321 + 40, INQ_EQUIP_WEAPON },
+        { 399 + 20, 314 + 40, INQ_EQUIP_SHIELD },
+        { 289 + 20, 277 + 30, INQ_EQUIP_ARMOR },
+        { 439 + 10, 484 + 10, INQ_EQUIP_RING },
+    };
+    const int32_t book_hits[] = {
+        1, 2, 3, 4, 5, 6, 7, INQ_SPELLBOOK_TAB_SKILLS,
+        INQ_SPELLBOOK_PAGE_UP, INQ_SPELLBOOK_PAGE_DN,
+        INQ_SPELLBOOK_DETAIL_UP, INQ_SPELLBOOK_DETAIL_DN,
+    };
+
+    CHECK_PIPELINE(w != NULL && scene != NULL);
+    w->font_small = (struct inq_bfi_font){
+        .glyphs = glyphs, .glyph_count = sizeof glyphs / sizeof *glyphs,
+        .line_gap = 16, .default_char = 'A',
+    };
+    w->has_font_small = true;
+    w->has_ui_gfx = true;
+    w->ui_gfx.children = &unislots;
+    w->ui_gfx.child_count = 1u;
+    w->inventory[0] = (struct inq_world_inv_item){ .item_id = "item_0", .count = 1u };
+    w->inventory[1] = (struct inq_world_inv_item){ .item_id = "item_1", .count = 1u };
+    w->inventory_count = 2u;
+    for (size_t i = 0u; i < QUEST_LINES; ++i)
+        memcpy(desc + i * (sizeof "AAAA\n" - 1u), "AAAA\n", sizeof "AAAA\n" - 1u);
+    char skill_desc_key[32];
+    int32_t first_skill_id = inq_world_skillbook_skill_id(w, 0u);
+    CHECK_PIPELINE(first_skill_id > 0);
+    snprintf(skill_desc_key, sizeof skill_desc_key, "SkillDesc_%d", (int)first_skill_id);
+    struct inq_ui_string_entry skill_desc_entries[2] = {
+        { .id = "SkillDesc_0", .text = desc },
+        { .id = skill_desc_key, .text = desc }
+    };
+    w->ui_strings = (struct inq_ui_strings){ .entries = skill_desc_entries, .count = 2u };
+    w->has_ui_strings = true;
+    w->quests = &quest;
+    w->quest_count = 1u;
+    w->quest_db = (struct inq_quest_db){ .items = &quest_def, .count = 1u };
+    w->has_quest_db = true;
+
+    for (size_t i = 0u; i < sizeof viewports / sizeof *viewports; ++i) {
+        const uint32_t vw = viewports[i][0];
+        const uint32_t vh = viewports[i][1];
+        const bool centered = vw == 800u;
+        CHECK_PIPELINE(inq_sw_fb_create(&fb, vw, vh));
+
+#define PANEL_POINT(x, y) \
+    (centered ? (x) - 112 : (x) * 640 / 1024), (centered ? (y) - 84 : (y) * 480 / 768)
+        CHECK_PIPELINE(inq_world_inv_action_btn_at(w, vw, vh, 190, 455) == INQ_INV_BTN_NONE);
+        for (int32_t cell = 0; cell < 3; ++cell) {
+            CHECK_PIPELINE(inq_world_inv_row_at(w, vw, vh, 0, PANEL_POINT(551 + 16 + cell * 32, 154 + 16))
+                           == (cell < 2 ? cell : -1));
+        }
+        for (size_t k = 0u; k < sizeof equip_hits / sizeof *equip_hits; ++k) {
+            CHECK_PIPELINE(inq_world_equip_slot_at(w, vw, vh, 0, PANEL_POINT(equip_hits[k].x, equip_hits[k].y))
+                           == equip_hits[k].slot);
+        }
+        CHECK_PIPELINE(inq_world_equip_slot_at(w, vw, vh, 0, 10, 10) == -1);
+        CHECK_PIPELINE(inq_world_inv_drop_zone_at(w, vw, vh, PANEL_POINT(250, 300)) == 2);
+        CHECK_PIPELINE(inq_world_inv_drop_zone_at(w, vw, vh, PANEL_POINT(600, 300)) == 1);
+        CHECK_PIPELINE(inq_world_inv_drop_zone_at(w, vw, vh, 10, 10) == 0);
+        inq_world_render_scene(scene, w, vw, vh, 100, 100, 1, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+
+        for (size_t k = 0u; k < sizeof book_hits / sizeof *book_hits; ++k) {
+            const int32_t *box = spellbook_anims[k].box;
+            const int32_t x = box[0] + box[2] / 2;
+            const int32_t y = box[1] + box[3] / 2;
+            CHECK_PIPELINE(inq_world_spellbook_tab_at(w, vw, vh, PANEL_POINT(x, y)) == book_hits[k]);
+        }
+        CHECK_PIPELINE(inq_world_spellbook_tab_at(w, vw, vh, 150, 455) == -1);
+        const size_t skill_count = inq_world_char_skill_count(w);
+        CHECK_PIPELINE(skill_count > 0u);
+        for (uint8_t page = 0u; page < 3u; ++page) {
+            w->spellbook_mode = page == 2u ? 1u : 0u;
+            w->spellbook_tab = page == 0u ? 0u : 1u;
+            if (page == 0u) {
+                CHECK_PIPELINE(inq_world_spell_row_at(w, vw, vh, 0, PANEL_POINT(183 + 40, 147 + 41)) == -1);
+            } else {
+                CHECK_PIPELINE(!inq_world_spellbook_train_at(w, vw, vh, PANEL_POINT(460, 160)));
+                const size_t rows = page == 2u && skill_count < 7u ? skill_count : 7u;
+                for (size_t row = 0u; row < rows; ++row) {
+                    /* The final row ends at the left page boundary. */
+                    const int32_t row_y = 147 + 21 + (int32_t)row * 65 + (row == 6u ? 16 : 20);
+                    CHECK_PIPELINE(inq_world_spell_row_at(w, vw, vh, 0, PANEL_POINT(183 + 40, row_y))
+                                   == (int32_t)row);
+                }
+            }
+            inq_world_render_scene(scene, w, vw, vh, 100, 100, 5, false, 0, NULL, NULL);
+            CHECK_PIPELINE(scene->overflow_count == 0u);
+            CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        }
+        CHECK_PIPELINE(inq_world_spellbook_detail_page_lines(w, vw, vh) > 0);
+        CHECK_PIPELINE(inq_world_spellbook_detail_max_scroll(w, vw, vh) >= 0);
+        w->spellbook_mode = 1u;
+        w->selected_skill_row = 1u;
+        CHECK_PIPELINE(inq_world_spellbook_detail_max_scroll(w, vw, vh) > 0);
+        w->spellbook_detail_scroll = 2;
+        inq_world_render_scene(scene, w, vw, vh, 100, 100, 5, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        w->spellbook_detail_scroll = 0;
+        w->selected_skill_row = 0u;
+        w->spellbook_mode = 0u;
+#undef PANEL_POINT
+
+        w->journal_tab = 0u;
+        CHECK_PIPELINE(inq_world_journal_detail_page_lines(w, vw, vh, 0) > 0);
+        CHECK_PIPELINE(inq_world_journal_detail_max_scroll(w, vw, vh, 0) > 0);
+        for (uint8_t tab = 0u; tab < 3u; ++tab) {
+            w->journal_tab = tab;
+            inq_world_render_scene(scene, w, vw, vh, 100, 100, 2, false, 0, NULL, NULL);
+            CHECK_PIPELINE(scene->overflow_count == 0u);
+            CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        }
+        inq_sw_fb_destroy(&fb);
+    }
+
+    /* Supply a synthetic atlas so the fallback text and hit testing are active. */
+    w->vfs = inq_vfs_create();
+    w->img_cache = inq_img_cache_create(4096u, 8u);
+    CHECK_PIPELINE(w->vfs != NULL && w->img_cache != NULL);
+    uint8_t atlas[54u + 16u * 12u] = { 'B', 'M' };
+    put_u32_le(atlas + 2u, sizeof atlas);
+    put_u32_le(atlas + 10u, 54u);
+    put_u32_le(atlas + 14u, 40u);
+    put_u32_le(atlas + 18u, 4u);
+    put_u32_le(atlas + 22u, 16u);
+    put_u16_le(atlas + 26u, 1u);
+    put_u16_le(atlas + 28u, 24u);
+    memset(atlas + 54u, 255, sizeof atlas - 54u);
+    char atlas_path[INQ_FMT_PATH_MAX];
+    size_t atlas_path_len;
+    uint64_t atlas_key;
+    CHECK_PIPELINE(inq_render_cache_key("local/fnt/nosferatus.bmp", true,
+                                       atlas_path, &atlas_path_len, &atlas_key));
+    CHECK_PIPELINE(inq_img_cache_put_bmp(w->img_cache, atlas_key, atlas, sizeof atlas, true)
+                   == INQ_FMT_OK);
+
+    CHECK_PIPELINE(inq_world_has_ssbook_layout(w));
+    CHECK_PIPELINE(inq_world_script_var_set(w, "$ms", "divine", 1));
+    const size_t skill_count = inq_world_char_skill_count(w);
+    bool found_identification = false;
+    bool found_smithing = false;
+    for (size_t idx = 0u; idx < skill_count; ++idx) {
+        int32_t skill_id = inq_world_skillbook_skill_id(w, idx);
+        if (skill_id == 32)
+            found_identification = true;
+        if (skill_id == 24)
+            found_smithing = true;
+    }
+    CHECK_PIPELINE(found_identification && found_smithing);
+    CHECK_PIPELINE(inq_world_skillbook_skill_id(w, 0u) == -1);
+    CHECK_PIPELINE(inq_world_skillbook_skill_id(w, skill_count) == -1);
+
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 800u, 600u));
+    w->inv_mode = 1u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 1, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    w->inv_mode = 0u;
+
+    memcpy(w->equip[INQ_EQUIP_WEAPON], "weapon_0", sizeof "weapon_0");
+    inq_world_render_scene(scene, w, 800u, 600u, 10, 10, 1, false, 0, NULL, NULL);
+    const size_t unhovered_cmds = scene->count;
+    const int32_t hover_points[][2] = {
+        { 551 + 16 - 112, 154 + 16 - 84 },
+        { 203 + 20 - 112, 321 + 40 - 84 },
+    };
+    for (size_t i = 0u; i < sizeof hover_points / sizeof *hover_points; ++i) {
+        inq_world_render_scene(scene, w, 800u, 600u, hover_points[i][0], hover_points[i][1],
+                               1, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->count > unhovered_cmds);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    }
+    w->equip[INQ_EQUIP_WEAPON][0] = '\0';
+    inq_sw_fb_destroy(&fb);
+
+    w->has_ui_gfx = false;
+    CHECK_PIPELINE(!inq_world_has_ssbook_layout(w));
+    w->spellbook_mode = 1u;
+    w->spellbook_tab = 1u;
+    w->selected_skill_row = 1u;
+    CHECK_PIPELINE(inq_world_spellbook_detail_max_scroll(w, 800u, 600u) > 0);
+    w->selected_skill_row = 2u;
+    CHECK_PIPELINE(inq_world_spellbook_detail_page_lines(w, 800u, 600u) > 0);
+    CHECK_PIPELINE(inq_world_spellbook_detail_max_scroll(w, 800u, 600u) > 0);
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 800u, 600u));
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 5, 0) > 0u);
+    CHECK_PIPELINE(!inq_world_spellbook_train_at(w, 800u, 600u, 190, 120));
+    int32_t skill_row = -1;
+    for (int32_t y = 80; y <= 250 && skill_row < 0; ++y)
+        skill_row = inq_world_spell_row_at(w, 800u, 600u, 0, 180, y);
+    CHECK_PIPELINE(skill_row == 0);
+    w->spellbook_detail_scroll = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    w->spellbook_detail_scroll = 2;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 5, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    w->spellbook_detail_scroll = 0;
+    result = 0;
+
+cleanup:
+    if (w) {
+        inq_img_cache_destroy(w->img_cache);
+        inq_vfs_destroy(w->vfs);
+        w->quests = NULL;
+        w->quest_db.items = NULL;
+        w->font_small.glyphs = NULL;
+        w->ui_gfx.children = NULL;
+        w->ui_strings.entries = NULL;
+        w->ui_strings.count = 0u;
+        w->has_ui_strings = false;
+        w->has_quest_db = false;
+        w->has_font_small = false;
+        w->has_ui_gfx = false;
+    }
+    free(scene);
+    free(w);
+    inq_sw_fb_destroy(&fb);
+    return result;
+}
+
 #undef CHECK_PIPELINE
 
 int main(void)
@@ -2756,6 +3089,7 @@ int main(void)
     CHECK(test_l309_mounted_render() == 0);
     CHECK(test_l310_input_overlay() == 0);
     CHECK(test_l401_bfi_diacritics() == 0);
+    CHECK(test_l502b_gfx_panels() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }
