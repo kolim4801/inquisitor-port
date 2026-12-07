@@ -175,6 +175,11 @@ void inq_world_render_input_overlay(struct inq_scene *scene, struct inq_world *w
 size_t inq_world_panel_visible_rows(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                     int32_t ui_screen, int32_t focus_col);
 
+uint32_t inq_world_cursor_anim_phase(const struct inq_world *world,
+                                     uint32_t vw, uint32_t vh,
+                                     int32_t cursor_x, int32_t cursor_y,
+                                     int32_t ui_screen, bool paused);
+
 void inq_world_render_scene(struct inq_scene *scene,
                             struct inq_world *world,
                             uint32_t vw, uint32_t vh,

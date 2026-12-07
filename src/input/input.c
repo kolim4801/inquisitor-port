@@ -389,8 +389,9 @@ static bool handle_mouse_event(struct inq_input_router *r, const struct inq_raw_
                 r->left_drag_active = false;
                 (void)emit_cmd_end_lifecycle(r, ev->tick, INQ_INPUT_KBM,
                                              INQ_CMD_DRAG_END, r->left_cur_x, r->left_cur_y,
-                                             0, 0, 0u);
+                                             0, 0, r->left_down_shift ? 2u : 0u);
             }
+            r->left_down_shift = (ev->mods & INQ_MOD_SHIFT) != 0u;
             r->left_down = true;
             r->left_drag_suppressed = false;
             r->left_down_x = lx;
@@ -415,12 +416,14 @@ static bool handle_mouse_event(struct inq_input_router *r, const struct inq_raw_
                 int64_t ddy = (int64_t)ly - (int64_t)r->left_down_y;
                 if (ddx * ddx + ddy * ddy >= (int64_t)INQ_MOUSE_DRAG_PX * INQ_MOUSE_DRAG_PX) {
                     if (emit_cmd_begin_lifecycle(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_BEGIN,
-                                                 r->left_down_x, r->left_down_y, 0, 0, 0u)) {
+                                                 r->left_down_x, r->left_down_y, 0, 0,
+                                                 r->left_down_shift ? 2u : 0u)) {
                         r->left_drag_active = true;
                         r->left_cur_x = r->left_down_x;
                         r->left_cur_y = r->left_down_y;
                         if (emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_MOVE,
-                                     lx, ly, (int32_t)ddx, (int32_t)ddy, 0u)) {
+                                     lx, ly, (int32_t)ddx, (int32_t)ddy,
+                                     r->left_down_shift ? 2u : 0u)) {
                             r->left_cur_x = lx;
                             r->left_cur_y = ly;
                         }
@@ -437,7 +440,7 @@ static bool handle_mouse_event(struct inq_input_router *r, const struct inq_raw_
             int32_t mdy = ly - r->left_cur_y;
             if (mdx != 0 || mdy != 0) {
                 if (emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_MOVE,
-                             lx, ly, mdx, mdy, 0u)) {
+                             lx, ly, mdx, mdy, r->left_down_shift ? 2u : 0u)) {
                     r->left_cur_x = lx;
                     r->left_cur_y = ly;
                     return true;
@@ -463,31 +466,34 @@ static bool handle_mouse_event(struct inq_input_router *r, const struct inq_raw_
     if (ev->kind == INQ_RAW_MOUSE_UP && ev->code == INQ_MOUSE_LEFT && r->left_down) {
         bool was_drag = r->left_drag_active;
         bool was_suppressed = r->left_drag_suppressed;
+        bool shift = r->left_down_shift || ((ev->mods & INQ_MOD_SHIFT) != 0u);
+        uint32_t sp = r->left_down_shift ? 2u : 0u;
+        r->left_down_shift = false;
         r->left_down = false;
         r->left_drag_active = false;
         r->left_drag_suppressed = false;
         if (was_drag) {
             return emit_cmd_end_lifecycle(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_END,
-                                          lx, ly, lx - r->left_cur_x, ly - r->left_cur_y, 0u);
+                                          lx, ly, lx - r->left_cur_x, ly - r->left_cur_y, sp);
         }
         if (was_suppressed) return true;
         int64_t ddx = (int64_t)lx - (int64_t)r->left_down_x;
         int64_t ddy = (int64_t)ly - (int64_t)r->left_down_y;
         if (ddx * ddx + ddy * ddy >= (int64_t)INQ_MOUSE_DRAG_PX * INQ_MOUSE_DRAG_PX) {
             if (emit_cmd_begin_lifecycle(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_BEGIN,
-                                         r->left_down_x, r->left_down_y, 0, 0, 0u)) {
+                                         r->left_down_x, r->left_down_y, 0, 0, sp)) {
                 r->left_drag_active = true;
                 bool moved = emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_MOVE,
-                                      lx, ly, (int32_t)ddx, (int32_t)ddy, 0u);
+                                      lx, ly, (int32_t)ddx, (int32_t)ddy, sp);
                 r->left_drag_active = false;
                 return emit_cmd_end_lifecycle(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_END,
                                               lx, ly, moved ? 0 : (int32_t)ddx,
-                                              moved ? 0 : (int32_t)ddy, 0u);
+                                              moved ? 0 : (int32_t)ddy, sp);
             }
             return true;
         }
         return emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_PRIMARY_ACTION,
-                        lx, ly, 0, 0, r->ui_mode ? 1u : 0u);
+                        lx, ly, 0, 0, (r->ui_mode ? 1u : 0u) | (shift ? 2u : 0u));
     }
     return true;
 }
@@ -730,7 +736,8 @@ bool inq_input_push_raw(struct inq_input_router *r, const struct inq_raw_event *
         if (r->left_drag_active) {
             r->left_drag_active = false;
             (void)emit_cmd_end_lifecycle(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_END,
-                                         r->left_cur_x, r->left_cur_y, 0, 0, 0u);
+                                         r->left_cur_x, r->left_cur_y, 0, 0,
+                                         r->left_down_shift ? 2u : 0u);
         }
         r->left_down = false;
         r->left_drag_suppressed = false;
@@ -1380,6 +1387,7 @@ bool inq_input_feed_sdl_event(struct inq_input_router *r, const void *sdl_event_
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
         raw.kind = (ev->type == SDL_MOUSEBUTTONDOWN) ? INQ_RAW_MOUSE_DOWN : INQ_RAW_MOUSE_UP;
+        raw.mods = (SDL_GetModState() & KMOD_SHIFT) ? INQ_MOD_SHIFT : 0u;
         raw.is_synthetic_touch_mouse = (ev->button.which == SDL_TOUCH_MOUSEID);
         raw.x = ev->button.x;
         raw.y = ev->button.y;

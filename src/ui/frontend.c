@@ -2081,7 +2081,7 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         return false;
     struct inq_rect_i32 fit = inq_fe_calc_menu_fit(vw, vh);
     if ((cmd->kind == INQ_CMD_PRIMARY_ACTION || cmd->kind == INQ_CMD_SECONDARY_ACTION) &&
-        !cmd->param)
+        !(cmd->param & 1u))
         return false;
     if (fe->confirm_kind != FE_CONFIRM_NONE)
         return apply_confirm_cmd(fe, cmd, fit, out_action);

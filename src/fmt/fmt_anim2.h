@@ -35,6 +35,7 @@ struct inq_lp2_base_frame {
 struct inq_lp2_base_slot {
     bool present;
     uint32_t anim_ver, frame_count;
+    int32_t box_x, box_y, box_w, box_h;
     struct inq_lp2_base_frame *frames;
 };
 
@@ -52,6 +53,8 @@ struct inq_lp2_equip_tail {
 
 struct inq_lp2 {
     bool is_base_char;
+    bool has_step_deltas;
+    int32_t step_dx[8], step_dy[8];
     uint32_t version, tail_off, frame_count;
     struct inq_lp2_frame_desc *frames;
     struct inq_lp2_base_slot *base_slots;

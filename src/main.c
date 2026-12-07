@@ -160,6 +160,9 @@ struct visual_snapshot {
     char world_player_name[32];
     bool world_moving;
     uint32_t world_anim_frame;
+    uint32_t world_cursor_phase;
+    uint8_t world_anim_mode;
+    uint8_t world_cached_anim_src;
     uint64_t world_vis_anim_hash;
     int32_t world_cam_x;
     int32_t world_cam_y;
@@ -454,6 +457,12 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
         snprintf(v.world_player_name, sizeof v.world_player_name, "%s", ctx->world->player_name);
         v.world_moving = ctx->world->player_moving;
         v.world_anim_frame = ctx->world->anim_frame;
+        v.world_cursor_phase = inq_world_cursor_anim_phase(
+            ctx->world, ctx->cfg->width, ctx->cfg->height,
+            ctx->router->cursor_x, ctx->router->cursor_y, ctx->ui_screen,
+            ctx->static_menu_mode || ctx->manual_paused);
+        v.world_anim_mode = ctx->world->player_anim_mode;
+        v.world_cached_anim_src = ctx->world->cached_anim_src;
         v.world_vis_anim_hash = inq_world_visible_anim_hash(ctx->world, ctx->cfg->width, ctx->cfg->height);
         v.world_cam_x = ctx->world->cam_x;
         v.world_cam_y = ctx->world->cam_y;
@@ -521,6 +530,9 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_portrait_index != b->world_portrait_index ||
           strcmp(a->world_player_name, b->world_player_name) != 0 ||
           a->world_anim_frame != b->world_anim_frame ||
+          a->world_cursor_phase != b->world_cursor_phase ||
+          a->world_anim_mode != b->world_anim_mode ||
+          a->world_cached_anim_src != b->world_cached_anim_src ||
           a->world_vis_anim_hash != b->world_vis_anim_hash ||
           a->world_cam_x != b->world_cam_x || a->world_cam_y != b->world_cam_y ||
           a->world_log_seq != b->world_log_seq || a->world_log_scroll != b->world_log_scroll ||
@@ -2821,6 +2833,13 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     }
     case INQ_CMD_DRAG_BEGIN: {
+        if (w && ctx->ui_screen == 0 && !w->dlg.active &&
+            !ctx->manual_paused && !ctx->static_menu_mode) {
+            struct inq_input_cmd mcmd = *cmd;
+            mcmd.kind = (cmd->param & 2u) != 0u ? INQ_CMD_PRIMARY_ACTION : INQ_CMD_MOVE_TO;
+            (void)inq_world_apply_cmd(w, &mcmd, ctx->cfg->width, ctx->cfg->height);
+            break;
+        }
         clear_ui_drag(ctx);
         ctx->drag_active = true;
         ctx->drag_x = cmd->x;
@@ -2888,11 +2907,30 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     }
     case INQ_CMD_DRAG_MOVE:
+        if (w && ctx->ui_screen == 0 && !w->dlg.active &&
+            !ctx->manual_paused && !ctx->static_menu_mode) {
+            if ((cmd->param & 2u) != 0u)
+                break;
+            struct inq_input_cmd mcmd = *cmd;
+            mcmd.kind = INQ_CMD_MOVE_TO;
+            (void)inq_world_apply_cmd(w, &mcmd, ctx->cfg->width, ctx->cfg->height);
+            break;
+        }
         ctx->drag_active = true;
         ctx->drag_x = cmd->x;
         ctx->drag_y = cmd->y;
         break;
     case INQ_CMD_DRAG_END: {
+        if (w && ctx->ui_screen == 0 && !w->dlg.active &&
+            !ctx->manual_paused && !ctx->static_menu_mode &&
+            ((cmd->param & 2u) != 0u || !ctx->drag_active)) {
+            if ((cmd->param & 2u) == 0u) {
+                struct inq_input_cmd mcmd = *cmd;
+                mcmd.kind = INQ_CMD_MOVE_TO;
+                (void)inq_world_apply_cmd(w, &mcmd, ctx->cfg->width, ctx->cfg->height);
+            }
+            break;
+        }
         int32_t drag_index = ctx->drag_index;
         if (w && ctx->drag_active && ctx->drag_kind != UI_DRAG_NONE && drag_index >= 0) {
             uint32_t vw = ctx->cfg->width;
@@ -2985,7 +3023,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     }
     case INQ_CMD_PRIMARY_ACTION:
-        if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+        if (is_ui_overlay_open(ctx) && (cmd->param & 1u) != 0u) {
             if (ctx->world && ctx->ui_screen == 8) {
                 dismiss_world_overlay(ctx);
                 break;
@@ -3377,7 +3415,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         }
         break;
     case INQ_CMD_SECONDARY_ACTION:
-        if (is_ui_overlay_open(ctx) && cmd->param != 0u) {
+        if (is_ui_overlay_open(ctx) && (cmd->param & 1u) != 0u) {
             if (ctx->world && ctx->ui_screen == 1) {
                 int32_t row = inq_world_inv_row_at(ctx->world, ctx->cfg->width,
                                                    ctx->cfg->height, ctx->scroll_offset,
@@ -4039,7 +4077,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
 
     if (!is_ui_cmd(cmd->kind) &&
         !((cmd->kind == INQ_CMD_PRIMARY_ACTION || cmd->kind == INQ_CMD_SECONDARY_ACTION) &&
-          cmd->param != 0u) &&
+          (cmd->param & 1u) != 0u) &&
         cmd->kind != INQ_CMD_PAUSE_TOGGLE && cmd->kind != INQ_CMD_HOTBAR_SLOT)
         return;
 
@@ -4262,7 +4300,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
             } else if (is_ui_cmd(cmd.kind) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
                          cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
-                        cmd.param != 0u)) {
+                        (cmd.param & 1u) != 0u)) {
                 apply_ui_view_cmd(ctx, &cmd);
             }
             sync_overlay_state(ctx, at_time_ns);
@@ -4319,7 +4357,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                         (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
                          cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
-                        cmd.param != 0u)) {
+                        (cmd.param & 1u) != 0u)) {
                 apply_ui_view_cmd(ctx, &cmd);
                 sync_overlay_state(ctx, at_time_ns);
             }
@@ -4328,7 +4366,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
             ctx->reconcile_pad_on_resume = false;
             ctx->has_resume_move = false;
             if ((cmd.kind == INQ_CMD_PRIMARY_ACTION || cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
-                cmd.param != 0u)
+                (cmd.param & 1u) != 0u)
                 continue;
             if (ctx->world && cmd.kind == INQ_CMD_PRIMARY_ACTION && cmd.source == INQ_INPUT_TOUCH) {
                 int32_t tbtn = inq_world_touch_btn_at(ctx->cfg->width, ctx->cfg->height,

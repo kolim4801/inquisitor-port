@@ -185,6 +185,10 @@ static enum inq_fmt_err parse_base_slot(const uint8_t *buf, size_t len, size_t *
     slot->anim_ver = inq_u32le(buf + p + 4);
     if (slot->anim_ver != 1)
         return INQ_FMT_ERR_UNSUPPORTED;
+    slot->box_x = inq_i32le(buf + p + 8);
+    slot->box_y = inq_i32le(buf + p + 12);
+    slot->box_w = inq_i32le(buf + p + 16);
+    slot->box_h = inq_i32le(buf + p + 20);
     uint32_t count = inq_u32le(buf + p + 38);
     if (count > INQ_LP2_MAX_FRAMES)
         return INQ_FMT_ERR_OVERFLOW;
@@ -251,6 +255,13 @@ static enum inq_fmt_err parse_base_tail(const uint8_t *buf, size_t len,
     for (size_t i = 0; i < sizeof fixed_bytes / sizeof *fixed_bytes; ++i) {
         if (fixed_bytes[i] > len - pos)
             return INQ_FMT_ERR_TRUNCATED;
+        if (i == 0u) {
+            for (size_t d = 0u; d < 8u; ++d) {
+                lp2->step_dx[d] = inq_i32le(buf + pos + d * 4u);
+                lp2->step_dy[d] = inq_i32le(buf + pos + 32u + d * 4u);
+            }
+            lp2->has_step_deltas = true;
+        }
         pos += fixed_bytes[i];
         enum inq_fmt_err err = read_list8(buf, len, &pos, NULL, NULL);
         if (err != INQ_FMT_OK)

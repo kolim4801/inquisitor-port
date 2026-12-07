@@ -21,6 +21,8 @@
 #define INQ_WORLD_MAX_CHRS 96u
 #define INQ_WORLD_MAX_INVENTORY 64u
 #define INQ_WORLD_MAX_LP2_LAYERS 4u
+#define INQ_LP2_REF_COUNT 7u
+#define INQ_LP2_EXTRA_LAYERS 5u
 #define INQ_WORLD_DIM_CACHE_SIZE 256u
 #define INQ_WORLD_PATH_MAX 256u
 
@@ -36,6 +38,24 @@ enum inq_player_class {
     INQ_CLASS_COUNT   = 3
 };
 enum { INQ_WORLD_CLASS_SPELLS = INQ_WORLD_PALADIN_SPELLS };
+
+enum inq_player_anim_mode {
+    INQ_PANIM_IDLE = 0,        /* rk=0 G10 */
+    INQ_PANIM_WALK_START,      /* rk=0 G0 */
+    INQ_PANIM_WALK_A,          /* rk=0 G1 */
+    INQ_PANIM_WALK_B,          /* rk=0 G2 */
+    INQ_PANIM_WALK_STOP_A,     /* rk=0 G3 */
+    INQ_PANIM_WALK_STOP_B,     /* rk=0 G4 */
+    INQ_PANIM_FIGHT_DRAW,      /* rk=1 G5 */
+    INQ_PANIM_FIGHT_IDLE,      /* rk=1 G11 */
+    INQ_PANIM_ATTACK1,         /* rk=2 G6 */
+    INQ_PANIM_ATTACK2,         /* rk=3 G7 */
+    INQ_PANIM_LATTACK,         /* rk=4 G6 */
+    INQ_PANIM_SPELL1,          /* rk=5 G6 */
+    INQ_PANIM_SPELL2,          /* rk=6 G7 */
+    INQ_PANIM_HIT,             /* rk=1 G8 */
+    INQ_PANIM_DEATH            /* rk=1 G9 */
+};
 
 struct inq_world_create_opts {
     const char *level_name;
@@ -170,6 +190,12 @@ struct inq_world_lp2_layer {
     size_t raw_len;
     struct inq_lp2 lp2;
     bool loaded;
+};
+
+struct inq_world_lp2_action {
+    bool attempted;
+    bool loaded;
+    struct inq_world_lp2_layer layers[INQ_WORLD_MAX_LP2_LAYERS + INQ_LP2_EXTRA_LAYERS];
 };
 
 struct inq_world_chr_entry {
@@ -522,6 +548,14 @@ struct inq_world {
     uint32_t cached_slot;
     uint32_t cached_frame;
     bool cached_valid;
+    struct inq_world_lp2_layer lp2_extra[INQ_LP2_EXTRA_LAYERS];
+    struct inq_world_lp2_action lp2_actions[INQ_LP2_REF_COUNT];
+    uint8_t player_anim_mode;
+    uint8_t player_anim_next_atk;
+    uint8_t player_walk_leg;
+    uint8_t cached_anim_src;
+    uint32_t player_idle_wait_ms;
+    bool player_ranged_weapon;
     struct inq_world_dim_entry dim_cache[INQ_WORLD_DIM_CACHE_SIZE];
     struct inq_world_chr_entry chrs[INQ_WORLD_MAX_CHRS];
     size_t chr_count;
@@ -1110,13 +1144,19 @@ void inq_world_combat_default_stats(enum inq_player_class cls,
 void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount);
 void inq_world_combat_tick(struct inq_world *w);
 bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index);
+bool inq_world_combat_attack_in_place(struct inq_world *w, int32_t world_x, int32_t world_y);
 void inq_world_combat_set_hostile(struct inq_world *w, size_t npc_index, bool group);
-bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, enum inq_player_class cls,
+bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, const struct inq_itm_db *itm_db,
+                                      enum inq_player_class cls,
                                       const char equip[INQ_EQUIP_COUNT][64],
                                       struct inq_world_lp2_layer out_layers[3]);
 void inq_world_combat_commit_player_lp2(struct inq_world *w, struct inq_world_lp2_layer staged[3]);
 void inq_world_combat_free_staged_lp2(struct inq_world_lp2_layer staged[3]);
 bool inq_world_combat_reload_player_lp2(struct inq_world *w);
+void inq_world_combat_free_player_lp2_extras(struct inq_world *w);
+void inq_world_combat_reload_extra_lp2(struct inq_world *w);
+const struct inq_world_lp2_action *inq_world_combat_ensure_lp2_action(struct inq_world *w, uint8_t rk);
+void inq_world_trigger_player_anim(struct inq_world *w, enum inq_player_anim_mode mode);
 bool inq_world_combat_npc_is_dead_delta(const struct inq_world *w, size_t map_index);
 bool inq_world_combat_record_death_delta(struct inq_world *w, size_t map_index);
 bool inq_world_combat_has_nondefault_state(const struct inq_world *w);

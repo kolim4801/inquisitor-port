@@ -15,6 +15,7 @@ const char *inq_input_name(void);
 unsigned int inq_input_api_version(void);
 
 #define INQ_INPUT_QUEUE_CAP 256u
+#define INQ_MOD_SHIFT 1u
 #define INQ_MAX_TOUCH_FINGERS 8u
 #define INQ_TOUCH_DRAG_PX 12
 #define INQ_MOUSE_DRAG_PX 8
@@ -166,6 +167,7 @@ struct inq_raw_event {
     int32_t pad_id;
     int16_t axis_val;
     uint32_t code;
+    uint32_t mods;
 };
 
 struct inq_input_viewport {
@@ -213,6 +215,7 @@ struct inq_input_router {
     int16_t pad_deadzone;
     uint32_t active_hotbar_slot;
     bool left_down;
+    bool left_down_shift;
     bool left_drag_active;
     bool left_drag_suppressed;
     int32_t left_down_x;

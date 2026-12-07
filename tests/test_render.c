@@ -815,7 +815,19 @@ static int test_world_render_npc_and_panels(void)
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
     uint64_t d_walk = inq_sw_fb_digest(&fb);
-    CHECK_PIPELINE(d_idle != d_walk);
+    /* Compact CHRs walk in slot d, whose first frame also supplies idle. */
+    CHECK_PIPELINE(d_idle == d_walk);
+    struct inq_ani_frame compact_walk[] = { idle, walk };
+    chr->slots[6].ani.frames = compact_walk;
+    chr->slots[6].ani.frame_count = 2u;
+    uint64_t compact_phase0 = inq_world_visible_anim_hash(w, 800u, 600u);
+    w->tick = 4u;
+    CHECK_PIPELINE(inq_world_visible_anim_hash(w, 800u, 600u) != compact_phase0);
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(inq_sw_fb_digest(&fb) != d_walk);
+    w->tick = 0u;
 
     chr->slots[6].ani.frames = loiter_frames;
     chr->slots[6].ani.frame_count = 2u;
@@ -3105,7 +3117,7 @@ static int test_l503_fast_paths_and_anim_hash(void)
 
     w->level_gfx.anims = NULL;
     w->level_gfx.anim_count = 0u;
-    struct inq_chr_slot chr_slots[16];
+    struct inq_chr_slot chr_slots[64];
     memset(chr_slots, 0, sizeof chr_slots);
     static const char *const walk_paths[2] = { "walk0.tga", "walk1.tga" };
     static const char *const idle_paths[1] = { "idle0.tga" };
@@ -3116,7 +3128,7 @@ static int test_l503_fast_paths_and_anim_hash(void)
     chr_slots[8].paths = (char **)walk_paths;
     chr_slots[8].path_count = 2u;
     w->chr_count = 1u;
-    w->chrs[0].chr.slot_count = 16u;
+    w->chrs[0].chr.slot_count = 64u;
     w->chrs[0].chr.slots = chr_slots;
     w->npc_count = 1u;
     w->npcs[0].chr_index = 0;
@@ -3301,6 +3313,176 @@ cleanup:
     return result;
 }
 
+static int test_npc_combat_flyer_and_pill_layout(void)
+{
+    const char *gd = getenv("INQ_GAMEDATA");
+    if (!gd || !gd[0]) gd = getenv("INQUISITOR_GAMEDATA");
+    if (!gd || !gd[0]) return 0;
+
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_scene *scene = malloc(sizeof *scene);
+    struct inq_sw_fb baseline = { 0 };
+    struct inq_sw_fb fb = { 0 };
+    uint8_t *raw = NULL;
+    CHECK_PIPELINE(w != NULL && scene != NULL);
+    CHECK_PIPELINE(inq_world_init(w, gd, "kes1a", false, 0, 0, 800u, 600u));
+    CHECK_PIPELINE(inq_sw_fb_create(&baseline, 800u, 600u));
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 800u, 600u));
+    CHECK_PIPELINE(w->has_portrait && inq_world_main_hud(w) != NULL);
+
+    w->stealth_active = false;
+    w->run_mode = false;
+    inq_world_render_scene(scene, w, 800u, 600u, 0, 0, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&baseline, scene));
+    w->stealth_active = true;
+    w->run_mode = true;
+    inq_world_render_scene(scene, w, 800u, 600u, 0, 0, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    for (uint32_t y = 14u; y <= 34u; ++y) {
+        size_t off = ((size_t)y * fb.w + 20u) * 4u;
+        CHECK_PIPELINE(memcmp(baseline.rgba + off, fb.rgba + off, 51u * 4u) == 0);
+    }
+    bool pill_changed = false;
+    for (uint32_t y = 14u; y <= 32u; ++y) {
+        size_t off = ((size_t)y * fb.w + 96u) * 4u;
+        if (memcmp(baseline.rgba + off, fb.rgba + off, 105u * 4u) != 0)
+            pill_changed = true;
+    }
+    CHECK_PIPELINE(pill_changed);
+
+    /* Keep the mounted assets, but remove scenery, HUD and other actors so
+     * digest differences can only come from the test NPC's animation. */
+    w->stealth_active = false;
+    w->run_mode = false;
+    w->cam_x = 0;
+    w->cam_y = 0;
+    w->tick = 0u;
+    w->player_x = -10000;
+    w->player_y = -10000;
+    inq_lgfx_free(&w->level_gfx);
+    w->has_level_gfx = false;
+    inq_lgfx_free(&w->ui_gfx);
+    w->has_ui_gfx = false;
+    w->object_count = 0u;
+    w->ground_item_count = 0u;
+    w->npc_count = 0u;
+    inq_world_render_scene(scene, w, 800u, 600u, 0, 0, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&baseline, scene));
+    const uint64_t empty_digest = inq_sw_fb_digest(&baseline);
+
+    static const char *const chr_names[] = { "bandita01", "bat01" };
+    static const uint8_t states[] = {
+        INQ_NPC_IDLE, INQ_NPC_ATTACK, INQ_NPC_HIT, INQ_NPC_DEAD
+    };
+    int32_t chr_indices[2];
+    for (size_t c = 0u; c < 2u; ++c) {
+        char path[INQ_FMT_PATH_MAX];
+        int len = snprintf(path, sizeof path, "animations/%s.chr", chr_names[c]);
+        CHECK_PIPELINE(len >= 0 && (size_t)len < sizeof path);
+        CHECK_PIPELINE(w->chr_count < INQ_WORLD_MAX_CHRS);
+        size_t raw_len = 0u;
+        CHECK_PIPELINE(inq_vfs_read_alloc(w->vfs, path, &raw, &raw_len) == INQ_VFS_OK);
+        chr_indices[c] = (int32_t)w->chr_count++;
+        struct inq_world_chr_entry *entry = &w->chrs[chr_indices[c]];
+        CHECK_PIPELINE(inq_chr_parse(raw, raw_len, &entry->chr) == INQ_FMT_OK);
+        free(raw);
+        raw = NULL;
+        entry->loaded = true;
+        (void)snprintf(entry->name, sizeof entry->name, "%s", chr_names[c]);
+    }
+
+    w->npc_count = 1u;
+    struct inq_world_npc *npc = &w->npcs[0];
+    *npc = (struct inq_world_npc){
+        .x = 400, .y = 350, .chr_index = chr_indices[0], .dir = 0u
+    };
+    /* G6 attack and G8 hit frame 5 distinguish mid-swing/recoil from idle. */
+    w->tick = 15u;
+    uint64_t digests[4];
+    for (size_t s = 0u; s < 4u; ++s) {
+        npc->combat_state = states[s];
+        /* Keep dead/hostile/HP fixed: disappearance or a health bar
+         * must not masquerade as selecting a different combat frame. */
+        inq_world_render_scene(scene, w, 800u, 600u, 0, 0, 0, false, 0, NULL, NULL);
+        CHECK_PIPELINE(scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+        digests[s] = inq_sw_fb_digest(&fb);
+        CHECK_PIPELINE(digests[s] != empty_digest);
+        for (size_t prev = 0u; prev < s; ++prev)
+            CHECK_PIPELINE(digests[s] != digests[prev]);
+    }
+
+    /* Verify the flyer's idle height separately from humanoid combat states. */
+    w->tick = 0u;
+    npc->chr_index = chr_indices[1];
+    npc->combat_state = INQ_NPC_IDLE;
+    CHECK_PIPELINE(w->chrs[npc->chr_index].loaded);
+    const struct inq_chr *flyer = &w->chrs[npc->chr_index].chr;
+    CHECK_PIPELINE(flyer->slot_count > 0u);
+    const struct inq_chr_slot *idle = &flyer->slots[0];
+    for (size_t s = 0u; s < flyer->slot_count; s += 8u) {
+        const struct inq_chr_slot *slot = &flyer->slots[s];
+        if (!slot->present) continue;
+        bool found = false;
+        for (size_t f = 0u; f < slot->ani.frame_count; ++f) {
+            const char *path = slot->ani.frames[f].path;
+            if (strstr(path, "loiter") && !strstr(path, "loiterfp"))
+                found = true;
+        }
+        if (found) {
+            idle = slot;
+            break;
+        }
+    }
+    CHECK_PIPELINE(idle->present && idle->ani.frame_count > 0u);
+    CHECK_PIPELINE((int64_t)idle->ani.box[1] + idle->ani.box[3] <= -5);
+    const int32_t sy = npc->y - w->cam_y;
+    const int64_t expected_y = (int64_t)sy + idle->ani.box[1] + idle->ani.frames[0].dy;
+    inq_world_render_scene(scene, w, 800u, 600u, 0, 0, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    bool saw_flyer = false;
+    for (uint32_t i = 0u; i < scene->count; ++i) {
+        const struct inq_draw_cmd *cmd = &scene->cmds[i];
+        if (cmd->kind == INQ_DRAW_SPRITE && cmd->layer == 1u &&
+            cmd->y_sort_key == npc->y) {
+            CHECK_PIPELINE(cmd->dst.y == expected_y);
+            saw_flyer = true;
+        }
+    }
+    CHECK_PIPELINE(saw_flyer);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint32_t min_y = fb.h;
+    for (uint32_t y = 0u; y < fb.h; ++y) {
+        for (uint32_t x = 200u; x < 600u; ++x) {
+            size_t off = ((size_t)y * fb.w + x) * 4u;
+            const uint8_t *p = fb.rgba + off;
+            const uint8_t *bg = baseline.rgba + off;
+            /* Shadows only darken; count lit sprite pixels above the flat background. */
+            if ((p[0] > bg[0] || p[1] > bg[1] || p[2] > bg[2]) && y < min_y)
+                min_y = y;
+        }
+    }
+    CHECK_PIPELINE(min_y < fb.h);
+    CHECK_PIPELINE((int64_t)min_y >= expected_y);
+    CHECK_PIPELINE((int32_t)min_y < sy - 20);
+    result = 0;
+
+cleanup:
+    free(raw);
+    free(scene); /* inq_scene owns no allocations; there is no scene destroy API. */
+    inq_sw_fb_destroy(&baseline);
+    inq_sw_fb_destroy(&fb);
+    if (w) {
+        inq_world_destroy(w);
+        free(w);
+    }
+    return result;
+}
+
 #undef CHECK_PIPELINE
 
 int main(void)
@@ -3446,6 +3628,7 @@ int main(void)
     CHECK(test_l502b_gfx_panels() == 0);
     CHECK(test_l503_fast_paths_and_anim_hash() == 0);
     CHECK(test_l503_modal_visual_fixes() == 0);
+    CHECK(test_npc_combat_flyer_and_pill_layout() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

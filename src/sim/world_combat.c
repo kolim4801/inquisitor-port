@@ -243,6 +243,7 @@ void inq_world_combat_free_data(struct inq_world *w)
 {
     if (!w)
         return;
+    inq_world_combat_free_player_lp2_extras(w);
     inq_itm_free(&w->itm_db);
     inq_proj_details_free(&w->proj_db);
     inq_spell_names_free(&w->spell_names);
@@ -380,14 +381,14 @@ void inq_world_combat_free_staged_lp2(struct inq_world_lp2_layer staged[3])
         free_layer(&staged[i]);
 }
 
-static bool load_lp2_layer(struct inq_vfs *vfs, const char *path,
+static bool load_lp2_layer(struct inq_vfs *vfs, const char *path, bool is_base,
                            struct inq_world_lp2_layer *layer)
 {
     enum inq_vfs_error verr = inq_vfs_read_alloc(vfs, path, &layer->raw, &layer->raw_len);
     if (verr == INQ_VFS_ERR_NOT_FOUND)
         return true;
     if (verr == INQ_VFS_OK &&
-        inq_lp2_parse(layer->raw, layer->raw_len, false, &layer->lp2) == INQ_FMT_OK) {
+        inq_lp2_parse(layer->raw, layer->raw_len, is_base, &layer->lp2) == INQ_FMT_OK) {
         layer->loaded = true;
         return true;
     }
@@ -395,7 +396,60 @@ static bool load_lp2_layer(struct inq_vfs *vfs, const char *path,
     return false;
 }
 
-bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, enum inq_player_class cls,
+static bool player_lp2_path(char *path, size_t cap, const char *class_dir,
+                            const char *stem, const char *suffix)
+{
+    int n = snprintf(path, cap, "animations/hlavni_postavy/%s/%s-%s.lp2",
+                     class_dir, stem, suffix);
+    if (n < 0 || (size_t)n >= cap)
+        return false;
+    lowercase(path);
+    return true;
+}
+
+static bool equip_lp2_stem(const char id[64], char stem[80])
+{
+    if (!memchr(id, '\0', 64u) || !safe_asset_segment(id))
+        return false;
+    int n = snprintf(stem, 80u, "%s_v1_k1", id);
+    return n >= 0 && n < 80;
+}
+
+static bool player_lp2_exists(struct inq_vfs *vfs, const char *class_dir,
+                              const char *stem, const char *suffix)
+{
+    char path[INQ_VFS_PATH_MAX];
+    return player_lp2_path(path, sizeof path, class_dir, stem, suffix) &&
+           inq_vfs_exists(vfs, path);
+}
+
+static bool resolve_equip_lp2_stem(struct inq_vfs *vfs, const struct inq_itm_db *itm_db,
+                                   const char *class_dir, const char id[64],
+                                   const char *suffix, char out_stem[80])
+{
+    out_stem[0] = '\0';
+    if (!id[0] || !memchr(id, '\0', 64u) || !safe_asset_segment(id))
+        return false;
+    if (equip_lp2_stem(id, out_stem) &&
+        player_lp2_exists(vfs, class_dir, out_stem, suffix))
+        return true;
+    const struct inq_item_def *def = itm_db ? inq_itm_find(itm_db, id) : NULL;
+    if (def && def->picture1[0] && memchr(def->picture1, '\0', sizeof def->picture1)) {
+        const char *pic = def->picture1;
+        if ((pic[0] == 'i' || pic[0] == 'I') && pic[1] == '_')
+            pic += 2;
+        if (safe_asset_segment(pic) && strlen(pic) < 64u) {
+            int n = snprintf(out_stem, 80u, "%s_v1_k1", pic);
+            if (n >= 0 && n < 80 && player_lp2_exists(vfs, class_dir, out_stem, suffix))
+                return true;
+        }
+    }
+    out_stem[0] = '\0';
+    return false;
+}
+
+bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, const struct inq_itm_db *itm_db,
+                                      enum inq_player_class cls,
                                       const char equip[INQ_EQUIP_COUNT][64],
                                       struct inq_world_lp2_layer out_layers[3])
 {
@@ -409,18 +463,22 @@ bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, enum inq_player_clas
         if (id[0]) {
             if (!memchr(id, '\0', sizeof equip[i]) || !safe_asset_segment(id))
                 goto fail;
-            char path[INQ_VFS_PATH_MAX];
-            int n = snprintf(path, sizeof path,
-                             "animations/hlavni_postavy/%s/%s_v1_k1-noweap-walk.lp2", class_dir, id);
-            if (n < 0 || (size_t)n >= sizeof path)
-                goto fail;
-            lowercase(path);
-            if (!load_lp2_layer(vfs, path, candidate))
-                goto fail;
+            char stem[80];
+            if (resolve_equip_lp2_stem(vfs, itm_db, class_dir, id, "noweap-walk", stem)) {
+                char path[INQ_VFS_PATH_MAX];
+                if (!player_lp2_path(path, sizeof path, class_dir, stem, "noweap-walk") ||
+                    !load_lp2_layer(vfs, path, false, candidate))
+                    goto fail;
+            }
         }
         if (cls == INQ_CLASS_PALADIN && !candidate->loaded && i == INQ_EQUIP_ARMOR &&
             !load_lp2_layer(vfs, "animations/hlavni_postavy/paladin/zasteranormal-noweap-walk.lp2",
-                            candidate))
+                            false, candidate))
+            goto fail;
+        if (cls == INQ_CLASS_PRIEST && !candidate->loaded &&
+            i == INQ_EQUIP_ARMOR &&
+            !load_lp2_layer(vfs, "animations/hlavni_postavy/knez/suknenormal-noweap-walk.lp2",
+                            false, candidate))
             goto fail;
     }
     return true;
@@ -428,6 +486,162 @@ bool inq_world_combat_stage_player_lp2(struct inq_vfs *vfs, enum inq_player_clas
 fail:
     inq_world_combat_free_staged_lp2(out_layers);
     return false;
+}
+
+static void resolve_action_suffix(struct inq_vfs *vfs, const struct inq_itm_db *itm_db,
+                                   const char *class_dir,
+                                   const char weapon[64], uint8_t rk, char suffix[32])
+{
+    static const char *const actions[INQ_LP2_REF_COUNT] = {
+        NULL, "fight", "sattack1", "sattack2", "lattack", "spell1", "spell2"
+    };
+    char stem[80];
+    if (weapon[0] && memchr(weapon, '\0', 64u) && safe_asset_segment(weapon)) {
+        for (unsigned i = 1u; i <= 8u; ++i) {
+            (void)snprintf(suffix, 32u, "weapon%u-%s", i, actions[rk]);
+            if (resolve_equip_lp2_stem(vfs, itm_db, class_dir, weapon, suffix, stem) &&
+                player_lp2_exists(vfs, class_dir, "base_char", suffix))
+                return;
+        }
+    }
+    (void)snprintf(suffix, 32u, "%s-%s", rk == 4u ? "weapon6" : "noweap", actions[rk]);
+}
+
+static bool detect_ranged_weapon(struct inq_vfs *vfs, const struct inq_itm_db *itm_db,
+                                  const char *class_dir,
+                                  const char weapon[64])
+{
+    char stem[80];
+    if (!resolve_equip_lp2_stem(vfs, itm_db, class_dir, weapon, "weapon6-lattack", stem) &&
+        !resolve_equip_lp2_stem(vfs, itm_db, class_dir, weapon, "weapon8-lattack", stem))
+        return false;
+    if (resolve_equip_lp2_stem(vfs, itm_db, class_dir, weapon, "noweap-sattack1", stem))
+        return false;
+    for (unsigned i = 1u; i <= 8u; ++i) {
+        char suffix[32];
+        (void)snprintf(suffix, sizeof suffix, "weapon%u-sattack1", i);
+        if (resolve_equip_lp2_stem(vfs, itm_db, class_dir, weapon, suffix, stem))
+            return false;
+    }
+    return true;
+}
+
+static void load_player_lp2(struct inq_vfs *vfs, const char *class_dir,
+                             const char *stem, const char *suffix, bool is_base,
+                             struct inq_world_lp2_layer *layer)
+{
+    char path[INQ_VFS_PATH_MAX];
+    if (player_lp2_path(path, sizeof path, class_dir, stem, suffix))
+        (void)load_lp2_layer(vfs, path, is_base, layer);
+}
+
+static void load_equipped_lp2(struct inq_vfs *vfs, const struct inq_itm_db *itm_db,
+                               const char *class_dir,
+                               const char id[64], const char *suffix,
+                               struct inq_world_lp2_layer *layer)
+{
+    char stem[80];
+    if (resolve_equip_lp2_stem(vfs, itm_db, class_dir, id, suffix, stem))
+        load_player_lp2(vfs, class_dir, stem, suffix, false, layer);
+}
+
+void inq_world_combat_free_player_lp2_extras(struct inq_world *w)
+{
+    if (!w)
+        return;
+    for (size_t i = 0u; i < INQ_LP2_EXTRA_LAYERS; ++i)
+        free_layer(&w->lp2_extra[i]);
+    for (size_t rk = 0u; rk < INQ_LP2_REF_COUNT; ++rk) {
+        struct inq_world_lp2_action *action = &w->lp2_actions[rk];
+        for (size_t i = 0u; i < INQ_WORLD_MAX_LP2_LAYERS + INQ_LP2_EXTRA_LAYERS; ++i)
+            free_layer(&action->layers[i]);
+        action->attempted = false;
+        action->loaded = false;
+    }
+    w->player_ranged_weapon = false;
+    w->cached_anim_src = 0u;
+    w->cached_valid = false;
+}
+
+void inq_world_combat_reload_extra_lp2(struct inq_world *w)
+{
+    if (!w)
+        return;
+    inq_world_combat_free_player_lp2_extras(w);
+    if (!w->vfs)
+        return;
+    const char *class_dir = inq_player_class_lp2_dir(w->player_class);
+    const struct inq_itm_db *itm_db = w->has_itm_db ? &w->itm_db : NULL;
+    w->player_ranged_weapon = detect_ranged_weapon(w->vfs, itm_db, class_dir,
+                                                 w->equip[INQ_EQUIP_WEAPON]);
+    for (size_t i = 0u; i < 3u; ++i)
+        load_equipped_lp2(w->vfs, itm_db, class_dir, w->equip[INQ_EQUIP_HELM + i],
+                          "noweap-walk", &w->lp2_extra[i]);
+    if (w->player_class == INQ_CLASS_PRIEST) {
+        if (!w->equip[INQ_EQUIP_ARMOR][0])
+            load_player_lp2(w->vfs, class_dir, "rukavynormalni", "noweap-walk", false,
+                            &w->lp2_extra[3]);
+        if (!w->equip[INQ_EQUIP_HELM][0])
+            load_player_lp2(w->vfs, class_dir, "kapucenandana", "noweap-walk", false,
+                            &w->lp2_extra[4]);
+    }
+}
+
+const struct inq_world_lp2_action *inq_world_combat_ensure_lp2_action(struct inq_world *w, uint8_t rk)
+{
+    if (!w || rk == 0u || rk >= INQ_LP2_REF_COUNT)
+        return NULL;
+    struct inq_world_lp2_action *action = &w->lp2_actions[rk];
+    if (action->attempted)
+        return action->loaded ? action : NULL;
+    action->attempted = true;
+    if (!w->vfs)
+        return NULL;
+    const char *class_dir = inq_player_class_lp2_dir(w->player_class);
+    char suffix[32];
+    const struct inq_itm_db *itm_db = w->has_itm_db ? &w->itm_db : NULL;
+    resolve_action_suffix(w->vfs, itm_db, class_dir, w->equip[INQ_EQUIP_WEAPON], rk, suffix);
+    load_player_lp2(w->vfs, class_dir, "base_char", suffix, true, &action->layers[0]);
+    if (!action->layers[0].loaded)
+        return NULL;
+    for (size_t slot = INQ_EQUIP_ARMOR; slot <= INQ_EQUIP_GLOVES; ++slot) {
+        if (slot == INQ_EQUIP_SHIELD && w->player_ranged_weapon)
+            continue;
+        load_equipped_lp2(w->vfs, itm_db, class_dir, w->equip[slot], suffix,
+                          &action->layers[slot + 1u]);
+    }
+    if (w->equip[INQ_EQUIP_WEAPON][0] &&
+        !action->layers[INQ_EQUIP_WEAPON + 1u].loaded) {
+        static const char *const actions[INQ_LP2_REF_COUNT] = {
+            NULL, "fight", "sattack1", "sattack2", "lattack", "spell1", "spell2"
+        };
+        struct inq_world_lp2_layer *weapon_layer = &action->layers[INQ_EQUIP_WEAPON + 1u];
+        char weapon_suffix[32];
+        for (unsigned i = 1u; i <= 8u && !weapon_layer->loaded; ++i) {
+            (void)snprintf(weapon_suffix, sizeof weapon_suffix, "weapon%u-%s", i, actions[rk]);
+            load_equipped_lp2(w->vfs, itm_db, class_dir, w->equip[INQ_EQUIP_WEAPON],
+                              weapon_suffix, weapon_layer);
+        }
+        if (!weapon_layer->loaded) {
+            (void)snprintf(weapon_suffix, sizeof weapon_suffix, "noweap-%s", actions[rk]);
+            load_equipped_lp2(w->vfs, itm_db, class_dir, w->equip[INQ_EQUIP_WEAPON],
+                              weapon_suffix, weapon_layer);
+        }
+    }
+    if (!action->layers[1].loaded &&
+        (w->player_class == INQ_CLASS_PALADIN ||
+         (w->player_class == INQ_CLASS_PRIEST && !w->equip[INQ_EQUIP_ARMOR][0])))
+        load_player_lp2(w->vfs, class_dir,
+                        w->player_class == INQ_CLASS_PALADIN ? "zasteranormal" : "suknenormal",
+                        suffix, false, &action->layers[1]);
+    if (w->player_class == INQ_CLASS_PRIEST) {
+        if (!w->equip[INQ_EQUIP_ARMOR][0])
+            load_player_lp2(w->vfs, class_dir, "rukavynormalni", suffix, false, &action->layers[7]);
+        if (!w->equip[INQ_EQUIP_HELM][0])
+            load_player_lp2(w->vfs, class_dir, "kapucenandana", suffix, false, &action->layers[8]);
+    }
+    action->loaded = true;
+    return action;
 }
 
 void inq_world_combat_commit_player_lp2(struct inq_world *w, struct inq_world_lp2_layer staged[3])
@@ -440,6 +654,8 @@ void inq_world_combat_commit_player_lp2(struct inq_world *w, struct inq_world_lp
         staged[i] = (struct inq_world_lp2_layer){0};
     }
     w->cached_valid = false;
+    if (w->vfs && w->lp2_layers[0].loaded)
+        inq_world_combat_reload_extra_lp2(w);
 }
 
 bool inq_world_combat_reload_player_lp2(struct inq_world *w)
@@ -449,7 +665,8 @@ bool inq_world_combat_reload_player_lp2(struct inq_world *w)
 
     struct inq_world_lp2_layer staged[3];
     /* C11 requires a cast to add const to the elements of an array pointer. */
-    if (!inq_world_combat_stage_player_lp2(w->vfs, w->player_class,
+    if (!inq_world_combat_stage_player_lp2(w->vfs, w->has_itm_db ? &w->itm_db : NULL,
+                                           w->player_class,
                                            (const char (*)[64])w->equip, staged))
         return false;
     struct inq_world_lp2_layer old[3];
@@ -467,6 +684,7 @@ bool inq_world_combat_reload_player_lp2(struct inq_world *w)
     }
     for (size_t i = 0; i < 3u; ++i)
         free_layer(&old[i]);
+    inq_world_combat_reload_extra_lp2(w);
     return true;
 }
 
@@ -927,7 +1145,7 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
     memset(w->equip[slot], 0, sizeof w->equip[slot]);
     if (incoming)
         memcpy(w->equip[slot], saved[index].item_id, strlen(saved[index].item_id) + 1u);
-    if ((slot <= INQ_EQUIP_SHIELD || conflict_slot <= INQ_EQUIP_SHIELD) &&
+    if ((slot <= INQ_EQUIP_GLOVES || conflict_slot <= INQ_EQUIP_GLOVES) &&
         !inq_world_combat_reload_player_lp2(w))
         goto rollback;
     if (incoming) {
@@ -1283,8 +1501,8 @@ static uint8_t combat_chr_dir(int64_t dx, int64_t dy)
 
 static void player_facing_delta(uint8_t player_dir, int32_t *out_dx, int32_t *out_dy)
 {
-    static const int32_t dx[] = {0, -1, -1, -1, 0, 1, 1, 1};
-    static const int32_t dy[] = {1, 1, 0, -1, -1, -1, 0, 1};
+    static const int32_t dx[] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+    static const int32_t dy[] = {  0, -1, -1, -1, 0, 1, 1, 1 };
     *out_dx = dx[player_dir & 7u];
     *out_dy = dy[player_dir & 7u];
 }
@@ -1864,6 +2082,29 @@ static void maybe_break_stealth_after_action(struct inq_world *w)
         inq_world_push_log(w, "Remained hidden");
 }
 
+void inq_world_trigger_player_anim(struct inq_world *w, enum inq_player_anim_mode mode)
+{
+    if (!w || (w->hp <= 0 && mode != INQ_PANIM_DEATH))
+        return;
+    if (mode == INQ_PANIM_HIT) {
+        switch (w->player_anim_mode) {
+        case INQ_PANIM_ATTACK1:
+        case INQ_PANIM_ATTACK2:
+        case INQ_PANIM_LATTACK:
+        case INQ_PANIM_SPELL1:
+        case INQ_PANIM_SPELL2:
+            return;
+        default:
+            break;
+        }
+    }
+    w->player_anim_mode = (uint8_t)mode;
+    w->anim_frame = 0u;
+    w->anim_elapsed_ms = 0u;
+    w->player_idle_wait_ms = 0u;
+    w->cached_valid = false;
+}
+
 void inq_world_combat_after_offensive_action(struct inq_world *w)
 {
     w->buff_spiritual_shield_ticks = 0u;
@@ -1908,7 +2149,10 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
                    w->combat_stance == INQ_COMBAT_STANCE_DEFENSIVE ? 20 : 16;
     if (w->exhausted)
         w->attack_cd += 4;
-    w->player_dir = dx || dy ? (combat_chr_dir(dx, dy) + 2u) & 7u : 4u;
+    w->player_dir = dx || dy ? combat_chr_dir(dx, dy) : 6u;
+    inq_world_trigger_player_anim(w, w->player_ranged_weapon ? INQ_PANIM_LATTACK :
+                                (w->player_anim_next_atk ? INQ_PANIM_ATTACK2 : INQ_PANIM_ATTACK1));
+    w->player_anim_next_atk ^= 1u;
     inq_world_push_audio_cue(w, INQ_SFX_MELEE_SWING, 0u, NULL);
     const bool was_stealthed = w->stealth_active;
     const bool can_miss = npc->armor > 0 || npc->skill_defense > 0u || npc->npc_dex > 0 ||
@@ -1997,6 +2241,69 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     return true;
 }
 
+bool inq_world_combat_attack_in_place(struct inq_world *w, int32_t world_x, int32_t world_y)
+{
+    if (!w || w->dlg.active || w->hp <= 0 || w->attack_cd > 0)
+        return false;
+    w->has_target = false;
+    w->path_count = 0u;
+    w->path_index = 0u;
+    w->player_moving = false;
+    w->pending_kind = INQ_INTERACT_NONE;
+    w->pending_index = -1;
+    w->move_dir_x = 0;
+    w->move_dir_y = 0;
+
+    int64_t adx = (int64_t)world_x - w->player_x;
+    int64_t ady = (int64_t)world_y - w->player_y;
+    if (adx != 0 || ady != 0)
+        w->player_dir = combat_chr_dir(adx, ady);
+
+    size_t best_idx = w->npc_count;
+    int64_t best_d2 = INT64_MAX;
+    bool best_on_cursor = false;
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (npc->dead || inq_world_is_party_member(w, i) ||
+            (!npc->hostile && !w->attack_mode))
+            continue;
+        int64_t pdx = (int64_t)npc->x - w->player_x;
+        int64_t pdy = (int64_t)npc->y - w->player_y;
+        if (!within_radius(pdx, pdy, 88) ||
+            !inq_world_segment_walkable(w, w->player_x, w->player_y, npc->x, npc->y))
+            continue;
+        int64_t cdx = (int64_t)world_x - npc->x;
+        int64_t cdy = (int64_t)world_y - npc->y;
+        if (within_radius(cdx, cdy, 48)) {
+            int64_t d2 = cdx * cdx + cdy * cdy;
+            if (!best_on_cursor || d2 < best_d2) {
+                best_on_cursor = true;
+                best_d2 = d2;
+                best_idx = i;
+            }
+        } else if (!best_on_cursor &&
+                   (adx == 0 && ady == 0 ? true : (pdx * adx + pdy * ady > 0))) {
+            int64_t d2 = pdx * pdx + pdy * pdy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_idx = i;
+            }
+        }
+    }
+    if (best_idx < w->npc_count)
+        return inq_world_combat_attack_npc(w, best_idx);
+
+    w->attack_cd = w->combat_stance == INQ_COMBAT_STANCE_AGGRESSIVE ? 14 :
+                   w->combat_stance == INQ_COMBAT_STANCE_DEFENSIVE ? 20 : 16;
+    if (w->exhausted)
+        w->attack_cd += 4;
+    inq_world_trigger_player_anim(w, w->player_ranged_weapon ? INQ_PANIM_LATTACK :
+                                (w->player_anim_next_atk ? INQ_PANIM_ATTACK2 : INQ_PANIM_ATTACK1));
+    w->player_anim_next_atk ^= 1u;
+    inq_world_push_audio_cue(w, INQ_SFX_MELEE_SWING, 0u, NULL);
+    return true;
+}
+
 void inq_world_combat_set_hostile(struct inq_world *w, size_t npc_index, bool group)
 {
     if (!w || npc_index >= w->npc_count || w->npcs[npc_index].dead)
@@ -2080,6 +2387,9 @@ static bool cast_class_slot_spell(struct inq_world *w, uint8_t slot, int32_t tar
         return false;
 
     w->mana -= cost;
+    if (target_x != w->player_x || target_y != w->player_y)
+        w->player_dir = combat_chr_dir((int64_t)target_x - w->player_x,
+                                       (int64_t)target_y - w->player_y);
     switch (slot) {
     case 0:
         restore_vital(&w->hp, w->max_hp, INT64_C(40) + (int64_t)w->intel * 2);
@@ -2104,6 +2414,7 @@ static bool cast_class_slot_spell(struct inq_world *w, uint8_t slot, int32_t tar
         inq_world_combat_after_offensive_action(w);
     else if (w->stealth_active)
         maybe_break_stealth_after_action(w);
+    inq_world_trigger_player_anim(w, sp->projectile != NULL ? INQ_PANIM_SPELL2 : INQ_PANIM_SPELL1);
     return true;
 }
 
@@ -2156,7 +2467,13 @@ bool inq_world_cast_spell_by_id(struct inq_world *w, uint32_t spell_id,
             if (spells[s].id == spell_id)
                 return cast_class_slot_spell(w, (uint8_t)s, target_x, target_y);
         }
-        return inq_world_magic_cast_catalog_spell(w, spell_id, target_x, target_y);
+        if (inq_world_magic_cast_catalog_spell(w, spell_id, target_x, target_y)) {
+            if (target_x != w->player_x || target_y != w->player_y)
+                w->player_dir = combat_chr_dir((int64_t)target_x - w->player_x,
+                                               (int64_t)target_y - w->player_y);
+            return true;
+        }
+        return false;
     }
 
     const bool hounds = spell_id == 17u;
@@ -2249,6 +2566,10 @@ bool inq_world_cast_spell_by_id(struct inq_world *w, uint32_t spell_id,
 
     w->mana -= cost;
     w->party_spell_cd = 30u;
+    inq_world_trigger_player_anim(w, INQ_PANIM_SPELL1);
+    if (target_x != w->player_x || target_y != w->player_y)
+        w->player_dir = combat_chr_dir((int64_t)target_x - w->player_x,
+                                       (int64_t)target_y - w->player_y);
     if (resurrected) {
         log_item(w, "Resurrected", resurrected);
     } else {
@@ -2822,6 +3143,7 @@ int32_t inq_world_combat_damage_player(struct inq_world *w, int32_t raw_dmg,
         inq_world_push_log(w, "Deflected fatal blow!");
     }
     w->hit_ticks = 6;
+    inq_world_trigger_player_anim(w, w->hp <= 0 ? INQ_PANIM_DEATH : INQ_PANIM_HIT);
     if (prev_hp > 0) {
         if (w->stealth_active)
             inq_world_break_stealth(w, true);

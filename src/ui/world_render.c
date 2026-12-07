@@ -649,99 +649,166 @@ static const char *npc_slot_frame(const struct inq_chr_slot *slot, size_t fidx, 
     return NULL;
 }
 
-static const char *npc_frame_path(const struct inq_chr *chr, uint8_t dir, bool moving,
-                                  uint64_t tick, bool *flip_x)
+static const struct inq_chr_slot *npc_find_slot(const struct inq_chr *chr, size_t dir,
+                                               bool all_dirs, const char *a,
+                                               const char *b, const char *c,
+                                               const char *exclude)
 {
-    size_t d = (size_t)(dir & 7u);
-    const struct inq_chr_slot *idle = d < chr->slot_count ? &chr->slots[d] : NULL;
-    if (moving) {
-        const struct inq_chr_slot *s8 = 8u + d < chr->slot_count ? &chr->slots[8u + d] : NULL;
-        const struct inq_chr_slot *s16 = 16u + d < chr->slot_count ? &chr->slots[16u + d] : NULL;
-        size_t s8_len = npc_slot_length(s8);
-        size_t s16_len = npc_slot_length(s16);
-        if (s8_len + s16_len > 0u) {
-            size_t fidx = (size_t)((tick / 4u) % (s8_len + s16_len));
-            const char *path = fidx < s8_len ? npc_slot_frame(s8, fidx, flip_x)
-                : npc_slot_frame(s16, fidx - s8_len, flip_x);
-            if (path)
-                return path;
-        }
-    } else {
-        for (size_t s = d; s < chr->slot_count; s += 8u) {
+    for (size_t k = 0; k < (all_dirs ? 8u : 1u); ++k) {
+        for (size_t s = (dir + k) & 7u; s < chr->slot_count; s += 8u) {
             const struct inq_chr_slot *slot = &chr->slots[s];
             size_t len = npc_slot_length(slot);
             for (size_t f = 0; f < len; ++f) {
-                bool loiter_flip = false;
-                const char *path = npc_slot_frame(slot, f, &loiter_flip);
-                if (path && strstr(path, "loiter")) {
-                    bool cur_flip = false;
-                    const char *cur = npc_slot_frame(slot, (size_t)((tick / 8u) % len),
-                                                     &cur_flip);
-                    if (cur != NULL) {
-                        *flip_x = cur_flip;
-                        return cur;
-                    }
-                    *flip_x = loiter_flip;
-                    return path;
-                }
+                bool flip;
+                const char *path = npc_slot_frame(slot, f, &flip);
+                if (path && (!exclude || !strstr(path, exclude)) &&
+                    (strstr(path, a) || (b && strstr(path, b)) ||
+                     (c && strstr(path, c))))
+                    return slot;
             }
-        }
-    }
-
-    size_t len = npc_slot_length(idle);
-    if (len > 0u) {
-        const char *path = npc_slot_frame(idle, moving ? (size_t)((tick / 4u) % len) : 0u,
-                                          flip_x);
-        if (path)
-            return path;
-    }
-    for (size_t s = 0; s < chr->slot_count; ++s) {
-        if (slot_has_frames(&chr->slots[s])) {
-            const char *path = npc_slot_frame(&chr->slots[s], 0u, flip_x);
-            if (path)
-                return path;
         }
     }
     return NULL;
 }
 
-static const char *npc_combat_frame_path(const struct inq_chr *chr,
-                                         const struct inq_world_npc *npc,
-                                         uint64_t tick, bool *flip_x)
+static const struct inq_chr_slot *npc_slot_at(const struct inq_chr *chr, size_t idx)
 {
+    return idx < chr->slot_count ? &chr->slots[idx] : NULL;
+}
+
+/* Rendering and redraw hashes must select the same slot and animation phase. */
+static const struct inq_chr_slot *npc_select_frame(const struct inq_chr *chr,
+                                                   const struct inq_world_npc *npc,
+                                                   uint64_t tick, size_t *fidx,
+                                                   bool *use_box, uint32_t *mode,
+                                                   uint32_t *step)
+{
+    const size_t d = npc->dir & 7u;
+    const struct inq_chr_slot *slot = NULL;
+    size_t len;
+    uint64_t rate = 8u;
+    *fidx = 0u;
+    *use_box = false;
+    *mode = 0u;
+    *step = 0u;
     if (npc->dead || npc->combat_state == INQ_NPC_DEAD) {
-        for (size_t d = 0; d < 8u; ++d) {
-            size_t slot_idx = 32u + ((npc->dir + d) & 7u);
-            if (slot_idx >= chr->slot_count)
-                continue;
-            const struct inq_chr_slot *slot = &chr->slots[slot_idx];
-            size_t len = npc_slot_length(slot);
-            if (len > 0u) {
-                const char *path = npc_slot_frame(slot, len - 1u, flip_x);
-                if (path)
-                    return path;
+        *mode = 5u;
+        *use_box = true;
+        slot = npc_find_slot(chr, d, true, "smrt", NULL, NULL, NULL);
+        if (!slot) {
+            size_t base = chr->slot_count >= 80u ? 72u : 32u;
+            for (size_t k = 0; k < 8u; ++k) {
+                slot = npc_slot_at(chr, base + ((d + k) & 7u));
+                if (npc_slot_length(slot) > 0u)
+                    break;
             }
         }
-        return NULL;
+        len = npc_slot_length(slot);
+        if (len == 0u)
+            return NULL;
+        *fidx = len - 1u;
+        *step = (uint32_t)*fidx;
+        return slot;
     }
 
-    if (npc->combat_state != INQ_NPC_ATTACK &&
-        npc->combat_state != INQ_NPC_HIT)
-        return npc_frame_path(chr, npc->dir, npc->moving, tick, flip_x);
-
-    size_t base = npc->combat_state == INQ_NPC_HIT ? 24u : 16u;
-    size_t slot_idx = base + (npc->dir & 7u);
-    if (slot_idx < chr->slot_count) {
-        const struct inq_chr_slot *slot = &chr->slots[slot_idx];
-        size_t len = npc_slot_length(slot);
-        if (len > 0u) {
-            size_t frame = (size_t)((tick / 3u) % len);
-            const char *path = npc_slot_frame(slot, frame, flip_x);
-            if (path)
-                return path;
+    if (npc->combat_state == INQ_NPC_ATTACK || npc->combat_state == INQ_NPC_HIT) {
+        bool hit = npc->combat_state == INQ_NPC_HIT;
+        slot = hit ? npc_find_slot(chr, d, false, "zasah", NULL, NULL, NULL)
+            : npc_find_slot(chr, d, false, "butok", "utok", "strelba", NULL);
+        if (!slot) {
+            size_t base = hit ? (chr->slot_count >= 72u ? 64u : 24u)
+                              : (chr->slot_count >= 56u ? 48u : 16u);
+            slot = npc_slot_at(chr, base + d);
+        }
+        if (npc_slot_length(slot) > 0u) {
+            *mode = hit ? 4u : 3u;
+            *use_box = true;
+            rate = 3u;
+            goto selected;
         }
     }
-    return npc_frame_path(chr, npc->dir, npc->moving, tick, flip_x);
+
+    if (npc->moving) {
+        *mode = 1u;
+        rate = 4u;
+        if (chr->slot_count >= 64u) {
+            const struct inq_chr_slot *s8 = npc_slot_at(chr, 8u + d);
+            const struct inq_chr_slot *s16 = npc_slot_at(chr, 16u + d);
+            size_t s8_len = npc_slot_length(s8), s16_len = npc_slot_length(s16);
+            if (s8_len + s16_len > 0u) {
+                size_t phase = (size_t)((tick / 4u) % (s8_len + s16_len));
+                *step = (uint32_t)phase;
+                *fidx = phase < s8_len ? phase : phase - s8_len;
+                return phase < s8_len ? s8 : s16;
+            }
+        }
+        slot = npc_slot_at(chr, d);
+    } else {
+        if (npc->hostile || npc->combat_state == INQ_NPC_CHASE) {
+            slot = npc_find_slot(chr, d, false, "loiterfp", NULL, NULL, NULL);
+            if (!slot && chr->slot_count >= 96u)
+                slot = npc_slot_at(chr, 88u + d);
+            if (npc_slot_length(slot) > 0u) {
+                *mode = 2u;
+                *use_box = true;
+                rate = 6u;
+                goto selected;
+            }
+        }
+        slot = npc_find_slot(chr, d, false, "loiter", NULL, NULL, "loiterfp");
+        if (!slot && chr->slot_count >= 88u)
+            slot = npc_slot_at(chr, 80u + d);
+        if (npc_slot_length(slot) > 0u) {
+            *mode = 2u;
+            goto selected;
+        }
+        slot = npc_slot_at(chr, d);
+        rate = 0u; /* Compact CHRs have a static standing frame. */
+    }
+    if (npc_slot_length(slot) == 0u) {
+        for (size_t s = 0; s < chr->slot_count; ++s) {
+            slot = &chr->slots[s];
+            if (npc_slot_length(slot) > 0u)
+                break;
+        }
+        rate = 0u;
+    }
+selected:
+    len = npc_slot_length(slot);
+    if (len == 0u)
+        return NULL;
+    *fidx = rate ? (size_t)((tick / rate) % len) : 0u;
+    bool flip;
+    if (!npc_slot_frame(slot, *fidx, &flip)) {
+        /* Sparse idle fixtures (and incomplete assets) keep a usable frame. */
+        for (size_t f = 0; f < len; ++f) {
+            if (npc_slot_frame(slot, f, &flip)) {
+                *fidx = f;
+                break;
+            }
+        }
+    }
+    *step = (uint32_t)*fidx;
+    return slot;
+}
+
+static const char *npc_combat_frame_path(const struct inq_chr *chr,
+                                         const struct inq_world_npc *npc,
+                                         uint64_t tick, bool *flip_x,
+                                         const struct inq_chr_slot **out_slot,
+                                         size_t *out_fidx, bool *out_use_box)
+{
+    size_t fidx;
+    bool use_box, flip = false;
+    uint32_t mode, step;
+    const struct inq_chr_slot *slot = npc_select_frame(chr, npc, tick, &fidx,
+                                                      &use_box, &mode, &step);
+    const char *path = slot ? npc_slot_frame(slot, fidx, &flip) : NULL;
+    if (flip_x) *flip_x = flip;
+    if (out_slot) *out_slot = slot;
+    if (out_fidx) *out_fidx = fidx;
+    if (out_use_box) *out_use_box = use_box;
+    return path;
 }
 
 enum { SHADOW_DX = 38, SHADOW_DY = 44 };
@@ -915,17 +982,31 @@ static void push_actors(struct inq_scene *scene, struct inq_world *world,
             sy < -160 || sy >= (int64_t)vh + 260)
             continue;
         bool flip_x = false;
+        bool use_box = false;
+        const struct inq_chr_slot *slot = NULL;
+        size_t fidx = 0u;
         const char *path = npc_combat_frame_path(&world->chrs[npc->chr_index].chr, npc,
-                                                 world->tick, &flip_x);
-        uint32_t w = 0u, h = 0u;
-        if (!path || !probe_sprite_dims(world, path, &w, &h) ||
-            !actor_visible(sx - (int64_t)(w / 2u), sy - (int64_t)h + 8, w, h, vw, vh))
-            continue;
+                                                 world->tick, &flip_x, &slot, &fidx,
+                                                 &use_box);
         struct inq_surface_view sv;
+        if (!path || !probe_sprite_dims(world, path, &sv.w, &sv.h))
+            continue;
+        int64_t draw_x = sx - (int64_t)(sv.w / 2u);
+        int64_t draw_y = sy - (int64_t)sv.h + 8;
+        if (slot && slot->ani.frame_count > fidx &&
+            (slot->ani.box[2] > 0 || slot->ani.box[3] > 0)) {
+            bool flying = (int64_t)slot->ani.box[1] + slot->ani.box[3] <= -5;
+            if (use_box || flying) {
+                draw_y = sy + (int64_t)slot->ani.box[1] + slot->ani.frames[fidx].dy;
+                int64_t offset_x = (int64_t)slot->ani.box[0] + slot->ani.frames[fidx].dx;
+                draw_x = flip_x ? sx - (offset_x + (int64_t)sv.w) : sx + offset_x;
+            }
+        }
+        if (!actor_visible(draw_x, draw_y, sv.w, sv.h, vw, vh))
+            continue;
         if (!load_sprite(world, path, false, &sv))
             continue;
-        push_actor(scene, npc->y, sv, sx - (int64_t)(sv.w / 2u),
-                   sy - (int64_t)sv.h + 8, flip_x, vw, vh);
+        push_actor(scene, npc->y, sv, draw_x, draw_y, flip_x, vw, vh);
         bool is_party = inq_world_is_party_member(world, n);
         if ((is_party || npc->hostile) && !npc->dead && npc->max_hp > 0) {
             struct inq_rgba8 color = npc->hostile
@@ -933,7 +1014,7 @@ static void push_actors(struct inq_scene *scene, struct inq_world *world,
                 : (npc->is_summon ? (struct inq_rgba8){ 70u, 170u, 235u, 255u }
                                   : (struct inq_rgba8){ 55u, 195u, 75u, 255u });
             int32_t hp = npc->hp > npc->max_hp ? npc->max_hp : npc->hp;
-            int64_t y = sy - h + 2;
+            int64_t y = sy - sv.h + 2;
             (void)inq_scene_push_rect(scene, 2u, 0,
                 (struct inq_rect_i32){ clamp_i32(sx - 18), clamp_i32(y), 36u, 4u },
                 (struct inq_rgba8){ 35u, 18u, 20u, 255u });
@@ -5809,15 +5890,15 @@ static void push_stealth_status_pill(struct inq_scene *scene, struct inq_world *
         : (world->stealth_active ? "STEALTH" : "[E] PICKPOCKET");
 
     (void)inq_scene_push_rect(scene, 3u, 28,
-                              (struct inq_rect_i32){ 11, 11, pill_w + 2u, 24u },
+                              (struct inq_rect_i32){ 94, 11, pill_w + 2u, 24u },
                               (struct inq_rgba8){ 145u, 120u, 65u, 235u });
     (void)inq_scene_push_rect(scene, 3u, 29,
-                              (struct inq_rect_i32){ 12, 12, pill_w, 22u },
+                              (struct inq_rect_i32){ 95, 12, pill_w, 22u },
                               (struct inq_rgba8){ 20u, 18u, 24u, 225u });
 
     struct panel_text text;
     if (load_modal_text(&text, scene, world))
-        push_modal_line(text, (struct inq_rect_i32){ 18, 15, pill_w - 12u, 18u },
+        push_modal_line(text, (struct inq_rect_i32){ 101, 15, pill_w - 12u, 18u },
                         label, panel_gold);
 }
 
@@ -5828,9 +5909,9 @@ static void push_combat_status_badge(struct inq_scene *scene, struct inq_world *
         ? (struct inq_rgba8){ 165u, 70u, 70u, 235u }
         : (struct inq_rgba8){ 145u, 120u, 65u, 235u };
     (void)inq_scene_push_rect(scene, 3u, 28,
-                              (struct inq_rect_i32){ 11, y, 228u, 24u }, border);
+                              (struct inq_rect_i32){ 94, y, 228u, 24u }, border);
     (void)inq_scene_push_rect(scene, 3u, 29,
-                              (struct inq_rect_i32){ 12, y + 1, 226u, 22u },
+                              (struct inq_rect_i32){ 95, y + 1, 226u, 22u },
                               (struct inq_rgba8){ 20u, 18u, 24u, 225u });
 
     struct panel_text text;
@@ -5845,7 +5926,7 @@ static void push_combat_status_badge(struct inq_scene *scene, struct inq_world *
              world->exhausted ? " [EXH]" : "",
              world->defense_skill_ticks > 0u ? " [DEF]" : "",
              world->divine_strike_ticks > 0u ? " [STR]" : "");
-    push_modal_line(text, (struct inq_rect_i32){ 18, y + 4, 212u, 18u }, line, panel_gold);
+    push_modal_line(text, (struct inq_rect_i32){ 101, y + 4, 212u, 18u }, line, panel_gold);
 }
 
 static void push_party_status_panel(struct inq_scene *scene, struct inq_world *world,
@@ -5907,54 +5988,9 @@ static void push_party_status_panel(struct inq_scene *scene, struct inq_world *w
 static void npc_anim_phase(const struct inq_chr *chr, const struct inq_world_npc *npc,
                            uint64_t tick, uint32_t *out_mode, uint32_t *out_step)
 {
-    *out_mode = 0u;
-    *out_step = 0u;
-    if (npc->dead || npc->combat_state == INQ_NPC_DEAD)
-        return;
-
-    if (npc->combat_state == INQ_NPC_ATTACK || npc->combat_state == INQ_NPC_HIT) {
-        size_t base = npc->combat_state == INQ_NPC_HIT ? 24u : 16u;
-        size_t slot_idx = base + (npc->dir & 7u);
-        if (slot_idx < chr->slot_count) {
-            size_t len = npc_slot_length(&chr->slots[slot_idx]);
-            if (len > 0u) {
-                *out_mode = npc->combat_state == INQ_NPC_HIT ? 4u : 3u;
-                *out_step = (uint32_t)((tick / 3u) % len);
-                return;
-            }
-        }
-    }
-
-    size_t d = (size_t)(npc->dir & 7u);
-    if (npc->moving) {
-        size_t s8_len = npc_slot_length(8u + d < chr->slot_count ? &chr->slots[8u + d] : NULL);
-        size_t s16_len = npc_slot_length(16u + d < chr->slot_count ? &chr->slots[16u + d] : NULL);
-        if (s8_len + s16_len > 0u) {
-            *out_mode = 1u;
-            *out_step = (uint32_t)((tick / 4u) % (s8_len + s16_len));
-            return;
-        }
-        size_t idle_len = npc_slot_length(d < chr->slot_count ? &chr->slots[d] : NULL);
-        if (idle_len > 0u) {
-            *out_mode = 1u;
-            *out_step = (uint32_t)((tick / 4u) % idle_len);
-        }
-        return;
-    }
-
-    for (size_t s = d; s < chr->slot_count; s += 8u) {
-        const struct inq_chr_slot *slot = &chr->slots[s];
-        size_t len = npc_slot_length(slot);
-        for (size_t f = 0; f < len; ++f) {
-            bool flip = false;
-            const char *path = npc_slot_frame(slot, f, &flip);
-            if (path && strstr(path, "loiter")) {
-                *out_mode = 2u;
-                *out_step = (uint32_t)((tick / 8u) % len);
-                return;
-            }
-        }
-    }
+    size_t fidx;
+    bool use_box;
+    (void)npc_select_frame(chr, npc, tick, &fidx, &use_box, out_mode, out_step);
 }
 
 uint64_t inq_world_visible_anim_hash(const struct inq_world *world, uint32_t vw, uint32_t vh)
@@ -6065,6 +6101,99 @@ void inq_world_render_eternal_badge(struct inq_scene *scene, struct inq_world *w
                     line2, panel_cream);
 }
 
+enum world_cursor_kind {
+    WORLD_CURSOR_DEFAULT, WORLD_CURSOR_STEAL, WORLD_CURSOR_FIGHT,
+    WORLD_CURSOR_DIALOGUE, WORLD_CURSOR_PICK, WORLD_CURSOR_STAIRS,
+    WORLD_CURSOR_OPEN, WORLD_CURSOR_COUNT
+};
+
+static bool cursor_within_radius(int64_t dx, int64_t dy, int64_t radius)
+{
+    return dx >= -radius && dx <= radius && dy >= -radius && dy <= radius &&
+           dx * dx + dy * dy <= radius * radius;
+}
+
+static bool cursor_on_hud(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                           int32_t x, int32_t y)
+{
+    if (world->has_portrait && x >= 1 && x < 77 && y >= 7 && y < 99)
+        return true;
+    const struct inq_lgfx_node *hud = inq_world_main_hud(world);
+    if (!hud)
+        return false;
+    struct inq_world_hud_offset offsets[INQ_WORLD_MAX_HUD_OFFSETS];
+    inq_world_compute_hud_offsets(hud, vw, vh, offsets);
+    for (size_t a = 0; a < hud->anim_count; ++a) {
+        const struct inq_ani *ani = &hud->anims[a];
+        struct inq_world_hud_offset off = a < INQ_WORLD_MAX_HUD_OFFSETS
+            ? offsets[a] : (struct inq_world_hud_offset){ 0, 0 };
+        int64_t left = (int64_t)ani->box[0] + off.x;
+        int64_t top = (int64_t)ani->box[1] + off.y;
+        if (ani->enabled && x >= left && x < left + ani->box[2] &&
+            y >= top && y < top + ani->box[3])
+            return true;
+    }
+    return false;
+}
+
+static enum world_cursor_kind world_cursor_at(const struct inq_world *world,
+                                               int64_t wx, int64_t wy)
+{
+    if (world->steal_mode)
+        return WORLD_CURSOR_STEAL;
+    if (world->attack_mode)
+        return WORLD_CURSOR_FIGHT;
+    for (size_t n = 0; n < world->npc_count; ++n) {
+        const struct inq_world_npc *npc = &world->npcs[n];
+        if (npc->dead || npc->combat_state == INQ_NPC_DEAD)
+            continue;
+        int64_t dx = wx - npc->x, dy = wy - npc->y;
+        if (cursor_within_radius(dx, dy, 36) ||
+            (dx >= -22 && dx <= 22 && dy >= -84 && dy <= 8))
+            return npc->hostile ? WORLD_CURSOR_FIGHT : WORLD_CURSOR_DIALOGUE;
+    }
+    for (size_t i = 0; i < world->ground_item_count; ++i) {
+        const struct inq_world_item *item = &world->ground_items[i];
+        if (!item->collected && item->kind == 0u &&
+            cursor_within_radius(wx - item->x, wy - item->y, 24))
+            return WORLD_CURSOR_PICK;
+    }
+    for (size_t i = 0; i < world->object_count; ++i) {
+        const struct inq_world_object *obj = &world->objects[i];
+        if (!inq_world_object_is_active(world, obj) ||
+            !(cursor_within_radius(wx - obj->x, wy - obj->y, 36) ||
+              cursor_within_radius(wx - obj->interact_x, wy - obj->interact_y, 36)))
+            continue;
+        switch (obj->kind) {
+        case INQ_OBJ_PORTAL:
+        case INQ_OBJ_WORLDMAP: return WORLD_CURSOR_STAIRS;
+        case INQ_OBJ_DOOR:
+        case INQ_OBJ_CONTAINER: return WORLD_CURSOR_OPEN;
+        case INQ_OBJ_SCRIPT:
+            if (obj->is_switch)
+                return WORLD_CURSOR_OPEN;
+            break;
+        case INQ_OBJ_DIALOGUE: return WORLD_CURSOR_DIALOGUE;
+        default: break;
+        }
+    }
+    return WORLD_CURSOR_DEFAULT;
+}
+
+uint32_t inq_world_cursor_anim_phase(const struct inq_world *world,
+                                     uint32_t vw, uint32_t vh,
+                                     int32_t cursor_x, int32_t cursor_y,
+                                     int32_t ui_screen, bool paused)
+{
+    if (!world || !world->vfs || ui_screen != 0 || paused ||
+        cursor_on_hud(world, vw ? vw : 800u, vh ? vh : 600u, cursor_x, cursor_y))
+        return 0u;
+    enum world_cursor_kind kind = world_cursor_at(world, (int64_t)cursor_x + world->cam_x,
+                                                 (int64_t)cursor_y + world->cam_y);
+    return kind == WORLD_CURSOR_DEFAULT ? 0u :
+           (((uint32_t)kind << 24) | (uint32_t)(world->tick / 4u));
+}
+
 void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
                             uint32_t vw, uint32_t vh, int32_t cursor_x, int32_t cursor_y,
                             int32_t ui_screen, bool paused, int32_t scroll_offset,
@@ -6077,11 +6206,41 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
         return;
     inq_img_cache_begin_frame(world->img_cache);
 
+    enum world_cursor_kind cursor_kind = WORLD_CURSOR_DEFAULT;
+    if (ui_screen == 0 && !paused && !cursor_on_hud(world, vw, vh, cursor_x, cursor_y))
+        cursor_kind = world_cursor_at(world, (int64_t)cursor_x + world->cam_x,
+                                      (int64_t)cursor_y + world->cam_y);
     struct inq_surface_view cursor;
-    if (load_sprite(world, "graphics/ui/cursor/default/default_pri.tga", false, &cursor)) {
+    bool drew_cursor = false;
+    if (cursor_kind != WORLD_CURSOR_DEFAULT && world->vfs) {
+        static const char *const paths[WORLD_CURSOR_COUNT] = {
+            NULL, "graphics/ui/cursor/kradeni.ani", "graphics/ui/cursor/fight_pri.ani",
+            "graphics/ui/cursor/dialog_pri.ani", "graphics/ui/cursor/pick_pri.ani",
+            "graphics/ui/cursor/stairs_pri.ani", "graphics/ui/cursor/open_pri.ani"
+        };
+        struct inq_ani ani = {0};
+        uint8_t *raw = NULL;
+        size_t raw_len = 0u;
+        if (inq_vfs_read_alloc(world->vfs, paths[cursor_kind], &raw, &raw_len) == INQ_VFS_OK &&
+            inq_ani_parse(raw, raw_len, &ani) == INQ_FMT_OK && ani.frame_count > 0u) {
+            size_t fidx = (size_t)((world->tick / 4u) % ani.frame_count);
+            const struct inq_ani_frame *frame = &ani.frames[fidx];
+            if (load_sprite(world, frame->path, false, &cursor)) {
+                push_full_sprite(scene, 4u, 0, cursor,
+                    (struct inq_rect_i32){ clamp_i32((int64_t)cursor_x + frame->dx),
+                                           clamp_i32((int64_t)cursor_y + frame->dy),
+                                           cursor.w, cursor.h });
+                drew_cursor = true;
+            }
+        }
+        inq_ani_free(&ani);
+        free(raw);
+    }
+    if (!drew_cursor &&
+        load_sprite(world, "graphics/ui/cursor/default/default_pri.tga", false, &cursor)) {
         push_full_sprite(scene, 4u, 0, cursor,
                          (struct inq_rect_i32){ cursor_x, cursor_y, cursor.w, cursor.h });
-    } else {
+    } else if (!drew_cursor) {
         (void)inq_scene_push_rect(scene, 4u, 0,
                                   (struct inq_rect_i32){ cursor_x, cursor_y, 10u, 10u },
                                   (struct inq_rgba8){ 240u, 240u, 250u, 255u });

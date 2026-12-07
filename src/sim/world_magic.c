@@ -799,6 +799,24 @@ static bool apply_catalog_utility(struct inq_world *w, const struct inq_spell_in
     return true;
 }
 
+static void magic_face_target(struct inq_world *w, int32_t target_x, int32_t target_y)
+{
+    int64_t dx = (int64_t)target_x - w->player_x;
+    int64_t dy = (int64_t)target_y - w->player_y;
+    if (dx == 0 && dy == 0)
+        return;
+    uint64_t ax = dx < 0 ? (uint64_t)-dx : (uint64_t)dx;
+    uint64_t ay = dy < 0 ? (uint64_t)-dy : (uint64_t)dy;
+    if (ay * 1000u <= ax * 414u)
+        w->player_dir = dx < 0 ? 0u : 4u;
+    else if (ax * 1000u <= ay * 414u)
+        w->player_dir = dy < 0 ? 2u : 6u;
+    else if (dy < 0)
+        w->player_dir = dx < 0 ? 1u : 3u;
+    else
+        w->player_dir = dx < 0 ? 7u : 5u;
+}
+
 bool inq_world_magic_cast_catalog_spell(struct inq_world *w, uint32_t spell_id,
                                         int32_t target_x, int32_t target_y)
 {
@@ -856,6 +874,10 @@ bool inq_world_magic_cast_catalog_spell(struct inq_world *w, uint32_t spell_id,
     if (info->target_kind == INQ_SPELL_TGT_ENEMY || info->target_kind == INQ_SPELL_TGT_AOE ||
         spell_id == 55u)
         inq_world_combat_after_offensive_action(w);
+    magic_face_target(w, target_x, target_y);
+    inq_world_trigger_player_anim(w,
+        (info->target_kind == INQ_SPELL_TGT_ENEMY || info->target_kind == INQ_SPELL_TGT_AOE) ?
+        INQ_PANIM_SPELL2 : INQ_PANIM_SPELL1);
     magic_log(w, "Cast", inq_world_spell_catalog_name(w, spell_id));
     inq_world_push_audio_cue(w, INQ_SFX_SPELL_CAST, 0u, info->audio_wav);
     return true;
@@ -987,6 +1009,8 @@ bool inq_world_cast_seal(struct inq_world *w, size_t inv_idx, int32_t target_x, 
     }
 
     inq_world_combat_after_offensive_action(w);
+    magic_face_target(w, target_x, target_y);
+    inq_world_trigger_player_anim(w, INQ_PANIM_SPELL2);
     magic_log(w, "Cast", seals[seal_idx].name);
     inq_world_push_audio_cue(w, INQ_SFX_SPELL_CAST, 0u, seals[seal_idx].audio_wav);
     return true;

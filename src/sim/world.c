@@ -3081,6 +3081,8 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
     if (!world_init_vfs_and_dbs(w, gamedata_dir, opts->player_class, opts->portrait_index,
                                 opts->difficulty, opts->player_name, opts->lang))
         goto fail;
+    w->cached_anim_src = UINT8_MAX;
+    w->player_anim_mode = INQ_PANIM_IDLE;
     if (opts->has_custom_stats) {
         if (opts->str < 1 || opts->str > 99 || opts->dex < 1 || opts->dex > 99 ||
             opts->con < 1 || opts->con > 99 || opts->intel < 1 || opts->intel > 99 ||
@@ -3115,9 +3117,11 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
     world_init_ui_and_base_lp2(w);
     if (w->lp2_layers[0].loaded) {
         struct inq_world_lp2_layer staged[3];
-        if (inq_world_combat_stage_player_lp2(w->vfs, w->player_class,
+        if (inq_world_combat_stage_player_lp2(w->vfs, w->has_itm_db ? &w->itm_db : NULL,
+                                             w->player_class,
                                              (const char (*)[64])w->equip, staged))
             inq_world_combat_commit_player_lp2(w, staged);
+        inq_world_combat_reload_extra_lp2(w);
     }
     inq_world_ensure_player_sprite(w);
     return true;
@@ -3183,6 +3187,7 @@ void inq_world_destroy(struct inq_world *w)
         inq_lp2_free(&w->lp2_layers[i].lp2);
         free(w->lp2_layers[i].raw);
     }
+    inq_world_combat_free_player_lp2_extras(w);
     free_level_content(w);
     free(w->script_flags);
     free(w->level_deltas);
@@ -6179,16 +6184,55 @@ struct inq_composed_sprite {
     uint32_t w, h;
     int32_t off_x, off_y;
     uint32_t slot, frame;
+    uint8_t anim_src;
 };
+
+enum { TOTAL_LAYERS = INQ_WORLD_MAX_LP2_LAYERS + INQ_LP2_EXTRA_LAYERS };
+
+static enum inq_player_anim_mode effective_player_anim_mode(const struct inq_world *w)
+{
+    enum inq_player_anim_mode mode = (enum inq_player_anim_mode)w->player_anim_mode;
+    if (w->hp > 0 && mode == INQ_PANIM_DEATH) return w->player_moving ? INQ_PANIM_WALK_A : (w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE);
+    if (w->player_moving && (mode == INQ_PANIM_IDLE || mode == INQ_PANIM_FIGHT_IDLE ||
+                             mode == INQ_PANIM_FIGHT_DRAW))
+        return INQ_PANIM_WALK_A;
+    if (!w->player_moving && (mode == INQ_PANIM_WALK_START || mode == INQ_PANIM_WALK_A ||
+                              mode == INQ_PANIM_WALK_B))
+        return w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE;
+    return mode;
+}
+
+static void player_anim_slot(enum inq_player_anim_mode mode, uint8_t *rk, uint32_t *group)
+{
+    *rk = 0u;
+    switch (mode) {
+    case INQ_PANIM_WALK_START:   *group = 0u; break;
+    case INQ_PANIM_WALK_A:      *group = 1u; break;
+    case INQ_PANIM_WALK_B:      *group = 2u; break;
+    case INQ_PANIM_WALK_STOP_A: *group = 3u; break;
+    case INQ_PANIM_WALK_STOP_B: *group = 4u; break;
+    case INQ_PANIM_FIGHT_DRAW:  *rk = 1u; *group = 5u; break;
+    case INQ_PANIM_FIGHT_IDLE:  *rk = 1u; *group = 11u; break;
+    case INQ_PANIM_ATTACK1:     *rk = 2u; *group = 6u; break;
+    case INQ_PANIM_ATTACK2:     *rk = 3u; *group = 7u; break;
+    case INQ_PANIM_LATTACK:     *rk = 4u; *group = 6u; break;
+    case INQ_PANIM_SPELL1:      *rk = 5u; *group = 6u; break;
+    case INQ_PANIM_SPELL2:      *rk = 6u; *group = 7u; break;
+    case INQ_PANIM_HIT:         *rk = 1u; *group = 8u; break;
+    case INQ_PANIM_DEATH:       *rk = 1u; *group = 9u; break;
+    case INQ_PANIM_IDLE:
+    default:                   *group = 10u; break;
+    }
+}
 
 static bool select_base_lp2_slot(const struct inq_lp2 *base, bool moving, uint8_t dir,
                                  uint32_t *out_slot)
 {
-    uint32_t slot = (moving ? 8u : 0u) + (uint32_t)(dir & 7u);
+    uint32_t slot = (moving ? 8u : 80u) + (uint32_t)(dir & 7u);
     const struct inq_lp2_base_slot *bs =
         slot < base->base_slot_count ? &base->base_slots[slot] : NULL;
     if (!bs || !bs->present || bs->frame_count == 0u) {
-        /* Prefer slots 0–15, then continue through the remaining slots. */
+        /* Retain the first populated slot for incomplete LP2 files. */
         for (slot = 0; slot < base->base_slot_count; ++slot) {
             bs = &base->base_slots[slot];
             if (bs->present && bs->frame_count > 0u)
@@ -6200,6 +6244,57 @@ static bool select_base_lp2_slot(const struct inq_lp2 *base, bool moving, uint8_
 
     *out_slot = slot;
     return true;
+}
+
+static const struct inq_lp2_base_slot *select_player_lp2_slot(
+    struct inq_world *w, enum inq_player_anim_mode mode, uint8_t *slot_src_rk,
+    uint32_t *out_slot)
+{
+    uint32_t group;
+    player_anim_slot(mode, slot_src_rk, &group);
+    const struct inq_lp2 *base = &w->lp2_layers[0].lp2;
+    if (*slot_src_rk > 0u) {
+        const struct inq_world_lp2_action *action =
+            inq_world_combat_ensure_lp2_action(w, *slot_src_rk);
+        base = action && action->layers[0].loaded ? &action->layers[0].lp2 : NULL;
+    }
+    uint32_t slot = group * 8u + (uint32_t)(w->player_dir & 7u);
+    if (!base || slot >= base->base_slot_count || !base->base_slots[slot].present ||
+        base->base_slots[slot].frame_count == 0u) {
+        *slot_src_rk = 0u;
+        base = &w->lp2_layers[0].lp2;
+        if (!w->lp2_layers[0].loaded ||
+            !select_base_lp2_slot(base, w->player_moving, w->player_dir, &slot))
+            return NULL;
+    }
+    *out_slot = slot;
+    return &base->base_slots[slot];
+}
+
+static void player_walk_idle_layers(
+    const struct inq_world *w, const struct inq_world_lp2_layer *layers[TOTAL_LAYERS])
+{
+    for (size_t i = 0u; i < INQ_WORLD_MAX_LP2_LAYERS; ++i)
+        layers[i] = &w->lp2_layers[i];
+    for (size_t i = 0u; i < INQ_LP2_EXTRA_LAYERS; ++i)
+        layers[INQ_WORLD_MAX_LP2_LAYERS + i] = &w->lp2_extra[i];
+}
+
+static void player_frame_layers(
+    struct inq_world *w, uint8_t slot_src_rk, uint8_t frame_rk,
+    const struct inq_world_lp2_layer *layers[TOTAL_LAYERS])
+{
+    const struct inq_world_lp2_action *action = NULL;
+    if (frame_rk > 0u && frame_rk < INQ_LP2_REF_COUNT)
+        action = inq_world_combat_ensure_lp2_action(w, frame_rk);
+    if (frame_rk != 0u && (!action || !action->layers[0].loaded) && slot_src_rk > 0u)
+        action = inq_world_combat_ensure_lp2_action(w, slot_src_rk);
+    if (action && action->layers[0].loaded) {
+        for (size_t i = 0u; i < TOTAL_LAYERS; ++i)
+            layers[i] = &action->layers[i];
+    } else {
+        player_walk_idle_layers(w, layers);
+    }
 }
 
 static bool resolve_base_lp2_frame(const struct inq_lp2 *base, bool moving, uint8_t dir,
@@ -6234,16 +6329,19 @@ static bool resolve_base_lp2_frame(const struct inq_lp2 *base, bool moving, uint
 }
 
 static bool compose_player_sprite_frame(
-    const struct inq_world_lp2_layer layers[INQ_WORLD_MAX_LP2_LAYERS],
+    const struct inq_world_lp2_layer *const layers[TOTAL_LAYERS],
+    const struct inq_lp2_base_slot *bs,
     uint32_t slot, uint32_t resolved_f, uint32_t fidx, struct inq_composed_sprite *out)
 {
-    const struct inq_lp2 *base = &layers[0].lp2;
+    const struct inq_lp2 *base = &layers[0]->lp2;
     const struct inq_lp2_frame_desc *base_fd = &base->frames[fidx];
     int32_t ux1 = base_fd->x1, uy1 = base_fd->y1;
     int32_t ux2 = base_fd->x2, uy2 = base_fd->y2;
-    const struct inq_lp2_frame_desc *frames[INQ_WORLD_MAX_LP2_LAYERS] = {0};
-    for (size_t i = 0; i < INQ_WORLD_MAX_LP2_LAYERS; ++i) {
-        const struct inq_world_lp2_layer *layer = &layers[i];
+    const struct inq_lp2_frame_desc *frames[TOTAL_LAYERS] = {0};
+    for (size_t i = 0; i < TOTAL_LAYERS; ++i) {
+        const struct inq_world_lp2_layer *layer = layers[i];
+        if (!layer)
+            continue;
         if (!layer->loaded || fidx >= layer->lp2.frame_count)
             continue;
         const struct inq_lp2_frame_desc *fd = &layer->lp2.frames[fidx];
@@ -6275,11 +6373,11 @@ static bool compose_player_sprite_frame(
         return false;
     }
 
-    for (size_t i = 0; i < INQ_WORLD_MAX_LP2_LAYERS; ++i) {
+    for (size_t i = 0; i < TOTAL_LAYERS; ++i) {
         const struct inq_lp2_frame_desc *fd = frames[i];
         if (!fd)
             continue;
-        const struct inq_world_lp2_layer *layer = &layers[i];
+        const struct inq_world_lp2_layer *layer = layers[i];
         size_t area = (size_t)fd->w * fd->h;
         size_t z_need = fd->z_pixel_count > area ? fd->z_pixel_count : area;
         bool has_z = fd->z_len > 0u && fd->z_pixel_count > 0u;
@@ -6317,23 +6415,29 @@ static bool compose_player_sprite_frame(
         free(tmp_rgba);
     }
     free(zbuf);
+    const struct inq_lp2_base_frame *bf = &bs->frames[resolved_f];
+    int32_t off_x = (int32_t)((int64_t)ux1 - midpoint(base_fd->x1, base_fd->x2));
+    int32_t off_y = (int32_t)((int64_t)uy1 - base_fd->y2 + 9);
+    if (slot >= 40u && (bs->box_w != 0 || bs->box_h != 0)) {
+        off_x = clamp_coord((int64_t)bs->box_x + bf->dx + ux1, INT32_MIN, INT32_MAX);
+        off_y = clamp_coord((int64_t)bs->box_y + bf->dy + uy1, INT32_MIN, INT32_MAX);
+    }
     *out = (struct inq_composed_sprite){
         .rgba = out_rgba, .rgba_cap = pixels * 4u,
         .w = uw, .h = uh,
-        .off_x = (int32_t)((int64_t)ux1 - midpoint(base_fd->x1, base_fd->x2)),
-        .off_y = (int32_t)((int64_t)uy1 - base_fd->y2 + 9),
+        .off_x = off_x, .off_y = off_y,
         .slot = slot, .frame = resolved_f
     };
     return true;
 }
 
-static bool compose_player_sprite_layers(
-    const struct inq_world_lp2_layer layers[INQ_WORLD_MAX_LP2_LAYERS],
+static bool compose_walk_idle(
+    const struct inq_world_lp2_layer *const layers[TOTAL_LAYERS],
     bool moving, uint8_t dir, uint32_t anim_frame, struct inq_composed_sprite *out)
 {
-    const struct inq_lp2 *base = &layers[0].lp2;
+    const struct inq_lp2 *base = &layers[0]->lp2;
     uint32_t slot;
-    if (!layers[0].loaded || !select_base_lp2_slot(base, moving, dir, &slot))
+    if (!layers[0]->loaded || !select_base_lp2_slot(base, moving, dir, &slot))
         return false;
 
     const struct inq_lp2_base_slot *bs = &base->base_slots[slot];
@@ -6342,7 +6446,7 @@ static bool compose_player_sprite_layers(
         uint32_t cand = (uint32_t)(((uint64_t)f + bs->frame_count - step) % bs->frame_count);
         uint32_t fidx = bs->frames[cand].frame_idx;
         if (fidx < base->frame_count && !base->frames[fidx].empty &&
-            compose_player_sprite_frame(layers, slot, cand, fidx, out))
+            compose_player_sprite_frame(layers, bs, slot, cand, fidx, out))
             return true;
     }
     return false;
@@ -6359,6 +6463,7 @@ static void commit_player_sprite(struct inq_world *w, struct inq_composed_sprite
     w->player_off_y = sprite->off_y;
     w->cached_slot = sprite->slot;
     w->cached_frame = sprite->frame;
+    w->cached_anim_src = sprite->anim_src;
     w->cached_valid = true;
     *sprite = (struct inq_composed_sprite){0};
 }
@@ -6370,19 +6475,163 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
 
     bool keep_prev = w->cached_valid && w->player_rgba &&
                      w->player_w > 0u && w->player_h > 0u;
-    uint32_t slot, resolved_f, fidx;
-    if (w->cached_valid && w->player_rgba &&
-        resolve_base_lp2_frame(&w->lp2_layers[0].lp2, w->player_moving, w->player_dir,
-                               w->anim_frame, &slot, &resolved_f, &fidx) &&
-        w->cached_slot == slot && w->cached_frame == resolved_f)
-        return true;
-
-    struct inq_composed_sprite comp;
-    if (!compose_player_sprite_layers(w->lp2_layers, w->player_moving, w->player_dir,
-                                      w->anim_frame, &comp))
+    uint8_t slot_src_rk;
+    uint32_t slot;
+    const struct inq_lp2_base_slot *bs = select_player_lp2_slot(
+        w, effective_player_anim_mode(w), &slot_src_rk, &slot);
+    if (!bs)
         return keep_prev;
-    commit_player_sprite(w, &comp);
-    return true;
+    uint32_t f = w->anim_frame % bs->frame_count;
+    for (uint32_t step = 0u; step < bs->frame_count; ++step) {
+        uint32_t cand = (uint32_t)(((uint64_t)f + bs->frame_count - step) % bs->frame_count);
+        uint8_t frame_rk = bs->frames[cand].ref_kind;
+        const struct inq_world_lp2_layer *frame_layers[TOTAL_LAYERS];
+        player_frame_layers(w, slot_src_rk, frame_rk, frame_layers);
+        uint32_t fidx = bs->frames[cand].frame_idx;
+        const struct inq_lp2 *frame_base = &frame_layers[0]->lp2;
+        if (fidx >= frame_base->frame_count || frame_base->frames[fidx].empty)
+            continue;
+        if (w->cached_valid && w->player_rgba && w->cached_anim_src == slot_src_rk &&
+            w->cached_slot == slot && w->cached_frame == cand)
+            return true;
+        struct inq_composed_sprite comp;
+        if (compose_player_sprite_frame(frame_layers, bs, slot, cand, fidx, &comp)) {
+            comp.anim_src = slot_src_rk;
+            commit_player_sprite(w, &comp);
+            return true;
+        }
+    }
+    return keep_prev;
+}
+
+static uint32_t player_anim_timing(struct inq_world *w, uint32_t *delay_ms)
+{
+    uint8_t slot_src_rk;
+    uint32_t slot;
+    const struct inq_lp2_base_slot *bs = select_player_lp2_slot(
+        w, (enum inq_player_anim_mode)w->player_anim_mode, &slot_src_rk, &slot);
+    *delay_ms = 80u;
+    if (!bs)
+        return 1u;
+    uint32_t delay = bs->frames[w->anim_frame % bs->frame_count].delay_ms;
+    if (delay != 0u)
+        *delay_ms = delay < 50u ? 50u : (delay > 120u ? 120u : delay);
+    return bs->frame_count;
+}
+
+static bool advance_player_anim(struct inq_world *w, uint32_t frame_ms, uint32_t fc)
+{
+    w->anim_elapsed_ms += 33u;
+    if (w->anim_elapsed_ms >= frame_ms) {
+        w->anim_elapsed_ms -= frame_ms;
+        if (w->anim_frame < fc)
+            ++w->anim_frame;
+    }
+    return w->anim_frame >= fc;
+}
+
+static void step_player_animation(struct inq_world *w)
+{
+    uint32_t delay_ms;
+    if (w->hp <= 0) {
+        if (w->player_anim_mode != INQ_PANIM_DEATH)
+            inq_world_trigger_player_anim(w, INQ_PANIM_DEATH);
+        uint32_t fc = player_anim_timing(w, &delay_ms);
+        (void)advance_player_anim(w, 80u, fc);
+        if (w->anim_frame >= fc)
+            w->anim_frame = fc - 1u;
+        return;
+    }
+
+    if (w->player_anim_mode == INQ_PANIM_DEATH) {
+        w->player_anim_mode = w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE;
+        w->anim_frame = 0u;
+        w->anim_elapsed_ms = 0u;
+        w->player_idle_wait_ms = 0u;
+        w->cached_valid = false;
+    }
+
+    switch (w->player_anim_mode) {
+    case INQ_PANIM_ATTACK1:
+    case INQ_PANIM_ATTACK2:
+    case INQ_PANIM_LATTACK:
+    case INQ_PANIM_SPELL1:
+    case INQ_PANIM_SPELL2:
+    case INQ_PANIM_HIT:
+    case INQ_PANIM_FIGHT_DRAW: {
+        uint32_t fc = player_anim_timing(w, &delay_ms);
+        if (advance_player_anim(w, delay_ms, fc)) {
+            w->player_anim_mode = w->player_moving ? INQ_PANIM_WALK_START :
+                (w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE);
+            w->anim_frame = 0u;
+            w->anim_elapsed_ms = 0u;
+            w->player_idle_wait_ms = 0u;
+        }
+        return;
+    }
+    default:
+        break;
+    }
+
+    if (w->player_moving) {
+        if (w->player_anim_mode != INQ_PANIM_WALK_START &&
+            w->player_anim_mode != INQ_PANIM_WALK_A &&
+            w->player_anim_mode != INQ_PANIM_WALK_B) {
+            w->player_anim_mode = INQ_PANIM_WALK_START;
+            w->anim_frame = 0u;
+            w->anim_elapsed_ms = 0u;
+            w->player_walk_leg = 0u;
+        }
+        uint32_t fc = player_anim_timing(w, &delay_ms);
+        uint32_t frame_ms = w->stealth_active ? 100u : (w->run_mode ? 50u : 65u);
+        if (advance_player_anim(w, frame_ms, fc)) {
+            if (w->player_anim_mode == INQ_PANIM_WALK_A) {
+                w->player_anim_mode = INQ_PANIM_WALK_B;
+                w->player_walk_leg = 1u;
+            } else {
+                w->player_anim_mode = INQ_PANIM_WALK_A;
+                w->player_walk_leg = 0u;
+            }
+            w->anim_frame = 0u;
+        }
+        return;
+    }
+
+    if (w->player_anim_mode == INQ_PANIM_WALK_START ||
+        w->player_anim_mode == INQ_PANIM_WALK_A || w->player_anim_mode == INQ_PANIM_WALK_B) {
+        w->player_anim_mode = w->player_walk_leg ? INQ_PANIM_WALK_STOP_B : INQ_PANIM_WALK_STOP_A;
+        w->anim_frame = 0u;
+        w->anim_elapsed_ms = 0u;
+    }
+    if (w->player_anim_mode == INQ_PANIM_WALK_STOP_A ||
+        w->player_anim_mode == INQ_PANIM_WALK_STOP_B) {
+        uint32_t fc = player_anim_timing(w, &delay_ms);
+        if (advance_player_anim(w, 80u, fc)) {
+            w->player_anim_mode = w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE;
+            w->anim_frame = 0u;
+            w->anim_elapsed_ms = 0u;
+            w->player_idle_wait_ms = 0u;
+        }
+    } else if (w->attack_mode && w->player_anim_mode == INQ_PANIM_IDLE) {
+        w->player_anim_mode = INQ_PANIM_FIGHT_DRAW;
+        w->anim_frame = 0u;
+        w->anim_elapsed_ms = 0u;
+    } else if (!w->attack_mode && w->player_anim_mode == INQ_PANIM_FIGHT_IDLE) {
+        w->player_anim_mode = INQ_PANIM_IDLE;
+        w->anim_frame = 0u;
+        w->anim_elapsed_ms = 0u;
+        w->player_idle_wait_ms = 0u;
+    } else if (w->player_idle_wait_ms < 3200u) {
+        w->player_idle_wait_ms += 33u;
+        w->anim_frame = 0u;
+    } else {
+        uint32_t fc = player_anim_timing(w, &delay_ms);
+        if (advance_player_anim(w, 80u, fc)) {
+            w->anim_frame = 0u;
+            w->anim_elapsed_ms = 0u;
+            w->player_idle_wait_ms = 0u;
+        }
+    }
 }
 
 const struct inq_lgfx_node *inq_world_find_ui_child(const struct inq_lgfx_node *children,
@@ -6704,6 +6953,14 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
 
         int32_t wx = clamp_coord((int64_t)x + w->cam_x, INT32_MIN, INT32_MAX);
         int32_t wy = clamp_coord((int64_t)y + w->cam_y, INT32_MIN, INT32_MAX);
+        if (cmd->kind == INQ_CMD_PRIMARY_ACTION && (cmd->param & 2u) != 0u) {
+            w->pending_kind = INQ_INTERACT_NONE;
+            w->pending_index = -1;
+            w->has_target = false;
+            w->path_count = 0u;
+            w->player_moving = false;
+            return inq_world_combat_attack_in_place(w, wx, wy);
+        }
         int32_t tx = wx, ty = wy;
         w->pending_kind = INQ_INTERACT_NONE;
         w->pending_index = -1;
@@ -7846,15 +8103,7 @@ cleanup:
 
 static uint8_t player_dir_from_delta(int64_t dx, int64_t dy)
 {
-    int64_t ax = llabs(dx), ay = llabs(dy);
-    /* tan(22.5 degrees) is approximately 414/1000. */
-    if (ax * 1000 <= ay * 414)
-        return dy > 0 ? 0u : 4u;
-    if (ay * 1000 <= ax * 414)
-        return dx < 0 ? 2u : 6u;
-    if (dy > 0)
-        return dx < 0 ? 1u : 7u;
-    return dx < 0 ? 3u : 5u;
+    return chr_dir_from_delta(dx, dy);
 }
 
 static int32_t get_script_var(const struct inq_world *w, const char *scope, const char *name)
@@ -10639,22 +10888,27 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
         goto fail;
 
     if (w->lp2_layers[0].loaded) {
+        const struct inq_world_lp2_layer *layers[TOTAL_LAYERS];
+        player_walk_idle_layers(w, layers);
         uint32_t c_slot, c_rf, c_fidx;
-        bool on_cached = w->cached_valid && w->player_rgba &&
+        bool on_cached = w->cached_valid && w->player_rgba && w->cached_anim_src == 0u &&
             resolve_base_lp2_frame(&w->lp2_layers[0].lp2, snap.player_moving,
                                    snap.player_dir, snap.anim_frame, &c_slot, &c_rf, &c_fidx) &&
             w->cached_slot == c_slot && w->cached_frame == c_rf;
         if (!on_cached) {
             struct inq_composed_sprite probe = {0};
-            if (compose_player_sprite_layers(w->lp2_layers, snap.player_moving,
-                                             snap.player_dir, snap.anim_frame, &probe)) {
+            bool cached_moving = w->cached_slot >= 8u && w->cached_slot < 40u;
+            if (compose_walk_idle(layers, snap.player_moving,
+                                  snap.player_dir, snap.anim_frame, &probe)) {
                 free(probe.rgba);
-            } else if (w->cached_valid && w->player_rgba && w->cached_slot < 16u &&
-                       compose_player_sprite_layers(w->lp2_layers, w->cached_slot >= 8u,
-                                                    (uint8_t)(w->cached_slot & 7u),
-                                                    w->cached_frame, &probe)) {
+            } else if (w->cached_valid && w->player_rgba && w->cached_anim_src == 0u &&
+                       (w->cached_slot < 40u ||
+                        (w->cached_slot >= 80u && w->cached_slot < 88u)) &&
+                       compose_walk_idle(layers, cached_moving,
+                                          (uint8_t)(w->cached_slot & 7u),
+                                          w->cached_frame, &probe)) {
                 free(probe.rgba);
-                snap.player_moving = w->cached_slot >= 8u;
+                snap.player_moving = cached_moving;
                 snap.player_dir = (uint8_t)(w->cached_slot & 7u);
                 snap.anim_frame = w->cached_frame;
             } else {
@@ -10814,15 +11068,16 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
 
     const struct inq_world_lp2_layer *base = switching ? &staged_base : &w->lp2_layers[0];
     if (w->vfs && (switching || base->loaded)) {
-        if (!inq_world_combat_stage_player_lp2(w->vfs, target_cls, save->equip, staged_lp2))
+        if (!inq_world_combat_stage_player_lp2(w->vfs, w->has_itm_db ? &w->itm_db : NULL,
+                                              target_cls, save->equip, staged_lp2))
             goto fail;
         has_staged_lp2 = true;
-        struct inq_world_lp2_layer trial[INQ_WORLD_MAX_LP2_LAYERS] = {
-            *base, staged_lp2[0], staged_lp2[1], staged_lp2[2]
+        const struct inq_world_lp2_layer *trial[TOTAL_LAYERS] = {
+            base, &staged_lp2[0], &staged_lp2[1], &staged_lp2[2]
         };
         if (base->loaded &&
-            !compose_player_sprite_layers(trial, save->player_moving, save->player_dir,
-                                          save->anim_frame, &staged_sprite))
+            !compose_walk_idle(trial, save->player_moving, save->player_dir,
+                               save->anim_frame, &staged_sprite))
             goto fail;
     }
 
@@ -11030,6 +11285,7 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     w->pending_ui_action = INQ_WORLD_UI_NONE;
 
     if (w->vfs && switching) {
+        inq_world_combat_free_player_lp2_extras(w);
         inq_lp2_free(&w->lp2_layers[0].lp2);
         free(w->lp2_layers[0].raw);
         w->lp2_layers[0] = staged_base;
@@ -11047,12 +11303,8 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     copy_slice(w->player_name, sizeof(w->player_name), restored_name, strlen(restored_name));
     if (has_staged_lp2) {
         inq_world_combat_commit_player_lp2(w, staged_lp2);
+        inq_world_combat_reload_extra_lp2(w);
         commit_player_sprite(w, &staged_sprite);
-        w->cached_valid = w->lp2_layers[0].loaded;
-    } else {
-        if (w->lp2_layers[0].loaded)
-            w->cached_valid = false;
-        (void)inq_world_ensure_player_sprite(w);
     }
     inq_world_update_camera(w, vw, vh);
     free(npcs);
@@ -11245,6 +11497,16 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
             w->pending_ui_action = w->pending_movie_quit_after ?
                                    INQ_WORLD_UI_QUIT_GAME : INQ_WORLD_UI_PLAY_MOVIE;
     }
+    /* Combat stance is restored from the existing save flags above. */
+    w->player_anim_mode = w->hp <= 0 ? INQ_PANIM_DEATH :
+        (w->player_moving ? INQ_PANIM_WALK_A :
+         (w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE));
+    w->player_idle_wait_ms = 0u;
+    w->player_anim_next_atk = 0u;
+    w->player_walk_leg = 0u;
+    w->cached_anim_src = UINT8_MAX;
+    w->cached_valid = false;
+    (void)inq_world_ensure_player_sprite(w);
     return true;
 
 fail:
@@ -13739,16 +14001,20 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
     } else {
         w->step_sfx_ticks = 0u;
     }
-    if (w->player_moving) {
-        w->anim_elapsed_ms += 33u;
-        const uint32_t frame_ms = 80u;
-        if (w->anim_elapsed_ms >= frame_ms) {
-            w->anim_elapsed_ms -= frame_ms;
-            ++w->anim_frame;
-        }
+    if (w->lp2_layers[0].loaded) {
+        step_player_animation(w);
     } else {
-        w->anim_elapsed_ms = 0u;
-        w->anim_frame = 0u;
+        if (w->player_moving) {
+            w->anim_elapsed_ms += 33u;
+            const uint32_t frame_ms = 80u;
+            if (w->anim_elapsed_ms >= frame_ms) {
+                w->anim_elapsed_ms -= frame_ms;
+                ++w->anim_frame;
+            }
+        } else {
+            w->anim_elapsed_ms = 0u;
+            w->anim_frame = 0u;
+        }
     }
     step_npcs(w);
     inq_world_combat_tick(w);
