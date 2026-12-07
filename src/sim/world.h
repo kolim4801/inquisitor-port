@@ -646,6 +646,9 @@ struct inq_world {
     bool worldmap_gfx_tried;
     struct inq_lgfx automap_back_gfx;
     bool has_automap_back_gfx;
+    struct inq_lgfx automap_player_gfx;
+    bool has_automap_player_gfx;
+    bool automap_ui_gfx_tried;
     uint8_t act_banner; /* 0=none, 1..3=Act I..III chapter banner */
     bool act_banner_pending;
     int32_t act_scroll;
@@ -728,6 +731,8 @@ const char *inq_player_class_dlg_suffix(enum inq_player_class cls);
 void inq_player_class_portrait_path(enum inq_player_class cls, uint8_t portrait_idx,
                                     bool creation_large, char *out, size_t cap);
 const char *inq_world_ui_text(const struct inq_world *w, const char *id, const char *fallback);
+const char *inq_world_skill_localized_name(const struct inq_world *w, int32_t skill_id,
+                                           const char *fallback);
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
                     const char *level_name, bool has_spawn_override,
                     int32_t spawn_x, int32_t spawn_y, uint32_t vw, uint32_t vh);
@@ -782,6 +787,8 @@ uint64_t inq_world_dialogue_hash(const struct inq_world *w);
 
 void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int32_t *out_max);
 int32_t inq_world_player_armor(const struct inq_world *w);
+int32_t inq_world_player_alignment(const struct inq_world *w);
+int64_t inq_world_exp_for_next_level(int32_t level);
 uint32_t inq_world_spell_id_for_slot(uint8_t slot);
 uint32_t inq_world_spell_id_for_world(const struct inq_world *w, uint8_t slot);
 const char *inq_world_spell_name(const struct inq_world *w, uint8_t slot);
@@ -1043,6 +1050,7 @@ void inq_world_automap_world_to_uv(const struct inq_world *w, int32_t wx, int32_
                                    int32_t *out_mx, int32_t *out_my);
 void inq_world_reveal_automap(struct inq_world *w, int32_t wx, int32_t wy);
 bool inq_world_automap_cell_revealed(const struct inq_world *w, uint32_t gx, uint32_t gy);
+void inq_world_ensure_automap_ui_gfx(struct inq_world *w);
 bool inq_world_ensure_worldmap_gfx(struct inq_world *w);
 bool inq_world_ensure_act_gfx(struct inq_world *w, uint8_t act);
 bool inq_world_open_act_banner(struct inq_world *w, uint8_t act);

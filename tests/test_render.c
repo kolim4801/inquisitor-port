@@ -787,15 +787,15 @@ static int test_world_render_npc_and_panels(void)
     }
     for (size_t i = 0; i < TAB_COUNT; ++i) {
         const int32_t *box = tab_defs[i].box;
-        int32_t sx = (box[0] + box[2] / 2) * 800 / 1024;
-        int32_t sy = (box[1] + box[3] / 2) * 600 / 768;
+        int32_t sx = box[0] + box[2] / 2 - 112;
+        int32_t sy = box[1] + box[3] / 2 - 84;
         CHECK_PIPELINE(inq_world_panel_tab_at(w, 800u, 600u, sx, sy) == tab_defs[i].tab);
     }
     CHECK_PIPELINE(inq_world_panel_tab_at(w, 800u, 600u, 10, 10) == 0);
     for (size_t i = 0u; i < JOURNAL_WIDGET_COUNT; ++i) {
         const int32_t *box = journal_anims[i].box;
-        int32_t sx = (box[0] + box[2] / 2) * 800 / 1024;
-        int32_t sy = (box[1] + box[3] / 2) * 600 / 768;
+        int32_t sx = box[0] + box[2] / 2 - 112;
+        int32_t sy = box[1] + box[3] / 2 - 84;
         CHECK_PIPELINE(inq_world_journal_btn_at(w, 800u, 600u, sx, sy) == (int32_t)i);
     }
     CHECK_PIPELINE(inq_world_journal_btn_at(w, 800u, 600u, 10, 10) == -1);
@@ -1380,8 +1380,8 @@ static int test_world_render_npc_and_panels(void)
 
     for (size_t i = 0u; i < JOURNAL_WIDGET_COUNT; ++i) {
         const int32_t *box = journal_anims[i].box;
-        int32_t sx = (box[0] + box[2] / 2) * 800 / 1024;
-        int32_t sy = (box[1] + box[3] / 2) * 600 / 768;
+        int32_t sx = box[0] + box[2] / 2 - 112;
+        int32_t sy = box[1] + box[3] / 2 - 84;
         CHECK_PIPELINE(inq_world_journal_btn_at(w, 800u, 600u, sx, sy) == (int32_t)i);
     }
     for (uint8_t tab = 0u; tab < 3u; ++tab) {
@@ -1466,10 +1466,10 @@ static int test_world_render_npc_and_panels(void)
     const struct inq_bfi_font *font = &w->font_main;
     const int32_t step = inq_render_measure_bfi_height(font, 0, "M");
     CHECK_PIPELINE(step > 0);
-    const int32_t text_y = 152 * 600 / 768;
-    const int32_t ix = 204 * 800 / 1024 + 10;
+    const int32_t text_y = 152 - 84;
+    const int32_t ix = 204 - 112 + 10;
     const int32_t iy = text_y + 2 * step + step / 2;
-    const int32_t right_x = 542 * 800 / 1024;
+    const int32_t right_x = 542 - 112;
     const int32_t eq_y = text_y + step + step / 2;
     CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 600u, 0, ix, iy) == 0);
     CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 600u, 8, ix, iy) == 0);
@@ -1552,7 +1552,7 @@ static int test_world_render_npc_and_panels(void)
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
-    const int32_t stat_x = right_x + 270 * 800 / 1024 - 10;
+    const int32_t stat_x = right_x + 270 - 10;
     for (int32_t stat = 0; stat < 5; ++stat) {
         const int32_t stat_y = iy + stat * step;
         CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, stat_x, stat_y) == stat);
@@ -1613,8 +1613,8 @@ static int test_world_render_npc_and_panels(void)
         w->stat_points = 3;
         for (size_t i = 0; i < STAT_BUTTON_COUNT; ++i) {
             const int32_t *box = stats_anims[i].box;
-            center_x[i] = (box[0] + box[2] / 2) * 800 / 1024;
-            center_y[i] = (box[1] + box[3] / 2) * 600 / 768;
+            center_x[i] = box[0] + box[2] / 2 - 112;
+            center_y[i] = box[1] + box[3] / 2 - 84;
             CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u,
                                                 center_x[i], center_y[i]) == expected_stats[i]);
         }
@@ -1634,6 +1634,27 @@ static int test_world_render_npc_and_panels(void)
         inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
         CHECK_PIPELINE(scene->overflow_count == 0u);
         CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+
+        {
+            char saved_name[sizeof w->player_name];
+            memcpy(saved_name, w->player_name, sizeof saved_name);
+            snprintf(w->player_name, sizeof w->player_name,
+                     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+            inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 4, false, 0, NULL, NULL);
+            size_t name_glyphs = 0u;
+            for (uint32_t ci = 0u; ci < scene->count; ++ci) {
+                const struct inq_draw_cmd *cmd = &scene->cmds[ci];
+                if (cmd->kind != INQ_DRAW_SPRITE || cmd->layer != 3u || cmd->y_sort_key != 30)
+                    continue;
+                struct inq_rect_i32 span = cmd->has_clip ? cmd->clip : cmd->dst;
+                if (span.y >= 50 && span.y < 75 && span.x < 300) {
+                    ++name_glyphs;
+                    CHECK_PIPELINE(span.x >= 98 && (int64_t)span.x + span.w <= 266);
+                }
+            }
+            CHECK_PIPELINE(name_glyphs > 0u);
+            memcpy(w->player_name, saved_name, sizeof w->player_name);
+        }
 
         w->stat_points = 0;
         CHECK_PIPELINE(inq_world_stat_btn_at(w, 800u, 600u, center_x[0], center_y[0]) == -1);
@@ -1725,19 +1746,20 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(last_row < INQ_EQUIP_BELT && last_row < 8);
         const int32_t last_y = first_y + last_row * step;
         const int32_t y = last_y + (bottom - last_y) / 2;
-        const int32_t rx = right_x + 10;
+        const int32_t ix_220 = 204 * 800 / 1024 + 10;
+        const int32_t rx_220 = 542 * 800 / 1024 + 10;
 
         inq_world_render_scene(scene, w, 800u, 220u, 100, 100, 1, false, 0, NULL, NULL);
         CHECK_PIPELINE(scene->overflow_count == 0u);
         CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
         const uint64_t eq_unscrolled = inq_sw_fb_digest(&short_fb);
-        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 0, rx, y) == last_row);
+        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 0, rx_220, y) == last_row);
         inq_world_render_scene(scene, w, 800u, 220u, 100, 100, 1, false, 64, NULL, NULL);
         CHECK_PIPELINE(scene->overflow_count == 0u);
         CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
         CHECK_PIPELINE(inq_sw_fb_digest(&short_fb) != eq_unscrolled);
-        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 64, rx, y) == INQ_EQUIP_BELT);
-        CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 220u, 64, ix, short_iy) == 0);
+        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 64, rx_220, y) == INQ_EQUIP_BELT);
+        CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 220u, 64, ix_220, short_iy) == 0);
 
         struct inq_world_inv_item saved_items[11];
         const size_t saved_count = w->inventory_count;
@@ -1748,8 +1770,8 @@ static int test_world_render_npc_and_panels(void)
             };
         }
         w->inventory_count = 12u;
-        const int32_t unscrolled_row = inq_world_inv_row_at(w, 800u, 220u, 0, ix, short_iy);
-        const int32_t scrolled_row = inq_world_inv_row_at(w, 800u, 220u, 8, ix, short_iy);
+        const int32_t unscrolled_row = inq_world_inv_row_at(w, 800u, 220u, 0, ix_220, short_iy);
+        const int32_t scrolled_row = inq_world_inv_row_at(w, 800u, 220u, 8, ix_220, short_iy);
         memcpy(&w->inventory[1], saved_items, sizeof saved_items);
         w->inventory_count = saved_count;
         CHECK_PIPELINE(unscrolled_row == 0);
@@ -1760,12 +1782,12 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(scene->overflow_count == 0u);
         CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
         const uint64_t prayers_unscrolled = inq_sw_fb_digest(&short_fb);
-        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 220u, 0, ix, y) == last_row);
+        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 220u, 0, ix_220, y) == last_row);
         inq_world_render_scene(scene, w, 800u, 220u, 100, 100, 5, false, 64, NULL, NULL);
         CHECK_PIPELINE(scene->overflow_count == 0u);
         CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
         CHECK_PIPELINE(inq_sw_fb_digest(&short_fb) != prayers_unscrolled);
-        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 220u, 64, ix, y) == 8);
+        CHECK_PIPELINE(inq_world_spell_row_at(w, 800u, 220u, 64, ix_220, y) == 8);
         w->selected_spell = 5u;
     }
 
@@ -1953,13 +1975,27 @@ static int test_world_render_npc_and_panels(void)
             .name = "unislots_uic", .child_count = 1u, .children = &stats_node,
         };
         const int32_t *skill_box = stats_anims[5].box;
-        const int32_t skill_x = skill_box[0] * 800 / 1024 + 11;
-        const int32_t header_y = skill_box[1] * 600 / 768 + 8 + step / 2;
-        const int32_t skill_y = header_y + 2 * step;
+        const int32_t skill_x = skill_box[0] - 112 + 2 + 204 + 8;
+        const int32_t dec_x = skill_box[0] - 112 + 2 + 186 + 8;
+        const int32_t label_x = skill_box[0] - 112 + 2 + 12;
+        const int32_t above_y = skill_box[1] - 84 + 10;
+        const int32_t skill_y = skill_box[1] - 84 + 23 + 2 + 9;
+        const int32_t gap_y = skill_box[1] - 84 + 23 + 24;
         w->ui_gfx.children = &unislots_panel;
         w->ui_gfx.child_count = 1u;
-        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, skill_y) == 0);
-        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, header_y) == -1);
+        const int32_t expected_row0 = inq_world_skill_btn_for_row(w, 0u);
+        CHECK_PIPELINE(expected_row0 >= 0);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, skill_y) == expected_row0);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, dec_x, skill_y) == -1);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, label_x, skill_y) == -1);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, above_y) == -1);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, gap_y) == -1);
+        const int32_t sx_640 = (skill_box[0] + 2 + 204 + 8) * 640 / 1024;
+        const int32_t dec_640 = (skill_box[0] + 2 + 186 + 8) * 640 / 1024;
+        const int32_t sy_480 = (skill_box[1] + 23 + 2 + 9) * 480 / 768;
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 640u, 480u, 0, sx_640, sy_480) == expected_row0);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 640u, 480u, 0, dec_640, sy_480) == -1);
+        CHECK_PIPELINE(inq_world_skill_btn_at(w, 640u, 480u, 0, skill_x, sy_480) == -1);
 
         if (w->script_flag_count == saved_flag_count) {
             const int32_t skill_delta = saved_skill_points - inq_world_skill_points(w);
@@ -2009,9 +2045,9 @@ static int test_world_render_npc_and_panels(void)
         memcpy(saved_log_lines, w->log_lines, sizeof saved_log_lines);
         memcpy(saved_audio_cues, w->audio_cues, sizeof saved_audio_cues);
 
-        const int32_t sb_left = 204 * 800 / 1024;
-        const int32_t sb_width = (270 * 800 + 512) / 1024;
-        const int32_t sb_top = 152 * 600 / 768;
+        const int32_t sb_left = 204 - 112;
+        const int32_t sb_width = 270;
+        const int32_t sb_top = 152 - 84;
         const int32_t sb_row_x = sb_left + 10;
         const int32_t sb_row9_y = sb_top + 10 * step + step / 2;
         const int32_t train_x = sb_left + sb_width - 14;
@@ -2303,7 +2339,8 @@ static int test_l309_mounted_render(void)
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
     const uint64_t d_auto0 = inq_sw_fb_digest(&fb);
     CHECK_PIPELINE(d_auto0 != d_base);
-    CHECK_PIPELINE(inq_world_map_btn_at(w, 800u, 600u, 581, 413) == INQ_MAP_BTN_WORLDMAP);
+    CHECK_PIPELINE(inq_world_map_btn_at(w, 800u, 600u, 40, 580) == INQ_MAP_BTN_BACK);
+    CHECK_PIPELINE(inq_world_map_btn_at(w, 800u, 600u, 581, 413) == INQ_MAP_BTN_NONE);
 
     inq_world_reveal_automap(w, 200, 200);
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 3, false, 0, NULL, NULL);

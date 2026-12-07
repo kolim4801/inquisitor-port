@@ -570,9 +570,11 @@ void inq_world_player_dmg_range(const struct inq_world *w, int32_t *out_min, int
         low = 1;
         high = 3;
     }
-    int64_t bonus = w->str / 4 + (w->buff_bless_ticks ? 3 : 0) +
+    const int32_t melee = inq_world_melee_skill(w);
+    int64_t bonus = (w->str > 10 ? (w->str - 10) / 5 : 0) +
+                    (w->buff_bless_ticks ? 3 : 0) +
                     (w->buff_fire_ticks ? 6 : 0);
-    bonus += inq_world_melee_skill(w) / 2;
+    bonus += (melee > 1 ? melee - 1 : 0) / 2;
     if (w->script_flag_count > 0u) {
         if (inq_world_potion_buff_ticks(w, "str") > 0) bonus += 3;
         if (inq_world_potion_buff_ticks(w, "strdex") > 0) bonus += 4;
@@ -617,7 +619,7 @@ int32_t inq_world_player_armor(const struct inq_world *w)
         INQ_EQUIP_ARMOR, INQ_EQUIP_SHIELD, INQ_EQUIP_HELM,
         INQ_EQUIP_BOOTS, INQ_EQUIP_GLOVES, INQ_EQUIP_BELT
     };
-    int64_t armor = w->dex / 4 + (w->buff_shield_ticks ? 10 : 0);
+    int64_t armor = w->buff_shield_ticks ? 10 : 0;
     for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i) {
         int32_t s_dur = 0, s_max = 0;
         (void)inq_world_get_equip_durability(w, slots[i], &s_dur, &s_max);
@@ -629,10 +631,14 @@ int32_t inq_world_player_armor(const struct inq_world *w)
             armor += def->quality;
         else if (id[0])
             armor += 2;
-        if (id[0] && slots[i] == INQ_EQUIP_ARMOR)
-            armor += inq_world_armor_skill(w);
-        if (id[0] && slots[i] == INQ_EQUIP_SHIELD)
-            armor += inq_world_shield_skill(w);
+        if (id[0] && slots[i] == INQ_EQUIP_ARMOR) {
+            const int32_t sk = inq_world_armor_skill(w);
+            armor += sk > 1 ? sk - 1 : 0;
+        }
+        if (id[0] && slots[i] == INQ_EQUIP_SHIELD) {
+            const int32_t sk = inq_world_shield_skill(w);
+            armor += sk > 1 ? sk - 1 : 0;
+        }
     }
     if (w->script_flag_count > 0u) {
         if (inq_world_potion_buff_ticks(w, "dex") > 0) armor += 4;
@@ -658,9 +664,11 @@ int32_t inq_world_player_attack_rating(const struct inq_world *w)
     if (!w)
         return 0;
     const struct inq_item_def *wdef = find_item(w, w->equip[INQ_EQUIP_WEAPON]);
+    const int32_t melee = inq_world_melee_skill(w);
+    const int32_t est = inq_world_enemy_estimation_skill(w);
     int64_t atk = (int64_t)w->dex + (wdef ? wdef->accuracy : 0) +
-                  (int64_t)inq_world_melee_skill(w) * 3 +
-                  (int64_t)inq_world_enemy_estimation_skill(w) * 2;
+                  (melee > 1 ? melee - 1 : 0) * 3 +
+                  (est > 1 ? est - 1 : 0) * 2;
     if (w->combat_stance == INQ_COMBAT_STANCE_AGGRESSIVE)
         atk = atk * 120 / 100;
     else if (w->combat_stance == INQ_COMBAT_STANCE_DEFENSIVE)
@@ -680,9 +688,11 @@ int32_t inq_world_player_defense_rating(const struct inq_world *w)
     if (!w)
         return 0;
     int32_t def_m = (int32_t)inq_world_skill_mastery(inq_world_defense_skill(w));
+    const int32_t shield = inq_world_shield_skill(w);
+    const int32_t agility = inq_world_agility_skill(w);
     int64_t def = (int64_t)w->dex / 2 + (int64_t)w->cha / 2 +
-                  inq_world_player_armor(w) + (int64_t)inq_world_shield_skill(w) * 2 +
-                  (int64_t)inq_world_agility_skill(w) * 2;
+                  inq_world_player_armor(w) + (shield > 1 ? shield - 1 : 0) * 2 +
+                  (agility > 1 ? agility - 1 : 0) * 2;
     if (w->defense_skill_ticks > 0u)
         def += 12 + (int64_t)def_m * 4;
     if (w->combat_stance == INQ_COMBAT_STANCE_AGGRESSIVE)
@@ -703,33 +713,37 @@ int32_t inq_world_player_resist(const struct inq_world *w, enum inq_damage_type 
     int64_t res;
     switch (type) {
     case INQ_DMG_PHYSICAL: {
-        int32_t armor = inq_world_armor_skill(w) * 2;
+        const int32_t armor_skill = inq_world_armor_skill(w);
+        const int32_t armor = armor_skill > 1 ? (armor_skill - 1) * 2 : 0;
         res = (armor > 40 ? 40 : armor) + (w->defense_skill_ticks > 0u ? 15 : 0) +
               (w->buff_protection_ticks > 0u ? 15 : 0);
         break;
     }
     case INQ_DMG_FIRE:
     case INQ_DMG_FROST:
-    case INQ_DMG_LIGHTNING:
-        res = inq_world_holy_protection_skill(w) * 3 + (w->buff_shield_ticks > 0u ? 5 : 0);
+    case INQ_DMG_LIGHTNING: {
+        const int32_t holy = inq_world_holy_protection_skill(w);
+        res = (holy > 1 ? (holy - 1) * 3 : 0) + (w->buff_shield_ticks > 0u ? 5 : 0);
         if ((type == INQ_DMG_FIRE && w->buff_res_fire_ticks > 0u) ||
             (type == INQ_DMG_FROST && w->buff_res_frost_ticks > 0u) ||
             (type == INQ_DMG_LIGHTNING && w->buff_res_lightning_ticks > 0u))
             res += 35;
         break;
+    }
     case INQ_DMG_POISON:
-        res = w->con / 2 + (inq_world_sturdiness_skill(w) >= 16 ? 25 : 0);
+        res = inq_world_sturdiness_skill(w) >= 16 ? 25 : 0;
         if (w->script_flag_count > 0u && inq_world_potion_buff_ticks(w, "cle") > 0)
             res += 30;
         if (w->buff_res_poison_ticks > 0u)
             res += 35;
         break;
-    case INQ_DMG_MAGIC:
-        res = (int64_t)w->intel + inq_world_holy_protection_skill(w) * 3 +
-              (w->buff_shield_ticks > 0u ? 10 : 0);
+    case INQ_DMG_MAGIC: {
+        const int32_t holy = inq_world_holy_protection_skill(w);
+        res = (holy > 1 ? (holy - 1) * 3 : 0) + (w->buff_shield_ticks > 0u ? 10 : 0);
         if (w->script_flag_count > 0u && inq_world_potion_buff_ticks(w, "dexconint") > 0)
             res += 25;
         break;
+    }
     default:
         return 0;
     }
@@ -1458,6 +1472,15 @@ bool inq_world_combat_clear_death_delta(struct inq_world *w, size_t map_index)
     return false;
 }
 
+int64_t inq_world_exp_for_next_level(int32_t level)
+{
+    if (level < 1)
+        level = 1;
+    if (level > 99)
+        level = 99;
+    return 110 * (int64_t)level * ((int64_t)level + 1) / 2;
+}
+
 void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount)
 {
     if (!w)
@@ -1465,7 +1488,7 @@ void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount)
     w->exp = clamp_i32((int64_t)w->exp + amount);
     if (w->level < 1)
         w->level = 1;
-    while (w->level < 99 && w->exp >= (int64_t)w->level * 250) {
+    while (w->level < 99 && w->exp >= inq_world_exp_for_next_level(w->level)) {
         ++w->level;
         w->stat_points = clamp_i32((int64_t)w->stat_points + 3);
         w->max_hp = clamp_i32((int64_t)w->max_hp + 12);

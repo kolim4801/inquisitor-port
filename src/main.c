@@ -2143,6 +2143,15 @@ enum ui_drag_kind {
     UI_DRAG_CONT_STORE = 6
 };
 
+static void spend_char_skill_button(struct inq_world *w, int32_t skill_btn)
+{
+    if (skill_btn >= INQ_SKILL_BTN_MAGIC_BASE)
+        (void)inq_world_spend_magic_school(
+            w, (enum inq_magic_school)(skill_btn - INQ_SKILL_BTN_MAGIC_BASE));
+    else if (skill_btn >= 0)
+        (void)inq_world_spend_class_skill(w, (size_t)skill_btn);
+}
+
 static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
 {
     struct inq_world *w = ctx->world;
@@ -2250,7 +2259,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             }
             case 4:
                 if (ctx->ui_focus_col == 0) (void)inq_world_spend_stat(w, (uint8_t)row);
-                else (void)inq_world_spend_class_skill(w, row);
+                else spend_char_skill_button(w, inq_world_skill_btn_for_row(w, row));
                 return;
             case 5:
                 if (w->spellbook_tab == 0u) {
@@ -2820,10 +2829,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                         }
                         break;
                     }
-                    if (btn == INQ_MAP_BTN_WORLDMAP) {
-                        ctx->world->map_mode = 1u;
+                    if (btn == INQ_MAP_BTN_BACK) {
+                        ctx->ui_screen = 0;
+                        reset_world_panel_scroll(ctx);
                         break;
                     }
+                    break;
                 }
                 if (ctx->ui_screen == 4) {
                     int32_t stat_btn = inq_world_stat_btn_at(
@@ -2835,7 +2846,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                     int32_t skill_btn = inq_world_skill_btn_at(
                         ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset, cmd->x, cmd->y);
                     if (skill_btn >= 0) {
-                        (void)inq_world_spend_class_skill(ctx->world, (size_t)skill_btn);
+                        spend_char_skill_button(ctx->world, skill_btn);
                         break;
                     }
                 }

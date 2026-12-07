@@ -563,7 +563,7 @@ static int test_classic_equip_spill_and_durability(void)
     uint8_t info[INQ_CLASSIC_INFO_SIZE], *dpk = NULL;
     size_t len = 0u;
     uint8_t baseline[sizeof dst];
-    struct inq_world_script_var baseline_flags[3];
+    struct inq_world_script_var baseline_flags[4];
     int result = 1;
 
     CHECK(import_raw_inventory(equip, NULL, 0u, &dst));
@@ -642,7 +642,7 @@ static int test_classic_equip_spill_and_durability(void)
     CHECK(tesak && tesak->count == 2u && tesak->worn_count == 2u && tesak->durability == 12 &&
           tesak->durability_rem == 1u && tesak->max_durability == 30);
     CHECK(dst.script_flag_count == sizeof baseline_flags / sizeof baseline_flags[0] &&
-          dst.script_flags);
+          dst.script_flags && find_var(&dst, "$player", "alignment", 50));
     memcpy(baseline, &dst, sizeof baseline);
     memcpy(baseline_flags, dst.script_flags, sizeof baseline_flags);
     for (size_t i = 0u; i < sizeof invalid / sizeof invalid[0]; ++i) {
@@ -929,6 +929,10 @@ static int test_classic_real_fixture(void)
     const char *const items[] = {
         "LektvarZivota", "LektvarMany", "LektvarStaminy", "Pecet1", "MagickySvitek"
     };
+    const char *const skills[] = {
+        "magic_divine", "magic_true_faith", "melee", "ranged", "armor", "perception",
+        "shield", "smithing", "identification"
+    };
     struct inq_world_save save = {0}, save2 = {0};
     struct inq_save_meta meta;
     struct inq_world *w = NULL;
@@ -947,7 +951,11 @@ static int test_classic_real_fixture(void)
     CHECK(meta.mode == INQ_SAVE_MODE_CLASSIC && save.player_class == INQ_CLASS_PALADIN);
     CHECK(strcmp(save.level_name, "hillbrandt") == 0 && save.player_x == 7610 && save.player_y == 6160);
     CHECK(save.str == 15 && save.dex == 10 && save.con == 10 && save.intel == 8 && save.cha == 7);
-    CHECK(save.level == 1 && save.gold == 50);
+    CHECK(save.level == 1 && save.gold == 0 && save.portrait_index == 0u);
+    CHECK(find_var(&save, "$player", "alignment", 50));
+    CHECK(find_var(&save, "$ms", "divine", 1) && find_var(&save, "$ms", "true_faith", 1));
+    for (size_t i = 0u; i < sizeof skills / sizeof skills[0]; ++i)
+        CHECK(find_var(&save, "$skill", skills[i], 1));
     CHECK(save.hp == 60 && save.max_hp == 60 && save.mana == 40 && save.max_mana == 40 &&
           save.stamina == 53 && save.max_stamina == 53);
     CHECK(strcmp(save.equip[INQ_EQUIP_WEAPON], "Tesak") == 0 &&
@@ -966,6 +974,11 @@ static int test_classic_real_fixture(void)
     CHECK(inq_classic_save_export_buf(&save, &meta, &dpk, &len, info));
     CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &save2, NULL));
     CHECK(save2.tick == 0u);
+    CHECK(save2.gold == 0 && save2.portrait_index == 0u);
+    CHECK(find_var(&save2, "$player", "alignment", 50));
+    CHECK(find_var(&save2, "$ms", "divine", 1) && find_var(&save2, "$ms", "true_faith", 1));
+    for (size_t i = 0u; i < sizeof skills / sizeof skills[0]; ++i)
+        CHECK(find_var(&save2, "$skill", skills[i], 1));
     CHECK(find_var(&save2, "$cl_time", "mis0", 0x14d8) &&
           find_var(&save2, "$cl_time", "mis1", 0x03b5) &&
           find_var(&save2, "$cl_time", "mis2", 0) && find_var(&save2, "$cl_time", "mis3", 0));

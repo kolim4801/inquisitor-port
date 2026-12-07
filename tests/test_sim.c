@@ -3654,10 +3654,11 @@ static int test_world_gamedata_combat_and_lp2(void)
     legacy_kes.player_y_q16 = w->player_y_q16;
     const int32_t initial_exp = w->exp;
     w->hp = w->max_hp = 2000;
-    w->str = 600;
+    w->str = 800;
     w->dex = 80;
     w->intel = 120;
     w->mana = w->max_mana = 600;
+    w->stamina = w->max_stamina = 600;
     static const int32_t spawn_offsets[][2] = { {-32, 0}, {32, 0}, {0, -32}, {0, 32} };
     bool found_spawn = false;
     for (size_t i = 0u; i < sizeof spawn_offsets / sizeof spawn_offsets[0]; ++i) {
@@ -7004,7 +7005,8 @@ static int test_world_7b3_durability_skills_alchemy(void)
     }
     CHECK_LOG("Broken:");
     inq_world_player_dmg_range(w, &low, &high);
-    CHECK(low == 1 + w->str / 4 && high == 3 + w->str / 4);
+    CHECK(low == 1 + (w->str > 10 ? (w->str - 10) / 5 : 0) &&
+          high == 3 + (w->str > 10 ? (w->str - 10) / 5 : 0));
 
     for (unsigned step = 0u; step < 120u && inq_world_player_armor(w) == armor; ++step) {
         w->hp = w->max_hp;
@@ -7020,7 +7022,8 @@ static int test_world_7b3_durability_skills_alchemy(void)
     CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur));
     CHECK(dur == 0 && max_dur == 3);
     inq_world_player_dmg_range(w, &low, &high);
-    CHECK(low == 1 + w->str / 4 && high == 3 + w->str / 4);
+    CHECK(low == 1 + (w->str > 10 ? (w->str - 10) / 5 : 0) &&
+          high == 3 + (w->str > 10 ? (w->str - 10) / 5 : 0));
 
     w->player_class = INQ_CLASS_PRIEST;
     w->stamina = 100;
@@ -8587,6 +8590,7 @@ static int test_combat_stances_resistances_skills(void)
     CHECK(npc->hp == npc->max_hp);
     CHECK_LOG("Resisted!");
 
+    CHECK(inq_world_exp_for_next_level(1) == 110);
     inq_world_combat_gain_exp(w, 250);
     CHECK(w->level == 2 && inq_world_skill_points(w) == 2 && w->max_stamina == 104);
     CHECK(inq_world_add_skill_points(w, 100));
@@ -8787,17 +8791,18 @@ static int test_combat_stances_resistances_skills(void)
     };
     for (size_t pass = 0u; pass < 2u; ++pass) {
         const int32_t skill_rank = pass == 0u ? 0 : 5;
+        const int32_t bonus_rank = pass == 0u ? 0 : 4;
         w->con = pass == 0u ? 0 : 40;
         w->intel = pass == 0u ? 0 : 30;
         CHECK(inq_world_set_skill(w, "armor", skill_rank));
         CHECK(inq_world_set_skill(w, "holy_protection", skill_rank));
         const int32_t resist[INQ_DMG_TYPE_COUNT] = {
-            [INQ_DMG_PHYSICAL] = 2 * skill_rank,
-            [INQ_DMG_FIRE] = 3 * skill_rank,
-            [INQ_DMG_FROST] = 3 * skill_rank,
-            [INQ_DMG_LIGHTNING] = 3 * skill_rank,
-            [INQ_DMG_POISON] = w->con / 2 + 25, /* Rank 20 Sturdiness. */
-            [INQ_DMG_MAGIC] = w->intel + 3 * skill_rank,
+            [INQ_DMG_PHYSICAL] = 2 * bonus_rank,
+            [INQ_DMG_FIRE] = 3 * bonus_rank,
+            [INQ_DMG_FROST] = 3 * bonus_rank,
+            [INQ_DMG_LIGHTNING] = 3 * bonus_rank,
+            [INQ_DMG_POISON] = 25, /* Rank 20 Sturdiness. */
+            [INQ_DMG_MAGIC] = 3 * bonus_rank,
         };
         for (size_t armored = 0u; armored < 2u; ++armored) {
             if (armored == 0u)
@@ -8807,7 +8812,7 @@ static int test_combat_stances_resistances_skills(void)
             for (enum inq_damage_type dt = INQ_DMG_PHYSICAL; dt <= INQ_DMG_MAGIC; ++dt) {
                 int32_t raw = 100;
                 if (armored != 0u && dt == INQ_DMG_PHYSICAL)
-                    raw -= (40 + skill_rank) / 4;
+                    raw -= (40 + bonus_rank) / 4;
                 const int32_t expected = raw * (100 - resist[dt]) / 100;
                 w->hp = w->max_hp;
                 CHECK(inq_world_combat_damage_player(w, 100, dt, false, 0u) == expected);

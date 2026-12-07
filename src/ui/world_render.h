@@ -66,8 +66,11 @@ int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint
                                 int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                               int32_t x, int32_t y);
+enum { INQ_SKILL_BTN_MAGIC_BASE = 1000 };
 int32_t inq_world_skill_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y);
+size_t inq_world_char_skill_count(const struct inq_world *world);
+int32_t inq_world_skill_btn_for_row(const struct inq_world *world, size_t row);
 int32_t inq_world_spell_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                                int32_t scroll_offset, int32_t x, int32_t y);
 int32_t inq_world_spellbook_tab_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
@@ -107,10 +110,12 @@ int32_t inq_world_book_page_lines(const struct inq_world *world, uint32_t vw, ui
 
 enum inq_map_btn {
     INQ_MAP_BTN_NONE = -1,
-    INQ_MAP_BTN_WORLDMAP = 0,
     INQ_MAP_BTN_BACK = 1
 };
 
+/* Both fullscreen maps (local automap: map_mode == 0, world map: map_mode == 1)
+ * expose only the bottom-left BACK button. INQ_OBJ_WORLDMAP transition exits
+ * and the controller shortcut open the world map. */
 int32_t inq_world_map_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                              int32_t x, int32_t y);
 bool inq_world_worldmap_target_at(struct inq_world *world, uint32_t vw, uint32_t vh,

@@ -2799,6 +2799,17 @@ const char *inq_world_ui_text(const struct inq_world *w, const char *id, const c
     return w && w->has_ui_strings ? inq_ui_strings_get(&w->ui_strings, id, fallback) : fallback;
 }
 
+const char *inq_world_skill_localized_name(const struct inq_world *w, int32_t skill_id,
+                                           const char *fallback)
+{
+    const char *default_name = fallback ? fallback : "";
+    if (!w || skill_id < 0 || skill_id > 32)
+        return default_name;
+    char key[sizeof("SkillName_32")];
+    snprintf(key, sizeof(key), "SkillName_%d", (int)skill_id);
+    return inq_world_ui_text(w, key, default_name);
+}
+
 static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir,
                                    enum inq_player_class cls, uint8_t portrait_idx,
                                    uint8_t difficulty, const char *player_name,
@@ -3056,6 +3067,7 @@ void inq_world_destroy(struct inq_world *w)
     inq_lgfx_free(&w->ui_gfx);
     inq_lgfx_free(&w->worldmap_gfx);
     inq_lgfx_free(&w->automap_back_gfx);
+    inq_lgfx_free(&w->automap_player_gfx);
     inq_lgfx_free(&w->act_gfx);
     inq_ui_strings_free(&w->ui_strings);
     inq_img_cache_destroy(w->img_cache);
@@ -7689,6 +7701,18 @@ static int32_t get_script_var(const struct inq_world *w, const char *scope, cons
             return var->value;
     }
     return 0;
+}
+
+int32_t inq_world_player_alignment(const struct inq_world *w)
+{
+    if (!w)
+        return 50;
+    for (size_t i = 0u; i < w->script_flag_count; ++i) {
+        const struct inq_world_script_var *var = &w->script_flags[i];
+        if (eq_ascii_ci(var->scope, "$player") && eq_ascii_ci(var->name, "alignment"))
+            return clamp_coord(var->value, 0, 100);
+    }
+    return 50;
 }
 
 static bool has_script_var(const struct inq_world *w, const char *scope, const char *name)
@@ -13712,6 +13736,18 @@ bool inq_world_automap_cell_revealed(const struct inq_world *w, uint32_t gx, uin
     return (w->automap_fog[bit / 8u] & (1u << (bit % 8u))) != 0u;
 }
 
+void inq_world_ensure_automap_ui_gfx(struct inq_world *w)
+{
+    if (!w || !w->vfs || w->automap_ui_gfx_tried)
+        return;
+    w->automap_ui_gfx_tried = true;
+    if (!w->has_automap_back_gfx)
+        w->has_automap_back_gfx = load_asset(w->vfs, "graphics/ui/automap/automap_back.gfx",
+                                            ASSET_GFX, &w->automap_back_gfx);
+    w->has_automap_player_gfx = load_asset(w->vfs, "graphics/ui/automap/hrac.gfx",
+                                          ASSET_GFX, &w->automap_player_gfx);
+}
+
 bool inq_world_ensure_worldmap_gfx(struct inq_world *w)
 {
     if (!w || !w->vfs)
@@ -13720,8 +13756,7 @@ bool inq_world_ensure_worldmap_gfx(struct inq_world *w)
         w->worldmap_gfx_tried = true;
         w->has_worldmap_gfx = load_asset(w->vfs, "graphics/map_pri.gfx",
                                          ASSET_GFX, &w->worldmap_gfx);
-        w->has_automap_back_gfx = load_asset(w->vfs, "graphics/ui/automap/automap_back.gfx",
-                                             ASSET_GFX, &w->automap_back_gfx);
+        inq_world_ensure_automap_ui_gfx(w);
     }
     return w->has_worldmap_gfx;
 }

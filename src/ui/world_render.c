@@ -1092,6 +1092,18 @@ static struct inq_rect_i32 scale_ui_rect(const int32_t box[4], uint32_t vw, uint
     return scale_ui_rect_from(box, 1024, 768, vw, vh);
 }
 
+static struct inq_rect_i32 panel_ui_rect(const int32_t box[4], uint32_t vw, uint32_t vh)
+{
+    if (vw >= 800u && vh >= 600u)
+        return (struct inq_rect_i32){
+            clamp_i32((int64_t)box[0] + ((int64_t)vw - 1024) / 2),
+            clamp_i32((int64_t)box[1] + ((int64_t)vh - 768) / 2),
+            box[2] > 0 ? (uint32_t)box[2] : 0u,
+            box[3] > 0 ? (uint32_t)box[3] : 0u
+        };
+    return scale_ui_rect(box, vw, vh);
+}
+
 static void unescape_text_newlines(const char *src, char *dst, size_t cap)
 {
     if (cap == 0u)
@@ -1119,29 +1131,40 @@ static const char *act_roman_label(uint8_t act)
     }
 }
 
+static size_t find_ani_frame_ci(const struct inq_ani *ani, const char *part)
+{
+    size_t len = strlen(part);
+    for (size_t i = 0u; i < ani->frame_count; ++i) {
+        for (const char *p = ani->frames[i].path; *p; ++p) {
+            if (prefix_eq_ci(p, part, len))
+                return i;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static bool push_ui_ani_frame(struct inq_scene *scene, struct inq_world *world,
+                              const struct inq_ani *ani, size_t frame, uint8_t layer,
+                              int32_t y_sort, struct inq_rect_i32 dst)
+{
+    if (!ani->enabled || frame >= ani->frame_count || dst.w == 0u || dst.h == 0u)
+        return false;
+
+    struct inq_surface_view sv;
+    if (!load_sprite(world, ani->frames[frame].path, false, &sv))
+        return false;
+    if (inq_scene_push_sprite(scene, layer, y_sort, sv,
+                              (struct inq_rect_i32){ 0, 0, sv.w, sv.h }, dst, white, false))
+        inq_scene_set_last_blend(scene, map_ani_blend(ani->blend_mode));
+    return true;
+}
+
 static bool push_scaled_ui_ani(struct inq_scene *scene, struct inq_world *world,
                                const struct inq_ani *ani, uint8_t layer, int32_t y_sort,
                                struct inq_rect_i32 dst)
 {
-    if (!ani->enabled || ani->frame_count == 0u || dst.w == 0u || dst.h == 0u)
-        return false;
-
-    size_t fidx = 0u;
-    for (size_t f = 0; f < ani->frame_count; ++f) {
-        if (strstr(ani->frames[f].path, "normal")) {
-            fidx = f;
-            break;
-        }
-    }
-
-    struct inq_surface_view sv;
-    if (!load_sprite(world, ani->frames[fidx].path, false, &sv))
-        return false;
-    const size_t prev = scene->count;
-    push_full_sprite(scene, layer, y_sort, sv, dst);
-    if (scene->count > prev)
-        inq_scene_set_last_blend(scene, map_ani_blend(ani->blend_mode));
-    return true;
+    size_t frame = find_ani_frame_ci(ani, "normal");
+    return push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, layer, y_sort, dst);
 }
 
 static void push_scaled_lgfx_node(struct inq_scene *scene, struct inq_world *world,
@@ -1155,6 +1178,20 @@ static void push_scaled_lgfx_node(struct inq_scene *scene, struct inq_world *wor
         if (a != skip_anim_idx) {
             const struct inq_ani *ani = &node->anims[a];
             push_scaled_ui_ani(scene, world, ani, layer, y_sort, scale_ui_rect(ani->box, vw, vh));
+        }
+    }
+}
+
+static void push_panel_lgfx_node(struct inq_scene *scene, struct inq_world *world,
+                                 const struct inq_lgfx_node *node, uint8_t layer,
+                                 int32_t y_sort, uint32_t vw, uint32_t vh, size_t skip_anim_idx)
+{
+    if (!node)
+        return;
+    for (size_t i = 0u; i < node->anim_count; ++i) {
+        if (i != skip_anim_idx) {
+            const struct inq_ani *ani = &node->anims[i];
+            push_scaled_ui_ani(scene, world, ani, layer, y_sort, panel_ui_rect(ani->box, vw, vh));
         }
     }
 }
@@ -1212,13 +1249,91 @@ static struct inq_rect_i32 ui_widget_rect(const struct inq_lgfx_node *node,
     return scale_ui_rect(anim ? anim->box : fallback, vw, vh);
 }
 
+static struct inq_rect_i32 panel_widget_rect(const struct inq_lgfx_node *node,
+                                            const char *widget_name, const int32_t fallback[4],
+                                            uint32_t vw, uint32_t vh)
+{
+    const struct inq_ani *anim = find_widget_anim(node, widget_name);
+    return panel_ui_rect(anim ? anim->box : fallback, vw, vh);
+}
+
+static void push_stats_lgfx_node(struct inq_scene *scene, struct inq_world *world,
+                                 const struct inq_lgfx_node *node, uint32_t vw, uint32_t vh)
+{
+    static const char *const down_widgets[] = {
+        "stats-down-strength_btr", "stats-down-dex_btr", "stats-down-const_btr",
+        "stats-down-int_btr", "stats-down-speed_btr"
+    };
+    static const char *const scroll_widgets[] = {
+        "skillstable_btnup_sb", "skillstable_btndn_sb",
+        "skillstable_shaft_sb", "skillstable_rider_sb"
+    };
+    static const char *const scroll_sprites[] = {
+        "stats-float-box-ram-up", "stats-float-box-ram-down",
+        "stats-float-box-ram-left", "stats-float-box-ram-right",
+        "stats-float-box-butt-up", "stats-float-box-butt-down"
+    };
+    const char *shaft_widget = "stats-goodevil-shaft_lct";
+    size_t shaft_idx = find_widget_anim_idx(node, shaft_widget);
+    size_t rider_idx = find_widget_anim_idx(node, "stats-goodevil-rider_lct");
+    for (size_t i = 0u; i < node->anim_count; ++i) {
+        const struct inq_ani *ani = &node->anims[i];
+        if (ani->frame_count == 0u)
+            continue;
+        struct inq_rect_i32 dst = panel_ui_rect(ani->box, vw, vh);
+        const char *state = "normal";
+        int32_t y_sort = 5;
+        for (size_t k = 0u; k < sizeof stat_up_widgets / sizeof stat_up_widgets[0]; ++k) {
+            if (i == find_widget_anim_idx(node, stat_up_widgets[k])) {
+                state = world->stat_points > 0 ? "-normal." : "-unuse.";
+                y_sort = 6;
+            } else if (i == find_widget_anim_idx(node, down_widgets[k])) {
+                state = "-unuse.";
+                y_sort = 6;
+            }
+        }
+        if (i == shaft_idx)
+            y_sort = 6;
+        if (i == rider_idx) {
+            struct inq_rect_i32 shaft = panel_widget_rect(node, shaft_widget,
+                                                         (const int32_t[4]){ 0 }, vw, vh);
+            int32_t align = inq_world_player_alignment(world);
+            if (align < 0)
+                align = 0;
+            if (align > 100)
+                align = 100;
+            if (shaft_idx != SIZE_MAX)
+                dst.x = clamp_i32(shaft.x + (100 - align) * ((int64_t)shaft.w - dst.w) / 100);
+            y_sort = 7;
+        }
+        for (size_t k = 0u; k < sizeof scroll_widgets / sizeof scroll_widgets[0]; ++k) {
+            if (i == find_widget_anim_idx(node, scroll_widgets[k]))
+                y_sort = k == 3u ? 23 : 22;
+        }
+        const char *base = ani->frames[0].path;
+        for (const char *p = base; *p; ++p) {
+            if (*p == '/' || *p == '\\')
+                base = p + 1;
+        }
+        for (size_t k = 0u; k < sizeof scroll_sprites / sizeof scroll_sprites[0]; ++k) {
+            if (prefix_eq_ci(base, scroll_sprites[k], strlen(scroll_sprites[k])))
+                y_sort = 22;
+        }
+        if (prefix_eq_ci(base, "dialogbox-slider", strlen("dialogbox-slider")))
+            y_sort = 23;
+        size_t frame = find_ani_frame_ci(ani, state);
+        push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, y_sort, dst);
+    }
+}
+
+static const char *const panel_tab_widgets[] = {
+    "inv_btn", "journal_btn", "automap_btr", "stats_btn", "ssbook_btn"
+};
+
 static struct inq_rect_i32 panel_tab_rect(const struct inq_lgfx_node *node, int32_t tab,
                                          uint32_t vw, uint32_t vh)
 {
-    static const char *const names[] = {
-        "inv_btn", "journal_btn", "automap_btr", "stats_btn", "ssbook_btn"
-    };
-    return ui_widget_rect(node, names[tab - 1], (const int32_t[4]){ 0 }, vw, vh);
+    return panel_widget_rect(node, panel_tab_widgets[tab - 1], (const int32_t[4]){ 0 }, vw, vh);
 }
 
 enum { JOURNAL_BTN_COUNT = 5 };
@@ -1238,7 +1353,7 @@ static struct inq_rect_i32 journal_btn_rect(const struct inq_lgfx_node *node, si
         { 212, 126, 41, 21 }, { 253, 126, 46, 21 }, { 299, 126, 55, 21 },
         { 457, 554, 30, 24 }, { 531, 555, 29, 24 }
     };
-    return ui_widget_rect(node, journal_btn_name(idx), fallback[idx], vw, vh);
+    return panel_widget_rect(node, journal_btn_name(idx), fallback[idx], vw, vh);
 }
 
 static bool ui_rect_contains(struct inq_rect_i32 rect, int32_t x, int32_t y)
@@ -1523,128 +1638,6 @@ int32_t inq_world_dialogue_choice_at(const struct inq_world *world,
     return -1;
 }
 
-static struct inq_rect_i32 automap_worldmap_btn_rect(uint32_t vw, uint32_t vh)
-{
-    return scale_ui_rect((const int32_t[4]){ 668, 512, 152, 34 }, vw, vh);
-}
-
-static void automap_panel_uv_to_px(struct inq_rect_i32 panel, int32_t mx, int32_t my,
-                                  int32_t *x, int32_t *y)
-{
-    *x = clamp_i32(panel.x + (int64_t)mx * panel.w / 1024);
-    *y = clamp_i32(panel.y + (int64_t)my * panel.h / 768);
-}
-
-static void push_automap_fog(struct inq_scene *scene, const struct inq_world *world,
-                             struct inq_rect_i32 panel, struct inq_rect_i32 clip)
-{
-    int64_t clip_right = (int64_t)clip.x + clip.w;
-    int64_t clip_bottom = (int64_t)clip.y + clip.h;
-    for (uint32_t gy = 0u; gy < INQ_AUTOMAP_FOG_H; ++gy) {
-        int64_t top = panel.y + (int64_t)gy * panel.h / INQ_AUTOMAP_FOG_H;
-        int64_t bottom = panel.y + (int64_t)(gy + 1u) * panel.h / INQ_AUTOMAP_FOG_H;
-        if (top < clip.y)
-            top = clip.y;
-        if (bottom > clip_bottom)
-            bottom = clip_bottom;
-        if (top >= bottom)
-            continue;
-
-        uint32_t gx = 0u;
-        while (gx < INQ_AUTOMAP_FOG_W) {
-            if (inq_world_automap_cell_revealed(world, gx, gy)) {
-                ++gx;
-                continue;
-            }
-            uint32_t first = gx++;
-            while (gx < INQ_AUTOMAP_FOG_W && !inq_world_automap_cell_revealed(world, gx, gy))
-                ++gx;
-            int64_t left = panel.x + (int64_t)first * panel.w / INQ_AUTOMAP_FOG_W;
-            int64_t right = panel.x + (int64_t)gx * panel.w / INQ_AUTOMAP_FOG_W;
-            if (left < clip.x)
-                left = clip.x;
-            if (right > clip_right)
-                right = clip_right;
-            if (left < right)
-                (void)inq_scene_push_rect(scene, 3u, 14,
-                    (struct inq_rect_i32){ clamp_i32(left), clamp_i32(top),
-                                           (uint32_t)(right - left), (uint32_t)(bottom - top) },
-                    (struct inq_rgba8){ 24u, 20u, 18u, 175u });
-        }
-    }
-}
-
-static void push_automap_marker(struct inq_scene *scene, const struct inq_world *world,
-                                struct inq_rect_i32 panel, int32_t wx, int32_t wy,
-                                int32_t y_sort, uint32_t size, struct inq_rgba8 color)
-{
-    int32_t mx, my, x, y;
-    inq_world_automap_world_to_uv(world, wx, wy, &mx, &my);
-    uint32_t gx = (uint32_t)((int64_t)mx * INQ_AUTOMAP_FOG_W / 1024);
-    uint32_t gy = (uint32_t)((int64_t)my * INQ_AUTOMAP_FOG_H / 768);
-    if (!inq_world_automap_cell_revealed(world, gx, gy))
-        return;
-    automap_panel_uv_to_px(panel, mx, my, &x, &y);
-    (void)inq_scene_push_rect(scene, 3u, y_sort,
-                              (struct inq_rect_i32){ clamp_i32((int64_t)x - size / 2u),
-                                                     clamp_i32((int64_t)y - size / 2u),
-                                                     size, size }, color);
-}
-
-static void push_panel_map(struct inq_scene *scene, struct inq_world *world,
-                           struct inq_rect_i32 panel)
-{
-    if (panel.w <= 8u || panel.h <= 8u)
-        return;
-
-    panel.x = clamp_i32((int64_t)panel.x + 4);
-    panel.y = clamp_i32((int64_t)panel.y + 4);
-    panel.w -= 8u;
-    panel.h -= 8u;
-    struct inq_rect_i32 fog_clip = panel;
-    if (world->has_automap_gfx) {
-        for (size_t a = 0; a < world->automap_gfx.anim_count; ++a) {
-            const struct inq_ani *ani = &world->automap_gfx.anims[a];
-            struct inq_rect_i32 dst = scale_ui_rect(ani->box, panel.w, panel.h);
-            dst.x = clamp_i32((int64_t)panel.x + dst.x);
-            dst.y = clamp_i32((int64_t)panel.y + dst.y);
-            push_scaled_ui_ani(scene, world, ani, 3u, 13, dst);
-            if (a == 1u && ani->box[2] > 0 && ani->box[3] > 0)
-                fog_clip = dst;
-        }
-    }
-    push_automap_fog(scene, world, panel, fog_clip);
-
-    for (size_t i = 0u; i < world->object_count; ++i) {
-        const struct inq_world_object *obj = &world->objects[i];
-        if (obj->kind == INQ_OBJ_PORTAL || obj->kind == INQ_OBJ_WORLDMAP)
-            push_automap_marker(scene, world, panel, obj->x, obj->y, 15, 5u,
-                                (struct inq_rgba8){ 80u, 190u, 240u, 255u });
-        else if (obj->kind == INQ_OBJ_CONTAINER || (obj->kind == INQ_OBJ_SCRIPT && obj->is_switch))
-            push_automap_marker(scene, world, panel, obj->x, obj->y, 15, 4u,
-                                (struct inq_rgba8){ 215u, 165u, 65u, 235u });
-    }
-    for (size_t i = 0u; i < world->npc_count; ++i) {
-        const struct inq_world_npc *npc = &world->npcs[i];
-        if (!npc->dead && npc->chr_index >= 0)
-            push_automap_marker(scene, world, panel, npc->x, npc->y, 16, 4u, npc->hostile
-                                ? (struct inq_rgba8){ 215u, 55u, 55u, 255u }
-                                : (struct inq_rgba8){ 75u, 200u, 95u, 255u });
-    }
-
-    int32_t mx, my, x, y;
-    inq_world_automap_world_to_uv(world, world->player_x, world->player_y, &mx, &my);
-    automap_panel_uv_to_px(panel, mx, my, &x, &y);
-    (void)inq_scene_push_rect(scene, 3u, 17,
-                              (struct inq_rect_i32){ clamp_i32((int64_t)x - 3),
-                                                     clamp_i32((int64_t)y - 3), 6u, 6u },
-                              (struct inq_rgba8){ 235u, 195u, 70u, 255u });
-    (void)inq_scene_push_rect(scene, 3u, 17,
-                              (struct inq_rect_i32){ clamp_i32((int64_t)x - 2),
-                                                     clamp_i32((int64_t)y - 2), 4u, 4u },
-                              (struct inq_rgba8){ 155u, 32u, 46u, 255u });
-}
-
 struct panel_text {
     struct inq_scene *scene;
     const struct inq_bfi_font *font;
@@ -1741,11 +1734,13 @@ struct journal_detail_layout {
 
 static struct inq_rect_i32 panel_text_columns(uint32_t vw, uint32_t vh)
 {
-    return scale_ui_rect((const int32_t[4]){ 204, 152, 270, 0 }, vw, vh);
+    return panel_ui_rect((const int32_t[4]){ 204, 152, 270, 0 }, vw, vh);
 }
 
-static int32_t panel_text_bottom(uint32_t vh)
+static int32_t panel_text_bottom(uint32_t vw, uint32_t vh)
 {
+    if (vw >= 800u && vh >= 600u)
+        return clamp_i32(545 + ((int64_t)vh - 768) / 2);
     return clamp_i32((int64_t)vh * 545 / 768);
 }
 
@@ -1761,7 +1756,7 @@ static struct inq_rect_i32 panel_text_column(uint32_t vw, uint32_t vh, bool righ
 {
     struct inq_rect_i32 column = panel_text_columns(vw, vh);
     if (right)
-        column.x = clamp_i32((int64_t)vw * 542 / 1024);
+        column.x = panel_ui_rect((const int32_t[4]){ 542, 0, 0, 0 }, vw, vh).x;
     return column;
 }
 
@@ -1840,7 +1835,7 @@ static int32_t panel_hit_row(const struct inq_world *world, uint32_t vw, uint32_
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
     struct inq_rect_i32 column = panel_text_column(vw, vh, right);
-    int32_t bottom = panel_text_bottom(vh);
+    int32_t bottom = panel_text_bottom(vw, vh);
     int32_t step = panel_font_step(world);
     for (size_t i = 0; i < count; ++i) {
         struct inq_rect_i32 row = panel_row_rect(column, bottom, step, first_row + i);
@@ -1863,7 +1858,7 @@ static int32_t panel_scrolled_row_at(const struct inq_world *world, uint32_t vw,
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
     size_t visible = panel_visible_rows(panel_text_column(vw, vh, right),
-                                        panel_text_bottom(vh), panel_font_step(world),
+                                        panel_text_bottom(vw, vh), panel_font_step(world),
                                         first_row, count);
     size_t start = panel_clamped_scroll(panel_scroll_row(scroll_offset), count, visible);
     int32_t row = panel_hit_row(world, vw, vh, right, false, first_row, count - start, x, y);
@@ -2073,7 +2068,7 @@ int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
     for (size_t i = 0; i < sizeof stat_up_widgets / sizeof stat_up_widgets[0]; ++i) {
-        struct inq_rect_i32 rect = ui_widget_rect(stats_node, stat_up_widgets[i],
+        struct inq_rect_i32 rect = panel_widget_rect(stats_node, stat_up_widgets[i],
                                                  (const int32_t[4]){ 0 }, vw, vh);
         if (ui_rect_contains(rect, x, y))
             return (int32_t)i;
@@ -2081,36 +2076,156 @@ int32_t inq_world_stat_btn_at(const struct inq_world *world, uint32_t vw, uint32
     return -1;
 }
 
+enum { CHAR_SKILL_MAX_ROWS = INQ_MAGIC_SCHOOL_COUNT + 5 + 7 + 2, CHAR_SKILL_PITCH = 27 };
+
+struct char_skill_row {
+    int32_t skill_id, rank;
+    bool is_magic;
+    uint8_t school;
+    int32_t class_skill_idx;
+    bool can_upgrade;
+    const char *fallback_label;
+};
+
+static size_t collect_char_skills(const struct inq_world *world,
+                                  struct char_skill_row *out_rows, size_t max_rows)
+{
+    static const struct {
+        int32_t id;
+        const char *key;
+    } skills[] = {
+        { 7, "melee" }, { 8, "ranged" }, { 9, "armor" },
+        { 32, "identification" }, { 10, "perception" },
+        { 18, "shield" }, { 19, "sturdiness" }, { 20, "holy_protection" },
+        { 21, "enemy_estimation" }, { 22, "divine_strike" }, { 23, "defense" }, { 24, "smithing" },
+        { 11, "holy_aura" }, { 12, "flagellant" }, { 13, "authority" }, { 14, "wisdom" },
+        { 15, "alchemy" }, { 16, "mana_restore" }, { 17, "insight" },
+        { 25, "eloquence" }, { 26, "agility" }, { 27, "ambush" }, { 28, "stealth" },
+        { 29, "stealing" }, { 30, "lockpicking" }, { 31, "magical_attack" },
+        { -1, "traps" }, { 30, "lockpicking" }
+    };
+    size_t count = 0u;
+    int32_t points = inq_world_skill_points(world);
+    int32_t max_magic_rank = inq_world_class_max_magic_rank(world->player_class);
+    for (uint8_t s = 0u; s < INQ_MAGIC_SCHOOL_COUNT && count < max_rows; ++s) {
+        enum inq_magic_school school = (enum inq_magic_school)s;
+        bool unlocked = inq_world_magic_school_unlocked(world, school);
+        int32_t rank = inq_world_magic_school_rank(world, school);
+        if (!unlocked && rank <= 0)
+            continue;
+        int32_t cost = inq_world_skill_upgrade_cost(rank);
+        out_rows[count++] = (struct char_skill_row){
+            s, rank, true, s, -1, unlocked && rank < max_magic_rank && cost > 0 && points >= cost,
+            inq_world_magic_school_name(school)
+        };
+    }
+
+    size_t class_count = inq_world_class_skill_count(world);
+    for (size_t i = 0u; i < sizeof skills / sizeof skills[0] && count < max_rows; ++i) {
+        const char *key = skills[i].key;
+        int32_t id = skills[i].id;
+        bool optional = i >= sizeof skills / sizeof skills[0] - 2u;
+        if (id == 30 && optional == (world->player_class == INQ_CLASS_THIEF))
+            continue;
+        size_t idx = 0u;
+        while (idx < class_count && strcmp(key, inq_world_class_skill_key(world, idx)) != 0)
+            ++idx;
+        if (idx == class_count)
+            continue;
+        int32_t rank = inq_world_skill_rank(world, key);
+        if (optional && rank <= 0)
+            continue;
+        int32_t cost = inq_world_skill_upgrade_cost(rank);
+        out_rows[count++] = (struct char_skill_row){
+            id, rank, false, 0u, (int32_t)idx, cost > 0 && points >= cost,
+            inq_world_class_skill_label(world, idx)
+        };
+    }
+    return count;
+}
+
+static int32_t char_skill_button(const struct char_skill_row *row)
+{
+    if (!row->can_upgrade)
+        return -1;
+    return row->is_magic ? INQ_SKILL_BTN_MAGIC_BASE + row->school : row->class_skill_idx;
+}
+
+size_t inq_world_char_skill_count(const struct inq_world *world)
+{
+    if (!has_stats_layout(find_stats_node(world)))
+        return inq_world_class_skill_count(world);
+    struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+    return collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+}
+
+int32_t inq_world_skill_btn_for_row(const struct inq_world *world, size_t row)
+{
+    if (has_stats_layout(find_stats_node(world))) {
+        struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+        size_t count = collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+        return row < count ? char_skill_button(&rows[row]) : -1;
+    }
+    const char *key = inq_world_class_skill_key(world, row);
+    if (!key)
+        return -1;
+    int32_t cost = inq_world_skill_upgrade_cost(inq_world_skill_rank(world, key));
+    return cost > 0 && inq_world_skill_points(world) >= cost ? (int32_t)row : -1;
+}
+
+static void skill_pane_raw(const struct inq_lgfx_node *stats_node, int32_t out_box[4])
+{
+    const struct inq_ani *ani = stats_node ? find_widget_anim(stats_node, "skillstable_ca_sb") : NULL;
+    if (ani && ani->box[2] > 0 && ani->box[3] > 0) {
+        memcpy(out_box, ani->box, 4u * sizeof out_box[0]);
+    } else {
+        static const int32_t fallback[4] = { 597, 148, 241, 445 };
+        memcpy(out_box, fallback, sizeof fallback);
+    }
+}
+
+static struct inq_rect_i32 skill_row_subrect(const struct inq_lgfx_node *stats_node, size_t row,
+                                            int32_t dx, int32_t dy, int32_t w, int32_t h,
+                                            uint32_t vw, uint32_t vh)
+{
+    int32_t raw[4];
+    skill_pane_raw(stats_node, raw);
+    const int32_t sub[4] = {
+        clamp_i32((int64_t)raw[0] + 2 + dx),
+        clamp_i32((int64_t)raw[1] + 23 + (int64_t)row * CHAR_SKILL_PITCH + dy),
+        w, h
+    };
+    return panel_ui_rect(sub, vw, vh);
+}
+
 static struct inq_rect_i32 skill_list_box(const struct inq_lgfx_node *stats_node,
-                                         uint32_t vw, uint32_t vh, int32_t step,
-                                         struct inq_rect_i32 *header)
+                                         uint32_t vw, uint32_t vh, int32_t step)
 {
     struct inq_rect_i32 box;
     int32_t bottom;
     if (stats_node) {
-        struct inq_rect_i32 pane = ui_widget_rect(stats_node, "skillstable_ca_sb",
-                                                 (const int32_t[4]){ 0 }, vw, vh);
-        if (pane.w <= 20u || pane.h <= 16u)
-            return (struct inq_rect_i32){ 0 };
-        box.x = clamp_i32((int64_t)pane.x + 10);
-        box.y = clamp_i32((int64_t)pane.y + 8);
-        box.w = pane.w - 20u;
-        bottom = clamp_i32((int64_t)pane.y + pane.h - 8);
-        int32_t list_y = clamp_i32((int64_t)box.y + 2 * (int64_t)step);
-        if (header) {
-            int32_t header_bottom = list_y < bottom ? list_y : bottom;
-            *header = (struct inq_rect_i32){
-                box.x, box.y, box.w, (uint32_t)((int64_t)header_bottom - box.y)
-            };
-        }
-        box.y = list_y;
+        int32_t raw[4];
+        skill_pane_raw(stats_node, raw);
+        int32_t list_h = raw[3] > 65 ? raw[3] - 65 : 0;
+        return panel_ui_rect((const int32_t[4]){
+            clamp_i32((int64_t)raw[0] + 2), clamp_i32((int64_t)raw[1] + 23), 227, list_h
+        }, vw, vh);
     } else {
         box = panel_text_column(vw, vh, true);
         box.y = clamp_i32((int64_t)box.y + 8 * (int64_t)step);
-        bottom = panel_text_bottom(vh);
+        bottom = panel_text_bottom(vw, vh);
     }
     box.h = bottom > box.y ? (uint32_t)((int64_t)bottom - box.y) : 0u;
     return box;
+}
+
+static size_t visible_char_skill_rows(const struct inq_lgfx_node *stats_node, size_t count)
+{
+    int32_t raw[4];
+    skill_pane_raw(stats_node, raw);
+    int32_t list_h = raw[3] > 65 ? raw[3] - 65 : 0;
+    size_t visible = (size_t)(list_h / CHAR_SKILL_PITCH);
+    return visible < count ? visible : count;
 }
 
 int32_t inq_world_skill_btn_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
@@ -2123,8 +2238,20 @@ int32_t inq_world_skill_btn_at(const struct inq_world *world, uint32_t vw, uint3
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
     const struct inq_lgfx_node *stats_node = find_stats_node(world);
     int32_t step = panel_font_step(world);
-    struct inq_rect_i32 box = skill_list_box(has_stats_layout(stats_node) ? stats_node : NULL,
-                                           vw, vh, step, NULL);
+    if (has_stats_layout(stats_node)) {
+        struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+        size_t count = collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+        size_t visible = visible_char_skill_rows(stats_node, count);
+        size_t start = panel_clamped_scroll(panel_scroll_row(scroll_offset), count, visible);
+        for (size_t r = 0u; r < visible; ++r) {
+            struct inq_rect_i32 inc_btn = skill_row_subrect(stats_node, r, 204, 2, 17, 19, vw, vh);
+            if (ui_rect_contains(inc_btn, x, y))
+                return char_skill_button(&rows[start + r]);
+        }
+        return -1;
+    }
+
+    struct inq_rect_i32 box = skill_list_box(NULL, vw, vh, step);
     int32_t bottom = (int32_t)((int64_t)box.y + box.h);
     size_t count = inq_world_class_skill_count(world);
     size_t visible = panel_visible_rows(box, bottom, step, 0u, count);
@@ -2132,11 +2259,7 @@ int32_t inq_world_skill_btn_at(const struct inq_world *world, uint32_t vw, uint3
     for (size_t r = 0; r < visible; ++r) {
         if (!ui_rect_contains(panel_row_rect(box, bottom, step, r), x, y))
             continue;
-        size_t i = start + r;
-        const char *key = inq_world_class_skill_key(world, i);
-        int32_t rank = inq_world_skill_rank(world, key);
-        int32_t cost = inq_world_skill_upgrade_cost(rank);
-        return cost > 0 && inq_world_skill_points(world) >= cost ? (int32_t)i : -1;
+        return inq_world_skill_btn_for_row(world, start + r);
     }
     return -1;
 }
@@ -2181,7 +2304,7 @@ bool inq_world_spellbook_train_at(const struct inq_world *world, uint32_t vw, ui
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
     return ui_rect_contains(panel_stat_button(panel_row_rect(
-        panel_text_column(vw, vh, false), panel_text_bottom(vh), panel_font_step(world), 0u)),
+        panel_text_column(vw, vh, false), panel_text_bottom(vw, vh), panel_font_step(world), 0u)),
         x, y);
 }
 
@@ -2203,8 +2326,8 @@ static struct journal_detail_layout measure_journal_detail(
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
     struct inq_rect_i32 columns = panel_text_columns(vw, vh);
-    int32_t bottom = panel_text_bottom(vh);
-    detail.right_x = clamp_i32((int64_t)vw * 542 / 1024);
+    int32_t bottom = panel_text_bottom(vw, vh);
+    detail.right_x = panel_text_column(vw, vh, true).x;
     detail.body_y = columns.y;
     detail.font = world->has_font_small ? &world->font_small :
                   (world->has_font_main ? &world->font_main : NULL);
@@ -2466,20 +2589,161 @@ static void push_inventory_panel(struct panel_text *left, struct panel_text *rig
     }
 }
 
-static void push_stats_box(const struct panel_text *text, struct inq_rect_i32 rect,
-                           int32_t step, const char *line, struct inq_rgba8 color)
+/* Keep glyph resolution and advances in sync with render.c's BFI layout. */
+static uint32_t bfi_decode_utf8(const char **text)
 {
-    if (rect.w <= 4u || rect.h == 0u)
+    const unsigned char *p = (const unsigned char *)*text;
+    uint32_t cp = p[0];
+    ++*text;
+    if (cp < 0x80u) return cp;
+
+    unsigned length;
+    uint32_t minimum;
+    if (cp >= 0xc2u && cp <= 0xdfu) {
+        length = 2u;
+        minimum = 0x80u;
+        cp &= 0x1fu;
+    } else if (cp >= 0xe0u && cp <= 0xefu) {
+        length = 3u;
+        minimum = 0x800u;
+        cp &= 0x0fu;
+    } else if (cp >= 0xf0u && cp <= 0xf4u) {
+        length = 4u;
+        minimum = 0x10000u;
+        cp &= 0x07u;
+    } else {
+        return '?';
+    }
+
+    for (unsigned i = 1u; i < length; ++i) {
+        if ((p[i] & 0xc0u) != 0x80u) return '?';
+        cp = (cp << 6) | (p[i] & 0x3fu);
+    }
+    if (cp < minimum || cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu))
+        return '?';
+    *text += length - 1u;
+    return cp;
+}
+
+static bool bfi_whitespace(uint32_t cp)
+{
+    return cp == 0x20u || (cp >= 0x09u && cp <= 0x0du) || cp == 0x85u ||
+           cp == 0xa0u || cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200au) ||
+           cp == 0x2028u || cp == 0x2029u || cp == 0x202fu ||
+           cp == 0x205fu || cp == 0x3000u;
+}
+
+static int64_t bfi_advance(const struct inq_bfi_glyph *glyph, int64_t fallback)
+{
+    int64_t advance = glyph ? (int64_t)glyph->width_a + glyph->width_b + glyph->width_c : 0;
+    return advance > 0 ? advance : fallback;
+}
+
+static const struct inq_bfi_glyph *bfi_resolve_glyph(const struct inq_bfi_font *font,
+                                                   uint32_t cp)
+{
+    const struct inq_bfi_glyph *g = inq_bfi_find_glyph(font, cp);
+    if (g && g->codepoint == cp)
+        return g;
+
+    uint32_t fallback;
+    switch (cp) {
+    case 0x00C0u: case 0x00C1u: case 0x00C2u: case 0x00C3u:
+    case 0x00C4u: case 0x00C5u: case 0x0102u: case 0x0104u:
+    case 0x00C6u: fallback = 'A'; break;
+    case 0x00E0u: case 0x00E1u: case 0x00E2u: case 0x00E3u:
+    case 0x00E4u: case 0x00E5u: case 0x0103u: case 0x0105u:
+    case 0x00E6u: fallback = 'a'; break;
+    case 0x00C7u: case 0x0106u: case 0x010Cu: fallback = 'C'; break;
+    case 0x00E7u: case 0x0107u: case 0x010Du: fallback = 'c'; break;
+    case 0x010Eu: case 0x0110u: fallback = 'D'; break;
+    case 0x010Fu: case 0x0111u: fallback = 'd'; break;
+    case 0x00C8u: case 0x00C9u: case 0x00CAu: case 0x00CBu:
+    case 0x0118u: case 0x011Au: case 0x20ACu: fallback = 'E'; break;
+    case 0x00E8u: case 0x00E9u: case 0x00EAu: case 0x00EBu:
+    case 0x0119u: case 0x011Bu: fallback = 'e'; break;
+    case 0x00CCu: case 0x00CDu: case 0x00CEu: case 0x00CFu: fallback = 'I'; break;
+    case 0x00ECu: case 0x00EDu: case 0x00EEu: case 0x00EFu: fallback = 'i'; break;
+    case 0x0139u: case 0x013Du: case 0x0141u: fallback = 'L'; break;
+    case 0x013Au: case 0x013Eu: case 0x0142u: fallback = 'l'; break;
+    case 0x00D1u: case 0x0143u: case 0x0147u: fallback = 'N'; break;
+    case 0x00F1u: case 0x0144u: case 0x0148u: fallback = 'n'; break;
+    case 0x00D2u: case 0x00D3u: case 0x00D4u: case 0x00D5u:
+    case 0x00D6u: case 0x00D8u: case 0x0150u: case 0x0152u: fallback = 'O'; break;
+    case 0x00F2u: case 0x00F3u: case 0x00F4u: case 0x00F5u:
+    case 0x00F6u: case 0x00F8u: case 0x0151u: case 0x0153u: fallback = 'o'; break;
+    case 0x0154u: case 0x0158u: fallback = 'R'; break;
+    case 0x0155u: case 0x0159u: fallback = 'r'; break;
+    case 0x015Au: case 0x015Eu: case 0x0160u: fallback = 'S'; break;
+    case 0x00DFu: case 0x015Bu: case 0x015Fu: case 0x0161u: fallback = 's'; break;
+    case 0x0162u: case 0x0164u: fallback = 'T'; break;
+    case 0x0163u: case 0x0165u: fallback = 't'; break;
+    case 0x00D9u: case 0x00DAu: case 0x00DBu: case 0x00DCu:
+    case 0x016Eu: case 0x0170u: fallback = 'U'; break;
+    case 0x00F9u: case 0x00FAu: case 0x00FBu: case 0x00FCu:
+    case 0x016Fu: case 0x0171u: fallback = 'u'; break;
+    case 0x00DDu: case 0x0178u: fallback = 'Y'; break;
+    case 0x00FDu: case 0x00FFu: fallback = 'y'; break;
+    case 0x0179u: case 0x017Bu: case 0x017Du: fallback = 'Z'; break;
+    case 0x017Au: case 0x017Cu: case 0x017Eu: fallback = 'z'; break;
+    case 0x00A1u: fallback = '!'; break;
+    case 0x00BFu: fallback = '?'; break;
+    case 0x00ABu: case 0x00BBu: case 0x201Cu: case 0x201Du:
+    case 0x201Eu: fallback = '"'; break;
+    case 0x2018u: case 0x2019u: case 0x2039u: case 0x203Au: fallback = '\''; break;
+    case 0x2013u: case 0x2014u: fallback = '-'; break;
+    case 0x2026u: fallback = '.'; break;
+    default: return g;
+    }
+    return inq_bfi_find_glyph(font, fallback);
+}
+
+static int32_t bfi_text_width(const struct inq_bfi_font *font, const char *utf8_text)
+{
+    if (!font || !utf8_text)
+        return 0;
+    int64_t fallback = font->font_size > 0u ? (int64_t)(font->font_size / 3u + 2u) : 6;
+    int64_t width = 0, widest = 0;
+    while (*utf8_text) {
+        uint32_t cp = bfi_decode_utf8(&utf8_text);
+        if (cp == '\n') {
+            if (width > widest)
+                widest = width;
+            width = 0;
+            continue;
+        }
+        const struct inq_bfi_glyph *glyph = bfi_resolve_glyph(font, cp);
+        if (bfi_whitespace(cp) && (!glyph || glyph->codepoint != cp)) {
+            const struct inq_bfi_glyph *space = inq_bfi_find_glyph(font, ' ');
+            glyph = space && space->codepoint == ' ' ? space : NULL;
+        }
+        width += bfi_advance(glyph, fallback);
+        if (width >= INT32_MAX)
+            return INT32_MAX;
+    }
+    return (int32_t)(width > widest ? width : widest);
+}
+
+static void push_stats_box(const struct panel_text *text, struct inq_rect_i32 rect,
+                           int32_t step, int align, const char *line, struct inq_rgba8 color)
+{
+    if (rect.w == 0u || rect.h == 0u)
         return;
-    int32_t x = clamp_i32((int64_t)rect.x + 3);
-    int32_t y = clamp_i32((int64_t)rect.y - 1);
-    int32_t bottom = clamp_i32((int64_t)rect.y + rect.h + 6);
-    /* Leave room for descenders while preventing a wrapped second line. */
-    int32_t first_line_bottom = clamp_i32((int64_t)y + 2 * (int64_t)step - 1);
-    if (bottom > first_line_bottom)
-        bottom = first_line_bottom;
+    int32_t line_h = inq_render_measure_bfi_height(text->font, 0, "M");
+    if (line_h <= 0)
+        line_h = step > 0 ? step : 16;
+    int64_t spare_w = (int64_t)rect.w - bfi_text_width(text->font, line);
+    if (spare_w < 0)
+        spare_w = 0;
+    int64_t offset = align == 1 ? spare_w / 2 : align == 2 ? spare_w : 0;
+    int32_t x = clamp_i32((int64_t)rect.x + offset);
+    int32_t max_w = clamp_i32((int64_t)rect.x + rect.w - x);
+    if (max_w <= 0)
+        return;
+    int32_t y = clamp_i32((int64_t)rect.y + ((int64_t)rect.h - line_h) / 2);
+    int32_t max_y = clamp_i32((int64_t)y + line_h);
     inq_render_draw_bfi_text_clipped(text->scene, 3u, 30, text->font, text->atlas,
-                                     x, y, clamp_i32((int64_t)rect.w - 4), bottom, line, color);
+                                     x, y, max_w, max_y, line, color);
 }
 
 static void push_upgrade_row(struct panel_text *col, int32_t step, const char *line, bool can_upgrade)
@@ -2535,42 +2799,70 @@ static void push_character_stance(struct panel_text *col, const struct inq_world
     push_panel_row(col, step, line, panel_cream);
 }
 
-static void push_widget_character_panel(struct panel_text summary, const struct inq_world *world,
+static bool push_skill_row_sprite(struct inq_scene *scene, struct inq_world *world,
+                                  const char *folder, const char *name,
+                                  struct inq_rect_i32 dst, int32_t y_sort)
+{
+    if (dst.w == 0u || dst.h == 0u)
+        return false;
+    const char *common = "graphics/ui/";
+    char path[INQ_FMT_PATH_MAX];
+    struct inq_surface_view sv;
+    snprintf(path, sizeof path, "%s%s", folder, name);
+    if (!load_sprite(world, path, false, &sv)) {
+        if (strcmp(folder, common) == 0)
+            return false;
+        snprintf(path, sizeof path, "%s%s", common, name);
+        if (!load_sprite(world, path, false, &sv))
+            return false;
+    }
+    push_full_sprite(scene, 3u, y_sort, sv, dst);
+    return true;
+}
+
+static void push_widget_character_panel(struct panel_text summary, struct inq_world *world,
                                         const struct inq_lgfx_node *node, size_t scroll,
                                         int32_t step, uint32_t vw, uint32_t vh)
 {
     const int32_t empty_box[4] = { 0 };
-    const struct {
-        const char *widget, *label;
+    const struct inq_rgba8 ivory = { 235u, 224u, 200u, 255u };
+    const char *name = world->player_name[0] ? world->player_name :
+                       inq_player_class_name(world->player_class);
+    push_stats_box(&summary, panel_widget_rect(node, "stats-name_dw", empty_box, vw, vh),
+                   step, 1, name, ivory);
+    push_stats_box(&summary, panel_widget_rect(node, "stats-rank_dw", empty_box, vw, vh),
+                   step, 1, inq_world_player_rank_title(world), ivory);
+
+    static const struct {
+        const char *widget, *key, *fallback;
+        int align;
     } labels[] = {
-        { "stats-name_dw", world->player_name[0] ? world->player_name :
-                           inq_player_class_name(world->player_class) },
-        { "stats-rank_dw", inq_world_player_rank_title(world) },
-        { "stats-exp-title_dw", "EXP" },
-        { "stats-level-title_dw", "LEVEL" },
-        { "stats-health-title_dw", "HP" },
-        { "stats-stamina-title_dw", "STAM" },
-        { "stats-mana-title_dw", "MANA" },
-        { "stats-strength-title_dw", "STR" },
-        { "stats-dex-title_dw", "DEX" },
-        { "stats-int-title_dw", "INT" },
-        { "stats-const-title_dw", "CON" },
-        { "stats-speed-title_dw", "SPD" },
-        { "stats-resfire-title_dw", "FIRE" },
-        { "stats-resfreeze-title_dw", "COLD" },
-        { "stats-reslightning-title_dw", "LIGHTNING" },
-        { "stats-respoison-title_dw", "POISON" },
-        { "stats-resmagic-title_dw", "MAGIC" },
-        { "stats-attack-title_dw", "ATK" },
-        { "stats-demage-title_dw", "DMG" },
-        { "stats-defense-title_dw", "DEF" },
-        { "stats-attrpoints-title_dw", "FREE PTS" },
-        { "stats-skillpoints-title_dw", "SKILL PTS" },
-        { "stats-skillstable-title_dw", "SKILLS" }
+        { "stats-exp-title_dw", "Experience", "XP", 0 },
+        { "stats-level-title_dw", "Level", "Level", 0 },
+        { "stats-health-title_dw", "Health", "Health", 0 },
+        { "stats-stamina-title_dw", "Stamina", "Stamina", 0 },
+        { "stats-mana-title_dw", "Mana", "Mana", 0 },
+        { "stats-strength-title_dw", "BaseAttrib_1", "Strength", 0 },
+        { "stats-dex-title_dw", "BaseAttrib_2", "Dexterity", 0 },
+        { "stats-const-title_dw", "BaseAttrib_3", "Constitution", 0 },
+        { "stats-int-title_dw", "BaseAttrib_4", "Intelligence", 0 },
+        { "stats-speed-title_dw", "BaseAttrib_5", "Speed", 0 },
+        { "stats-resfire-title_dw", "ResForce_1", "Fire Resistance", 0 },
+        { "stats-resfreeze-title_dw", "ResForce_2", "Cold Resistance", 0 },
+        { "stats-reslightning-title_dw", "ResForce_3", "Lightning Resistance", 0 },
+        { "stats-respoison-title_dw", "ResForce_4", "Poison Resistance", 0 },
+        { "stats-resmagic-title_dw", "ResForce_0", "Physical Resistance", 0 },
+        { "stats-attack-title_dw", "Stats_Attack", "Attack", 0 },
+        { "stats-demage-title_dw", "Damage", "Damage", 0 },
+        { "stats-defense-title_dw", "Defence", "Defence", 0 },
+        { "stats-attrpoints-title_dw", "AttribPoints", "Attribute Points", 0 },
+        { "stats-skillpoints-title_dw", "AbilPoints", "Skill Points", 0 },
+        { "stats-skillstable-title_dw", "Abilities", "Skills", 1 }
     };
     for (size_t i = 0; i < sizeof labels / sizeof labels[0]; ++i) {
-        struct inq_rect_i32 rect = ui_widget_rect(node, labels[i].widget, empty_box, vw, vh);
-        push_stats_box(&summary, rect, step, labels[i].label, panel_gold);
+        struct inq_rect_i32 rect = panel_widget_rect(node, labels[i].widget, empty_box, vw, vh);
+        const char *label = inq_world_ui_text(world, labels[i].key, labels[i].fallback);
+        push_stats_box(&summary, rect, step, labels[i].align, label, ivory);
     }
 
     const struct {
@@ -2578,7 +2870,7 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
         int64_t value;
     } values[] = {
         { "stats-exp_dw", world->exp },
-        { "stats-exp-next_dw", (int64_t)world->level * 250 },
+        { "stats-exp-next_dw", inq_world_exp_for_next_level(world->level) },
         { "stats-level_dw", world->level },
         { "stats-health_dw", world->hp },
         { "stats-health-max_dw", world->max_hp },
@@ -2598,9 +2890,9 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
     };
     char line[128];
     for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i) {
-        struct inq_rect_i32 rect = ui_widget_rect(node, values[i].widget, empty_box, vw, vh);
+        struct inq_rect_i32 rect = panel_widget_rect(node, values[i].widget, empty_box, vw, vh);
         snprintf(line, sizeof line, "%" PRId64, values[i].value);
-        push_stats_box(&summary, rect, step, line, panel_cream);
+        push_stats_box(&summary, rect, step, 2, line, ivory);
     }
 
     static const struct {
@@ -2611,36 +2903,54 @@ static void push_widget_character_panel(struct panel_text summary, const struct 
         { "stats-resfreeze_dw", INQ_DMG_FROST },
         { "stats-reslightning_dw", INQ_DMG_LIGHTNING },
         { "stats-respoison_dw", INQ_DMG_POISON },
-        { "stats-resmagic_dw", INQ_DMG_MAGIC }
+        { "stats-resmagic_dw", INQ_DMG_PHYSICAL }
     };
     for (size_t i = 0; i < sizeof resistances / sizeof resistances[0]; ++i) {
-        struct inq_rect_i32 rect = ui_widget_rect(node, resistances[i].widget, empty_box, vw, vh);
-        snprintf(line, sizeof line, "%d%%", (int)inq_world_player_resist(world, resistances[i].type));
-        push_stats_box(&summary, rect, step, line, panel_cream);
+        struct inq_rect_i32 rect = panel_widget_rect(node, resistances[i].widget, empty_box, vw, vh);
+        snprintf(line, sizeof line, "%d", (int)inq_world_player_resist(world, resistances[i].type));
+        push_stats_box(&summary, rect, step, 2, line, ivory);
     }
 
     int32_t min_dmg, max_dmg;
     inq_world_player_dmg_range(world, &min_dmg, &max_dmg);
-    snprintf(line, sizeof line, "%" PRId32 "-%" PRId32, min_dmg, max_dmg);
-    push_stats_box(&summary, ui_widget_rect(node, "stats-demage_dw", empty_box, vw, vh),
-                   step, line, panel_cream);
+    snprintf(line, sizeof line, "%" PRId32 " - %" PRId32, min_dmg, max_dmg);
+    push_stats_box(&summary, panel_widget_rect(node, "stats-demage_dw", empty_box, vw, vh),
+                   step, 2, line, ivory);
 
-    struct inq_rect_i32 header = { 0 };
-    struct inq_rect_i32 box = skill_list_box(node, vw, vh, step, &header);
-    if (box.w == 0u)
-        return;
-    summary.x = header.x;
-    summary.y = header.y;
-    summary.w = clamp_i32(header.w);
-    summary.bottom = (int32_t)((int64_t)header.y + header.h);
-    push_character_stance(&summary, world, step);
-    snprintf(line, sizeof line, "GOLD: %" PRId32 "  AREA: %s", world->gold, world->level_name);
-    push_panel_row(&summary, step, line, panel_cream);
-    push_skill_rows(&summary, world, box, scroll, step);
+    struct char_skill_row rows[CHAR_SKILL_MAX_ROWS];
+    size_t count = collect_char_skills(world, rows, CHAR_SKILL_MAX_ROWS);
+    size_t visible = visible_char_skill_rows(node, count);
+    size_t start = panel_clamped_scroll(scroll, count, visible);
+    const char *folder = world->player_class == INQ_CLASS_PALADIN ? "graphics/ui/paladin/" :
+                         world->player_class == INQ_CLASS_THIEF ? "graphics/ui/thief/" :
+                         "graphics/ui/";
+    for (size_t r = 0u; r < visible; ++r) {
+        const struct char_skill_row *row = &rows[start + r];
+        bool has_ram_sprite = push_skill_row_sprite(summary.scene, world, folder,
+            "stats-float-box-label-ram.tga", skill_row_subrect(node, r, 0, 0, 227, 29, vw, vh), 6);
+        push_skill_row_sprite(summary.scene, world, folder,
+            "stats-float-box-label-number-area.tga", skill_row_subrect(node, r, 155, 6, 29, 12, vw, vh), 7);
+        push_skill_row_sprite(summary.scene, world, folder,
+            "stats-float-box-label-butt-decrease-unuse.tga", skill_row_subrect(node, r, 186, 2, 18, 19, vw, vh), 7);
+        push_skill_row_sprite(summary.scene, world, folder,
+            row->can_upgrade ? "stats-float-box-label-butt-increase-normal.tga" :
+                               "stats-float-box-label-butt-increase-unuse.tga",
+            skill_row_subrect(node, r, 204, 2, 17, 19, vw, vh), 7);
+        const char *label = inq_world_skill_localized_name(world, row->skill_id,
+                                                           row->fallback_label);
+        push_stats_box(&summary, skill_row_subrect(node, r, 12, 5, 138, 16, vw, vh),
+                       step, 0, label, ivory);
+        snprintf(line, sizeof line, "%" PRId32, row->rank);
+        push_stats_box(&summary, skill_row_subrect(node, r, 155, 6, 24, 13, vw, vh),
+                       step, 2, line, ivory);
+        if (!has_ram_sprite && row->can_upgrade)
+            push_stats_box(&summary, skill_row_subrect(node, r, 200, 7, 27, 15, vw, vh),
+                           step, 0, "[+]", ivory);
+    }
 }
 
 static void push_character_panel(struct panel_text *left, struct panel_text *right,
-                                 const struct inq_world *world, size_t scroll, int32_t step,
+                                 struct inq_world *world, size_t scroll, int32_t step,
                                  uint32_t vw, uint32_t vh)
 {
     const struct inq_lgfx_node *stats_node = find_stats_node(world);
@@ -2659,7 +2969,7 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
     snprintf(line, sizeof line, "LEVEL: %" PRId32, world->level);
     push_panel_row(left, step, line, panel_cream);
     snprintf(line, sizeof line, "EXP: %" PRId32 " / %" PRId64,
-             world->exp, (int64_t)world->level * 250);
+             world->exp, inq_world_exp_for_next_level(world->level));
     push_panel_row(left, step, line, panel_cream);
     snprintf(line, sizeof line, "GOLD: %" PRId32, world->gold);
     push_panel_row(left, step, line, panel_cream);
@@ -2695,7 +3005,7 @@ static void push_character_panel(struct panel_text *left, struct panel_text *rig
 
     snprintf(line, sizeof line, "SKILL PTS: %" PRId32, inq_world_skill_points(world));
     push_panel_row(right, step, line, panel_cream);
-    push_skill_rows(right, world, skill_list_box(NULL, vw, vh, step, NULL), scroll, step);
+    push_skill_rows(right, world, skill_list_box(NULL, vw, vh, step), scroll, step);
 }
 
 static void push_quick_spells(struct panel_text *left, struct panel_text *right,
@@ -2818,16 +3128,15 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
     struct inq_surface_view atlas = { 0 };
     bool has_text = (world->has_font_small || world->has_font_main) &&
                     load_sprite(world, atlas_path, true, &atlas);
-    if (!has_text && ui_screen != 3)
+    if (!has_text)
         return;
 
     struct inq_rect_i32 columns = panel_text_column(vw, vh, false);
-    int32_t bottom = panel_text_bottom(vh);
+    int32_t bottom = panel_text_bottom(vw, vh);
     struct panel_text left = { scene, font, atlas, columns.x, columns.y, (int32_t)columns.w, bottom };
     struct panel_text right = left;
     right.x = panel_text_column(vw, vh, true).x;
     size_t scroll = panel_scroll_row(scroll_offset);
-    char line[128];
 
     switch (ui_screen) {
     case 1:
@@ -2838,18 +3147,6 @@ static void push_panel_text(struct inq_scene *scene, struct inq_world *world,
         push_journal(&left, &right, world, scroll, &detail);
         break;
     }
-    case 3:
-        left.y = clamp_i32((int64_t)vh * 515 / 768);
-        left.w = (int32_t)((int64_t)vw * 450 / 1024);
-        if (has_text) {
-            snprintf(line, sizeof line, "%.48s (%" PRId32 ", %" PRId32 ") [%s]",
-                     inq_world_level_display_name(world, world->level_name),
-                     world->player_x, world->player_y, act_roman_label(inq_world_current_act(world)));
-            push_panel_line(&left, line, panel_gold);
-        }
-        push_panel_fallback_button(scene, automap_worldmap_btn_rect(vw, vh), false,
-                                   "[WORLD MAP]", has_text ? font : NULL, atlas);
-        break;
     case 4:
         push_character_panel(&left, &right, world, scroll, panel_font_step(world), vw, vh);
         break;
@@ -3484,12 +3781,8 @@ int32_t inq_world_map_btn_at(const struct inq_world *world, uint32_t vw, uint32_
 {
     vw = vw ? vw : 800u;
     vh = vh ? vh : 600u;
-    if (!world)
-        return INQ_MAP_BTN_NONE;
-    if (world->map_mode == 1u && ui_rect_contains(worldmap_back_btn_rect(world, vw, vh), x, y))
+    if (world && ui_rect_contains(worldmap_back_btn_rect(world, vw, vh), x, y))
         return INQ_MAP_BTN_BACK;
-    if (world->map_mode == 0u && ui_rect_contains(automap_worldmap_btn_rect(vw, vh), x, y))
-        return INQ_MAP_BTN_WORLDMAP;
     return INQ_MAP_BTN_NONE;
 }
 
@@ -3896,6 +4189,173 @@ static void push_act_banner_panel(struct inq_scene *scene, struct inq_world *wor
                                    has_text ? text.font : NULL, text.atlas);
 }
 
+static void push_fullscreen_automap_marker(struct inq_scene *scene, const struct inq_world *world,
+                                           uint32_t vw, uint32_t vh, int32_t wx, int32_t wy,
+                                           int32_t y_sort, uint32_t size, struct inq_rgba8 color)
+{
+    int32_t mx, my;
+    inq_world_automap_world_to_uv(world, wx, wy, &mx, &my);
+    if (mx < 0 || my < 0)
+        return;
+
+    uint32_t gx = (uint32_t)((int64_t)mx * INQ_AUTOMAP_FOG_W / 1024);
+    uint32_t gy = (uint32_t)((int64_t)my * INQ_AUTOMAP_FOG_H / 768);
+    if (gx >= INQ_AUTOMAP_FOG_W || gy >= INQ_AUTOMAP_FOG_H ||
+        !inq_world_automap_cell_revealed(world, gx, gy))
+        return;
+
+    int32_t px = (int32_t)((int64_t)mx * vw / 1024);
+    int32_t py = (int32_t)((int64_t)my * vh / 768);
+    (void)inq_scene_push_rect(scene, 3u, y_sort, (struct inq_rect_i32){
+        clamp_i32((int64_t)px - (int64_t)(size / 2u)),
+        clamp_i32((int64_t)py - (int64_t)(size / 2u)), size, size
+    }, color);
+}
+
+static void push_fullscreen_automap(struct inq_scene *scene, struct inq_world *world,
+                                    uint32_t vw, uint32_t vh, int32_t cursor_x, int32_t cursor_y)
+{
+    inq_world_ensure_automap_ui_gfx(world);
+    struct inq_rect_i32 full = { 0, 0, vw, vh };
+    (void)inq_scene_push_rect(scene, 3u, 0, full, (struct inq_rgba8){ 16u, 14u, 18u, 255u });
+
+    const struct inq_lgfx *gfx = &world->automap_gfx;
+    bool has_map = world->has_automap_gfx && gfx->anim_count > 0u;
+    const struct inq_ani *detail = NULL;
+    struct inq_surface_view sv;
+    struct inq_rect_i32 map_dst = full;
+    if (has_map) {
+        push_scaled_ui_ani(scene, world, &gfx->anims[0], 3u, 10, full);
+        if (gfx->anim_count > 1u) {
+            const struct inq_ani *ani = &gfx->anims[1];
+            if (ani->enabled && ani->frame_count > 0u &&
+                load_sprite(world, ani->frames[0].path, false, &sv) && sv.w > 0u && sv.h > 0u) {
+                detail = ani;
+                map_dst = scale_ui_rect(ani->box, vw, vh);
+            }
+        }
+    } else {
+        (void)inq_scene_push_rect(scene, 3u, 10, full,
+                                  (struct inq_rgba8){ 188u, 158u, 114u, 255u });
+    }
+
+    if (detail || !has_map) {
+        int64_t map_right = (int64_t)map_dst.x + map_dst.w;
+        int64_t map_bottom = (int64_t)map_dst.y + map_dst.h;
+        for (uint32_t gy = 0u; gy < INQ_AUTOMAP_FOG_H; ++gy) {
+            int64_t top = (int64_t)gy * vh / INQ_AUTOMAP_FOG_H;
+            int64_t bottom = (int64_t)(gy + 1u) * vh / INQ_AUTOMAP_FOG_H;
+            if (top < map_dst.y)
+                top = map_dst.y;
+            if (bottom > map_bottom)
+                bottom = map_bottom;
+            if (top >= bottom)
+                continue;
+
+            uint32_t gx = 0u;
+            while (gx < INQ_AUTOMAP_FOG_W) {
+                if (!inq_world_automap_cell_revealed(world, gx, gy)) {
+                    ++gx;
+                    continue;
+                }
+                uint32_t first = gx++;
+                while (gx < INQ_AUTOMAP_FOG_W && inq_world_automap_cell_revealed(world, gx, gy))
+                    ++gx;
+
+                int64_t left = (int64_t)first * vw / INQ_AUTOMAP_FOG_W;
+                int64_t right = (int64_t)gx * vw / INQ_AUTOMAP_FOG_W;
+                if (left < map_dst.x)
+                    left = map_dst.x;
+                if (right > map_right)
+                    right = map_right;
+                if (left >= right)
+                    continue;
+
+                struct inq_rect_i32 dst = {
+                    clamp_i32(left), clamp_i32(top),
+                    (uint32_t)(right - left), (uint32_t)(bottom - top)
+                };
+                if (detail) {
+                    /* A nonempty clip keeps the source start strictly inside the sprite. */
+                    uint32_t sx = (uint32_t)((uint64_t)(left - map_dst.x) * sv.w / map_dst.w);
+                    uint32_t sy = (uint32_t)((uint64_t)(top - map_dst.y) * sv.h / map_dst.h);
+                    uint32_t ex = (uint32_t)((uint64_t)(right - map_dst.x) * sv.w / map_dst.w);
+                    uint32_t ey = (uint32_t)((uint64_t)(bottom - map_dst.y) * sv.h / map_dst.h);
+                    struct inq_rect_i32 src = {
+                        (int32_t)sx, (int32_t)sy, ex > sx ? ex - sx : 1u, ey > sy ? ey - sy : 1u
+                    };
+                    if (inq_scene_push_sprite(scene, 3u, 13, sv, src, dst, white, false))
+                        inq_scene_set_last_blend(scene, map_ani_blend(detail->blend_mode));
+                } else {
+                    (void)inq_scene_push_rect(scene, 3u, 13, dst,
+                                              (struct inq_rgba8){ 220u, 194u, 148u, 255u });
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < world->object_count; ++i) {
+        const struct inq_world_object *obj = &world->objects[i];
+        if (obj->kind == INQ_OBJ_PORTAL || obj->kind == INQ_OBJ_WORLDMAP)
+            push_fullscreen_automap_marker(scene, world, vw, vh, obj->x, obj->y, 15, 5u,
+                                           (struct inq_rgba8){ 80u, 190u, 240u, 255u });
+        else if (obj->kind == INQ_OBJ_CONTAINER || (obj->kind == INQ_OBJ_SCRIPT && obj->is_switch))
+            push_fullscreen_automap_marker(scene, world, vw, vh, obj->x, obj->y, 15, 4u,
+                                           (struct inq_rgba8){ 215u, 165u, 65u, 235u });
+    }
+
+    for (size_t i = 0; i < world->npc_count; ++i) {
+        const struct inq_world_npc *npc = &world->npcs[i];
+        if (!npc->dead && npc->chr_index >= 0)
+            push_fullscreen_automap_marker(scene, world, vw, vh, npc->x, npc->y, 16, 4u,
+                                           npc->hostile ? (struct inq_rgba8){ 215u, 55u, 55u, 255u }
+                                                        : (struct inq_rgba8){ 75u, 200u, 95u, 255u });
+    }
+
+    int32_t mx, my;
+    inq_world_automap_world_to_uv(world, world->player_x, world->player_y, &mx, &my);
+    int32_t px = (int32_t)((int64_t)mx * vw / 1024);
+    int32_t py = (int32_t)((int64_t)my * vh / 768);
+    const struct inq_lgfx *player = &world->automap_player_gfx;
+    bool has_marker = false;
+    if (world->has_automap_player_gfx && player->anim_count > 0u && player->anims[0].frame_count > 0u) {
+        const struct inq_ani *ani = &player->anims[0];
+        size_t frame = (size_t)((world->tick / 15u) % ani->frame_count);
+        has_marker = load_sprite(world, ani->frames[frame].path, false, &sv);
+        if (has_marker) {
+            struct inq_rect_i32 dst = {
+                clamp_i32((int64_t)px - sv.w / 2u), clamp_i32((int64_t)py - sv.h / 2u), sv.w, sv.h
+            };
+            if (inq_scene_push_sprite(scene, 3u, 17, sv,
+                                      (struct inq_rect_i32){ 0, 0, sv.w, sv.h }, dst, white, false))
+                inq_scene_set_last_blend(scene, map_ani_blend(ani->blend_mode));
+        }
+    }
+    if (!has_marker) {
+        (void)inq_scene_push_rect(scene, 3u, 17,
+                                  (struct inq_rect_i32){ clamp_i32((int64_t)px - 3),
+                                                         clamp_i32((int64_t)py - 3), 6u, 6u },
+                                  (struct inq_rgba8){ 235u, 195u, 70u, 255u });
+        (void)inq_scene_push_rect(scene, 3u, 17,
+                                  (struct inq_rect_i32){ clamp_i32((int64_t)px - 2),
+                                                         clamp_i32((int64_t)py - 2), 4u, 4u },
+                                  (struct inq_rgba8){ 155u, 32u, 46u, 255u });
+    }
+
+    struct inq_rect_i32 back = worldmap_back_btn_rect(world, vw, vh);
+    bool hovered = ui_rect_contains(back, cursor_x, cursor_y);
+    if (world->has_automap_back_gfx && world->automap_back_gfx.anim_count > 0u) {
+        const struct inq_ani *ani = &world->automap_back_gfx.anims[0];
+        size_t frame = find_ani_frame_ci(ani, hovered ? "lock" : "normal");
+        if (push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, 20, back))
+            return;
+    }
+    struct panel_text label = { 0 };
+    bool has_text = load_modal_text(&label, scene, world);
+    push_panel_fallback_button(scene, back, hovered, "[BACK]",
+                               has_text ? label.font : NULL, label.atlas);
+}
+
 static void push_panel(struct inq_scene *scene, struct inq_world *world,
                        const struct inq_lgfx_node *unislots, uint32_t vw, uint32_t vh,
                        int32_t ui_screen, int32_t scroll_offset,
@@ -3929,10 +4389,14 @@ static void push_panel(struct inq_scene *scene, struct inq_world *world,
         push_worldmap_panel(scene, world, vw, vh, cursor_x, cursor_y);
         return;
     }
+    if (ui_screen == 3 && world->map_mode == 0u) {
+        push_fullscreen_automap(scene, world, vw, vh, cursor_x, cursor_y);
+        return;
+    }
     static const char *const names[] = {
         "bagbg-left_uic", "journal_uic", "mapcharbg-left_uic", "stats_uic", "ssbook_uic"
     };
-    struct inq_rect_i32 panel = scale_ui_rect((const int32_t[4]){ 180, 136, 656, 434 }, vw, vh);
+    struct inq_rect_i32 panel = panel_ui_rect((const int32_t[4]){ 180, 136, 656, 434 }, vw, vh);
     if (ui_screen < 1 || ui_screen > 5) {
         uint32_t w = vw > 440u ? 420u : (vw > 20u ? vw - 20u : 1u);
         uint32_t h = vh > 300u ? 280u : (vh > 20u ? vh - 20u : 1u);
@@ -3943,32 +4407,37 @@ static void push_panel(struct inq_scene *scene, struct inq_world *world,
         return;
     }
 
-    (void)inq_scene_push_rect(scene, 3u, 0, panel, (struct inq_rgba8){ 20u, 18u, 24u, 240u });
     const char *name = names[ui_screen - 1];
     const struct inq_lgfx_node *node = unislots
         ? inq_world_find_ui_child(unislots->children, unislots->child_count, name) : NULL;
     if (!node)
         node = find_panel_node(world, name);
-    if (ui_screen != 3 || !world->has_automap_gfx)
-        push_scaled_lgfx_node(scene, world, node, 3u, 5, vw, vh, SIZE_MAX);
+    if (!node)
+        (void)inq_scene_push_rect(scene, 3u, 0, panel, (struct inq_rgba8){ 20u, 18u, 24u, 240u });
+    if (ui_screen == 4 && has_stats_layout(node))
+        push_stats_lgfx_node(scene, world, node, vw, vh);
+    else
+        push_panel_lgfx_node(scene, world, node, 3u, 5, vw, vh, SIZE_MAX);
     if (ui_screen == 1) {
         const struct inq_lgfx_node *right = find_panel_node(world, "bagbg-right_uic");
-        push_scaled_lgfx_node(scene, world, right, 3u, 6, vw, vh, SIZE_MAX);
+        push_panel_lgfx_node(scene, world, right, 3u, 6, vw, vh, SIZE_MAX);
     }
-    if (ui_screen == 3)
-        push_panel_map(scene, world, panel);
 
     const struct inq_lgfx_node *frame = find_panel_node(world, "frame_uic");
-    size_t skip = ui_screen == 3 || ui_screen == 4 ? 5u : SIZE_MAX;
-    push_scaled_lgfx_node(scene, world, frame, 3u, 20, vw, vh, skip);
+    size_t skip = ui_screen == 4 ? 5u : SIZE_MAX;
+    push_panel_lgfx_node(scene, world, frame, 3u, 20, vw, vh, skip);
 
     const struct inq_lgfx_node *tabs = find_panel_node(world, "framebtns_uic");
-    push_scaled_lgfx_node(scene, world, tabs, 3u, 25, vw, vh, SIZE_MAX);
-    struct inq_rect_i32 active = panel_tab_rect(tabs, ui_screen, vw, vh);
-    if (active.w > 0u && active.h > 0u) {
-        active.y = clamp_i32((int64_t)active.y + active.h);
-        active.h = 2u;
-        (void)inq_scene_push_rect(scene, 3u, 26, active, panel_gold);
+    if (tabs) {
+        size_t active_anim = find_widget_anim_idx(tabs, panel_tab_widgets[ui_screen - 1]);
+        for (size_t a = 0u; a < tabs->anim_count; ++a) {
+            const struct inq_ani *ani = &tabs->anims[a];
+            bool active = a == active_anim;
+            size_t tab_frame = find_ani_frame_ci(ani, active ? "-!lock" : "-normal");
+            if (tab_frame == SIZE_MAX)
+                tab_frame = active ? 0u : 1u;
+            push_ui_ani_frame(scene, world, ani, tab_frame, 3u, 25, panel_ui_rect(ani->box, vw, vh));
+        }
     }
 
     if (ui_screen == 2)
@@ -4163,7 +4632,7 @@ int32_t inq_world_inv_drop_zone_at(const struct inq_world *world, uint32_t vw, u
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
     struct inq_rect_i32 left = panel_text_column(vw, vh, false);
     struct inq_rect_i32 right = panel_text_column(vw, vh, true);
-    int32_t bottom = panel_text_bottom(vh);
+    int32_t bottom = panel_text_bottom(vw, vh);
     left.h = bottom > left.y ? (uint32_t)(bottom - left.y) : 0u;
     right.h = bottom > right.y ? (uint32_t)(bottom - right.y) : 0u;
     if (ui_rect_contains(left, x, y))
@@ -4232,7 +4701,7 @@ static size_t panel_focus_metrics(const struct inq_world *world, uint32_t vw, ui
         if (!right)
             return 5u;
         metrics->first_row = 0u;
-        metrics->count = inq_world_class_skill_count(world);
+        metrics->count = inq_world_char_skill_count(world);
         break;
     case 5:
         if (right)
@@ -4250,11 +4719,17 @@ static size_t panel_focus_metrics(const struct inq_world *world, uint32_t vw, ui
         const struct inq_lgfx_node *stats_node = find_stats_node(world);
         if (!has_stats_layout(stats_node))
             stats_node = NULL;
-        metrics->column = skill_list_box(stats_node, vw, vh, metrics->step, NULL);
+        if (stats_node) {
+            struct inq_rect_i32 row0 = skill_row_subrect(stats_node, 0u, 0, 0, 227, CHAR_SKILL_PITCH, vw, vh);
+            metrics->step = row0.h > 0u ? (int32_t)row0.h : 1;
+        }
+        metrics->column = skill_list_box(stats_node, vw, vh, metrics->step);
         metrics->bottom = clamp_i32((int64_t)metrics->column.y + metrics->column.h);
+        if (stats_node)
+            return visible_char_skill_rows(stats_node, metrics->count);
     } else {
         metrics->column = panel_text_column(vw, vh, right);
-        metrics->bottom = panel_text_bottom(vh);
+        metrics->bottom = panel_text_bottom(vw, vh);
     }
     return panel_visible_rows(metrics->column, metrics->bottom, metrics->step,
                               metrics->first_row, metrics->count);
@@ -4306,9 +4781,9 @@ static struct inq_rect_i32 input_focus_rect(const struct inq_world *world, uint3
             return empty;
         const struct inq_lgfx_node *stats_node = find_stats_node(world);
         if (has_stats_layout(stats_node))
-            return ui_widget_rect(stats_node, stat_up_widgets[row],
+            return panel_widget_rect(stats_node, stat_up_widgets[row],
                                   (const int32_t[4]){ 0 }, vw, vh);
-        return panel_row_rect(panel_text_column(vw, vh, true), panel_text_bottom(vh),
+        return panel_row_rect(panel_text_column(vw, vh, true), panel_text_bottom(vw, vh),
                               panel_font_step(world), 2u + row);
     }
 

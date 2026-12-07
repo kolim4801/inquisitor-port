@@ -874,6 +874,16 @@ static bool xml_read_journal(struct xml_span main, struct classic_xml_data *x, b
     return true;
 }
 
+static const struct inq_world_script_var *find_classic_script_var(
+    const struct inq_world_script_var *flags, size_t count, const char *scope, const char *name)
+{
+    for (size_t i = 0u; i < count; ++i) {
+        if (strcmp(flags[i].scope, scope) == 0 && strcmp(flags[i].name, name) == 0)
+            return &flags[i];
+    }
+    return NULL;
+}
+
 static bool append_classic_script_var(struct classic_xml_data *x, const char *scope,
                                       const char *name, int32_t value)
 {
@@ -1097,6 +1107,73 @@ static const char *const being_archetypes[INQ_CLASS_COUNT] = {
     [INQ_CLASS_PRIEST] = "player_knez",
     [INQ_CLASS_THIEF] = "player_zlodej"
 };
+
+enum { CLASSIC_SKILL_COUNT = 33, CLASSIC_DEFAULT_ALIGNMENT = 50 };
+
+static const struct {
+    const char *skill_key;
+    const char *school_key;
+} classic_being_skills[CLASSIC_SKILL_COUNT] = {
+    [0] = {"magic_divine", "divine"},
+    [1] = {"magic_true_faith", "true_faith"},
+    [2] = {"magic_miracles", "miracles"},
+    [3] = {"magic_inquisitorial", "inquisitorial"},
+    [4] = {"magic_heretical", "heretical"},
+    [5] = {"magic_pagan", "pagan"},
+    [6] = {"magic_infernal", "infernal"},
+    [7] = {"melee", NULL},
+    [8] = {"ranged", NULL},
+    [9] = {"armor", NULL},
+    [10] = {"perception", NULL},
+    [11] = {"holy_aura", NULL},
+    [12] = {"flagellant", NULL},
+    [13] = {"authority", NULL},
+    [14] = {"wisdom", NULL},
+    [15] = {"alchemy", NULL},
+    [16] = {"mana_restore", NULL},
+    [17] = {"insight", NULL},
+    [18] = {"shield", NULL},
+    [19] = {"sturdiness", NULL},
+    [20] = {"holy_protection", NULL},
+    [21] = {"enemy_estimation", NULL},
+    [22] = {"divine_strike", NULL},
+    [23] = {"defense", NULL},
+    [24] = {"smithing", NULL},
+    [25] = {"eloquence", NULL},
+    [26] = {"agility", NULL},
+    [27] = {"ambush", NULL},
+    [28] = {"stealth", NULL},
+    [29] = {"stealing", NULL},
+    [30] = {"lockpicking", NULL},
+    [31] = {"magical_attack", NULL},
+    [32] = {"identification", NULL}
+};
+
+struct classic_being_extra {
+    int32_t skills[CLASSIC_SKILL_COUNT];
+    int32_t alignment;
+    bool has_alignment;
+};
+
+static bool is_valid_classic_being_flag(const struct inq_world_script_var *flag)
+{
+    if (flag->value < 0)
+        return false;
+    if (strcmp(flag->scope, "$player") == 0)
+        return flag->value <= 100 && strcmp(flag->name, "alignment") == 0;
+    bool school = strcmp(flag->scope, "$ms") == 0;
+    if (!school && strcmp(flag->scope, "$skill") != 0)
+        return false;
+    if (flag->value > (school ? 1 : 99))
+        return false;
+    for (size_t s = 0u; s < CLASSIC_SKILL_COUNT; ++s) {
+        const char *key = school ? classic_being_skills[s].school_key
+                                 : classic_being_skills[s].skill_key;
+        if (key && strcmp(flag->name, key) == 0)
+            return true;
+    }
+    return false;
+}
 
 static const uint8_t equip_encode_slots[INQ_EQUIP_COUNT] = {7, 9, 10, 6, 3, 8, 4, 1, 5};
 
@@ -1389,7 +1466,8 @@ static void being_name_decode(const uint8_t *pos, const uint8_t *end,
 
 static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *save,
                          bool xml_has_pos, struct classic_equip_meta equip_meta[INQ_EQUIP_COUNT],
-                         struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY])
+                         struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY],
+                         struct classic_being_extra *extra)
 {
     if (!buf || !save || len < 4u + PROFILE_SIZE || buf[0] != 0x02u || buf[1] != 0x01u)
         return false;
@@ -1404,6 +1482,9 @@ static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *
     if (cls == INQ_CLASS_COUNT)
         return false;
     save->player_class = cls;
+    save->gold = 0;
+    save->portrait_index = 0u;
+    *extra = (struct classic_being_extra){.alignment = CLASSIC_DEFAULT_ALIGNMENT};
 
     const uint8_t *prof = nul + 2u;
     const uint8_t *pos = prof + PROFILE_SIZE;
@@ -1415,6 +1496,10 @@ static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *
     int32_t level = i32le(prof + 0x74u);
     save->level = level < 1 ? 1 : (level > 99 ? 99 : level);
     save->exp = i32le(prof + 0x78u);
+    for (size_t s = 0u; s < CLASSIC_SKILL_COUNT; ++s) {
+        uint32_t rank = u32le(prof + 0x0e0u + s * 0x20u);
+        extra->skills[s] = rank > 99u ? 99 : (int32_t)rank;
+    }
     being_name_decode(prof + PROFILE_NAME, pos, save);
 
     while (pos < end) {
@@ -1426,11 +1511,10 @@ static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *
         case 0x07: value = &save->hp; width = 4u; break;
         case 0x23: value = &save->mana; width = 4u; break;
         case 0x24: value = &save->stamina; width = 4u; break;
-        case 0x26: value = &save->gold; width = 4u; break;
-        case 0x03:
+        case 0x03: case 0x26: case 0x27:
         case 0x02: case 0x0a: case 0x0d: case 0x10: case 0x11: case 0x12:
         case 0x15: case 0x18: case 0x1a: case 0x1c: case 0x1d: case 0x1f:
-        case 0x20: case 0x27: case 0x28: case 0x29: case 0x2f:
+        case 0x20: case 0x28: case 0x29: case 0x2f:
             width = 4u;
             break;
         case 0x04: case 0x09: case 0x0c: case 0x13: case 0x14: case 0x16:
@@ -1471,8 +1555,15 @@ static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *
             return false;
         if (value)
             *value = i32le(pos);
-        else if (tag == 0x03u)
-            save->portrait_index = (uint8_t)(u32le(pos) & 3u);
+        else if (tag == 0x26u) {
+            int32_t alignment = i32le(pos);
+            extra->alignment = alignment < 0 ? 0 : (alignment > 100 ? 100 : alignment);
+            extra->has_alignment = true;
+        } else if (tag == 0x27u) {
+            int32_t gold = i32le(pos);
+            save->gold = gold < 0 ? 0 : gold;
+        } else if (tag == 0x2eu)
+            save->portrait_index = (uint8_t)(pos[0] & 3u);
         else if (tag == 0x17u && !xml_has_pos) {
             save->player_x = i32le(pos + width - 8u);
             save->player_y = i32le(pos + width - 4u);
@@ -1593,6 +1684,22 @@ static bool being_encode(const struct inq_world_save *save,
     for (size_t i = 0u; i < sizeof stats / sizeof stats[0]; ++i)
         put_le(prof + 0x50u + i * 4u, stats[i], 4u);
     put_le(prof + 0x8cu, 1000u, 4u);
+    for (size_t s = 0u; s < CLASSIC_SKILL_COUNT; ++s) {
+        const struct inq_world_script_var *skill = find_classic_script_var(
+            save->script_flags, save->script_flag_count, "$skill", classic_being_skills[s].skill_key);
+        int32_t rank = skill ? skill->value : 0;
+        const char *school_key = classic_being_skills[s].school_key;
+        if (rank == 0 && school_key) {
+            const struct inq_world_script_var *school = find_classic_script_var(
+                save->script_flags, save->script_flag_count, "$ms", school_key);
+            if (school && school->value == 1)
+                rank = 1;
+        }
+        rank = rank < 0 ? 0 : (rank > 99 ? 99 : rank);
+        uint8_t *slot = prof + 0x0e0u + s * 0x20u;
+        put_le(slot, (uint32_t)rank, 4u);
+        put_le(slot + 0x18u, (s >= 21u && s <= 24u) ? 0u : 2u, 4u);
+    }
 
     struct bytes name = {.data = prof + PROFILE_NAME, .cap = PROFILE_SIZE - PROFILE_NAME};
     const char *p = save->player_name;
@@ -1618,10 +1725,16 @@ static bool being_encode(const struct inq_world_save *save,
     bytes_le(out, (uint32_t)save->player_x, 4u);
     bytes_le(out, (uint32_t)save->player_y, 4u);
     bytes_le(out, 0x03u, 1u);
-    bytes_le(out, save->portrait_index & 3u, 4u);
+    bytes_le(out, 2u, 4u);
     being_inventory_encode(save, eq, inv_mods, out);
+    const struct inq_world_script_var *alignment = find_classic_script_var(
+        save->script_flags, save->script_flag_count, "$player", "alignment");
     bytes_le(out, 0x26u, 1u);
-    bytes_le(out, (uint32_t)save->gold, 4u);
+    bytes_le(out, alignment ? (uint32_t)alignment->value : CLASSIC_DEFAULT_ALIGNMENT, 4u);
+    bytes_le(out, 0x27u, 1u);
+    bytes_le(out, (uint32_t)(save->gold < 0 ? 0 : save->gold), 4u);
+    bytes_le(out, 0x2eu, 1u);
+    bytes_le(out, (uint8_t)(save->portrait_index & 3u), 1u);
     bytes_le(out, 0xffu, 1u);
     return !out->failed;
 }
@@ -1722,6 +1835,31 @@ static bool append_classic_u64_flags(struct classic_xml_data *x, const char *pre
     return true;
 }
 
+static bool append_classic_being_flag(struct classic_xml_data *x, const char *scope,
+                                      const char *name, int32_t value)
+{
+    return find_classic_script_var(x->flags, x->flag_count, scope, name) ||
+           append_classic_script_var(x, scope, name, value);
+}
+
+static bool append_classic_being_flags(struct classic_xml_data *x,
+                                       const struct classic_being_extra *extra)
+{
+    int32_t alignment = extra->has_alignment ? extra->alignment : CLASSIC_DEFAULT_ALIGNMENT;
+    if (!append_classic_being_flag(x, "$player", "alignment", alignment))
+        return false;
+    for (size_t s = 0u; s < CLASSIC_SKILL_COUNT; ++s) {
+        if (extra->skills[s] == 0)
+            continue;
+        const char *school_key = classic_being_skills[s].school_key;
+        if ((school_key && !append_classic_being_flag(x, "$ms", school_key, 1)) ||
+            !append_classic_being_flag(x, "$skill", classic_being_skills[s].skill_key,
+                                       extra->skills[s]))
+            return false;
+    }
+    return true;
+}
+
 bool inq_classic_save_import_buf(const uint8_t *dpk_buf, size_t dpk_len,
                                  const uint8_t *info_buf, size_t info_len,
                                  struct inq_world_save *out_save, struct inq_save_meta *out_meta)
@@ -1740,11 +1878,13 @@ bool inq_classic_save_import_buf(const uint8_t *dpk_buf, size_t dpk_len,
     struct inq_world_save tmp = {0};
     struct classic_equip_meta equip_meta[INQ_EQUIP_COUNT] = {0};
     struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY] = {0};
+    struct classic_being_extra extra;
     uint8_t *xml_buf = drpk_unpack(dpk_buf, &rec[0]);
     uint8_t *being_buf = drpk_unpack(dpk_buf, &rec[1]);
     bool ok = xml_buf && being_buf &&
               xml_decode(xml_buf, rec[0].unpacked, &xml) &&
-              being_decode(being_buf, rec[1].unpacked, &tmp, xml.has_pos, equip_meta, inv_mods);
+              being_decode(being_buf, rec[1].unpacked, &tmp, xml.has_pos, equip_meta, inv_mods,
+                           &extra);
     free(xml_buf);
     free(being_buf);
 
@@ -1767,7 +1907,8 @@ bool inq_classic_save_import_buf(const uint8_t *dpk_buf, size_t dpk_len,
               strcmp(levelfile_sta, primary_sta) == 0 ||
               valid_classic_sta_entry(dpk_buf, dpk_len, levelfile_sta));
     }
-    ok = ok && append_classic_inv_meta_flags(&xml, &tmp, equip_meta, inv_mods) &&
+    ok = ok && append_classic_being_flags(&xml, &extra) &&
+         append_classic_inv_meta_flags(&xml, &tmp, equip_meta, inv_mods) &&
          append_classic_u64_flags(&xml, "mis", xml.mis_game_time) &&
          append_classic_u64_flags(&xml, "ai", xml.ai_act_time);
     if (!ok) {
@@ -2144,14 +2285,20 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
     }
     for (size_t i = 0u; i < save->script_flag_count; ++i) {
         const struct inq_world_script_var *flag = &save->script_flags[i];
+        if (!memchr(flag->scope, 0, sizeof flag->scope) ||
+            !memchr(flag->name, 0, sizeof flag->name))
+            return false;
+        if (is_valid_classic_being_flag(flag)) {
+            if (find_classic_script_var(save->script_flags, i, flag->scope, flag->name))
+                return false;
+            continue;
+        }
         bool dummy_eq, dummy_val;
         size_t dummy_idx;
-        if (!memchr(flag->scope, 0, sizeof flag->scope) ||
-            !memchr(flag->name, 0, sizeof flag->name) ||
-            (flag->scope[0] && strcmp(flag->scope, "$eq_dur") != 0 &&
-             strcmp(flag->scope, "$eq_max") != 0 && strcmp(flag->scope, "$cl_time") != 0 &&
-             !parse_classic_mod_scope(flag->scope, &dummy_eq, &dummy_val, &dummy_idx) &&
-             !classic_inv_meta_flag_matches(save, flag)))
+        if (flag->scope[0] && strcmp(flag->scope, "$eq_dur") != 0 &&
+            strcmp(flag->scope, "$eq_max") != 0 && strcmp(flag->scope, "$cl_time") != 0 &&
+            !parse_classic_mod_scope(flag->scope, &dummy_eq, &dummy_val, &dummy_idx) &&
+            !classic_inv_meta_flag_matches(save, flag))
             return false;
     }
     struct classic_equip_meta eq[INQ_EQUIP_COUNT];
