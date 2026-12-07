@@ -13,7 +13,10 @@ The owner-approved D-003 additions also include full touch support across menus 
 
 ## Status
 
-The planning baseline and OWN-1 SHA-256 verification for GOG v1.10.18 EN `(16215)` are complete. The recorded hashes are in `manifests/gog-1.10.18-en-*.sha256`. Engine implementation begins at `L0-01` with pure C11, CMake, and Ninja.
+Milestones **L0–L6** are implemented in pure ISO C11 + SDL2:
+- **Classic 1:1 Mode (`L0`–`L5`)**: full 3-Act campaign (`Hillbrandt`, `Glatzburg`, `Alvaron`), `800x600` lowest HUD-safe default (`D-014`), event-driven adaptive pacing (`D-015`), bidirectional Classic `.dpk` saves (`FMT-8`), Wine reference parity (`D-016`), and full controller/touch/4-locale Win-1250/1252 support.
+- **Eternal Inquisition Mode (`L6`, `--eternal`)**: opt-in NG+ tiers (*Penitent*, *Heretic*, *Apocalyptic*), rotating *Heresy Zones* across canonical `.dat` maps, *Inquisition Warrants*, *Abyssal Catacombs*, loot chase + *Consecration Seals* + *Alchemical Cube* + *Uber Trials*, transactional Shared Stash (`128` slots) + 31-entry Holy Grail, Hall of Martyrs / durable Iron Inquisitor permadeath, `/players 1..8` (`F8`), and `/seed` (`F7`).
+- **Verification & Audit**: `54/54` mounted CTests passing, performance/RSS budgets enforced, clean-room `check-clean` green, `OPEN-019`/`B-020` documented in [docs/formats/release-audit.md](docs/formats/release-audit.md), and `aarch64-linux-musl` static build (`2.6 MiB` stripped) verified bit-exact against `x86_64` under `qemu-aarch64`. Externally gated: `OWN-3` (CZ/FR/ES GOG installers) and `OWN-4`/`OWN-5` on-device runs once the physical Khadas VIM1S board is online.
 
 ## Build and test
 

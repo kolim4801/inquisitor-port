@@ -2265,6 +2265,7 @@ cleanup:
         free(w->ground_items);
         free(w->objects);
         free(w->chrs[0].chr.slots);
+        free(w->script_flags);
         if (w->img_cache) inq_img_cache_destroy(w->img_cache);
         if (w->vfs) inq_vfs_destroy(w->vfs);
         free(w);
@@ -2940,6 +2941,7 @@ cleanup:
         w->has_quest_db = false;
         w->has_font_small = false;
         w->has_ui_gfx = false;
+        free(w->script_flags);
     }
     free(scene);
     free(w);

@@ -43,18 +43,18 @@ struct heresy_zone_def {
 };
 
 static const struct heresy_zone_def s_heresy_zones[INQ_HERESY_ZONE_POOL_SIZE] = {
-    { "hillbrandt", 1u, "Ash-Templar Varek" },
-    { "krypta",     1u, "Warden Malakor" },
-    { "doly",       1u, "Foreman Kragg" },
-    { "glatzburg",  2u, "Countess Sabina" },
-    { "klaster",    2u, "Prior Sammael" },
-    { "chram",      2u, "Confessor Orlin" },
-    { "katakomby",  2u, "Ossuary Sovereign" },
-    { "alvaron",    3u, "Prefect Valen" },
-    { "hrad",       3u, "Arch-Marshal Drex" },
-    { "podzemi",    3u, "Executioner Nyr" },
-    { "svatyne",    3u, "Prelate Seraphim" },
-    { "peklo",      3u, "Avatar of Malice" }
+    { "hillbrandt",      1u, "Ash-Templar Varek" },
+    { "mc_cem",          1u, "Warden Malakor" },
+    { "im1",             1u, "Foreman Kragg" },
+    { "gatzburg_vychod", 2u, "Countess Sabina" },
+    { "gatzburg_zapad",  2u, "Prior Sammael" },
+    { "gln_temple",      2u, "Confessor Orlin" },
+    { "rcat1",           2u, "Ossuary Sovereign" },
+    { "alvaron_jv",      3u, "Prefect Valen" },
+    { "cs_citadel",      3u, "Arch-Marshal Drex" },
+    { "muc1",            3u, "Executioner Nyr" },
+    { "blut1",           3u, "Prelate Seraphim" },
+    { "ctd1",            3u, "Avatar of Malice" }
 };
 
 struct relic_def {

@@ -67,6 +67,11 @@ static int test_tiers_resists_and_scaling(void)
 
 static int test_heresy_warrants_and_catacombs(void)
 {
+    static const char *const valid_maps[INQ_HERESY_ZONE_POOL_SIZE] = {
+        "hillbrandt", "mc_cem", "im1",
+        "gatzburg_vychod", "gatzburg_zapad", "gln_temple", "rcat1",
+        "alvaron_jv", "cs_citadel", "muc1", "blut1", "ctd1"
+    };
     struct inq_heresy_zone hz1 = { 0 }, hz2 = { 0 }, hz_next = { 0 };
     CHECK(inq_eternal_active_heresy_zone(UINT64_C(0x123456789ABCDEF0), 0u,
                                          INQ_ETERNAL_APOCALYPTIC, &hz1));
@@ -76,13 +81,39 @@ static int test_heresy_warrants_and_catacombs(void)
     CHECK((hz1.mutator_mask & INQ_MUT_BLOOD_MOON) != 0u);
 
     bool diff_epoch = false;
-    for (uint64_t ep = 1u; ep <= 16u; ++ep) {
+    for (uint64_t ep = 0u; ep <= 16u; ++ep) {
         CHECK(inq_eternal_active_heresy_zone(UINT64_C(0x123456789ABCDEF0), ep,
                                              INQ_ETERNAL_APOCALYPTIC, &hz_next));
-        if (strcmp(hz1.level_name, hz_next.level_name) != 0)
+        bool known = false;
+        for (size_t m = 0u; m < INQ_HERESY_ZONE_POOL_SIZE; ++m)
+            known = known || strcmp(hz_next.level_name, valid_maps[m]) == 0;
+        CHECK(known);
+        if (ep > 0u && strcmp(hz1.level_name, hz_next.level_name) != 0)
             diff_epoch = true;
     }
     CHECK(diff_epoch);
+
+    struct inq_world *hw = calloc(1u, sizeof *hw);
+    CHECK(hw != NULL);
+    struct inq_eternal_state hst;
+    inq_eternal_state_init(&hst, UINT64_C(0x123456789ABCDEF0), INQ_ETERNAL_APOCALYPTIC,
+                           1u, false, 0u, "Tester");
+    struct inq_heresy_zone active_hz = { 0 };
+    CHECK(inq_eternal_active_heresy_zone(hst.seed, hst.rotation_epoch, hst.tier, &active_hz));
+    snprintf(hw->level_name, sizeof hw->level_name, "%s", active_hz.level_name);
+    hw->npc_count = 1u;
+    hw->npcs[0] = (struct inq_world_npc){
+        .hostile = true, .level = 10, .map_index = SIZE_MAX,
+        .hp = 1000, .max_hp = 1000, .attack_min = 40, .attack_max = 80, .exp_gain = 200
+    };
+    struct inq_eternal_runtime hrt = { 0 };
+    CHECK(inq_eternal_world_apply_scaling(hw, &hst, &hrt));
+    CHECK(hrt.scaled_heresy);
+    int32_t non_heresy_hp = 0, non_heresy_dmg = 0, non_heresy_xp = 0;
+    inq_eternal_scale_monster(1000, 40, 200, hst.tier, hst.players, 0u, false,
+                              &non_heresy_hp, &non_heresy_dmg, &non_heresy_xp);
+    CHECK(hw->npcs[0].max_hp > non_heresy_hp && hw->npcs[0].exp_gain > non_heresy_xp);
+    free(hw);
 
     struct inq_eternal_state st;
     inq_eternal_state_init(&st, UINT64_C(0xCAFEBABE00000001), INQ_ETERNAL_HERETIC, 4u,
