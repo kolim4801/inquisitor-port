@@ -12,6 +12,7 @@ enum fe_confirm_kind {
     FE_CONFIRM_NONE = 0,
     FE_CONFIRM_NEW_GAME_QUIT,
     FE_CONFIRM_AUTO_POINTS,
+    FE_CONFIRM_AUTO_BOOKS,
     FE_CONFIRM_QUIT_GAME,
     FE_CONFIRM_LOAD_GAME,
     FE_CONFIRM_SAVE_GAME,
@@ -27,7 +28,7 @@ enum fe_button_state {
 enum {
     FE_CREDITS_LINES = 52u,
     FE_SLOT_VISIBLE_ROWS = 6,
-    FE_ATTRIB_POINTS_INIT = 10,
+    FE_ATTRIB_POINTS_INIT = 25,
     FE_OPT_VIDEO_PRESETS = 6,
     FE_OPT_VIDEO_VISIBLE = 8,
     FE_OPT_AUDIO_COUNT = 9,
@@ -76,6 +77,8 @@ struct inq_frontend {
     struct inq_fe_new_game draft;
     bool draft_ready;
     int32_t points_left;
+    char default_class_names[INQ_CLASS_COUNT][64];
+    int32_t white_magic_left, black_magic_left;
     char name_edit[129];
     size_t name_edit_len;
     bool name_edit_overflow;

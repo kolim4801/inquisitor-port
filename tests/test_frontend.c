@@ -658,7 +658,7 @@ static int test_unit_frontend(void)
     activate(fe, 1);
     CHECK(inq_frontend_screen(fe) == INQ_FE_ATTRIB && inq_frontend_wants_text_input(fe));
     CHECK(inq_frontend_get_new_game_draft(fe, &draft, &points));
-    CHECK(draft.player_class == INQ_CLASS_PRIEST && points == 10);
+    CHECK(draft.player_class == INQ_CLASS_PRIEST && points == FE_ATTRIB_POINTS_INIT);
     inq_world_combat_default_stats(INQ_CLASS_PRIEST, &base.str, &base.dex, &base.con,
                                    &base.intel, &base.speed);
     CHECK(draft.str == base.str && draft.dex == base.dex && draft.con == base.con &&
@@ -794,7 +794,7 @@ static int test_unit_frontend(void)
     inq_frontend_open(fe, INQ_FE_SELECT_PLAYER, true);
     activate(fe, 0);
     CHECK(inq_frontend_screen(fe) == INQ_FE_ATTRIB && fe->draft.player_class == INQ_CLASS_PRIEST);
-    CHECK(fe->points_left == 10);
+    CHECK(fe->points_left == FE_ATTRIB_POINTS_INIT);
     clear_name(fe);
     static const char paste_chunk[] = "aaaaaaaaaaaaaaaaaaaaaaaaa";
     memcpy(event.text.text, paste_chunk, sizeof paste_chunk);
@@ -832,13 +832,13 @@ static int test_unit_frontend(void)
     while (inq_frontend_pop_sfx(fe) != INQ_FE_SFX_NONE)
         continue;
     activate(fe, -10);
-    CHECK(fe->draft.str == base.str + 1 && fe->points_left == 9);
+    CHECK(fe->draft.str == base.str + 1 && fe->points_left == FE_ATTRIB_POINTS_INIT - 1);
     CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_STAT_POINT);
     activate(fe, 5);
-    CHECK(fe->draft.str == base.str && fe->points_left == 10);
+    CHECK(fe->draft.str == base.str && fe->points_left == FE_ATTRIB_POINTS_INIT);
     CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_STAT_POINT);
     activate(fe, 0);
-    CHECK(fe->draft.str == base.str && fe->points_left == 10);
+    CHECK(fe->draft.str == base.str && fe->points_left == FE_ATTRIB_POINTS_INIT);
     CHECK(inq_frontend_pop_sfx(fe) == INQ_FE_SFX_NONE);
     uint64_t attrib_hash = inq_frontend_visual_hash(fe);
     CHECK(attrib_hash != main_hash && frame(fe, &fb, 20u, digests, 1u));
@@ -905,17 +905,17 @@ static int test_unit_frontend(void)
     CHECK(strcmp(fe->draft.player_name, "Tom\xc3\xa1") == 0 && fe->status_msg[0] == '\0');
 
     activate(fe, -5);
-    CHECK(fe->draft.str == base.str + 1 && fe->points_left == 9);
+    CHECK(fe->draft.str == base.str + 1 && fe->points_left == FE_ATTRIB_POINTS_INIT - 1);
     send(fe, INQ_CMD_MENU_CANCEL, 0, 0u);
     CHECK(inq_frontend_screen(fe) == INQ_FE_SELECT_PLAYER);
     send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u);
     CHECK(inq_frontend_screen(fe) == INQ_FE_ATTRIB);
     CHECK(strcmp(fe->draft.player_name, "Tom\xc3\xa1") == 0);
     CHECK(fe->draft.portrait_index == 3u);
-    CHECK(fe->draft.str == base.str + 1 && fe->points_left == 9);
+    CHECK(fe->draft.str == base.str + 1 && fe->points_left == FE_ATTRIB_POINTS_INIT - 1);
     CHECK(fe->focus_index == 0);
     activate(fe, 5);
-    CHECK(fe->draft.str == base.str && fe->points_left == 10);
+    CHECK(fe->draft.str == base.str && fe->points_left == FE_ATTRIB_POINTS_INIT);
     CHECK(fe->focus_index == 5);
 
     CHECK(activate(fe, 7).kind == INQ_FE_ACT_NONE && fe->confirm_kind == FE_CONFIRM_AUTO_POINTS);
@@ -926,20 +926,21 @@ static int test_unit_frontend(void)
     fe->draft.player_name[0] = '\0';
     CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE);
     CHECK(fe->confirm_kind == FE_CONFIRM_NONE && strcmp(fe->status_msg, too_long) == 0);
-    CHECK(fe->points_left == 10 && fe->draft.str == base.str && fe->draft.dex == base.dex &&
+    CHECK(fe->points_left == FE_ATTRIB_POINTS_INIT && fe->draft.str == base.str && fe->draft.dex == base.dex &&
           fe->draft.con == base.con && fe->draft.intel == base.intel && fe->draft.speed == base.speed);
     set_name(fe, "Tom\xc3\xa1");
     CHECK(fe->status_msg[0] == '\0');
     CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE && fe->confirm_kind == FE_CONFIRM_AUTO_POINTS);
     struct inq_fe_action act = activate(fe, 0);
     CHECK(act.kind == INQ_FE_ACT_START_NEW_GAME);
-    CHECK(fe->points_left == 10 && fe->draft.str == base.str && fe->draft.dex == base.dex &&
+    CHECK(fe->points_left == FE_ATTRIB_POINTS_INIT && fe->draft.str == base.str && fe->draft.dex == base.dex &&
           fe->draft.con == base.con && fe->draft.intel == base.intel && fe->draft.speed == base.speed);
     CHECK(strcmp(act.new_game.player_name, "Tom\xc3\xa1") == 0);
     CHECK(act.new_game.player_class == INQ_CLASS_PRIEST &&
           act.new_game.portrait_index == 3u && act.new_game.difficulty == 2u);
+    CHECK(act.new_game.magic_school_mask == ((1u << 0) | (1u << 1) | (1u << 3)));
     CHECK(act.new_game.str + act.new_game.dex + act.new_game.con + act.new_game.intel +
-          act.new_game.speed == base.str + base.dex + base.con + base.intel + base.speed + 10);
+          act.new_game.speed == base.str + base.dex + base.con + base.intel + base.speed + FE_ATTRIB_POINTS_INIT);
 
     {
         static const char xml_open[] = "<string id=\"CreditsText_01\">Opening Credits</string>"
@@ -1037,9 +1038,42 @@ static int test_unit_frontend(void)
     inq_frontend_open(fe, INQ_FE_ATTRIB, false);
     CHECK(fe->screen == INQ_FE_ATTRIB && fe->focus_index == 0);
     send(fe, INQ_CMD_SCREEN_PREV_TAB, 0, 0u);
-    CHECK(fe->focus_index == 13);
+    CHECK(fe->focus_index == 19);
     send(fe, INQ_CMD_SCREEN_NEXT_TAB, 0, 0u);
     CHECK(fe->focus_index == 0);
+
+    inq_frontend_open(fe, INQ_FE_SELECT_PLAYER, false);
+    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_select_btn_rect(fe, INQ_CLASS_PALADIN, fit));
+    CHECK(fe->screen == INQ_FE_ATTRIB && fe->draft.player_class == INQ_CLASS_PALADIN);
+    CHECK(fe->white_magic_left == 2 && fe->black_magic_left == 0 && fe->draft.magic_school_mask == 0u);
+    uint64_t h0 = inq_frontend_visual_hash(fe);
+    struct inq_rect_i32 white_tome = inq_fe_attrib_ctrl_rect(fe, 14, fit);
+    point(fe, INQ_CMD_PRIMARY_ACTION, white_tome);
+    CHECK(fe->white_magic_left == 1 && fe->draft.magic_school_mask == 1u);
+    CHECK(inq_frontend_visual_hash(fe) != h0);
+    point(fe, INQ_CMD_PRIMARY_ACTION, white_tome);
+    CHECK(fe->white_magic_left == 2 && fe->draft.magic_school_mask == 0u);
+    CHECK(inq_frontend_visual_hash(fe) == h0);
+    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 17, fit));
+    CHECK(fe->black_magic_left == 0 && (fe->draft.magic_school_mask & (1u << 3)) == 0u);
+
+    inq_frontend_open(fe, INQ_FE_SELECT_PLAYER, false);
+    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_select_btn_rect(fe, INQ_CLASS_THIEF, fit));
+    CHECK(fe->screen == INQ_FE_ATTRIB && fe->draft.player_class == INQ_CLASS_THIEF);
+    CHECK(fe->white_magic_left == 1 && fe->black_magic_left == 1);
+    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 17, fit));
+    CHECK(fe->white_magic_left == 1 && fe->black_magic_left == 0 &&
+          (fe->draft.magic_school_mask & (1u << 3)) != 0u);
+    for (int i = 0; i < FE_ATTRIB_POINTS_INIT; ++i)
+        point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 1, fit));
+    CHECK(fe->points_left == 0);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 12, fit)).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_AUTO_BOOKS);
+    uint64_t books_digest;
+    CHECK(frame(fe, &fb, 20u, &books_digest, 0u));
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
+    CHECK(act.kind == INQ_FE_ACT_START_NEW_GAME &&
+          act.new_game.magic_school_mask == ((1u << 0) | (1u << 3)));
 
     result = EXIT_SUCCESS;
 
@@ -1677,7 +1711,7 @@ static int test_mounted_frontend(void)
     for (size_t sample = 0; sample < 2; ++sample) {
         if (sample == 1) {
             point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 0, fit));
-            CHECK(fe->draft.str == baseline_str + 1 && fe->points_left == 9);
+            CHECK(fe->draft.str == baseline_str + 1 && fe->points_left == FE_ATTRIB_POINTS_INIT - 1);
         }
         struct inq_scene *scene = scenes[sample];
         inq_frontend_render(fe, scene, WIDTH, HEIGHT, 0, 0);
@@ -1712,7 +1746,7 @@ static int test_mounted_frontend(void)
     CHECK(meter_digests[1][0] != meter_digests[0][0]);
     CHECK(meter_digests[1][1] == meter_digests[0][1]);
     point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 5, fit));
-    CHECK(fe->draft.str == baseline_str && fe->points_left == 10);
+    CHECK(fe->draft.str == baseline_str && fe->points_left == FE_ATTRIB_POINTS_INIT);
     clear_name(fe);
     for (const char *c = "Jan"; *c; ++c)
         send(fe, INQ_CMD_TEXT_CHAR, 0, (uint32_t)(unsigned char)*c);
@@ -1720,7 +1754,10 @@ static int test_mounted_frontend(void)
     struct inq_rect_i32 int_up = inq_fe_attrib_ctrl_rect(fe, 2, fit);
     point(fe, INQ_CMD_PRIMARY_ACTION, int_up);
     point(fe, INQ_CMD_PRIMARY_ACTION, int_up);
-    CHECK(fe->draft.intel == intel + 2 && fe->points_left == 8);
+    CHECK(fe->draft.intel == intel + 2 && fe->points_left == FE_ATTRIB_POINTS_INIT - 2);
+    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 16, fit));
+    point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 18, fit));
+    CHECK(fe->white_magic_left == 1 && fe->black_magic_left == 0);
     point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 11, fit));
     CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 12, fit)).kind == INQ_FE_ACT_NONE);
     CHECK(fe->confirm_kind == FE_CONFIRM_AUTO_POINTS);
@@ -1729,13 +1766,24 @@ static int test_mounted_frontend(void)
     struct inq_fe_action act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
     CHECK(act.kind == INQ_FE_ACT_START_NEW_GAME);
     const struct inq_fe_new_game *game = &act.new_game;
+    CHECK(game->magic_school_mask ==
+          ((1u << INQ_MAGIC_DIVINE) | (1u << INQ_MAGIC_MIRACLES) | (1u << INQ_MAGIC_HERETICAL)));
     struct inq_world_create_opts wopts = {
         .level_name = "hillbrandt", .player_class = game->player_class,
         .portrait_index = game->portrait_index, .difficulty = game->difficulty,
         .player_name = game->player_name, .has_custom_stats = true,
+        .magic_school_mask = game->magic_school_mask,
         .str = game->str, .dex = game->dex, .con = game->con, .intel = game->intel, .cha = game->speed
     };
+    struct inq_world_create_opts bad_opts = wopts;
+    bad_opts.magic_school_mask = 0x40u;
+    CHECK(!inq_world_init_ex(w, gd, &bad_opts, WIDTH, HEIGHT));
     CHECK(inq_world_init_ex(w, gd, &wopts, WIDTH, HEIGHT));
+    CHECK(inq_world_magic_school_unlocked(w, INQ_MAGIC_DIVINE) &&
+          inq_world_magic_school_unlocked(w, INQ_MAGIC_MIRACLES) &&
+          inq_world_magic_school_unlocked(w, INQ_MAGIC_HERETICAL) &&
+          !inq_world_magic_school_unlocked(w, INQ_MAGIC_TRUE_FAITH) &&
+          inq_world_magic_school_rank(w, INQ_MAGIC_MIRACLES) == 1);
     CHECK(w->player_class == INQ_CLASS_PRIEST && w->difficulty == 2u && w->portrait_index == 1u);
     CHECK(strcmp(w->player_name, "Jan") == 0 && w->intel == game->intel);
 
@@ -1743,6 +1791,17 @@ static int test_mounted_frontend(void)
         inq_frontend_open(fe, INQ_FE_SELECT_PLAYER, false);
         point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_select_btn_rect(fe, cls, fit));
         CHECK(inq_frontend_screen(fe) == INQ_FE_ATTRIB && (int32_t)fe->draft.player_class == cls);
+        CHECK(fe->default_class_names[cls][0] != '\0');
+        CHECK(strcmp(fe->draft.player_name, fe->default_class_names[cls]) == 0);
+        if (cls == INQ_CLASS_PALADIN) {
+            uint64_t tome_before = 0, tome_after = 0;
+            struct inq_rect_i32 white_tome = inq_fe_attrib_ctrl_rect(fe, 14, fit);
+            CHECK(frame(fe, &fb, 11u, &tome_before, 0u));
+            point(fe, INQ_CMD_PRIMARY_ACTION, white_tome);
+            CHECK(fe->white_magic_left == 1 && frame(fe, &fb, 11u, &tome_after, 0u) &&
+                  tome_after != tome_before);
+            point(fe, INQ_CMD_PRIMARY_ACTION, white_tome);
+        }
         for (uint8_t portrait = 0u; portrait < 4u; ++portrait) {
             CHECK(fe->draft.portrait_index == portrait);
             CHECK(index < MOUNTED_FRAMES);

@@ -259,9 +259,6 @@ static bool import_raw_inventory(const struct raw_item equip[RAW_EQUIP_SLOTS],
 static int test_classic_buf_roundtrip_all_classes(void)
 {
     const unsigned classes[] = {INQ_CLASS_PALADIN, INQ_CLASS_PRIEST, INQ_CLASS_THIEF};
-    const int32_t def_hp[] = {100, 88, 92}, def_sta[] = {100, 95, 125};
-    const int32_t def_mana[] = {100, 140, 95};
-    const int32_t b_con[] = {14, 12, 11}, b_int[] = {10, 16, 11};
     const char *const names[] = {"Valerius & Co", "Kn\xc4\x9bz Petr", "Lupi\xc4\x8d"};
     struct inq_world_quest quests[] = {{"q_act", 1}, {"q_done & \"xml\"", 2}};
     struct inq_world_note notes[] = {{"n_<xml>"}};
@@ -320,9 +317,8 @@ static int test_classic_buf_roundtrip_all_classes(void)
         src.portrait_index = (uint8_t)((cls + 1u) & 3u);
         src.difficulty = (uint8_t)(cls % 3u);
         src.level = 7 + (int32_t)cls;
-        src.max_hp = def_hp[cls] + (src.con - b_con[cls]) * 10 + (src.level - 1) * 12;
-        src.max_stamina = def_sta[cls] + (src.level - 1) * 4;
-        src.max_mana = def_mana[cls] + (src.intel - b_int[cls]) * 8 + (src.level - 1) * 6;
+        inq_world_combat_calc_max_vitals(cls, src.level, src.str, src.dex, src.con, src.intel,
+                                         &src.max_hp, &src.max_stamina, &src.max_mana);
         src.hp = 45;
         src.stamina = 30;
         src.mana = 25;
@@ -625,10 +621,14 @@ static int test_classic_equip_spill_and_durability(void)
     struct inq_world_save pot_src = {
         .level_name = "hillbrandt", .player_class = INQ_CLASS_PALADIN, .level = 1,
         .str = 14, .dex = 12, .con = 14, .intel = 10, .cha = 10,
-        .hp = 100, .max_hp = 100, .stamina = 100, .max_stamina = 100,
-        .mana = 100, .max_mana = 100,
         .inventory_count = 1u, .inventory = {{.item_id = "lektvarzivota", .count = 2}}
     };
+    inq_world_combat_calc_max_vitals(pot_src.player_class, pot_src.level,
+                                     pot_src.str, pot_src.dex, pot_src.con, pot_src.intel,
+                                     &pot_src.max_hp, &pot_src.max_stamina, &pot_src.max_mana);
+    pot_src.hp = pot_src.max_hp;
+    pot_src.stamina = pot_src.max_stamina;
+    pot_src.mana = pot_src.max_mana;
     free(dpk);
     dpk = NULL;
     CHECK(inq_classic_save_export_buf(&pot_src, &slot, &dpk, &len, info));
@@ -721,9 +721,8 @@ static int test_classic_disk_and_probes(void)
     struct temp_slot tmp = {0};
     struct inq_world_save src = {
         .level_name = "hillbrandt", .player_class = INQ_CLASS_PALADIN, .level = 1,
-        .str = 14, .dex = 12, .con = 14, .intel = 10, .cha = 10,
-        .hp = 80, .max_hp = 100, .stamina = 75, .max_stamina = 100,
-        .mana = 60, .max_mana = 100, .player_x = 1234
+        .str = 20, .dex = 16, .con = 20, .intel = 20, .cha = 10,
+        .hp = 80, .stamina = 75, .mana = 60, .player_x = 1234
     };
     struct inq_world_save dst = {0};
     struct inq_drpk *arc = NULL;
@@ -733,6 +732,8 @@ static int test_classic_disk_and_probes(void)
     unsigned found = 0u;
     int result = 1;
 
+    inq_world_combat_calc_max_vitals(src.player_class, src.level, src.str, src.dex, src.con, src.intel,
+                                     &src.max_hp, &src.max_stamina, &src.max_mana);
     CHECK(make_temp_slot(&tmp));
     CHECK(inq_classic_save_export_dir(tmp.slot, &src, NULL));
     CHECK(inq_classic_save_probe_path(tmp.slot) && inq_classic_save_probe_path(tmp.dpk));
@@ -753,7 +754,9 @@ static int test_classic_disk_and_probes(void)
     }
     CHECK(found == 3u);
     CHECK(inq_classic_save_import_path(tmp.slot, &dst, NULL) && dst.player_x == src.player_x);
-    CHECK(dst.hp == 80 && dst.max_hp == 100);
+    CHECK(dst.hp == src.hp && dst.max_hp == src.max_hp &&
+          dst.stamina == src.stamina && dst.max_stamina == src.max_stamina &&
+          dst.mana == src.mana && dst.max_mana == src.max_mana);
     CHECK(inq_classic_save_import_path(tmp.dpk, &dst, NULL) && dst.player_x == src.player_x);
     struct inq_world_save src2 = src;
     strcpy(src2.level_name, "alvaron_s");
@@ -844,10 +847,17 @@ static int test_classic_mounted_live_world(void)
     CHECK(inq_world_script_var_set(w, "$eq_max", "1", eq_max));
     w->gold = 777;
     w->str = 19;
+    int32_t drv_hp, drv_sta, drv_mana;
+    inq_world_combat_calc_max_vitals(w->player_class, w->level, w->str, w->dex, w->con, w->intel,
+                                     &drv_hp, &drv_sta, &drv_mana);
     CHECK(inq_world_script_var_set(w, "", "_classic_test_flag", 99));
     w->hp = 35;
     w->mana = 40;
     w->stamina = 50;
+    const int32_t expected_max_stamina = w->stamina > drv_sta ? w->stamina : drv_sta;
+    w->max_hp = drv_hp;
+    w->max_mana = drv_mana;
+    w->max_stamina = expected_max_stamina;
     CHECK(inq_world_add_inventory(w, "Tesak", NULL, 3u));
     CHECK(inq_world_add_inventory(w, "PestniStit", NULL, 1u));
     size_t tesak_idx = w->inventory_count, shield_idx = w->inventory_count;
@@ -871,8 +881,8 @@ static int test_classic_mounted_live_world(void)
     w = NULL;
     w2 = calloc(1u, sizeof *w2);
     CHECK(w2 && inq_world_init_from_save(w2, gd, &dst, VIEW_W, VIEW_H));
-    CHECK(w2->hp == 35 && w2->max_hp == 88 && w2->mana == 40 && w2->max_mana == 140 &&
-          w2->stamina == 50 && w2->max_stamina == 95);
+    CHECK(w2->hp == 35 && w2->max_hp == drv_hp && w2->mana == 40 && w2->max_mana == drv_mana &&
+          w2->stamina == 50 && w2->max_stamina == expected_max_stamina);
     for (unsigned i = 0u; i < 5u; ++i)
         inq_world_step(w2, VIEW_W, VIEW_H);
     CHECK(inq_world_get_equip_durability(w2, INQ_EQUIP_WEAPON, &eq_dur, &eq_max) &&
@@ -890,7 +900,8 @@ static int test_classic_mounted_live_world(void)
     CHECK(shield && shield->count == 1u && shield->max_durability == shield_max &&
           shield->unidentified && shield->unidentified_count == 1u);
     CHECK(w2->player_class == INQ_CLASS_PRIEST && w2->gold == 777 && w2->str == 19);
-    CHECK(w2->max_hp == 88 && w2->max_mana == 140 && w2->max_stamina == 95);
+    CHECK(w2->max_hp == drv_hp && w2->max_mana == drv_mana &&
+          w2->max_stamina == expected_max_stamina);
     CHECK(inq_world_script_var_get(w2, "", "_classic_test_flag") == 99);
     result = 0;
 cleanup:
@@ -937,8 +948,8 @@ static int test_classic_real_fixture(void)
     CHECK(strcmp(save.level_name, "hillbrandt") == 0 && save.player_x == 7610 && save.player_y == 6160);
     CHECK(save.str == 15 && save.dex == 10 && save.con == 10 && save.intel == 8 && save.cha == 7);
     CHECK(save.level == 1 && save.gold == 50);
-    CHECK(save.hp == 60 && save.max_hp == 60 && save.mana == 40 && save.max_mana == 84 &&
-          save.stamina == 53 && save.max_stamina == 100);
+    CHECK(save.hp == 60 && save.max_hp == 60 && save.mana == 40 && save.max_mana == 40 &&
+          save.stamina == 53 && save.max_stamina == 53);
     CHECK(strcmp(save.equip[INQ_EQUIP_WEAPON], "Tesak") == 0 &&
           strcmp(save.equip[INQ_EQUIP_SHIELD], "PestniStit") == 0);
     CHECK(find_var(&save, "$eq_max", "1", 28) && find_var(&save, "$eq_max", "2", 20));

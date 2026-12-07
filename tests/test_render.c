@@ -572,7 +572,15 @@ static int test_blend_modes(void)
         { INQ_BLEND_ADD_SRCCOLOR, { 100u, 100u, 100u, 255u },
           { 0u, 0u, 0u, 255u }, { 100u, 100u, 100u, 255u }, 255u },
         { INQ_BLEND_ADD_SRCCOLOR, { 100u, 100u, 100u, 255u },
-          { 255u, 128u, 64u, 255u }, { 255u, 164u, 116u, 255u }, 255u }
+          { 255u, 128u, 64u, 255u }, { 255u, 164u, 116u, 255u }, 255u },
+        { INQ_BLEND_COLORKEY, { 100u, 150u, 200u, 90u },
+          { 255u, 0u, 255u, 255u }, { 100u, 150u, 200u, 90u }, 255u },
+        { INQ_BLEND_COLORKEY, { 100u, 150u, 200u, 90u },
+          { 250u, 4u, 252u, 255u }, { 100u, 150u, 200u, 90u }, 255u },
+        { INQ_BLEND_COLORKEY, { 100u, 150u, 200u, 90u },
+          { 200u, 100u, 50u, 128u }, { 150u, 125u, 125u, 173u }, 255u },
+        { INQ_BLEND_MODULATE, { 100u, 150u, 200u, 90u },
+          { 200u, 100u, 50u, 128u }, { 78u, 59u, 39u, 90u }, 255u }
     };
     const int32_t quad[] = { 2, 0, 3, 0, 2, 1, 3, 1 };
     int result = 1;

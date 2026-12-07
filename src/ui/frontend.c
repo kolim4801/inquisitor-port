@@ -2,6 +2,7 @@
 #include "ui/frontend_priv.h"
 #include "core/core.h"
 #include "fmt/fmt_img.h"
+#include "fmt/fmt_textxml.h"
 #include "input/input.h"
 #include "render/render.h"
 #include "text/text.h"
@@ -59,6 +60,85 @@ static bool fe_load_font(struct inq_vfs *vfs, const char *path, struct inq_bfi_f
               inq_bfi_parse(raw, len, font) == INQ_FMT_OK;
     free(raw);
     return ok;
+}
+
+struct fe_class_name_scan {
+    struct inq_frontend *fe;
+    bool in_chtype;
+    char *field;
+    char id[64], visname[64];
+};
+
+static bool fe_class_name_tag_is(const struct inq_xml_tok *tok, const char *name)
+{
+    return tok->name_len == strlen(name) && memcmp(tok->name, name, tok->name_len) == 0;
+}
+
+static void fe_copy_class_name(char *dst, size_t cap, const char *text, size_t len)
+{
+    const char spaces[] = " \t\n\r\f\v";
+    while (len && strchr(spaces, *text)) {
+        ++text;
+        --len;
+    }
+    while (len && strchr(spaces, text[len - 1u]))
+        --len;
+    if (len >= cap) {
+        len = cap - 1u;
+        while (len && ((unsigned char)text[len] & 0xc0u) == 0x80u)
+            --len;
+    }
+    memcpy(dst, text, len);
+    dst[len] = '\0';
+}
+
+static bool fe_scan_default_class_name(const struct inq_xml_tok *tok, void *user)
+{
+    static const char *const ids[INQ_CLASS_COUNT] = {
+        [INQ_CLASS_PALADIN] = "player_paladin",
+        [INQ_CLASS_PRIEST] = "player_knez",
+        [INQ_CLASS_THIEF] = "player_zlodej"
+    };
+    struct fe_class_name_scan *scan = user;
+    if (tok->kind == INQ_XML_TOK_TEXT) {
+        if (scan->field)
+            fe_copy_class_name(scan->field, sizeof scan->visname, tok->text, tok->text_len);
+    } else if (fe_class_name_tag_is(tok, "chtype")) {
+        if (tok->kind == INQ_XML_TOK_CLOSE && scan->in_chtype && scan->visname[0]) {
+            for (size_t i = 0; i < INQ_CLASS_COUNT; ++i) {
+                if (strcmp(scan->id, ids[i]) == 0) {
+                    memcpy(scan->fe->default_class_names[i], scan->visname, sizeof scan->visname);
+                    break;
+                }
+            }
+        }
+        scan->in_chtype = tok->kind == INQ_XML_TOK_OPEN;
+        scan->field = NULL;
+        scan->id[0] = scan->visname[0] = '\0';
+    } else if (scan->in_chtype) {
+        scan->field = NULL;
+        if (tok->kind == INQ_XML_TOK_OPEN) {
+            if (fe_class_name_tag_is(tok, "name"))
+                scan->field = scan->id;
+            else if (fe_class_name_tag_is(tok, "visname"))
+                scan->field = scan->visname;
+        }
+    }
+    return true;
+}
+
+static void fe_load_default_class_names(struct inq_frontend *fe)
+{
+    uint8_t *raw = NULL;
+    char *utf8 = NULL;
+    size_t len, utf8_len;
+    if (inq_vfs_read_alloc(fe->vfs, "local/chtdesc.txt", &raw, &len) == INQ_VFS_OK &&
+        inq_textxml_to_utf8_lang(raw, len, fe->lang, &utf8, &utf8_len) == INQ_FMT_OK) {
+        struct fe_class_name_scan scan = {.fe = fe};
+        inq_textxml_scan(utf8, utf8_len, fe_scan_default_class_name, &scan);
+    }
+    free(utf8);
+    free(raw);
 }
 
 const char *inq_fe_ui_text(const struct inq_frontend *fe, const char *id,
@@ -390,7 +470,13 @@ struct inq_rect_i32 inq_fe_attrib_ctrl_rect(const struct inq_frontend *fe, int32
         {"newgame-attribs-prevportrait_btr", {696, 537, 35, 35}},
         {"newgame-attribs-nextportrait_btr", {859, 537, 35, 35}},
         {"newgame-attribs-startgame_btr", {674, 608, 248, 39}},
-        {"newgame-attribs-mainmenu_btr", {673, 666, 249, 39}}
+        {"newgame-attribs-mainmenu_btr", {673, 666, 249, 39}},
+        {"newgame-attribs-whitemagic1_bt2", {103, 485, 16, 21}},
+        {"newgame-attribs-whitemagic2_bt2", {103, 519, 16, 21}},
+        {"newgame-attribs-whitemagic3_bt2", {103, 551, 16, 21}},
+        {"newgame-attribs-blackmagic1_bt2", {103, 586, 16, 21}},
+        {"newgame-attribs-blackmagic2_bt2", {103, 621, 16, 21}},
+        {"newgame-attribs-blackmagic3_bt2", {103, 656, 16, 21}}
     };
     if ((size_t)ctrl >= sizeof controls / sizeof controls[0])
         return (struct inq_rect_i32){0};
@@ -451,12 +537,17 @@ static void fe_reset_draft_for_class(struct inq_frontend *fe, enum inq_player_cl
     struct inq_fe_new_game *d = &fe->draft;
     d->player_class = cls;
     d->portrait_index = 0;
-    const char *name = inq_fe_class_label(fe, cls);
+    const char *name = (unsigned)cls < INQ_CLASS_COUNT ? fe->default_class_names[cls] : "";
+    if (!name[0] || !inq_world_valid_player_name(name, sizeof d->player_name))
+        name = inq_fe_class_label(fe, cls);
     if (!name[0] || !inq_world_valid_player_name(name, sizeof d->player_name))
         name = inq_player_class_name(cls);
     (void)fe_name_edit_set(fe, name);
     inq_world_combat_default_stats(cls, &d->str, &d->dex, &d->con, &d->intel, &d->speed);
     fe->points_left = FE_ATTRIB_POINTS_INIT;
+    d->magic_school_mask = 0u;
+    fe->white_magic_left = cls == INQ_CLASS_PALADIN || cls == INQ_CLASS_PRIEST ? 2 : 1;
+    fe->black_magic_left = cls == INQ_CLASS_PALADIN ? 0 : 1;
 }
 
 static void fe_distribute_points(struct inq_fe_new_game *d, int32_t *points_left)
@@ -480,6 +571,25 @@ static void fe_distribute_points(struct inq_fe_new_game *d, int32_t *points_left
         added = inq_fe_clamp_i32(99 - (int64_t)*stats[i], 0, *points_left);
         *stats[i] += added;
         *points_left -= added;
+    }
+}
+
+static void fe_distribute_magic_books(struct inq_fe_new_game *d,
+                                      int32_t *white_left, int32_t *black_left)
+{
+    for (uint8_t s = 0u; s < 3u && *white_left > 0; ++s) {
+        uint8_t bit = (uint8_t)(1u << s);
+        if ((d->magic_school_mask & bit) == 0u) {
+            d->magic_school_mask |= bit;
+            --*white_left;
+        }
+    }
+    for (uint8_t s = 3u; s < 6u && *black_left > 0; ++s) {
+        uint8_t bit = (uint8_t)(1u << s);
+        if ((d->magic_school_mask & bit) == 0u) {
+            d->magic_school_mask |= bit;
+            --*black_left;
+        }
     }
 }
 
@@ -573,6 +683,7 @@ struct inq_frontend *inq_frontend_create_lang(const char *gamedata_dir, enum inq
     if (inq_vfs_read_alloc(fe->vfs, "local/texts.txt", &raw, &len) == INQ_VFS_OK)
         fe->has_ui_strings = inq_ui_strings_parse_lang(raw, len, fe->lang, &fe->ui_strings);
     free(raw);
+    fe_load_default_class_names(fe);
     fe_reset_draft_for_class(fe, INQ_CLASS_PALADIN);
     fe->has_font_main = fe_load_font(fe->vfs, "local/fnt/nosferatu.bfi", &fe->font_main);
     fe->has_font_small = fe_load_font(fe->vfs, "local/fnt/nosferatus.bfi", &fe->font_small);
@@ -1066,6 +1177,8 @@ uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
         d->player_class, d->portrait_index, d->difficulty,
         (uint32_t)d->str, (uint32_t)d->dex, (uint32_t)d->con,
         (uint32_t)d->intel, (uint32_t)d->speed, (uint32_t)fe->points_left,
+        (uint32_t)d->magic_school_mask, (uint32_t)fe->white_magic_left,
+        (uint32_t)fe->black_magic_left,
         fe->name_edit_overflow, (uint32_t)fe->opt_selected, (uint32_t)fe->opt_scroll
     };
     for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i)
@@ -1364,10 +1477,13 @@ static bool apply_confirm_cmd(struct inq_frontend *fe, const struct inq_input_cm
         fe_push_sfx(fe, INQ_FE_SFX_CLICK);
         if (choice == 0 && kind == FE_CONFIRM_NEW_GAME_QUIT)
             inq_frontend_open(fe, INQ_FE_DIFFICULTY, fe->has_active_world);
-        else if (choice == 0 && kind == FE_CONFIRM_AUTO_POINTS) {
+        else if (choice == 0 && (kind == FE_CONFIRM_AUTO_POINTS || kind == FE_CONFIRM_AUTO_BOOKS)) {
             struct inq_fe_new_game launch = fe->draft;
             int32_t pts = fe->points_left;
+            int32_t wleft = fe->white_magic_left;
+            int32_t bleft = fe->black_magic_left;
             fe_distribute_points(&launch, &pts);
+            fe_distribute_magic_books(&launch, &wleft, &bleft);
             start_new_game(fe, &launch, out_action);
         } else if (choice == 0 && kind == FE_CONFIRM_LOAD_GAME) {
             out_action->kind = fe->has_confirm_slot ? INQ_FE_ACT_LOAD_SLOT : INQ_FE_ACT_QUICKLOAD;
@@ -1412,6 +1528,18 @@ static void activate_attrib(struct inq_frontend *fe, int32_t idx, struct inq_fe_
         d->portrait_index = (uint8_t)((d->portrait_index + (idx == 10 ? 3u : 1u)) % 4u);
     } else if (idx == 13) {
         change_screen(fe, INQ_FE_MAIN, fe->has_active_world ? 1 : 0);
+    } else if (idx >= 14 && idx < 20) {
+        uint8_t bit = (uint8_t)(1u << (idx - 14));
+        int32_t *left = idx < 17 ? &fe->white_magic_left : &fe->black_magic_left;
+        if (d->magic_school_mask & bit) {
+            d->magic_school_mask &= (uint8_t)~bit;
+            ++*left;
+            fe_push_sfx(fe, INQ_FE_SFX_STAT_POINT);
+        } else if (*left > 0) {
+            d->magic_school_mask |= bit;
+            --*left;
+            fe_push_sfx(fe, INQ_FE_SFX_STAT_POINT);
+        }
     } else if (fe->ime_preedit[0]) {
         inq_frontend_set_status(fe, FE_IME_START_MSG);
     } else if (fe->name_edit_len >= sizeof d->player_name) {
@@ -1421,6 +1549,10 @@ static void activate_attrib(struct inq_frontend *fe, int32_t idx, struct inq_fe_
         inq_frontend_set_status(fe, FE_NAME_INVALID_MSG);
     } else if (fe->points_left > 0) {
         fe->confirm_kind = FE_CONFIRM_AUTO_POINTS;
+        fe->confirm_focus = 0;
+        fe->confirm_hover = -1;
+    } else if (fe->white_magic_left > 0 || fe->black_magic_left > 0) {
+        fe->confirm_kind = FE_CONFIRM_AUTO_BOOKS;
         fe->confirm_focus = 0;
         fe->confirm_hover = -1;
     } else {
@@ -1938,7 +2070,7 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         [INQ_FE_MAIN] = {7, inq_fe_main_btn_rect},
         [INQ_FE_DIFFICULTY] = {3, inq_fe_diff_btn_rect},
         [INQ_FE_SELECT_PLAYER] = {4, inq_fe_select_btn_rect},
-        [INQ_FE_ATTRIB] = {14, inq_fe_attrib_ctrl_rect},
+        [INQ_FE_ATTRIB] = {20, inq_fe_attrib_ctrl_rect},
         [INQ_FE_OPTIONS] = {3, inq_fe_options_ctrl_rect}
     };
     struct inq_fe_action dummy = {0};

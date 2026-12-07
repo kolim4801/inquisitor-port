@@ -55,6 +55,7 @@ struct inq_fe_new_game {
     enum inq_player_class player_class;
     uint8_t portrait_index;
     uint8_t difficulty;
+    uint8_t magic_school_mask; /* Bits 0..5 -> INQ_MAGIC_DIVINE..INQ_MAGIC_PAGAN */
     char player_name[32];
     int32_t str, dex, con, intel, speed; /* BaseAttrib_5 (Speed), stored in inq_world.cha */
 };

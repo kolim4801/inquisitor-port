@@ -2631,9 +2631,10 @@ static int test_world_combat_and_spells(void)
     struct inq_world *tmp = NULL;
     struct inq_world *w = calloc(1, sizeof *w);
     CHECK(w != NULL);
-    w->hp = w->max_hp = 100;
-    w->stamina = w->max_stamina = 100;
-    w->mana = w->max_mana = 100;
+    inq_world_combat_default_vitals(INQ_CLASS_PALADIN, &w->max_hp, &w->max_stamina, &w->max_mana);
+    w->hp = w->max_hp;
+    w->stamina = w->max_stamina;
+    w->mana = w->max_mana;
     strcpy(w->level_name, "combat_test");
     w->active_npc_index = w->pending_index = -1;
     w->itm_db.items = malloc(sizeof items);
@@ -2662,6 +2663,9 @@ static int test_world_combat_and_spells(void)
     memcpy(w->itm_db.items, items, sizeof items);
     w->itm_db.count = sizeof items / sizeof items[0];
     inq_world_combat_reset_player(w);
+    w->hp = w->max_hp = 100;
+    w->stamina = w->max_stamina = 100;
+    w->mana = w->max_mana = 100;
 
     CHECK(inq_world_add_inventory(w, "../evil", "Evil", 1u));
     CHECK(!inq_world_use_or_equip_inv(w, combat_inventory_index(w, "../evil")));
@@ -2902,10 +2906,14 @@ static int test_world_combat_and_spells(void)
     CHECK(w->exp >= 260 && w->level >= 2 && w->stat_points >= 3 && w->gold >= 12);
 
     const int32_t points = w->stat_points;
-    const int32_t str = w->str, dex = w->dex, con = w->con, max_hp = w->max_hp;
+    const int32_t str = w->str, dex = w->dex, con = w->con;
+    const int32_t max_hp = w->max_hp, max_sta = w->max_stamina;
     CHECK(inq_world_spend_stat(w, 0u) && w->str == str + 1);
+    CHECK(w->max_hp == max_hp + 2 && w->max_stamina == max_sta + 1);
     CHECK(inq_world_spend_stat(w, 1u) && w->dex == dex + 1);
-    CHECK(inq_world_spend_stat(w, 2u) && w->con == con + 1 && w->max_hp == max_hp + 10);
+    CHECK(w->max_hp == max_hp + 2 && w->max_stamina == max_sta + 2);
+    CHECK(inq_world_spend_stat(w, 2u) && w->con == con + 1);
+    CHECK(w->max_hp == max_hp + 5 && w->max_stamina == max_sta + 4);
     CHECK(w->stat_points == points - 3);
 
     w->hp = w->stamina = 30;
@@ -3649,6 +3657,7 @@ static int test_world_gamedata_combat_and_lp2(void)
     w->str = 600;
     w->dex = 80;
     w->intel = 120;
+    w->mana = w->max_mana = 600;
     static const int32_t spawn_offsets[][2] = { {-32, 0}, {32, 0}, {0, -32}, {0, 32} };
     bool found_spawn = false;
     for (size_t i = 0u; i < sizeof spawn_offsets / sizeof spawn_offsets[0]; ++i) {

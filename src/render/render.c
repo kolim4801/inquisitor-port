@@ -430,6 +430,11 @@ static void blend_pixel_mode(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb,
             dst[c] = (uint8_t)(value > 255u ? 255u : value);
         }
         break;
+    case INQ_BLEND_MODULATE:
+        for (unsigned c = 0u; c < 3u; ++c)
+            dst[c] = (uint8_t)(((uint32_t)src[c] * dst[c] + 127u) / 255u);
+        break;
+    case INQ_BLEND_COLORKEY:
     default:
         blend_pixel(dst, sr, sg, sb, sa);
         break;
@@ -440,6 +445,8 @@ static void modulate_and_blend(uint8_t *dst, const uint8_t sp[4],
                                uint32_t r, uint32_t g, uint32_t b, uint32_t a,
                                enum inq_blend_mode mode)
 {
+    if (mode == INQ_BLEND_COLORKEY && sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u)
+        return;
     if (mode == INQ_BLEND_PREMUL && a < 255u) {
         r = (r * a + 127u) / 255u;
         g = (g * a + 127u) / 255u;

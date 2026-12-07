@@ -135,6 +135,7 @@ struct visual_snapshot {
     uint32_t flags[INQ_SIM_ACTOR_COUNT];
     int32_t cursor_x;
     int32_t cursor_y;
+    bool cursor_visible;
     int32_t ui_menu_index;
     int32_t ui_screen;
     int32_t scroll_offset;
@@ -214,6 +215,7 @@ struct interactive_ctx {
     uint32_t settings_dirty_mask;
     char settings_path[768];
     struct inq_input_router *router;
+    bool cursor_visible;
     struct inq_sim_state sim;
     struct inq_world *world;
     struct inq_audio *audio;
@@ -403,6 +405,7 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
     }
     v.cursor_x = ctx->router->cursor_x;
     v.cursor_y = ctx->router->cursor_y;
+    v.cursor_visible = ctx->cursor_visible;
     v.ui_menu_index = ctx->ui_menu_index;
     v.ui_screen = ctx->ui_screen;
     v.video_frame_seq = ctx->video_frame_seq;
@@ -532,6 +535,7 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
         }
     }
     return a->cursor_x == b->cursor_x && a->cursor_y == b->cursor_y &&
+           a->cursor_visible == b->cursor_visible &&
            a->active_source == b->active_source && a->world_trade_mode == b->world_trade_mode &&
            a->ui_focus_col == b->ui_focus_col && a->ui_focus_row == b->ui_focus_row &&
            a->drag_kind == b->drag_kind && strcmp(a->drag_label, b->drag_label) == 0 &&
@@ -3607,6 +3611,7 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
             .player_class = act.new_game.player_class,
             .portrait_index = act.new_game.portrait_index,
             .difficulty = act.new_game.difficulty,
+            .magic_school_mask = act.new_game.magic_school_mask,
             .player_name = act.new_game.player_name[0] ? act.new_game.player_name : NULL,
             .has_custom_stats = true,
             .str = act.new_game.str,
@@ -3734,6 +3739,11 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
     struct inq_input_cmd cmd;
     while (!tick_limit_reached(ctx) && !ctx->quit_requested &&
            inq_input_pop(ctx->router, &cmd)) {
+        if (cmd.kind == INQ_CMD_CURSOR_MOVE || cmd.kind == INQ_CMD_PRIMARY_ACTION ||
+            cmd.kind == INQ_CMD_SECONDARY_ACTION || cmd.kind == INQ_CMD_DRAG_BEGIN ||
+            cmd.kind == INQ_CMD_DRAG_MOVE || cmd.kind == INQ_CMD_DRAG_END) {
+            ctx->cursor_visible = true;
+        }
         if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
             /* Reuse overlay movement reconciliation when a world is paused. */
             if (!ctx->world || ctx->static_menu_mode ||
@@ -4159,7 +4169,8 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
 {
     if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
         inq_frontend_render(ctx->frontend, scene, cfg->width, cfg->height,
-                            vis->cursor_x, vis->cursor_y);
+                            vis->cursor_visible ? vis->cursor_x : -1,
+                            vis->cursor_visible ? vis->cursor_y : -1);
         return;
     }
     if (ctx->world) {

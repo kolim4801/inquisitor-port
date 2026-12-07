@@ -2926,6 +2926,7 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
     if ((unsigned)opts->player_class >= INQ_CLASS_COUNT ||
         (unsigned int)opts->lang > INQ_LANG_ES ||
         opts->portrait_index >= 4u || opts->difficulty > 2u ||
+        (opts->magic_school_mask & ~0x3fu) != 0u ||
         (opts->player_name != NULL &&
          !inq_world_valid_player_name(opts->player_name, sizeof(w->player_name)))) {
         memset(w, 0, sizeof(*w));
@@ -2950,19 +2951,28 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
             opts->con < 1 || opts->con > 99 || opts->intel < 1 || opts->intel > 99 ||
             opts->cha < 1 || opts->cha > 99)
             goto fail;
-        int32_t d_str = opts->str - w->str;
-        int32_t d_dex = opts->dex - w->dex;
-        int32_t d_con = opts->con - w->con;
-        int32_t d_int = opts->intel - w->intel;
-        w->hp = w->max_hp = clamp_coord(w->max_hp + d_str * 2 + d_con * 3, 1, INT32_MAX);
-        w->stamina = w->max_stamina =
-            clamp_coord(w->max_stamina + d_str + d_dex + d_con * 2 + d_int, 1, INT32_MAX);
-        w->mana = w->max_mana = clamp_coord(w->max_mana + d_int * 5, 1, INT32_MAX);
+        inq_world_combat_calc_max_vitals(w->player_class, w->level,
+                                         opts->str, opts->dex, opts->con, opts->intel,
+                                         &w->max_hp, &w->max_stamina, &w->max_mana);
+        w->hp = w->max_hp;
+        w->stamina = w->max_stamina;
+        w->mana = w->max_mana;
         w->str = opts->str;
         w->dex = opts->dex;
         w->con = opts->con;
         w->intel = opts->intel;
         w->cha = opts->cha;
+    }
+    if (opts->magic_school_mask != 0u) {
+        for (uint8_t s = 0u; s < 6u; ++s) {
+            if ((opts->magic_school_mask & (uint8_t)(1u << s)) != 0u &&
+                !inq_world_learn_magic_school(w, (enum inq_magic_school)s))
+                goto fail;
+        }
+        w->log_count = 0u;
+        w->log_seq = 0u;
+        w->audio_cue_head = 0u;
+        w->audio_cue_count = 0u;
     }
     if (!load_level_content(w, init_level, opts->has_spawn_override,
                             opts->spawn_x, opts->spawn_y, vw, vh, true, true))

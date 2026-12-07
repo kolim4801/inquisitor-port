@@ -381,7 +381,7 @@ static int test_mounted_multiclass(void)
         int32_t hp, stamina, mana;
         const char *weapon;
     } expected[] = {
-        { 100, 100, 100, "Tesak" }, { 88, 95, 140, "BojovaHul" }, { 92, 125, 95, "Dyka" }
+        { 35, 28, 15, "Tesak" }, { 13, 23, 50, "BojovaHul" }, { 19, 25, 15, "Dyka" }
     };
     static const char *const desc_keys[INQ_CLASS_COUNT] = {
         "SpellDesc_36", "SpellDesc_15", "SpellDesc_12"
@@ -449,13 +449,13 @@ static int test_mounted_multiclass(void)
     opts = paladin_opts;
     CHECK(inq_world_init_ex(w, gamedata, &opts, WIDTH, HEIGHT));
     CHECK(inq_world_save_restore(w, &priest, WIDTH, HEIGHT));
-    CHECK(w->player_class == INQ_CLASS_PRIEST && w->max_mana == 140 && has_class_assets(w));
+    CHECK(w->player_class == INQ_CLASS_PRIEST && w->max_mana == 50 && has_class_assets(w));
     CHECK(w->portrait_index == 2u && w->difficulty == 2u && streq(w->player_name, "Father Tomas"));
     CHECK(streq(w->equip[INQ_EQUIP_WEAPON], "BojovaHul"));
     inq_world_destroy(w);
 
     CHECK(inq_world_init_from_save(w, gamedata, &thief, WIDTH, HEIGHT));
-    CHECK(w->player_class == INQ_CLASS_THIEF && w->max_stamina == 125);
+    CHECK(w->player_class == INQ_CLASS_THIEF && w->max_stamina == 25);
     CHECK(w->portrait_index == 1u && w->difficulty == 0u &&
           streq(w->player_name, "Corvus") && has_class_assets(w));
     CHECK(streq(w->equip[INQ_EQUIP_WEAPON], "Dyka"));
@@ -468,7 +468,7 @@ static int test_mounted_multiclass(void)
     opts.intel = 11;
     opts.cha = 10;
     CHECK(inq_world_init_ex(w, gamedata, &opts, WIDTH, HEIGHT));
-    CHECK(w->max_hp == 104 && w->max_stamina == 103 && w->max_mana == 105);
+    CHECK(w->max_hp == 74 && w->max_stamina == 67 && w->max_mana == 55);
 
     bool had_ui_gfx = w->has_ui_gfx;
     w->has_ui_gfx = false;

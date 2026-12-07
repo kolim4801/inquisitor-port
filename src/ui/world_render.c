@@ -49,6 +49,8 @@ static enum inq_blend_mode map_ani_blend(uint8_t mode)
     case 0x23u: return INQ_BLEND_ADD_SRCCOLOR;
     case 0x25u: return INQ_BLEND_ADDITIVE;
     case 0x29u: return INQ_BLEND_LIGHT_MUL;
+    case 0x65u: return INQ_BLEND_COLORKEY;
+    case 0x19u: return INQ_BLEND_MODULATE;
     default: return INQ_BLEND_ALPHA;
     }
 }
@@ -1135,7 +1137,10 @@ static bool push_scaled_ui_ani(struct inq_scene *scene, struct inq_world *world,
     struct inq_surface_view sv;
     if (!load_sprite(world, ani->frames[fidx].path, false, &sv))
         return false;
+    const size_t prev = scene->count;
     push_full_sprite(scene, layer, y_sort, sv, dst);
+    if (scene->count > prev)
+        inq_scene_set_last_blend(scene, map_ani_blend(ani->blend_mode));
     return true;
 }
 

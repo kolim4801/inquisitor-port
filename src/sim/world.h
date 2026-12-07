@@ -48,6 +48,7 @@ struct inq_world_create_opts {
     bool has_spawn_override;
     int32_t spawn_x, spawn_y;
     enum inq_lang lang;
+    uint8_t magic_school_mask; /* Bits 0..5: INQ_MAGIC_DIVINE..INQ_MAGIC_PAGAN. 0 keeps defaults. */
 };
 
 enum { INQ_WORLD_AUDIO_QUEUE_MAX = 32u };
@@ -1082,6 +1083,9 @@ void inq_world_combat_default_equip_for_class(const struct inq_world *w, enum in
 void inq_world_combat_reset_player(struct inq_world *w);
 void inq_world_combat_default_vitals(enum inq_player_class cls, int32_t *out_hp,
                                      int32_t *out_stamina, int32_t *out_mana);
+void inq_world_combat_calc_max_vitals(enum inq_player_class cls, int32_t level,
+                                      int32_t str, int32_t dex, int32_t con, int32_t intel,
+                                      int32_t *out_hp, int32_t *out_stamina, int32_t *out_mana);
 void inq_world_combat_default_stats(enum inq_player_class cls,
                                     int32_t *out_str, int32_t *out_dex,
                                     int32_t *out_con, int32_t *out_intel,

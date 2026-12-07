@@ -1626,23 +1626,12 @@ static bool being_encode(const struct inq_world_save *save,
     return !out->failed;
 }
 
-static int32_t clamp_vital_i64(int64_t v)
-{
-    return v < 1 ? 1 : (v > INT32_MAX ? INT32_MAX : (int32_t)v);
-}
-
 static void classic_derived_max_vitals(enum inq_player_class cls, int32_t level,
-                                       int32_t con, int32_t intel,
+                                       int32_t str, int32_t dex, int32_t con, int32_t intel,
                                        int32_t *out_hp, int32_t *out_sta, int32_t *out_mana)
 {
-    int32_t def_hp, def_sta, def_mana;
-    int32_t b_str, b_dex, b_con, b_int, b_cha;
-    inq_world_combat_default_vitals(cls, &def_hp, &def_sta, &def_mana);
-    inq_world_combat_default_stats(cls, &b_str, &b_dex, &b_con, &b_int, &b_cha);
-    int64_t lv = (level < 1 ? 1 : (level > 99 ? 99 : level)) - 1;
-    *out_hp = clamp_vital_i64((int64_t)def_hp + ((int64_t)con - b_con) * 10 + lv * 12);
-    *out_sta = clamp_vital_i64((int64_t)def_sta + lv * 4);
-    *out_mana = clamp_vital_i64((int64_t)def_mana + ((int64_t)intel - b_int) * 8 + lv * 6);
+    inq_world_combat_calc_max_vitals(cls, level, str, dex, con, intel,
+                                     out_hp, out_sta, out_mana);
 }
 
 static bool append_classic_mod_flags(struct classic_xml_data *x, const char *prefix,
@@ -1807,7 +1796,7 @@ bool inq_classic_save_import_buf(const uint8_t *dpk_buf, size_t dpk_len,
     tmp.mana = tmp.mana < 0 ? 0 : tmp.mana;
     int32_t drv_hp, drv_sta, drv_mana;
     classic_derived_max_vitals((enum inq_player_class)tmp.player_class, tmp.level,
-                               tmp.con, tmp.intel, &drv_hp, &drv_sta, &drv_mana);
+                               tmp.str, tmp.dex, tmp.con, tmp.intel, &drv_hp, &drv_sta, &drv_mana);
     tmp.max_hp = tmp.hp > drv_hp ? tmp.hp : drv_hp;
     tmp.max_stamina = tmp.stamina > drv_sta ? tmp.stamina : drv_sta;
     tmp.max_mana = tmp.mana > drv_mana ? tmp.mana : drv_mana;
@@ -2093,7 +2082,8 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
 
     int32_t drv_hp, drv_sta, drv_mana;
     classic_derived_max_vitals((enum inq_player_class)save->player_class, save->level,
-                               save->con, save->intel, &drv_hp, &drv_sta, &drv_mana);
+                               save->str, save->dex, save->con, save->intel,
+                               &drv_hp, &drv_sta, &drv_mana);
     if (save->max_hp != (save->hp > drv_hp ? save->hp : drv_hp) ||
         save->max_stamina != (save->stamina > drv_sta ? save->stamina : drv_sta) ||
         save->max_mana != (save->mana > drv_mana ? save->mana : drv_mana))

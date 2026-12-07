@@ -277,42 +277,41 @@ void inq_world_combat_default_equip(const struct inq_world *w, char out_equip[IN
     inq_world_combat_default_equip_for_class(w, w ? w->player_class : INQ_CLASS_PALADIN, out_equip);
 }
 
-void inq_world_combat_default_vitals(enum inq_player_class cls, int32_t *out_hp,
-                                     int32_t *out_stamina, int32_t *out_mana)
+static int32_t clamp_i32_min1(int64_t value)
 {
-    int32_t hp, stamina, mana;
-    switch (cls) {
-    case INQ_CLASS_PRIEST:
-        hp = 88;
-        stamina = 95;
-        mana = 140;
-        break;
-    case INQ_CLASS_THIEF:
-        hp = 92;
-        stamina = 125;
-        mana = 95;
-        break;
-    default:
-        hp = 100;
-        stamina = 100;
-        mana = 100;
-        break;
-    }
+    return value < 1 ? 1 : clamp_i32(value);
+}
+
+void inq_world_combat_calc_max_vitals(enum inq_player_class cls, int32_t level,
+                                      int32_t str, int32_t dex, int32_t con, int32_t intel,
+                                      int32_t *out_hp, int32_t *out_stamina, int32_t *out_mana)
+{
+    (void)cls;
+    const int64_t lv = (level < 1 ? 1 : (level > 99 ? 99 : level)) - 1;
     if (out_hp)
-        *out_hp = hp;
+        *out_hp = clamp_i32_min1(2 * (int64_t)str + 3 * (int64_t)con + lv * 12);
     if (out_stamina)
-        *out_stamina = stamina;
+        *out_stamina = clamp_i32_min1((int64_t)str + dex + 2 * (int64_t)con + intel + lv * 4);
     if (out_mana)
-        *out_mana = mana;
+        *out_mana = clamp_i32_min1(5 * (int64_t)intel + lv * 6);
 }
 
 static const struct {
     int32_t str, dex, con, intel, cha;
 } class_default_stats[INQ_CLASS_COUNT] = {
-    [INQ_CLASS_PALADIN] = {14, 12, 14, 10, 10},
-    [INQ_CLASS_PRIEST] = {10, 10, 12, 16, 12},
-    [INQ_CLASS_THIEF] = {11, 16, 11, 11, 15}
+    [INQ_CLASS_PALADIN] = {10, 5, 5, 3, 2},
+    [INQ_CLASS_PRIEST] = {2, 5, 3, 10, 5},
+    [INQ_CLASS_THIEF] = {2, 10, 5, 3, 5}
 };
+
+void inq_world_combat_default_vitals(enum inq_player_class cls, int32_t *out_hp,
+                                     int32_t *out_stamina, int32_t *out_mana)
+{
+    int32_t str, dex, con, intel;
+    inq_world_combat_default_stats(cls, &str, &dex, &con, &intel, NULL);
+    inq_world_combat_calc_max_vitals(cls, 1, str, dex, con, intel,
+                                     out_hp, out_stamina, out_mana);
+}
 
 void inq_world_combat_default_stats(enum inq_player_class cls,
                                     int32_t *out_str, int32_t *out_dex,
@@ -1149,6 +1148,13 @@ bool inq_world_unequip_slot(struct inq_world *w, enum inq_equip_slot slot)
            change_equipment(w, slot, w->inventory_count);
 }
 
+static void apply_vital_delta(int32_t *current, int32_t *max, int32_t delta)
+{
+    *max = clamp_i32((int64_t)*max + delta);
+    const int64_t value = (int64_t)*current + delta;
+    *current = value < 0 ? 0 : (value > *max ? *max : (int32_t)value);
+}
+
 bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx)
 {
     if (!w || w->hp <= 0 || w->stat_points <= 0)
@@ -1156,18 +1162,16 @@ bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx)
     int32_t *stats[] = {&w->str, &w->dex, &w->con, &w->intel, &w->cha};
     if (stat_idx >= sizeof stats / sizeof stats[0] || *stats[stat_idx] >= INT32_MAX)
         return false;
+    int32_t old_hp, old_stamina, old_mana;
+    int32_t new_hp, new_stamina, new_mana;
+    inq_world_combat_calc_max_vitals(w->player_class, w->level, w->str, w->dex, w->con, w->intel,
+                                     &old_hp, &old_stamina, &old_mana);
     ++*stats[stat_idx];
-    if (stat_idx == 2u) {
-        w->max_hp = clamp_i32((int64_t)w->max_hp + 10);
-        w->hp = clamp_i32((int64_t)w->hp + 10);
-    } else if (stat_idx == 3u) {
-        w->max_mana = clamp_i32((int64_t)w->max_mana + 8);
-        w->mana = clamp_i32((int64_t)w->mana + 8);
-    }
-    if (w->hp > w->max_hp)
-        w->hp = w->max_hp;
-    if (w->mana > w->max_mana)
-        w->mana = w->max_mana;
+    inq_world_combat_calc_max_vitals(w->player_class, w->level, w->str, w->dex, w->con, w->intel,
+                                     &new_hp, &new_stamina, &new_mana);
+    apply_vital_delta(&w->hp, &w->max_hp, new_hp - old_hp);
+    apply_vital_delta(&w->stamina, &w->max_stamina, new_stamina - old_stamina);
+    apply_vital_delta(&w->mana, &w->max_mana, new_mana - old_mana);
     --w->stat_points;
     inq_world_push_audio_cue(w, INQ_SFX_STAT_SPEND, 0u, NULL);
     return true;
