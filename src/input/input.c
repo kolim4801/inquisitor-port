@@ -526,7 +526,7 @@ static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_ev
     }
 
     if (ev->kind == INQ_RAW_PAD_BUTTON_DOWN || ev->kind == INQ_RAW_PAD_BUTTON_UP) {
-        if (ev->code < (uint32_t)INQ_PAD_BTN_A || ev->code > (uint32_t)INQ_PAD_BTN_DPAD_RIGHT)
+        if (ev->code < (uint32_t)INQ_PAD_BTN_A || ev->code > (uint32_t)INQ_PAD_BTN_RSTICK)
             return false;
     } else if (ev->kind == INQ_RAW_PAD_AXIS) {
         if (ev->code < (uint32_t)INQ_PAD_AXIS_LX || ev->code > (uint32_t)INQ_PAD_AXIS_RT)
@@ -558,42 +558,79 @@ static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_ev
         int32_t dx = 0, dy = 0;
         uint32_t param = 0u;
         bool set_hotbar = false;
-        switch ((enum inq_pad_button)ev->code) {
-        case INQ_PAD_BTN_A: k = r->ui_mode ? INQ_CMD_MENU_CONFIRM : INQ_CMD_PRIMARY_ACTION; break;
-        case INQ_PAD_BTN_B: k = r->ui_mode ? INQ_CMD_MENU_CANCEL : INQ_CMD_SECONDARY_ACTION; break;
-        case INQ_PAD_BTN_X: k = INQ_CMD_HOTBAR_SLOT; param = r->active_hotbar_slot; break;
-        case INQ_PAD_BTN_Y: k = INQ_CMD_SCREEN_INVENTORY; break;
-        case INQ_PAD_BTN_START: k = INQ_CMD_PAUSE_TOGGLE; break;
-        case INQ_PAD_BTN_BACK: k = INQ_CMD_SCREEN_MAP; break;
-        case INQ_PAD_BTN_LB:
-            if (r->ui_mode) { k = INQ_CMD_SCREEN_PREV_TAB; }
-            else {
+        if (!r->ui_mode && r->rt_down) {
+            switch ((enum inq_pad_button)ev->code) {
+            case INQ_PAD_BTN_A: k = INQ_CMD_ATTACK_MODE; break;
+            case INQ_PAD_BTN_B: k = INQ_CMD_STOP_HOLD; break;
+            case INQ_PAD_BTN_X: k = INQ_CMD_SKILL_DEFENSE; break;
+            case INQ_PAD_BTN_Y: k = INQ_CMD_SKILL_STRIKE; break;
+            case INQ_PAD_BTN_DPAD_UP: k = INQ_CMD_PARTY_HELP; break;
+            case INQ_PAD_BTN_DPAD_DOWN: k = INQ_CMD_IDENTIFY; break;
+            case INQ_PAD_BTN_DPAD_LEFT: k = INQ_CMD_SCREEN_JOURNAL; break;
+            case INQ_PAD_BTN_DPAD_RIGHT: k = INQ_CMD_SCREEN_SPELLS; break;
+            case INQ_PAD_BTN_START: k = INQ_CMD_QUICKSAVE; break;
+            case INQ_PAD_BTN_BACK: k = INQ_CMD_QUICKLOAD; break;
+            case INQ_PAD_BTN_LB:
                 param = (r->active_hotbar_slot + 9u) % 10u;
                 k = INQ_CMD_HOTBAR_SLOT;
                 set_hotbar = true;
-            }
-            break;
-        case INQ_PAD_BTN_RB:
-            if (r->ui_mode) { k = INQ_CMD_SCREEN_NEXT_TAB; }
-            else {
+                break;
+            case INQ_PAD_BTN_RB:
                 param = (r->active_hotbar_slot + 1u) % 10u;
                 k = INQ_CMD_HOTBAR_SLOT;
                 set_hotbar = true;
+                break;
+            case INQ_PAD_BTN_LSTICK: k = INQ_CMD_STEALTH_TOGGLE; break;
+            case INQ_PAD_BTN_RSTICK: k = INQ_CMD_STEAL_TOGGLE; break;
+            default: return true;
             }
-            break;
-        case INQ_PAD_BTN_DPAD_UP:
-            if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dy = -1; } else { k = INQ_CMD_PARTY_ATTACK; }
-            break;
-        case INQ_PAD_BTN_DPAD_DOWN:
-            if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dy = 1; } else { k = INQ_CMD_PARTY_HOLD; }
-            break;
-        case INQ_PAD_BTN_DPAD_LEFT:
-            if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dx = -1; } else { k = INQ_CMD_PARTY_FOLLOW; }
-            break;
-        case INQ_PAD_BTN_DPAD_RIGHT:
-            if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dx = 1; } else { k = INQ_CMD_PARTY_GUARD; }
-            break;
-        default: return true;
+        } else {
+            switch ((enum inq_pad_button)ev->code) {
+            case INQ_PAD_BTN_A: k = r->ui_mode ? INQ_CMD_MENU_CONFIRM : INQ_CMD_PRIMARY_ACTION; break;
+            case INQ_PAD_BTN_B: k = r->ui_mode ? INQ_CMD_MENU_CANCEL : INQ_CMD_SECONDARY_ACTION; break;
+            case INQ_PAD_BTN_X:
+                if (r->ui_mode) { k = INQ_CMD_MENU_ACTION; }
+                else { k = INQ_CMD_HOTBAR_SLOT; param = r->active_hotbar_slot; }
+                break;
+            case INQ_PAD_BTN_Y: k = INQ_CMD_SCREEN_INVENTORY; break;
+            case INQ_PAD_BTN_START: k = INQ_CMD_PAUSE_TOGGLE; break;
+            case INQ_PAD_BTN_BACK: k = INQ_CMD_SCREEN_MAP; break;
+            case INQ_PAD_BTN_LB:
+                if (r->ui_mode) { k = INQ_CMD_SCREEN_PREV_TAB; }
+                else {
+                    param = (r->active_hotbar_slot + 9u) % 10u;
+                    k = INQ_CMD_HOTBAR_SLOT;
+                    set_hotbar = true;
+                }
+                break;
+            case INQ_PAD_BTN_RB:
+                if (r->ui_mode) { k = INQ_CMD_SCREEN_NEXT_TAB; }
+                else {
+                    param = (r->active_hotbar_slot + 1u) % 10u;
+                    k = INQ_CMD_HOTBAR_SLOT;
+                    set_hotbar = true;
+                }
+                break;
+            case INQ_PAD_BTN_DPAD_UP:
+                if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dy = -1; } else { k = INQ_CMD_PARTY_ATTACK; }
+                break;
+            case INQ_PAD_BTN_DPAD_DOWN:
+                if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dy = 1; } else { k = INQ_CMD_PARTY_HOLD; }
+                break;
+            case INQ_PAD_BTN_DPAD_LEFT:
+                if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dx = -1; } else { k = INQ_CMD_PARTY_FOLLOW; }
+                break;
+            case INQ_PAD_BTN_DPAD_RIGHT:
+                if (r->ui_mode) { k = INQ_CMD_MENU_NAV; dx = 1; } else { k = INQ_CMD_PARTY_GUARD; }
+                break;
+            case INQ_PAD_BTN_LSTICK:
+                k = INQ_CMD_REPAIR;
+                break;
+            case INQ_PAD_BTN_RSTICK:
+                k = r->ui_mode ? INQ_CMD_IDENTIFY : INQ_CMD_COMBAT_STANCE;
+                break;
+            default: return true;
+            }
         }
         bool ok = emit_cmd(r, ev->tick, INQ_INPUT_CONTROLLER, k, r->cursor_x, r->cursor_y, dx, dy, param);
         if (ok && set_hotbar) r->active_hotbar_slot = param;
@@ -648,6 +685,7 @@ static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_ev
         case INQ_PAD_AXIS_RT:
             if (!r->rt_down && ev->axis_val >= INQ_PAD_TRIGGER_PRESS) {
                 r->rt_down = true;
+                if (r->ui_mode) return true;
                 return emit_cmd(r, ev->tick, INQ_INPUT_CONTROLLER, INQ_CMD_HOTBAR_SLOT,
                                 r->cursor_x, r->cursor_y, 0, 0, r->active_hotbar_slot);
             }
@@ -1237,6 +1275,8 @@ static enum inq_pad_button map_sdl_pad_button(Uint8 btn)
     case SDL_CONTROLLER_BUTTON_START: return INQ_PAD_BTN_START;
     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return INQ_PAD_BTN_LB;
     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return INQ_PAD_BTN_RB;
+    case SDL_CONTROLLER_BUTTON_LEFTSTICK: return INQ_PAD_BTN_LSTICK;
+    case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return INQ_PAD_BTN_RSTICK;
     case SDL_CONTROLLER_BUTTON_DPAD_UP: return INQ_PAD_BTN_DPAD_UP;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return INQ_PAD_BTN_DPAD_DOWN;
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return INQ_PAD_BTN_DPAD_LEFT;

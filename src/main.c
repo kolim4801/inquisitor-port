@@ -108,6 +108,12 @@ static bool parse_spawn_xy(const char *s, int32_t *out_x, int32_t *out_y)
 }
 
 struct visual_snapshot {
+    uint8_t active_source;
+    uint8_t world_trade_mode;
+    int32_t ui_focus_col;
+    int32_t ui_focus_row;
+    int32_t drag_kind;
+    char drag_label[48];
     int32_t ax[INQ_SIM_ACTOR_COUNT];
     int32_t ay[INQ_SIM_ACTOR_COUNT];
     int32_t hp[INQ_SIM_ACTOR_COUNT];
@@ -251,6 +257,11 @@ struct interactive_ctx {
     bool drag_active;
     int32_t drag_x;
     int32_t drag_y;
+    int32_t ui_focus_col;
+    int32_t ui_focus_row;
+    int32_t drag_kind;
+    int32_t drag_index;
+    char drag_label[48];
     uint32_t ui_confirm_count;
     uint32_t quicksave_flash;
     bool has_quicksave;
@@ -277,6 +288,7 @@ static bool is_ui_cmd(enum inq_cmd_kind kind)
     case INQ_CMD_MENU_CONFIRM:
     case INQ_CMD_MENU_CANCEL:
     case INQ_CMD_MENU_NAV:
+    case INQ_CMD_MENU_ACTION:
     case INQ_CMD_SCREEN_INVENTORY:
     case INQ_CMD_REPAIR:
     case INQ_CMD_IDENTIFY:
@@ -358,6 +370,11 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
 {
     struct visual_snapshot v;
     memset(&v, 0, sizeof v);
+    v.active_source = (uint8_t)ctx->router->active_source;
+    v.ui_focus_col = ctx->ui_focus_col;
+    v.ui_focus_row = ctx->ui_focus_row;
+    v.drag_kind = ctx->drag_kind;
+    memcpy(v.drag_label, ctx->drag_label, sizeof v.drag_label);
     if (!ctx->world) {
         for (uint32_t i = 0u; i < INQ_SIM_ACTOR_COUNT; ++i) {
             uint32_t sz = (i == 0u) ? 48u : 32u;
@@ -387,6 +404,7 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
     v.fe_hash = v.fe_open ? inq_frontend_visual_hash(ctx->frontend) : 0u;
     if (ctx->world) {
         v.has_world = true;
+        v.world_trade_mode = ctx->world->trade_mode;
         v.world_px = ctx->world->player_x;
         v.world_py = ctx->world->player_y;
         v.world_dir = ctx->world->player_dir;
@@ -499,6 +517,9 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
         }
     }
     return a->cursor_x == b->cursor_x && a->cursor_y == b->cursor_y &&
+           a->active_source == b->active_source && a->world_trade_mode == b->world_trade_mode &&
+           a->ui_focus_col == b->ui_focus_col && a->ui_focus_row == b->ui_focus_row &&
+           a->drag_kind == b->drag_kind && strcmp(a->drag_label, b->drag_label) == 0 &&
            a->ui_menu_index == b->ui_menu_index && a->ui_screen == b->ui_screen &&
            a->video_frame_seq == b->video_frame_seq && a->video_paused == b->video_paused &&
            a->scroll_offset == b->scroll_offset && a->drag_x == b->drag_x &&
@@ -658,9 +679,25 @@ static void reset_frontend_scan_status(struct interactive_ctx *ctx)
     ctx->slot_action_status_sticky = false;
 }
 
+static void clear_ui_drag(struct interactive_ctx *ctx)
+{
+    ctx->drag_active = false;
+    ctx->drag_kind = 0;
+    ctx->drag_index = -1;
+    ctx->drag_label[0] = '\0';
+}
+
+static void reset_ui_focus(struct interactive_ctx *ctx)
+{
+    clear_ui_drag(ctx);
+    ctx->ui_focus_col = 0;
+    ctx->ui_focus_row = 0;
+}
+
 static void open_frontend_screen(struct interactive_ctx *ctx, enum inq_fe_screen screen,
                                  bool has_world)
 {
+    reset_ui_focus(ctx);
     inq_frontend_open(ctx->frontend, screen, has_world);
     reset_frontend_scan_status(ctx);
 }
@@ -1200,6 +1237,7 @@ static void sync_overlay_state(struct interactive_ctx *ctx, uint64_t at_time_ns)
 
 static void reset_world_panel_scroll(struct interactive_ctx *ctx)
 {
+    reset_ui_focus(ctx);
     ctx->scroll_offset = 0;
     ctx->ui_menu_index = 0;
     if (ctx->world) ctx->world->journal_detail_scroll = 0;
@@ -1265,6 +1303,7 @@ static void poll_world_act_banner(struct interactive_ctx *ctx, uint64_t at_time_
 
 static void dismiss_world_overlay(struct interactive_ctx *ctx)
 {
+    reset_ui_focus(ctx);
     bool quit_after = false;
     if (ctx->world && ctx->ui_screen == 6) {
         inq_world_dialogue_close(ctx->world);
@@ -1297,6 +1336,7 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
 
 static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
 {
+    reset_ui_focus(ctx);
     int32_t next = (ctx->ui_screen == screen_id) ? 0 : screen_id;
     if (ctx->ui_screen >= 6 && ctx->ui_screen <= 11) {
         bool quit_after = ctx->world && ctx->ui_screen == 8 &&
@@ -1836,24 +1876,289 @@ static void scroll_world_text(struct interactive_ctx *ctx, int64_t delta)
     *offset = (int32_t)next;
 }
 
+static void clamp_ui_focus(struct interactive_ctx *ctx, bool scroll_to_focus)
+{
+    struct inq_world *w = ctx->world;
+    if (!w) return;
+    int32_t col = clamp_i32_local(ctx->ui_focus_col, 0, ctx->ui_screen == 5 ? 0 : 1);
+    uint32_t vw = ctx->cfg->width, vh = ctx->cfg->height;
+    size_t count;
+    int32_t unit = 8;
+    switch (ctx->ui_screen) {
+    case 1: count = col == 0 ? w->inventory_count : INQ_EQUIP_COUNT; break;
+    case 4: count = col == 0 ? 5u : inq_world_class_skill_count(w); break;
+    case 5:
+        count = (w->spellbook_tab >= 1u && w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+            ? 10u : INQ_WORLD_CLASS_SPELLS;
+        break;
+    case 7:
+        count = col == 0 ? inq_world_trade_stock_count(w) : w->inventory_count;
+        unit = 1;
+        break;
+    case 9:
+        count = col == 0 ? inq_world_container_item_count(w) : w->inventory_count;
+        unit = 1;
+        break;
+    default: return;
+    }
+
+    ctx->ui_focus_col = col;
+    int32_t row = clamp_i32_local(ctx->ui_focus_row, 0, count ? (int32_t)(count - 1u) : 0);
+    ctx->ui_focus_row = row;
+    if (!scroll_to_focus) {
+        if (unit == 1) clamp_modal_list_scroll(ctx);
+        else ctx->scroll_offset = clamp_i32_local(ctx->scroll_offset, 0,
+                                                  world_panel_max_scroll(ctx));
+        return;
+    }
+    if (ctx->ui_screen == 4 && col == 0)
+        return;
+    size_t vis_sz = inq_world_panel_visible_rows(w, vw, vh, ctx->ui_screen, col);
+    int32_t visible = (vis_sz > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)vis_sz;
+    if (visible < 1) visible = 1;
+    int32_t max_start = count > (size_t)visible ? (int32_t)(count - (size_t)visible) : 0;
+    int32_t start = ctx->scroll_offset > 0 ? ctx->scroll_offset / unit : 0;
+    if (unit == 8 && start > max_start) start = max_start;
+    else if (unit == 1 && count > 0u && (size_t)start >= count) start = (int32_t)(count - 1u);
+    if (row < start) start = row;
+    if (row - start >= visible) start = row - visible + 1;
+    if (unit == 8 && start > max_start) start = max_start;
+    if (start < 0) start = 0;
+    ctx->scroll_offset = start * unit;
+    if (unit == 1) clamp_modal_list_scroll(ctx);
+}
+
+static void clamp_and_scroll_focus(struct interactive_ctx *ctx)
+{
+    clamp_ui_focus(ctx, true);
+}
+
+static bool selected_worldmap_target(struct interactive_ctx *ctx,
+                                     struct inq_world_travel_target *target)
+{
+    struct inq_world_travel_target targets[256];
+    size_t cap = sizeof targets / sizeof targets[0];
+    size_t count = inq_world_list_travel_targets(ctx->world, targets, cap);
+    if (count > cap) count = cap;
+    size_t unlocked = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        if (targets[i].unlocked) targets[unlocked++] = targets[i];
+    }
+    if (unlocked == 0u) {
+        ctx->ui_focus_row = 0;
+        return false;
+    }
+    int32_t n = (int32_t)unlocked;
+    ctx->ui_focus_row = (ctx->ui_focus_row % n + n) % n;
+    *target = targets[ctx->ui_focus_row];
+    return true;
+}
+
+static void sync_worldmap_controller_cursor(struct interactive_ctx *ctx)
+{
+    if (!ctx->world || ctx->ui_screen != 3 || ctx->world->map_mode != 1u) return;
+    struct inq_world_travel_target target;
+    if (!selected_worldmap_target(ctx, &target)) return;
+    int32_t x, y;
+    if (inq_world_worldmap_pin_center(ctx->world, ctx->cfg->width, ctx->cfg->height,
+                                      target.level_name, &x, &y)) {
+        ctx->router->cursor_x = x;
+        ctx->router->cursor_y = y;
+    }
+}
+
+static void apply_inventory_item(struct interactive_ctx *ctx, size_t row)
+{
+    struct inq_world *w = ctx->world;
+    if (row >= w->inventory_count) return;
+    switch (w->inv_mode) {
+    case 1: (void)inq_world_self_repair_inv(w, row); break;
+    case 2: (void)inq_world_self_identify_inv(w, row); break;
+    case 3:
+        if (w->alchemy_slot_a >= 0 && (size_t)w->alchemy_slot_a < w->inventory_count) {
+            (void)inq_world_alchemy_mix(w, (size_t)w->alchemy_slot_a, row);
+            w->alchemy_slot_a = -1;
+        } else if (inq_world_alchemy_is_potion(w, row)) {
+            w->alchemy_slot_a = (int32_t)row;
+        } else {
+            w->alchemy_slot_a = -1;
+            inq_world_push_log(w, "Select a potion");
+        }
+        break;
+    default:
+        (void)inq_world_use_or_equip_inv(w, row);
+        (void)apply_world_ui_action(ctx, ctx->last_event_ns);
+        break;
+    }
+}
+
+static void take_trade_item(struct interactive_ctx *ctx, size_t row)
+{
+    struct inq_world *w = ctx->world;
+    if (row >= inq_world_trade_stock_count(w)) return;
+    if (w->trade_mode == 3u) {
+        (void)inq_world_trade_steal(w, row);
+        if (w->trade_npc_index < 0) dismiss_world_overlay(ctx);
+    } else {
+        (void)inq_world_trade_buy(w, row);
+    }
+}
+
+static void apply_trade_inventory_item(struct inq_world *w, size_t row, uint8_t mode)
+{
+    if (row >= w->inventory_count) return;
+    if (mode == 1u) (void)inq_world_trade_repair(w, row);
+    else if (mode == 2u) (void)inq_world_trade_identify(w, row);
+    else if (mode == 0u) (void)inq_world_trade_sell(w, row);
+}
+
+static void page_world_journal(struct interactive_ctx *ctx, int32_t direction)
+{
+    int32_t lines = inq_world_journal_detail_page_lines(
+        ctx->world, ctx->cfg->width, ctx->cfg->height, ctx->scroll_offset);
+    scroll_world_journal(ctx, (int64_t)direction * lines, (int64_t)direction * 8);
+}
+
+static void open_controller_worldmap(struct interactive_ctx *ctx)
+{
+    ctx->world->map_mode = 1u;
+    ctx->ui_focus_row = 0;
+    sync_worldmap_controller_cursor(ctx);
+}
+
+static void toggle_cutscene_pause(struct interactive_ctx *ctx, uint64_t at_time_ns)
+{
+    if (!ctx->video_player) {
+        dismiss_world_overlay(ctx);
+        return;
+    }
+    ctx->video_paused = !ctx->video_paused;
+    inq_video_set_paused(ctx->video_player, ctx->video_paused);
+    ctx->video_last_ns = at_time_ns;
+    if (ctx->audio)
+        inq_audio_set_paused(ctx->audio,
+            ctx->video_paused || ctx->manual_paused || ctx->static_menu_mode);
+}
+
+static void confirm_dialogue_choice(struct interactive_ctx *ctx)
+{
+    struct inq_world *w = ctx->world;
+    if (!w->dlg.active) {
+        ctx->ui_screen = 0;
+        return;
+    }
+    size_t idx = w->dlg.selected_choice >= 0 ? (size_t)w->dlg.selected_choice : 0u;
+    size_t start, count;
+    inq_world_dialogue_choice_window(w, ctx->cfg->width, ctx->cfg->height, &start, &count);
+    if (idx >= start && idx - start < count) {
+        (void)inq_world_dialogue_choose(w, idx, ctx->cfg->width, ctx->cfg->height);
+        if (!w->dlg.active) ctx->ui_screen = 0;
+    }
+}
+
+static void apply_controller_overlay_action(struct interactive_ctx *ctx)
+{
+    struct inq_world *w = ctx->world;
+    clamp_and_scroll_focus(ctx);
+    switch (ctx->ui_screen) {
+    case 1: {
+        size_t row = (size_t)ctx->ui_focus_row;
+        if (ctx->ui_focus_col == 0 && row < w->inventory_count &&
+            inq_world_item_is_readable(w, row)) {
+            if (inq_world_open_book(w, row))
+                (void)apply_world_ui_action(ctx, ctx->last_event_ns);
+        } else {
+            const bool enabled[] = { true, inq_world_smithing_skill(w) > 0,
+                                     inq_world_identify_skill(w) > 0,
+                                     inq_world_alchemy_skill(w) > 0 };
+            uint8_t mode = w->inv_mode;
+            do { mode = (uint8_t)((mode + 1u) % 4u); } while (!enabled[mode]);
+            toggle_inv_mode(w, mode);
+        }
+        break;
+    }
+    case 2: page_world_journal(ctx, -1); break;
+    case 3:
+        if (w->map_mode == 0u) open_controller_worldmap(ctx);
+        else {
+            ctx->ui_focus_row++;
+            sync_worldmap_controller_cursor(ctx);
+        }
+        break;
+    case 4:
+        ctx->ui_focus_col ^= 1;
+        clamp_and_scroll_focus(ctx);
+        break;
+    case 5:
+        if (w->spellbook_tab >= 1u && w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+            (void)inq_world_spend_magic_school(w, (enum inq_magic_school)(w->spellbook_tab - 1u));
+        break;
+    case 6: confirm_dialogue_choice(ctx); break;
+    case 7: {
+        const bool enabled[] = { true, inq_world_trade_can_repair(w),
+                                 inq_world_trade_can_identify(w), inq_world_trade_can_steal(w) };
+        do { w->trade_mode = (uint8_t)((w->trade_mode + 1u) % 4u); }
+        while (!enabled[w->trade_mode]);
+        clamp_and_scroll_focus(ctx);
+        break;
+    }
+    case 8: toggle_cutscene_pause(ctx, ctx->last_event_ns); break;
+    case 9:
+        (void)inq_world_container_take_all(w);
+        clamp_and_scroll_focus(ctx);
+        break;
+    case 10: scroll_world_text(ctx, inq_world_book_page_lines(w, ctx->cfg->width, ctx->cfg->height)); break;
+    case 11: dismiss_world_overlay(ctx); break;
+    default: break;
+    }
+}
+
+enum ui_drag_kind {
+    UI_DRAG_NONE = 0,
+    UI_DRAG_INV_ITEM = 1,
+    UI_DRAG_EQUIP_SLOT = 2,
+    UI_DRAG_TRADE_BUY = 3,
+    UI_DRAG_TRADE_SELL = 4,
+    UI_DRAG_CONT_TAKE = 5,
+    UI_DRAG_CONT_STORE = 6
+};
+
 static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
 {
+    struct inq_world *w = ctx->world;
     switch (cmd->kind) {
     case INQ_CMD_MENU_NAV: {
         int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
         if (ctx->ui_screen == 8) break;
         if (ctx->world && (ctx->ui_screen == 10 || ctx->ui_screen == 11)) {
-            if (step != 0) scroll_world_text(ctx, step);
+            int32_t page = ctx->ui_screen == 10
+                ? inq_world_book_page_lines(w, ctx->cfg->width, ctx->cfg->height) : 6;
+            scroll_world_text(ctx, cmd->dy + (int64_t)cmd->dx * page);
             break;
         }
-        if (ctx->world && (ctx->ui_screen == 7 || ctx->ui_screen == 9)) {
-            if (step != 0) {
-                int64_t next = (int64_t)ctx->scroll_offset + step;
-                int32_t max_scroll = world_panel_max_scroll(ctx);
-                if (next < 0) next = 0;
-                else if (next > max_scroll) next = max_scroll;
-                ctx->scroll_offset = (int32_t)next;
+        if (w && (ctx->ui_screen == 1 || ctx->ui_screen == 4 ||
+                  ctx->ui_screen == 7 || ctx->ui_screen == 9)) {
+            if (cmd->dx != 0) ctx->ui_focus_col ^= 1;
+            ctx->ui_focus_row += cmd->dy;
+            clamp_and_scroll_focus(ctx);
+            break;
+        }
+        if (w && ctx->ui_screen == 3) {
+            if (w->map_mode == 1u) {
+                ctx->ui_focus_row += step;
+                sync_worldmap_controller_cursor(ctx);
             }
+            break;
+        }
+        if (w && ctx->ui_screen == 5) {
+            if (cmd->dx != 0) {
+                int32_t tabs = INQ_MAGIC_SCHOOL_COUNT + 1;
+                w->spellbook_tab = (uint8_t)((w->spellbook_tab + tabs +
+                                             (cmd->dx > 0 ? 1 : -1)) % tabs);
+                reset_world_panel_scroll(ctx);
+            }
+            ctx->ui_focus_row += cmd->dy;
+            clamp_and_scroll_focus(ctx);
             break;
         }
         if (ctx->ui_screen == 6 && ctx->world) {
@@ -1874,10 +2179,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             }
             break;
         }
-        if (ctx->world && ctx->ui_screen == 2 && cmd->dx != 0) {
-            ctx->world->journal_tab =
-                (uint8_t)(((int32_t)ctx->world->journal_tab + (cmd->dx > 0 ? 1 : 2)) % 3);
-            reset_world_panel_scroll(ctx);
+        if (w && ctx->ui_screen == 2) {
+            if (cmd->dx != 0) {
+                w->journal_tab = (uint8_t)((w->journal_tab + (cmd->dx > 0 ? 1 : 2)) % 3);
+                reset_world_panel_scroll(ctx);
+            }
+            if (cmd->dy != 0) scroll_world_journal(ctx, cmd->dy, (int64_t)cmd->dy * 8);
             break;
         }
         if (step != 0) {
@@ -1888,42 +2195,78 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         }
         break;
     }
-    case INQ_CMD_MENU_CONFIRM:
+    case INQ_CMD_MENU_CONFIRM: {
         if (ctx->ui_screen == 8 || ctx->ui_screen == 10 || ctx->ui_screen == 11) {
             dismiss_world_overlay(ctx);
             break;
         }
-        if (ctx->ui_screen == 7) break;
-        if (ctx->ui_screen == 9) {
-            if (ctx->world) {
-                (void)inq_world_container_take_all(ctx->world);
-                clamp_modal_list_scroll(ctx);
-            }
-            break;
-        }
-        if (ctx->ui_screen == 6 && ctx->world) {
-            if (!ctx->world->dlg.active) {
-                ctx->ui_screen = 0;
-            } else {
-                size_t idx = ctx->world->dlg.selected_choice >= 0
-                                 ? (size_t)ctx->world->dlg.selected_choice : 0u;
-                size_t win_start, win_count;
-                inq_world_dialogue_choice_window(ctx->world, ctx->cfg->width, ctx->cfg->height,
-                                                 &win_start, &win_count);
-                /* Execute only visible choices: they can spend gold or items or start
-                   combat. The enforced 640x480 minimum viewport fits at least one row. */
-                if (win_count > 0u && idx >= win_start && idx < win_start + win_count) {
-                    (void)inq_world_dialogue_choose(ctx->world, idx,
-                                                    ctx->cfg->width, ctx->cfg->height);
-                    if (!ctx->world->dlg.active) ctx->ui_screen = 0;
+        if (w) {
+            clamp_and_scroll_focus(ctx);
+            size_t row = (size_t)ctx->ui_focus_row;
+            switch (ctx->ui_screen) {
+            case 1:
+                if (ctx->ui_focus_col == 0) apply_inventory_item(ctx, row);
+                else if (w->inv_mode == 1u)
+                    (void)inq_world_self_repair_equip(w, (enum inq_equip_slot)row);
+                else
+                    (void)inq_world_unequip_slot(w, (enum inq_equip_slot)row);
+                clamp_and_scroll_focus(ctx);
+                return;
+            case 2:
+                page_world_journal(ctx, 1);
+                return;
+            case 3: {
+                struct inq_world_travel_target target;
+                if (w->map_mode == 0u) {
+                    open_controller_worldmap(ctx);
+                } else if (selected_worldmap_target(ctx, &target) &&
+                           inq_world_travel_to_target(w, target.level_name,
+                                                      ctx->cfg->width, ctx->cfg->height)) {
+                    dismiss_world_overlay(ctx);
+                    reset_world_panel_scroll(ctx);
+                    poll_world_act_banner(ctx, ctx->last_event_ns);
                 }
+                return;
             }
+            case 4:
+                if (ctx->ui_focus_col == 0) (void)inq_world_spend_stat(w, (uint8_t)row);
+                else (void)inq_world_spend_class_skill(w, row);
+                return;
+            case 5:
+                if (w->spellbook_tab == 0u) {
+                    inq_world_select_spell(w, (uint8_t)row);
+                } else if (w->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT) {
+                    enum inq_magic_school school = (enum inq_magic_school)(w->spellbook_tab - 1u);
+                    uint32_t spell_id = inq_world_magic_school_spell_id(school, row);
+                    inq_world_select_catalog_spell(w, spell_id);
+                }
+                return;
+            case 7:
+                if (ctx->ui_focus_col == 0) take_trade_item(ctx, row);
+                else apply_trade_inventory_item(w, row, w->trade_mode);
+                clamp_and_scroll_focus(ctx);
+                return;
+            case 9:
+                if (ctx->ui_focus_col == 0 && row < inq_world_container_item_count(w))
+                    (void)inq_world_container_take(w, row);
+                else if (ctx->ui_focus_col == 1 && row < w->inventory_count)
+                    (void)inq_world_container_store(w, row);
+                clamp_and_scroll_focus(ctx);
+                return;
+            default: break;
+            }
+        }
+        if (ctx->ui_screen == 6 && w) {
+            confirm_dialogue_choice(ctx);
             break;
         }
         activate_menu_row(ctx, ctx->ui_menu_index);
         break;
+    }
     case INQ_CMD_MENU_CANCEL:
-        if (ctx->ui_screen != 0) {
+        if (w && ctx->ui_screen == 3 && w->map_mode == 1u) {
+            w->map_mode = 0u;
+        } else if (ctx->ui_screen != 0) {
             dismiss_world_overlay(ctx);
             ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0, 3);
         } else if (ctx->static_menu_mode) {
@@ -1932,7 +2275,9 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             ctx->manual_paused = false;
         }
         break;
+    case INQ_CMD_MENU_ACTION: if (w) apply_controller_overlay_action(ctx); break;
     case INQ_CMD_HOTBAR_SLOT:
+        if (cmd->source != INQ_INPUT_KBM) break;
         if (ctx->world && ctx->ui_screen == 7) {
             size_t visible = inq_world_trade_visible_rows(
                 ctx->world, ctx->cfg->width, ctx->cfg->height);
@@ -2013,6 +2358,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
     case INQ_CMD_SCREEN_SPELLS: toggle_screen(ctx, 5); break;
     case INQ_CMD_SCREEN_NEXT_TAB:
         if (ctx->ui_screen == 8 || ctx->ui_screen == 11) break;
+        reset_ui_focus(ctx);
         if (ctx->ui_screen >= 6 && ctx->ui_screen <= 10)
             dismiss_world_overlay(ctx);
         if (ctx->world && ctx->ui_screen == 3)
@@ -2024,6 +2370,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     case INQ_CMD_SCREEN_PREV_TAB:
         if (ctx->ui_screen == 8 || ctx->ui_screen == 11) break;
+        reset_ui_focus(ctx);
         if (ctx->ui_screen >= 6 && ctx->ui_screen <= 10)
             dismiss_world_overlay(ctx);
         if (ctx->world && ctx->ui_screen == 3)
@@ -2059,17 +2406,159 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         ctx->scroll_offset = (int32_t)next;
         break;
     }
-    case INQ_CMD_DRAG_BEGIN:
+    case INQ_CMD_DRAG_BEGIN: {
+        clear_ui_drag(ctx);
+        ctx->drag_active = true;
+        ctx->drag_x = cmd->x;
+        ctx->drag_y = cmd->y;
+        if (!w) break;
+
+        uint32_t vw = ctx->cfg->width;
+        uint32_t vh = ctx->cfg->height;
+        int32_t scroll = ctx->scroll_offset;
+        int32_t row = -1;
+        const char *label = NULL;
+        if (ctx->ui_screen == 1) {
+            row = inq_world_inv_row_at(w, vw, vh, scroll, cmd->x, cmd->y);
+            if (row >= 0 && (size_t)row < w->inventory_count) {
+                ctx->drag_kind = UI_DRAG_INV_ITEM;
+            } else {
+                int32_t slot = inq_world_equip_slot_at(w, vw, vh, scroll, cmd->x, cmd->y);
+                if (slot >= 0 && slot < INQ_EQUIP_COUNT && w->equip[slot][0]) {
+                    ctx->drag_kind = UI_DRAG_EQUIP_SLOT;
+                    ctx->drag_index = slot;
+                    label = w->equip[slot];
+                }
+            }
+        } else if (ctx->ui_screen == 7) {
+            int32_t buy_idx = inq_world_trade_buy_row_at(w, vw, vh, scroll, cmd->x, cmd->y);
+            if (buy_idx >= 0) {
+                ctx->drag_kind = UI_DRAG_TRADE_BUY;
+                ctx->drag_index = buy_idx;
+                const struct inq_item_def *def =
+                    inq_world_trade_stock_item(w, (size_t)buy_idx, NULL);
+                if (def)
+                    label = (def->vis_name && def->vis_name[0]) ? def->vis_name : def->name;
+            } else {
+                row = inq_world_trade_sell_row_at(w, vw, vh, scroll, cmd->x, cmd->y);
+                if (row >= 0 && (size_t)row < w->inventory_count)
+                    ctx->drag_kind = UI_DRAG_TRADE_SELL;
+            }
+        } else if (ctx->ui_screen == 9) {
+            int32_t take_idx = inq_world_container_take_row_at(w, vw, vh, scroll, cmd->x, cmd->y);
+            if (take_idx >= 0) {
+                ctx->drag_kind = UI_DRAG_CONT_TAKE;
+                ctx->drag_index = take_idx;
+                struct inq_world_container_row crows[INQ_WORLD_CONTAINER_MAX_ROWS];
+                size_t cc = inq_world_container_list(w, crows, INQ_WORLD_CONTAINER_MAX_ROWS);
+                if ((size_t)take_idx < cc) {
+                    (void)snprintf(ctx->drag_label, sizeof ctx->drag_label, "%.47s",
+                                   crows[take_idx].vis_name[0]
+                                       ? crows[take_idx].vis_name
+                                       : crows[take_idx].item_id);
+                }
+            } else {
+                row = inq_world_container_store_row_at(w, vw, vh, scroll, cmd->x, cmd->y);
+                if (row >= 0 && (size_t)row < w->inventory_count)
+                    ctx->drag_kind = UI_DRAG_CONT_STORE;
+            }
+        }
+        if (ctx->drag_kind == UI_DRAG_INV_ITEM || ctx->drag_kind == UI_DRAG_TRADE_SELL ||
+            ctx->drag_kind == UI_DRAG_CONT_STORE) {
+            ctx->drag_index = row;
+            label = w->inventory[row].vis_name[0] ? w->inventory[row].vis_name
+                                                  : w->inventory[row].item_id;
+        }
+        if (label)
+            (void)snprintf(ctx->drag_label, sizeof ctx->drag_label, "%.47s", label);
+        break;
+    }
     case INQ_CMD_DRAG_MOVE:
         ctx->drag_active = true;
         ctx->drag_x = cmd->x;
         ctx->drag_y = cmd->y;
         break;
-    case INQ_CMD_DRAG_END:
-        ctx->drag_active = false;
+    case INQ_CMD_DRAG_END: {
+        int32_t drag_index = ctx->drag_index;
+        if (w && ctx->drag_active && ctx->drag_kind != UI_DRAG_NONE && drag_index >= 0) {
+            uint32_t vw = ctx->cfg->width;
+            uint32_t vh = ctx->cfg->height;
+            size_t row = (size_t)drag_index;
+            if (ctx->ui_screen == 1) {
+                int32_t btn = inq_world_inv_action_btn_at(w, vw, vh, cmd->x, cmd->y);
+                if (ctx->drag_kind == UI_DRAG_INV_ITEM && row < w->inventory_count) {
+                    if (btn == INQ_INV_BTN_REPAIR) {
+                        (void)inq_world_self_repair_inv(w, row);
+                    } else if (btn == INQ_INV_BTN_IDENTIFY) {
+                        (void)inq_world_self_identify_inv(w, row);
+                    } else if (btn == INQ_INV_BTN_ALCHEMY) {
+                        if (inq_world_alchemy_skill(w) <= 0) {
+                            inq_world_push_log(w, "Alchemy skill too low");
+                        } else {
+                            w->inv_mode = 3u;
+                            apply_inventory_item(ctx, row);
+                        }
+                    } else {
+                        int32_t target_row = inq_world_inv_row_at(
+                            w, vw, vh, ctx->scroll_offset, cmd->x, cmd->y);
+                        if (target_row >= 0 && (size_t)target_row < w->inventory_count &&
+                            target_row != drag_index) {
+                            size_t target = (size_t)target_row;
+                            if (w->inv_mode == 3u && inq_world_alchemy_is_potion(w, row) &&
+                                inq_world_alchemy_is_potion(w, target)) {
+                                (void)inq_world_alchemy_mix(w, row, target);
+                            } else {
+                                (void)inq_world_swap_inventory(w, row, target);
+                            }
+                        } else if (inq_world_inv_drop_zone_at(w, vw, vh, cmd->x, cmd->y) == 2) {
+                            (void)inq_world_use_or_equip_inv(w, row);
+                            (void)apply_world_ui_action(ctx, ctx->last_event_ns);
+                        }
+                    }
+                } else if (ctx->drag_kind == UI_DRAG_EQUIP_SLOT && drag_index < INQ_EQUIP_COUNT) {
+                    enum inq_equip_slot slot = (enum inq_equip_slot)drag_index;
+                    if (btn == INQ_INV_BTN_REPAIR) {
+                        (void)inq_world_self_repair_equip(w, slot);
+                    } else if (inq_world_inv_drop_zone_at(w, vw, vh, cmd->x, cmd->y) == 1 ||
+                               inq_world_inv_row_at(w, vw, vh, ctx->scroll_offset,
+                                                    cmd->x, cmd->y) >= 0) {
+                        (void)inq_world_unequip_slot(w, slot);
+                    }
+                }
+                clamp_ui_focus(ctx, false);
+            } else if (ctx->ui_screen == 7) {
+                int32_t col = inq_world_modal_column_at(w, vw, vh, cmd->x, cmd->y);
+                if (ctx->drag_kind == UI_DRAG_TRADE_BUY && col == 2) {
+                    take_trade_item(ctx, row);
+                } else if (ctx->drag_kind == UI_DRAG_TRADE_SELL && row < w->inventory_count) {
+                    if (col == 1) {
+                        apply_trade_inventory_item(w, row, w->trade_mode);
+                    } else {
+                        int32_t btn = inq_world_trade_action_btn_at(w, vw, vh, cmd->x, cmd->y);
+                        if (btn == INQ_TRADE_BTN_REPAIR)
+                            (void)inq_world_trade_repair(w, row);
+                        else if (btn == INQ_TRADE_BTN_IDENTIFY)
+                            (void)inq_world_trade_identify(w, row);
+                    }
+                }
+                clamp_ui_focus(ctx, false);
+            } else if (ctx->ui_screen == 9) {
+                int32_t col = inq_world_modal_column_at(w, vw, vh, cmd->x, cmd->y);
+                if (ctx->drag_kind == UI_DRAG_CONT_TAKE && col == 2 &&
+                    row < inq_world_container_item_count(w)) {
+                    (void)inq_world_container_take(w, row);
+                } else if (ctx->drag_kind == UI_DRAG_CONT_STORE && col == 1 &&
+                           row < w->inventory_count) {
+                    (void)inq_world_container_store(w, row);
+                }
+                clamp_ui_focus(ctx, false);
+            }
+        }
+        clear_ui_drag(ctx);
         ctx->drag_x = cmd->x;
         ctx->drag_y = cmd->y;
         break;
+    }
     case INQ_CMD_QUICKSAVE:
         (void)perform_quicksave(ctx, true, NULL, NULL, 0u, NULL, NULL);
         break;
@@ -3297,7 +3786,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->reconcile_pad_on_resume = false;
             } else if (is_ui_cmd(cmd.kind) ||
                        (cmd.kind == INQ_CMD_PARTY_ATTACK && ctx->ui_screen == 1) ||
-                       (cmd.kind == INQ_CMD_HOTBAR_SLOT &&
+                       (cmd.kind == INQ_CMD_HOTBAR_SLOT && cmd.source == INQ_INPUT_KBM &&
                         (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
                          cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
@@ -3309,6 +3798,36 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
             ctx->stop_on_resume = false;
             ctx->reconcile_pad_on_resume = false;
             ctx->has_resume_move = false;
+            if ((cmd.kind == INQ_CMD_PRIMARY_ACTION || cmd.kind == INQ_CMD_SECONDARY_ACTION) &&
+                cmd.param != 0u)
+                continue;
+            if (ctx->world && cmd.kind == INQ_CMD_PRIMARY_ACTION && cmd.source == INQ_INPUT_TOUCH) {
+                int32_t tbtn = inq_world_touch_btn_at(ctx->cfg->width, ctx->cfg->height,
+                                                      cmd.x, cmd.y);
+                if (tbtn != INQ_TOUCH_BTN_NONE) {
+                    switch (tbtn) {
+                    case INQ_TOUCH_BTN_CAST: (void)inq_world_quick_cast_selected(ctx->world); break;
+                    case INQ_TOUCH_BTN_MAP: toggle_screen(ctx, 3); break;
+                    case INQ_TOUCH_BTN_SPELLS: toggle_screen(ctx, 5); break;
+                    case INQ_TOUCH_BTN_RUN: (void)inq_world_toggle_run_mode(ctx->world); break;
+                    case INQ_TOUCH_BTN_STANCE: (void)inq_world_cycle_combat_stance(ctx->world); break;
+                    case INQ_TOUCH_BTN_MENU:
+                        if (ctx->frontend) {
+                            open_frontend_screen(ctx, INQ_FE_MAIN, true);
+                            (void)refresh_frontend_disk_save(ctx, at_time_ns, false);
+                            inq_frontend_set_has_quicksave(ctx->frontend,
+                                ctx->has_quicksave && ctx->has_world_quicksave &&
+                                ctx->save_file_path == NULL);
+                        } else {
+                            ctx->manual_paused = true;
+                        }
+                        break;
+                    default: break;
+                    }
+                    sync_overlay_state(ctx, at_time_ns);
+                    continue;
+                }
+            }
             if (ctx->world) {
                 bool consumed = inq_world_apply_cmd(ctx->world, &cmd,
                                                     ctx->cfg->width, ctx->cfg->height);
@@ -3599,15 +4118,22 @@ static void render_world_overlay_cb(struct inq_scene *scene, void *opaque)
     const struct world_overlay_ctx *ov = (const struct world_overlay_ctx *)opaque;
     if (ov->vis->paused && ov->vis->ui_screen == 0)
         render_overlay_menu(scene, ov->vw, ov->vh, ov->vis, 3u, 40);
-    if (ov->vis->drag_active) {
-        int32_t dx = clamp_i32_local(ov->vis->drag_x - 8, 0,
-                                    ov->vw > 16 ? ov->vw - 16 : 0);
-        int32_t dy = clamp_i32_local(ov->vis->drag_y - 8, 0,
-                                    ov->vh > 16 ? ov->vh - 16 : 0);
-        (void)inq_scene_push_rect(scene, 3u, 50,
-                                  (struct inq_rect_i32){ dx, dy, 16u, 16u },
-                                  (struct inq_rgba8){ 230u, 200u, 60u, 180u });
-    }
+}
+
+static void fill_ui_focus(const struct visual_snapshot *vis, struct inq_world_ui_focus *out)
+{
+    memset(out, 0, sizeof *out);
+    out->controller_active = (vis->active_source == (uint8_t)INQ_INPUT_CONTROLLER);
+    out->touch_active = (vis->active_source == (uint8_t)INQ_INPUT_TOUCH) && !vis->paused;
+    out->ui_screen = vis->ui_screen;
+    out->scroll_offset = vis->scroll_offset;
+    out->focus_col = vis->ui_focus_col;
+    out->focus_row = vis->ui_focus_row;
+    out->drag_active = vis->drag_active;
+    out->drag_x = vis->drag_x;
+    out->drag_y = vis->drag_y;
+    memcpy(out->drag_label, vis->drag_label, sizeof out->drag_label);
+    out->drag_label[sizeof out->drag_label - 1u] = '\0';
 }
 
 static void render_interactive_scene(struct inq_scene *scene, const struct inq_settings *cfg,
@@ -3620,6 +4146,8 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
         return;
     }
     if (ctx->world) {
+        struct inq_world_ui_focus focus;
+        fill_ui_focus(vis, &focus);
         if (vis->ui_screen == 8 && ctx->video_player != NULL &&
             inq_video_has_frame(ctx->video_player)) {
             struct inq_video_frame vf;
@@ -3635,6 +4163,7 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                 }
                 if (vis->video_paused)
                     inq_world_render_cutscene_paused(scene, ctx->world, cfg->width, cfg->height);
+                inq_world_render_input_overlay(scene, ctx->world, cfg->width, cfg->height, &focus);
                 return;
             }
         }
@@ -3643,6 +4172,7 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                                vis->cursor_x, vis->cursor_y,
                                vis->ui_screen, vis->paused, vis->scroll_offset,
                                render_world_overlay_cb, &ov);
+        inq_world_render_input_overlay(scene, ctx->world, cfg->width, cfg->height, &focus);
         return;
     }
     int32_t vw = (int32_t)cfg->width;

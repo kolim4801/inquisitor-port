@@ -1547,14 +1547,17 @@ static void apply_options_subscreen_pointer(struct inq_frontend *fe,
     }
 
     bool move = cmd->kind == INQ_CMD_CURSOR_MOVE;
+    bool drag = cmd->kind == INQ_CMD_DRAG_BEGIN ||
+                cmd->kind == INQ_CMD_DRAG_MOVE ||
+                cmd->kind == INQ_CMD_DRAG_END;
     if (move) {
         fe->hover_index = ctrl;
         if (ctrl >= 0 && ctrl < (controls ? 1 : 3))
             fe->focus_index = ctrl + 1;
-    } else if (inq_fe_rect_contains(inq_fe_main_btn_rect(fe, 4, fit), cmd->x, cmd->y)) {
+    } else if (!drag && inq_fe_rect_contains(inq_fe_main_btn_rect(fe, 4, fit), cmd->x, cmd->y)) {
         activate_options_sub_ctrl(fe, 0, out_action);
         return;
-    } else if (ctrl >= 0) {
+    } else if (!drag && ctrl >= 0) {
         activate_options_sub_ctrl(fe, ctrl, out_action);
     }
     if (ctrl >= 0)
@@ -1619,6 +1622,13 @@ static bool apply_options_subscreen_cmd(struct inq_frontend *fe, const struct in
     case INQ_CMD_PRIMARY_ACTION:
         apply_options_subscreen_pointer(fe, cmd, fit, out_action);
         return true;
+    case INQ_CMD_DRAG_BEGIN:
+    case INQ_CMD_DRAG_MOVE:
+    case INQ_CMD_DRAG_END:
+        if (!audio)
+            return false;
+        apply_options_subscreen_pointer(fe, cmd, fit, out_action);
+        return true;
     case INQ_CMD_MENU_CANCEL:
     case INQ_CMD_PAUSE_TOGGLE:
     case INQ_CMD_SECONDARY_ACTION:
@@ -1634,6 +1644,7 @@ static bool apply_options_subscreen_cmd(struct inq_frontend *fe, const struct in
         if ((audio || controls) && cmd->dy)
             scroll_options_list(fe, cmd->dy > 0 ? -1 : 1);
         return true;
+    case INQ_CMD_SCREEN_PREV_TAB:
     case INQ_CMD_SCREEN_NEXT_TAB:
         if (!controls) {
             fe->focus_index = fe->focus_index == 0 ? 2 : 0;
@@ -1959,10 +1970,11 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         if (enabled)
             fe->focus_index = idx;
         return true;
+    case INQ_CMD_SCREEN_PREV_TAB:
     case INQ_CMD_SCREEN_NEXT_TAB:
         if (!attrib)
             return false;
-        step = cmd->dy ? cmd->dy : 1;
+        step = cmd->dy ? cmd->dy : (cmd->kind == INQ_CMD_SCREEN_PREV_TAB ? -1 : 1);
         /* fall through */
     case INQ_CMD_MENU_NAV:
         if (attrib && cmd->kind == INQ_CMD_MENU_NAV && !cmd->dy && cmd->dx &&

@@ -2353,6 +2353,127 @@ cleanup:
     return result;
 }
 
+static int test_l310_input_overlay(void)
+{
+    int result = 1;
+    struct inq_scene *scene = malloc(sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    struct inq_world *w = NULL;
+    static struct inq_world w_unit = { 0 };
+    const struct inq_rgba8 black = { 0u, 0u, 0u, 255u };
+    struct inq_world_ui_focus focus = { 0 };
+    CHECK_PIPELINE(scene != NULL);
+
+    for (int32_t i = INQ_TOUCH_BTN_CAST; i <= INQ_TOUCH_BTN_MENU; ++i) {
+        CHECK_PIPELINE(inq_world_touch_btn_at(800u, 600u, (800 - 282) + i * 46 + 22, 20) == i);
+        CHECK_PIPELINE(inq_world_touch_btn_at(1024u, 768u, (1024 - 282) + i * 46 + 22, 20) == i);
+    }
+    CHECK_PIPELINE(inq_world_touch_btn_at(800u, 600u, 0, 0) == INQ_TOUCH_BTN_NONE);
+    CHECK_PIPELINE(inq_world_touch_btn_at(800u, 600u, 517, 20) == INQ_TOUCH_BTN_NONE);
+    CHECK_PIPELINE(inq_world_touch_btn_at(800u, 600u, 795, 20) == INQ_TOUCH_BTN_NONE);
+    CHECK_PIPELINE(inq_world_touch_btn_at(800u, 600u, 540, 36) == INQ_TOUCH_BTN_NONE);
+
+    CHECK_PIPELINE(inq_world_inv_drop_zone_at(&w_unit, 800u, 600u, 200, 150) == 1);
+    CHECK_PIPELINE(inq_world_inv_drop_zone_at(&w_unit, 800u, 600u, 450, 150) == 2);
+    CHECK_PIPELINE(inq_world_inv_drop_zone_at(&w_unit, 800u, 600u, 10, 10) == 0);
+    CHECK_PIPELINE(inq_world_inv_drop_zone_at(NULL, 800u, 600u, 200, 150) == 0);
+    CHECK_PIPELINE(inq_world_modal_column_at(&w_unit, 800u, 600u, 150, 220) == 1);
+    CHECK_PIPELINE(inq_world_modal_column_at(&w_unit, 800u, 600u, 450, 220) == 2);
+    CHECK_PIPELINE(inq_world_modal_column_at(&w_unit, 800u, 600u, 10, 10) == 0);
+    CHECK_PIPELINE(inq_world_modal_column_at(NULL, 800u, 600u, 150, 220) == 0);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(NULL, 800u, 600u, 1, 0) == 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(&w_unit, 800u, 600u, 0, 0) == 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(&w_unit, 800u, 600u, 1, 2) == 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(&w_unit, 800u, 600u, 5, 1) == 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(&w_unit, 800u, 600u, 4, 0) == 5u);
+
+    inq_scene_init(scene, black);
+    inq_world_render_input_overlay(scene, &w_unit, 800u, 600u, &focus);
+    CHECK_PIPELINE(scene->count == 0u);
+
+    inq_scene_clear(scene, black);
+    focus.touch_active = true;
+    focus.ui_screen = 0;
+    inq_world_render_input_overlay(scene, &w_unit, 800u, 600u, &focus);
+    CHECK_PIPELINE(scene->count > 0u && scene->overflow_count == 0u);
+
+    inq_scene_clear(scene, black);
+    focus = (struct inq_world_ui_focus){
+        .ui_screen = 1, .drag_active = true, .drag_x = 400, .drag_y = 300
+    };
+    snprintf(focus.drag_label, sizeof focus.drag_label, "Pot");
+    inq_world_render_input_overlay(scene, &w_unit, 800u, 600u, &focus);
+    CHECK_PIPELINE(scene->count > 0u && scene->overflow_count == 0u);
+
+    const char *gd = getenv("INQ_GAMEDATA");
+    if (!gd || !gd[0]) gd = getenv("INQUISITOR_GAMEDATA");
+    if (!gd || !gd[0]) {
+        result = 0;
+        goto cleanup;
+    }
+
+    char archive[4096];
+    struct stat st;
+    const int len = snprintf(archive, sizeof archive, "%s/01_levels.dat", gd);
+    if (len < 0 || (size_t)len >= sizeof archive ||
+        stat(archive, &st) != 0 || !S_ISREG(st.st_mode)) {
+        result = 0;
+        goto cleanup;
+    }
+
+    w = calloc(1u, sizeof *w);
+    CHECK_PIPELINE(w != NULL);
+    CHECK_PIPELINE(inq_world_init(w, gd, "hillbrandt", false, 0, 0, 800u, 600u));
+    CHECK_PIPELINE(inq_sw_fb_create(&fb, 800u, 600u));
+
+    int32_t px = -1;
+    int32_t py = -1;
+    CHECK_PIPELINE(inq_world_worldmap_pin_center(w, 800u, 600u, "hillbrandt", &px, &py));
+    CHECK_PIPELINE(px >= 0 && px < 800 && py >= 0 && py < 600);
+    CHECK_PIPELINE(!inq_world_worldmap_pin_center(w, 800u, 600u, "nosuch_l310_pin", &px, &py));
+
+    CHECK_PIPELINE(inq_world_add_inventory(w, "KronikaKillian", "KronikaKillian", 1u));
+    const struct {
+        int32_t screen;
+        int32_t column;
+    } controller_cases[] = { { 1, 0 }, { 1, 1 }, { 4, 0 }, { 5, 0 }, { 7, 1 } };
+    for (size_t i = 0u; i < sizeof controller_cases / sizeof controller_cases[0]; ++i) {
+        inq_scene_clear(scene, black);
+        focus = (struct inq_world_ui_focus){
+            .controller_active = true,
+            .ui_screen = controller_cases[i].screen,
+            .focus_col = controller_cases[i].column,
+            .focus_row = 0
+        };
+        inq_world_render_input_overlay(scene, w, 800u, 600u, &focus);
+        CHECK_PIPELINE(scene->count > 0u && scene->overflow_count == 0u);
+        CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    }
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 1, 0) > 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 1, 1) > 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 4, 0) == 5u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 4, 1) > 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 5, 0) > 0u);
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 7, 0) ==
+                   inq_world_trade_visible_rows(w, 800u, 600u));
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 7, 1) ==
+                   inq_world_trade_visible_rows(w, 800u, 600u));
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 9, 0) ==
+                   inq_world_container_visible_rows(w, 800u, 600u));
+    CHECK_PIPELINE(inq_world_panel_visible_rows(w, 800u, 600u, 9, 1) ==
+                   inq_world_container_visible_rows(w, 800u, 600u));
+    result = 0;
+
+cleanup:
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    if (w) {
+        inq_world_destroy(w);
+        free(w);
+    }
+    return result;
+}
+
 #undef CHECK_PIPELINE
 
 int main(void)
@@ -2493,6 +2614,7 @@ int main(void)
     CHECK(test_blend_modes() == 0);
     CHECK(test_world_render_npc_and_panels() == 0);
     CHECK(test_l309_mounted_render() == 0);
+    CHECK(test_l310_input_overlay() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

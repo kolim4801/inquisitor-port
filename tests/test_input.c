@@ -1056,6 +1056,88 @@ int main(void)
     CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SKILL_STRIKE);
     CHECK(!inq_input_pop(&r, &c));
 
+    /* Gameplay stick clicks and right-trigger chords. */
+    inq_input_init(&r, 800u, 600u);
+    inq_input_set_ui_mode(&r, false);
+    ev = (SDL_Event){0};
+    ev.type = SDL_CONTROLLERBUTTONDOWN;
+    ev.cbutton.which = 1;
+    ev.cbutton.button = SDL_CONTROLLER_BUTTON_LEFTSTICK;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 2606u, 6010u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_REPAIR);
+    ev.cbutton.button = SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 2606u, 6010u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_COMBAT_STANCE);
+    CHECK(!inq_input_pop(&r, &c));
+
+    SDL_Event rt = {0};
+    rt.type = SDL_CONTROLLERAXISMOTION;
+    rt.caxis.which = ev.cbutton.which;
+    rt.caxis.axis = SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
+    rt.caxis.value = INQ_PAD_TRIGGER_PRESS;
+    CHECK(inq_input_feed_sdl_event(&r, &rt, 2607u, 6011u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_HOTBAR_SLOT);
+    CHECK(!inq_input_pop(&r, &c));
+
+    const struct {
+        Uint8 button;
+        enum inq_cmd_kind command;
+    } rt_chords[] = {
+        {SDL_CONTROLLER_BUTTON_A, INQ_CMD_ATTACK_MODE},
+        {SDL_CONTROLLER_BUTTON_B, INQ_CMD_STOP_HOLD},
+        {SDL_CONTROLLER_BUTTON_X, INQ_CMD_SKILL_DEFENSE},
+        {SDL_CONTROLLER_BUTTON_Y, INQ_CMD_SKILL_STRIKE},
+        {SDL_CONTROLLER_BUTTON_DPAD_UP, INQ_CMD_PARTY_HELP},
+        {SDL_CONTROLLER_BUTTON_DPAD_DOWN, INQ_CMD_IDENTIFY},
+        {SDL_CONTROLLER_BUTTON_DPAD_LEFT, INQ_CMD_SCREEN_JOURNAL},
+        {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, INQ_CMD_SCREEN_SPELLS},
+        {SDL_CONTROLLER_BUTTON_START, INQ_CMD_QUICKSAVE},
+        {SDL_CONTROLLER_BUTTON_BACK, INQ_CMD_QUICKLOAD},
+        {SDL_CONTROLLER_BUTTON_LEFTSTICK, INQ_CMD_STEALTH_TOGGLE},
+        {SDL_CONTROLLER_BUTTON_RIGHTSTICK, INQ_CMD_STEAL_TOGGLE},
+    };
+    for (size_t i = 0u; i < sizeof rt_chords / sizeof rt_chords[0]; ++i) {
+        ev.cbutton.button = rt_chords[i].button;
+        CHECK(inq_input_feed_sdl_event(&r, &ev, 2608u, 6012u));
+        CHECK(inq_input_pop(&r, &c) && c.kind == rt_chords[i].command);
+        if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_X)
+            CHECK(c.param == 0u);
+        CHECK(!inq_input_pop(&r, &c));
+    }
+
+    rt.caxis.value = 0;
+    (void)inq_input_feed_sdl_event(&r, &rt, 2609u, 6013u);
+    ev.cbutton.button = SDL_CONTROLLER_BUTTON_A;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 2609u, 6013u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_PRIMARY_ACTION);
+    CHECK(!inq_input_pop(&r, &c));
+
+    ev.cbutton.button = SDL_CONTROLLER_BUTTON_X;
+    CHECK(inq_input_feed_sdl_event(&r, &ev, 2609u, 6013u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_HOTBAR_SLOT);
+    CHECK(!inq_input_pop(&r, &c));
+
+    /* UI buttons use the same bindings with RT released or held. */
+    inq_input_set_ui_mode(&r, true);
+    const Sint16 ui_rt_values[] = {0, INQ_PAD_TRIGGER_PRESS};
+    for (size_t i = 0u; i < sizeof ui_rt_values / sizeof ui_rt_values[0]; ++i) {
+        rt.caxis.value = ui_rt_values[i];
+        CHECK(inq_input_feed_sdl_event(&r, &rt, 2610u, 6014u));
+        if (rt.caxis.value >= INQ_PAD_TRIGGER_PRESS)
+            CHECK(!inq_input_pop(&r, &c));
+        ev.cbutton.button = SDL_CONTROLLER_BUTTON_X;
+        CHECK(inq_input_feed_sdl_event(&r, &ev, 2610u, 6014u));
+        CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_MENU_ACTION);
+        CHECK(!inq_input_pop(&r, &c));
+        ev.cbutton.button = SDL_CONTROLLER_BUTTON_LEFTSTICK;
+        CHECK(inq_input_feed_sdl_event(&r, &ev, 2610u, 6014u));
+        CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_REPAIR);
+        ev.cbutton.button = SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+        CHECK(inq_input_feed_sdl_event(&r, &ev, 2610u, 6014u));
+        CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_IDENTIFY);
+        CHECK(!inq_input_pop(&r, &c));
+    }
+
     printf("INPUT_DIGEST=0x%016llx\n", (unsigned long long)d1);
     return 0;
 }

@@ -1656,14 +1656,20 @@ static int32_t panel_row_bottom(int32_t row_y, int32_t row_step, int32_t bottom)
     return row_bottom < bottom ? row_bottom : bottom;
 }
 
-static void push_panel_line(struct panel_text *col, const char *line, struct inq_rgba8 color)
+static void push_panel_line_at(struct panel_text *col, const char *line,
+                               struct inq_rgba8 color, int32_t z)
 {
     if (col->y < col->bottom) {
         int32_t row_step = inq_render_measure_bfi_height(col->font, col->w, line);
         col->y = inq_render_draw_bfi_text_clipped(
-            col->scene, 3u, 30, col->font, col->atlas, col->x, col->y,
+            col->scene, 3u, z, col->font, col->atlas, col->x, col->y,
             col->w, panel_row_bottom(col->y, row_step, col->bottom), line, color);
     }
+}
+
+static void push_panel_line(struct panel_text *col, const char *line, struct inq_rgba8 color)
+{
+    push_panel_line_at(col, line, color, 30);
 }
 
 static void push_panel_fallback_button_at(struct inq_scene *scene, struct inq_rect_i32 rect,
@@ -1690,7 +1696,8 @@ static void push_panel_fallback_button_at(struct inq_scene *scene, struct inq_re
             clamp_i32((int64_t)inner.y + (spare_h > 0 ? spare_h / 2 : 0)),
             (int32_t)(inner.w - inset), clamp_i32((int64_t)inner.y + inner.h)
         };
-        push_panel_line(&label, text, active ? panel_gold : panel_cream);
+        push_panel_line_at(&label, text, active ? panel_gold : panel_cream,
+                           y_sort == 56 ? 58 : 30);
     }
 }
 
@@ -4121,4 +4128,301 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
 
     push_actors(scene, world, vw, vh);
     push_level(scene, world, vw, vh);
+}
+
+static struct inq_rect_i32 touch_btn_rect(uint32_t vw, uint32_t vh, int btn)
+{
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    (void)vh;
+    int32_t x0 = vw > 282u ? clamp_i32((int64_t)vw - 282) : 0;
+    int32_t offset = (btn - INQ_TOUCH_BTN_CAST) * 46;
+    return (struct inq_rect_i32){ clamp_i32((int64_t)x0 + offset), 6, 44u, 28u };
+}
+
+int32_t inq_world_touch_btn_at(uint32_t vw, uint32_t vh, int32_t x, int32_t y)
+{
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    for (int btn = INQ_TOUCH_BTN_CAST; btn <= INQ_TOUCH_BTN_MENU; ++btn)
+        if (ui_rect_contains(touch_btn_rect(vw, vh, btn), x, y))
+            return (int32_t)btn;
+    return INQ_TOUCH_BTN_NONE;
+}
+
+int32_t inq_world_inv_drop_zone_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                   int32_t x, int32_t y)
+{
+    if (!world)
+        return 0;
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    struct inq_rect_i32 left = panel_text_column(vw, vh, false);
+    struct inq_rect_i32 right = panel_text_column(vw, vh, true);
+    int32_t bottom = panel_text_bottom(vh);
+    left.h = bottom > left.y ? (uint32_t)(bottom - left.y) : 0u;
+    right.h = bottom > right.y ? (uint32_t)(bottom - right.y) : 0u;
+    if (ui_rect_contains(left, x, y))
+        return 1;
+    return ui_rect_contains(right, x, y) ? 2 : 0;
+}
+
+int32_t inq_world_modal_column_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                  int32_t x, int32_t y)
+{
+    if (!world)
+        return 0;
+    struct trade_layout layout = trade_layout(world, vw, vh);
+    if (ui_rect_contains(layout.columns[0], x, y))
+        return 1;
+    return ui_rect_contains(layout.columns[1], x, y) ? 2 : 0;
+}
+
+bool inq_world_worldmap_pin_center(struct inq_world *world, uint32_t vw, uint32_t vh,
+                                  const char *level_name, int32_t *out_x, int32_t *out_y)
+{
+    if (!world || !level_name || !level_name[0] || !inq_world_ensure_worldmap_gfx(world))
+        return false;
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+
+    const struct inq_lgfx *gfx = &world->worldmap_gfx;
+    for (size_t i = 1u; i < gfx->anim_count; ++i) {
+        const struct inq_ani *ani = &gfx->anims[i];
+        const char *path = worldmap_pin_path(ani);
+        if (!path)
+            continue;
+        char level[64];
+        worldmap_pin_level_name(path, level, sizeof level);
+        if (!str_eq_ci(level, level_name))
+            continue;
+
+        struct inq_rect_i32 rect = worldmap_pin_rect(gfx, ani, vw, vh);
+        if (out_x)
+            *out_x = clamp_i32((int64_t)rect.x + rect.w / 2u);
+        if (out_y)
+            *out_y = clamp_i32((int64_t)rect.y + rect.h / 2u);
+        return true;
+    }
+    return false;
+}
+
+struct panel_focus_metrics {
+    struct inq_rect_i32 column;
+    int32_t bottom;
+    int32_t step;
+    size_t first_row;
+    size_t count;
+};
+
+static size_t panel_focus_metrics(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                  int32_t ui_screen, bool right,
+                                  struct panel_focus_metrics *metrics)
+{
+    switch (ui_screen) {
+    case 1:
+        metrics->first_row = right ? 1u : 2u;
+        metrics->count = right ? INQ_EQUIP_COUNT : world->inventory_count;
+        break;
+    case 4:
+        if (!right)
+            return 5u;
+        metrics->first_row = 0u;
+        metrics->count = inq_world_class_skill_count(world);
+        break;
+    case 5:
+        if (right)
+            return 0u;
+        metrics->first_row = 1u;
+        metrics->count = world->spellbook_tab >= 1u && world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT
+            ? 10u : INQ_WORLD_CLASS_SPELLS;
+        break;
+    default:
+        return 0u;
+    }
+
+    metrics->step = panel_font_step(world);
+    if (ui_screen == 4) {
+        const struct inq_lgfx_node *stats_node = find_stats_node(world);
+        if (!has_stats_layout(stats_node))
+            stats_node = NULL;
+        metrics->column = skill_list_box(stats_node, vw, vh, metrics->step, NULL);
+        metrics->bottom = clamp_i32((int64_t)metrics->column.y + metrics->column.h);
+    } else {
+        metrics->column = panel_text_column(vw, vh, right);
+        metrics->bottom = panel_text_bottom(vh);
+    }
+    return panel_visible_rows(metrics->column, metrics->bottom, metrics->step,
+                              metrics->first_row, metrics->count);
+}
+
+size_t inq_world_panel_visible_rows(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    int32_t ui_screen, int32_t focus_col)
+{
+    if (!world || (focus_col != 0 && focus_col != 1))
+        return 0u;
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+
+    if (ui_screen == 7)
+        return inq_world_trade_visible_rows(world, vw, vh);
+    if (ui_screen == 9)
+        return inq_world_container_visible_rows(world, vw, vh);
+
+    struct panel_focus_metrics metrics;
+    return panel_focus_metrics(world, vw, vh, ui_screen, focus_col == 1, &metrics);
+}
+
+static struct inq_rect_i32 input_focus_rect(const struct inq_world *world, uint32_t vw,
+                                           uint32_t vh, const struct inq_world_ui_focus *focus)
+{
+    const struct inq_rect_i32 empty = { 0 };
+    if (focus->focus_row < 0 || (focus->focus_col != 0 && focus->focus_col != 1))
+        return empty;
+    bool right = focus->focus_col == 1;
+    size_t row = (size_t)focus->focus_row;
+    int32_t scroll = focus->scroll_offset;
+    if (focus->ui_screen == 7 || focus->ui_screen == 9) {
+        struct trade_layout layout = trade_layout(world, vw, vh);
+        struct inq_rect_i32 rect = layout.columns[right];
+        size_t count = right ? world->inventory_count :
+            focus->ui_screen == 7 ? inq_world_trade_stock_count(world) :
+                                   inq_world_container_item_count(world);
+        size_t start = trade_start(scroll, count);
+        size_t visible = rect.h / layout.row_height;
+        if (row < start || row >= count || row - start >= visible)
+            return empty;
+        rect.y = clamp_i32((int64_t)rect.y + (int64_t)(row - start) * layout.row_height);
+        rect.h = layout.row_height;
+        return rect;
+    }
+
+    if (focus->ui_screen == 4 && !right) {
+        if (row >= 5u)
+            return empty;
+        const struct inq_lgfx_node *stats_node = find_stats_node(world);
+        if (has_stats_layout(stats_node))
+            return ui_widget_rect(stats_node, stat_up_widgets[row],
+                                  (const int32_t[4]){ 0 }, vw, vh);
+        return panel_row_rect(panel_text_column(vw, vh, true), panel_text_bottom(vh),
+                              panel_font_step(world), 2u + row);
+    }
+
+    struct panel_focus_metrics metrics;
+    size_t visible = panel_focus_metrics(world, vw, vh, focus->ui_screen, right, &metrics);
+    if (visible == 0u)
+        return empty;
+    size_t start = panel_clamped_scroll(panel_scroll_row(scroll), metrics.count, visible);
+    if (row < start || row >= metrics.count || row - start >= visible)
+        return empty;
+    return panel_row_rect(metrics.column, metrics.bottom, metrics.step,
+                          metrics.first_row + row - start);
+}
+
+static void push_input_outline(struct inq_scene *scene, struct inq_rect_i32 rect, int32_t z)
+{
+    if (rect.w == 0u || rect.h == 0u)
+        return;
+    uint32_t w = rect.w < 2u ? rect.w : 2u;
+    uint32_t h = rect.h < 2u ? rect.h : 2u;
+    int32_t right = clamp_i32((int64_t)rect.x + rect.w - w);
+    int32_t bottom = clamp_i32((int64_t)rect.y + rect.h - h);
+    const struct inq_rect_i32 edges[] = {
+        { rect.x, rect.y, rect.w, h }, { rect.x, bottom, rect.w, h },
+        { rect.x, rect.y, w, rect.h }, { right, rect.y, w, rect.h }
+    };
+    for (size_t i = 0u; i < sizeof edges / sizeof edges[0]; ++i)
+        (void)inq_scene_push_rect(scene, 3u, z, edges[i], panel_gold);
+}
+
+static const char *input_prompt(const struct inq_world *world,
+                                const struct inq_world_ui_focus *focus)
+{
+    switch (focus->ui_screen) {
+    case 1: return "[A] Use / Equip  [B] Close  [X] Book / Mode";
+    case 2: return "[A] Page down  [B] Close  [X] Page up";
+    case 3: return world->map_mode == 1u
+                       ? "[A] Travel  [B] Local map  [X] Next target"
+                       : "[A] World map  [B] Close  [X] World map";
+    case 4: return "[A] Upgrade  [B] Close  [X] Change column";
+    case 5: return (world->spellbook_tab >= 1u &&
+                    world->spellbook_tab <= INQ_MAGIC_SCHOOL_COUNT)
+                       ? "[A] Select spell  [B] Close  [X] Train school"
+                       : "[A] Select spell  [B] Close  [Left/Right] School";
+    case 6: return "[A] Choose  [B] Close  [X] Choose";
+    case 7: return "[A] Trade  [B] Close  [X] Change mode";
+    case 8: return "[A] Skip  [B] Skip  [X] Pause / Play";
+    case 9: return "[A] Take / Store  [B] Close  [X] Take all";
+    case 10: return "[A] Close  [B] Close  [X] Next page";
+    case 11: return "[A] Continue  [B] Close  [X] Continue";
+    default: return "[A] Select  [B] Back  [X] Action";
+    }
+}
+
+static int32_t input_drag_axis(int32_t pos, uint32_t limit)
+{
+    if (pos < 0)
+        return 0;
+    return (uint32_t)pos > limit ? (int32_t)limit : pos;
+}
+
+void inq_world_render_input_overlay(struct inq_scene *scene, struct inq_world *world,
+                                     uint32_t vw, uint32_t vh,
+                                     const struct inq_world_ui_focus *focus)
+{
+    if (!scene || !world || !focus ||
+        (!focus->controller_active && !focus->touch_active && !focus->drag_active))
+        return;
+
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    bool show_touch = focus->touch_active && focus->ui_screen == 0;
+    bool show_prompt = focus->controller_active && focus->ui_screen != 0;
+    bool has_drag_label = focus->drag_active && focus->drag_label[0];
+    struct panel_text text = { 0 };
+    bool has_text = (show_touch || show_prompt || has_drag_label) &&
+                    load_modal_text(&text, scene, world);
+
+    if (show_touch) {
+        static const char *const labels[] = { "CAST", "MAP", "SPEL", "RUN", "STNC", "MENU" };
+        const bool active[] = { false, false, false, world->run_mode,
+                                world->combat_stance != 0u, false };
+        for (int btn = INQ_TOUCH_BTN_CAST; btn <= INQ_TOUCH_BTN_MENU; ++btn) {
+            int i = btn - INQ_TOUCH_BTN_CAST;
+            push_panel_fallback_button_at(scene, touch_btn_rect(vw, vh, btn), 56, active[i],
+                                          labels[i], has_text ? text.font : NULL, text.atlas);
+        }
+    }
+
+    if (focus->controller_active)
+        push_input_outline(scene, input_focus_rect(world, vw, vh, focus), 57);
+
+    const struct inq_rgba8 dark = { 20u, 18u, 24u, 220u };
+    if (show_prompt) {
+        struct inq_rect_i32 bar = { 8, vh > 24u ? clamp_i32((int64_t)vh - 24) : 0,
+                                    vw > 16u ? vw - 16u : vw, 18u };
+        (void)inq_scene_push_rect(scene, 3u, 58, bar, dark);
+        if (has_text && bar.w > 8u)
+            (void)inq_render_draw_bfi_text_clipped(
+                scene, 3u, 59, text.font, text.atlas, bar.x + 4, bar.y,
+                clamp_i32(bar.w - 8u), clamp_i32((int64_t)bar.y + bar.h),
+                input_prompt(world, focus), panel_cream);
+    }
+
+    if (focus->drag_active) {
+        struct inq_rect_i32 ghost = { 0, 0, has_drag_label ? 140u : 16u,
+                                            has_drag_label ? 20u : 16u };
+        if (ghost.w > vw)
+            ghost.w = vw;
+        if (ghost.h > vh)
+            ghost.h = vh;
+        ghost.x = input_drag_axis(focus->drag_x, vw - ghost.w);
+        ghost.y = input_drag_axis(focus->drag_y, vh - ghost.h);
+        (void)inq_scene_push_rect(scene, 3u, 60, ghost, dark);
+        push_input_outline(scene, ghost, 60);
+        if (has_drag_label && has_text && ghost.w > 8u && ghost.h > 4u)
+            (void)inq_render_draw_bfi_text_clipped(
+                scene, 3u, 60, text.font, text.atlas, clamp_i32((int64_t)ghost.x + 4),
+                clamp_i32((int64_t)ghost.y + 2), clamp_i32(ghost.w - 8u),
+                clamp_i32((int64_t)ghost.y + ghost.h - 2), focus->drag_label, panel_cream);
+    }
 }

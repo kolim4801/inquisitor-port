@@ -389,6 +389,7 @@ static int test_inquisition_torture_and_trials(void);
 static int test_three_class_acts_and_endings(void);
 static int test_map_scripts_switches_hazards_and_minecart(void);
 static int test_l309_books_maps_ini(void);
+static int test_l310_controller_touch_gameplay(void);
 
 int main(void)
 {
@@ -877,6 +878,7 @@ int main(void)
     CHECK(test_three_class_acts_and_endings() == 0);
     CHECK(test_map_scripts_switches_hazards_and_minecart() == 0);
     CHECK(test_l309_books_maps_ini() == 0);
+    CHECK(test_l310_controller_touch_gameplay() == 0);
     return 0;
 }
 
@@ -10609,6 +10611,207 @@ cleanup:
     inq_world_destroy(w2);
     free(w2);
     inq_world_destroy(w);
+    free(w);
+    return result;
+}
+
+static int test_l310_controller_touch_gameplay(void)
+{
+    int result = 1;
+    struct inq_ani anim = { .enabled = true, .box = { 20, 520, 40, 40 } };
+    uint32_t anim_index = 0u;
+    struct inq_lgfx_widget widget = {
+        .name = "unislot1_ia", .anim_indices = &anim_index, .anim_index_count = 1u
+    };
+    struct inq_lgfx_node main_uic = {
+        .name = "main_uic", .anims = &anim, .anim_count = 1u,
+        .widgets = &widget, .widget_count = 1u
+    };
+    struct inq_lgfx_node unislots_uic = {
+        .name = "unislots_uic", .children = &main_uic, .child_count = 1u
+    };
+    struct inq_world_item ground_item = {
+        .x = 255, .y = 200, .kind = 0u, .count = 1u, .item_id = "GroundItem"
+    };
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->world_max_x = w->world_max_y = 8000;
+    w->player_class = INQ_CLASS_PALADIN;
+    w->level = 10;
+    w->hp = 40;
+    w->max_hp = 100;
+    w->mana = w->max_mana = 120;
+    w->player_x = w->player_y = 200;
+    w->player_x_q16 = w->player_y_q16 = 200 * INT64_C(65536);
+    w->cam_x = -200;
+    w->cam_y = -100;
+    w->active_npc_index = -1;
+    w->has_ui_gfx = true;
+    w->ui_gfx.children = &unislots_uic;
+    w->ui_gfx.child_count = 1u;
+    w->ground_items = &ground_item;
+    w->ground_item_count = w->ground_item_cap = 1u;
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .x = 360, .y = 200, .hp = 50, .max_hp = 50, .hostile = true,
+        .x_q16 = 360 * INT64_C(65536), .y_q16 = 200 * INT64_C(65536)
+    };
+    inq_world_select_spell(w, 0u);
+
+    struct inq_input_router router;
+    inq_input_init(&router, 800u, 600u);
+    struct inq_input_cmd cmd;
+    struct inq_raw_event event = {
+        .kind = INQ_RAW_MOUSE_DOWN, .code = INQ_MOUSE_LEFT, .x = 100, .y = 100
+    };
+    CHECK(inq_input_push_raw(&router, &event));
+    event.kind = INQ_RAW_MOUSE_UP;
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_PRIMARY_ACTION && cmd.param == 0u);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u) && w->has_target);
+
+    event.kind = INQ_RAW_MOUSE_DOWN;
+    event.code = INQ_MOUSE_RIGHT;
+    CHECK(inq_input_push_raw(&router, &event));
+    event.kind = INQ_RAW_MOUSE_UP;
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_SECONDARY_ACTION && cmd.param == 0u);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->hp > 40 && w->mana < 120);
+
+    event.kind = INQ_RAW_MOUSE_DOWN;
+    event.code = INQ_MOUSE_LEFT;
+    event.is_synthetic_touch_mouse = true;
+    const uint64_t dropped_before = router.dedup_dropped_count;
+    CHECK(!inq_input_push_raw(&router, &event));
+    CHECK(router.dedup_dropped_count == dropped_before + 1u);
+
+    event = (struct inq_raw_event){
+        .kind = INQ_RAW_TOUCH_DOWN, .x = 100, .y = 100, .now_ms = 100u,
+        .is_synthetic_touch_mouse = false
+    };
+    CHECK(inq_input_push_raw(&router, &event));
+    event.kind = INQ_RAW_TOUCH_UP;
+    event.now_ms = 150u;
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_PRIMARY_ACTION && cmd.param == 0u);
+    w->has_target = false;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u) && w->has_target);
+
+    event.kind = INQ_RAW_TOUCH_DOWN;
+    event.now_ms = 200u;
+    CHECK(inq_input_push_raw(&router, &event));
+    event.kind = INQ_RAW_TOUCH_UP;
+    event.now_ms = 700u;
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_SECONDARY_ACTION && cmd.param == 0u);
+    w->hp = 40;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+
+    event = (struct inq_raw_event){
+        .kind = INQ_RAW_TOUCH_DOWN, .now_ms = 800u,
+        .x = 100, .y = 100, .finger_id = 0
+    };
+    CHECK(inq_input_push_raw(&router, &event));
+    event.finger_id = 1;
+    event.now_ms = 810u;
+    CHECK(inq_input_push_raw(&router, &event));
+    event.kind = INQ_RAW_TOUCH_UP;
+    event.now_ms = 830u;
+    CHECK(inq_input_push_raw(&router, &event));
+    event.finger_id = 0;
+    event.now_ms = 840u;
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_SECONDARY_ACTION && cmd.param == 0u);
+    w->hp = 40;
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+
+    w->hotbar_slot = 2u;
+    w->hp = 40;
+    w->mana = 120;
+    for (uint32_t tap = 0u; tap < 2u; ++tap) {
+        event = (struct inq_raw_event){
+            .kind = INQ_RAW_TOUCH_DOWN, .x = 40, .y = 540,
+            .now_ms = 1000u + tap * 100u
+        };
+        CHECK(inq_input_push_raw(&router, &event));
+        event.kind = INQ_RAW_TOUCH_UP;
+        event.now_ms += 50u;
+        CHECK(inq_input_push_raw(&router, &event));
+        CHECK(inq_input_pop(&router, &cmd));
+        CHECK(cmd.kind == INQ_CMD_PRIMARY_ACTION);
+        CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+        CHECK(w->hotbar_slot == 0u);
+        CHECK(tap == 0u ? (w->hp == 40 && w->mana == 120)
+                        : (w->hp > 40 && w->mana < 120));
+        while (inq_input_pop(&router, &cmd))
+            CHECK(cmd.kind == INQ_CMD_CURSOR_MOVE);
+        CHECK(!inq_input_pop(&router, &cmd));
+    }
+
+    inq_input_init(&router, 800u, 600u);
+    CHECK(router.cursor_x == 400 && router.cursor_y == 300);
+    event = (struct inq_raw_event){ .kind = INQ_RAW_PAD_BUTTON_DOWN, .code = INQ_PAD_BTN_A };
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_PRIMARY_ACTION);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->pending_kind == INQ_INTERACT_ITEM && w->target_x == 255);
+    event.kind = INQ_RAW_PAD_BUTTON_UP;
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(!inq_input_pop(&router, &cmd));
+
+    event = (struct inq_raw_event){
+        .kind = INQ_RAW_PAD_AXIS, .code = INQ_PAD_AXIS_RX, .axis_val = 32767
+    };
+    CHECK(inq_input_push_raw(&router, &event));
+    for (uint32_t step = 1u; step <= 16u; ++step)
+        inq_input_update(&router, (uint64_t)step, (uint64_t)step * 40u);
+    CHECK(router.cursor_x > 448);
+    while (inq_input_pop(&router, &cmd))
+        CHECK(cmd.kind == INQ_CMD_CURSOR_MOVE);
+    event = (struct inq_raw_event){ .kind = INQ_RAW_PAD_BUTTON_DOWN, .code = INQ_PAD_BTN_A };
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_PRIMARY_ACTION && cmd.x > 448);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->has_target && w->pending_kind == INQ_INTERACT_NONE);
+    CHECK(!inq_input_pop(&router, &cmd));
+
+    inq_input_init(&router, 800u, 600u);
+    CHECK(router.cursor_x == 400 && router.cursor_y == 300);
+    inq_world_select_spell(w, 5u);
+    event = (struct inq_raw_event){ .kind = INQ_RAW_PAD_BUTTON_DOWN, .code = INQ_PAD_BTN_B };
+    CHECK(inq_input_push_raw(&router, &event));
+    CHECK(inq_input_pop(&router, &cmd));
+    CHECK(cmd.kind == INQ_CMD_SECONDARY_ACTION);
+    CHECK(inq_world_apply_cmd(w, &cmd, 800u, 600u));
+    CHECK(w->projs[0].active && w->projs[0].vx_q16 > 0);
+    CHECK(!inq_input_pop(&router, &cmd));
+
+    w->inventory_count = 2u;
+    w->inventory[0] = (struct inq_world_inv_item){ .item_id = "ItemA", .count = 1u };
+    w->inventory[1] = (struct inq_world_inv_item){ .item_id = "ItemB", .count = 1u };
+    w->alchemy_slot_a = 0;
+    CHECK(inq_world_swap_inventory(w, 0u, 1u));
+    CHECK(strcmp(w->inventory[0].item_id, "ItemB") == 0);
+    CHECK(strcmp(w->inventory[1].item_id, "ItemA") == 0);
+    CHECK(w->alchemy_slot_a == 1);
+    CHECK(inq_world_swap_inventory(w, 0u, 1u));
+    CHECK(strcmp(w->inventory[0].item_id, "ItemA") == 0);
+    CHECK(strcmp(w->inventory[1].item_id, "ItemB") == 0);
+    CHECK(w->alchemy_slot_a == 0);
+    CHECK(!inq_world_swap_inventory(NULL, 0u, 1u));
+    CHECK(!inq_world_swap_inventory(w, 0u, 0u));
+    CHECK(!inq_world_swap_inventory(w, 0u, w->inventory_count));
+
+    result = 0;
+cleanup:
     free(w);
     return result;
 }

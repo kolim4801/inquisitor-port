@@ -121,6 +121,43 @@ bool inq_world_act_banner_ok_at(const struct inq_world *world, uint32_t vw, uint
                                 int32_t x, int32_t y);
 int32_t inq_world_act_banner_max_scroll(const struct inq_world *world, uint32_t vw, uint32_t vh);
 
+enum inq_touch_btn {
+    INQ_TOUCH_BTN_NONE = -1,
+    INQ_TOUCH_BTN_CAST = 0,
+    INQ_TOUCH_BTN_MAP = 1,
+    INQ_TOUCH_BTN_SPELLS = 2,
+    INQ_TOUCH_BTN_RUN = 3,
+    INQ_TOUCH_BTN_STANCE = 4,
+    INQ_TOUCH_BTN_MENU = 5,
+    INQ_TOUCH_BTN_COUNT = 6
+};
+
+struct inq_world_ui_focus {
+    bool controller_active;
+    bool touch_active;
+    int32_t ui_screen;
+    int32_t scroll_offset;
+    int32_t focus_col;
+    int32_t focus_row;
+    bool drag_active;
+    int32_t drag_x;
+    int32_t drag_y;
+    char drag_label[48];
+};
+
+int32_t inq_world_touch_btn_at(uint32_t vw, uint32_t vh, int32_t x, int32_t y);
+int32_t inq_world_inv_drop_zone_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                   int32_t x, int32_t y);
+int32_t inq_world_modal_column_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                  int32_t x, int32_t y);
+bool inq_world_worldmap_pin_center(struct inq_world *world, uint32_t vw, uint32_t vh,
+                                   const char *level_name, int32_t *out_x, int32_t *out_y);
+void inq_world_render_input_overlay(struct inq_scene *scene, struct inq_world *world,
+                                    uint32_t vw, uint32_t vh,
+                                    const struct inq_world_ui_focus *focus);
+size_t inq_world_panel_visible_rows(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    int32_t ui_screen, int32_t focus_col);
+
 void inq_world_render_scene(struct inq_scene *scene,
                             struct inq_world *world,
                             uint32_t vw, uint32_t vh,

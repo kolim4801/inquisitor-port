@@ -1005,6 +1005,42 @@ static int test_unit_frontend(void)
         }
         CHECK(saw_text);
     }
+
+    {
+        inq_frontend_open(fe, INQ_FE_OPTIONS_AUDIO, false);
+        CHECK(fe->screen == INQ_FE_OPTIONS_AUDIO && fe->focus_index == 0);
+        send(fe, INQ_CMD_SCREEN_PREV_TAB, 0, 0u);
+        CHECK(fe->focus_index == 2);
+        send(fe, INQ_CMD_SCREEN_NEXT_TAB, 0, 0u);
+        CHECK(fe->focus_index == 0);
+        send(fe, INQ_CMD_SCREEN_NEXT_TAB, 0, 0u);
+        CHECK(fe->focus_index == 2);
+        send(fe, INQ_CMD_SCREEN_PREV_TAB, 0, 0u);
+        CHECK(fe->focus_index == 0 && fe->opt_scroll == 0);
+
+        struct inq_rect_i32 thumb0 = inq_fe_opt_audio_thumb_rect(fe, 0, 0u, fit);
+        struct inq_rect_i32 thumb50 = inq_fe_opt_audio_thumb_rect(fe, 0, 50u, fit);
+        struct inq_rect_i32 thumb100 = inq_fe_opt_audio_thumb_rect(fe, 0, 100u, fit);
+        struct inq_rect_i32 cancel = inq_fe_opt_sub_ctrl_rect(fe, INQ_FE_OPTIONS_AUDIO, 0, fit);
+        CHECK(point(fe, INQ_CMD_DRAG_BEGIN, thumb0).kind == INQ_FE_ACT_OPTIONS_CHANGED);
+        CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, 0) == 0u);
+        point(fe, INQ_CMD_DRAG_MOVE, thumb50);
+        CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, 0) == 50u);
+        CHECK(fe->screen == INQ_FE_OPTIONS_AUDIO);
+        point(fe, INQ_CMD_DRAG_MOVE, cancel);
+        CHECK(fe->screen == INQ_FE_OPTIONS_AUDIO);
+        point(fe, INQ_CMD_DRAG_END, thumb100);
+        CHECK(inq_fe_opt_audio_row_volume(&fe->opt_draft, 0) == 100u);
+        CHECK(fe->screen == INQ_FE_OPTIONS_AUDIO);
+    }
+
+    inq_frontend_open(fe, INQ_FE_ATTRIB, false);
+    CHECK(fe->screen == INQ_FE_ATTRIB && fe->focus_index == 0);
+    send(fe, INQ_CMD_SCREEN_PREV_TAB, 0, 0u);
+    CHECK(fe->focus_index == 13);
+    send(fe, INQ_CMD_SCREEN_NEXT_TAB, 0, 0u);
+    CHECK(fe->focus_index == 0);
+
     result = EXIT_SUCCESS;
 
 cleanup:

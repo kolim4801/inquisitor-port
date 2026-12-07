@@ -6382,6 +6382,52 @@ static bool point_in_hud_widget(const struct inq_lgfx_node *hud,
     return false;
 }
 
+static bool find_nearest_hostile(const struct inq_world *w, int32_t radius,
+                                 int32_t *out_x, int32_t *out_y)
+{
+    if (!w || radius <= 0)
+        return false;
+    int64_t best_d2 = INT64_MAX;
+    bool found = false;
+    for (size_t i = 0u; i < w->npc_count; ++i) {
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (npc->dead || !npc->hostile || inq_world_is_party_member(w, i))
+            continue;
+        int64_t dx = (int64_t)npc->x - w->player_x;
+        int64_t dy = (int64_t)npc->y - w->player_y;
+        if (!within_radius(dx, dy, radius))
+            continue;
+        int64_t d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            if (out_x)
+                *out_x = npc->x;
+            if (out_y)
+                *out_y = npc->y;
+            found = true;
+        }
+    }
+    return found;
+}
+
+static bool cast_selected_at(struct inq_world *w, int32_t wx, int32_t wy)
+{
+    if (w->selected_catalog_spell >= 1u &&
+        w->selected_catalog_spell <= INQ_SPELL_NAME_COUNT)
+        return inq_world_cast_spell_by_id(w, (uint32_t)(w->selected_catalog_spell - 1u), wx, wy);
+    if (w->hotbar_slot == 9u) {
+        bool clicked_unreachable = false;
+        size_t rev_idx = inq_world_find_resurrect_target(w, wx, wy, &clicked_unreachable);
+        if (clicked_unreachable && inq_world_spell_is_available(w, 49u))
+            return false;
+        uint32_t spell_id = (rev_idx < w->npc_count && inq_world_spell_is_available(w, 49u)) ? 49u : 17u;
+        if (!inq_world_spell_is_available(w, spell_id))
+            return false;
+        return inq_world_cast_spell_by_id(w, spell_id, wx, wy);
+    }
+    return inq_world_cast_spell(w, w->selected_spell, wx, wy);
+}
+
 bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
                          uint32_t vw, uint32_t vh)
 {
@@ -6391,8 +6437,7 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
     int64_t height = vh ? vh : 600u;
     int32_t max_s = w->log_count > 1u ? (int32_t)(w->log_count - 1u) : 0;
 
-    if (cmd->kind == INQ_CMD_MOVE_TO ||
-        (cmd->kind == INQ_CMD_PRIMARY_ACTION && cmd->param != 0u)) {
+    if (cmd->kind == INQ_CMD_MOVE_TO || cmd->kind == INQ_CMD_PRIMARY_ACTION) {
         int32_t x = cmd->x, y = cmd->y;
         const struct inq_lgfx_node *hud = inq_world_main_hud(w);
         struct inq_world_hud_offset offsets[INQ_WORLD_MAX_HUD_OFFSETS];
@@ -6432,13 +6477,19 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
                     !point_in_hud_widget(hud, widget, offsets, x, y))
                     continue;
                 if (slot != 0u) {
-                    char line[32];
+                    bool quick_cast = cmd->source == INQ_INPUT_TOUCH &&
+                                      w->hotbar_slot == slot - 1u;
                     w->hotbar_slot = slot - 1u;
                     w->selected_catalog_spell = 0u;
                     if (slot - 1u < INQ_WORLD_CLASS_SPELLS)
                         w->selected_spell = (uint8_t)(slot - 1u);
-                    snprintf(line, sizeof(line), "Quickslot %u", slot);
-                    inq_world_push_log(w, line);
+                    if (quick_cast) {
+                        (void)inq_world_quick_cast_selected(w);
+                    } else {
+                        char line[32];
+                        snprintf(line, sizeof(line), "Quickslot %u", slot);
+                        inq_world_push_log(w, line);
+                    }
                 } else {
                     w->pending_ui_action = action;
                 }
@@ -6542,6 +6593,67 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
             tx = obj->interact_x;
             ty = obj->interact_y;
         }
+        if (cmd->kind == INQ_CMD_PRIMARY_ACTION &&
+            cmd->source == INQ_INPUT_CONTROLLER && best_d2 == INT64_MAX &&
+            within_radius((int64_t)wx - w->player_x, (int64_t)wy - w->player_y, 48)) {
+            for (size_t i = 0; i < w->ground_item_count; ++i) {
+                const struct inq_world_item *item = &w->ground_items[i];
+                int64_t dx = (int64_t)w->player_x - item->x;
+                int64_t dy = (int64_t)w->player_y - item->y;
+                if (item->collected || item->kind != 0u || !within_radius(dx, dy, 96))
+                    continue;
+                int64_t d2 = dx * dx + dy * dy;
+                if (d2 >= best_d2)
+                    continue;
+                best_d2 = d2;
+                w->pending_kind = INQ_INTERACT_ITEM;
+                w->pending_index = (int32_t)i;
+                tx = item->x;
+                ty = item->y;
+            }
+            for (size_t i = 0; i < w->npc_count; ++i) {
+                const struct inq_world_npc *npc = &w->npcs[i];
+                if (npc->dead || inq_world_is_party_member(w, i))
+                    continue;
+                int64_t dx = (int64_t)w->player_x - npc->x;
+                int64_t dy = (int64_t)w->player_y - npc->y;
+                if (!within_radius(dx, dy, 96))
+                    continue;
+                int64_t d2 = dx * dx + dy * dy;
+                if (d2 >= best_d2)
+                    continue;
+                best_d2 = d2;
+                w->pending_kind = INQ_INTERACT_NPC;
+                w->pending_index = (int32_t)i;
+                tx = npc->x;
+                ty = npc->y;
+            }
+            for (size_t i = 0; i < w->object_count; ++i) {
+                const struct inq_world_object *obj = &w->objects[i];
+                bool worldmap = obj->kind == INQ_OBJ_WORLDMAP;
+                if (obj->kind != INQ_OBJ_PORTAL && obj->kind != INQ_OBJ_DOOR &&
+                    obj->kind != INQ_OBJ_CONTAINER && obj->kind != INQ_OBJ_SCRIPT &&
+                    !(obj->kind == INQ_OBJ_DIALOGUE && inq_world_object_is_active(w, obj)) &&
+                    !(worldmap && (obj->x >= 0 || obj->interact_x >= 0)))
+                    continue;
+                int64_t dx = (int64_t)w->player_x - obj->x;
+                int64_t dy = (int64_t)w->player_y - obj->y;
+                int64_t ix = (int64_t)w->player_x - obj->interact_x;
+                int64_t iy = (int64_t)w->player_y - obj->interact_y;
+                int64_t origin_d2 = (!worldmap || obj->x >= 0) && within_radius(dx, dy, 96)
+                    ? dx * dx + dy * dy : INT64_MAX;
+                int64_t interact_d2 = (!worldmap || obj->interact_x >= 0) && within_radius(ix, iy, 96)
+                    ? ix * ix + iy * iy : INT64_MAX;
+                int64_t d2 = origin_d2 < interact_d2 ? origin_d2 : interact_d2;
+                if (d2 >= best_d2)
+                    continue;
+                best_d2 = d2;
+                w->pending_kind = INQ_INTERACT_OBJECT;
+                w->pending_index = (int32_t)i;
+                tx = obj->interact_x;
+                ty = obj->interact_y;
+            }
+        }
         w->target_x = tx;
         w->target_y = ty;
         w->move_dir_x = 0;
@@ -6551,24 +6663,19 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
     }
     switch (cmd->kind) {
     case INQ_CMD_SECONDARY_ACTION: {
-        if (cmd->param == 0u || w->dlg.active || w->hp <= 0)
+        if (w->dlg.active || w->hp <= 0)
             return false;
         int32_t wx = clamp_coord((int64_t)cmd->x + w->cam_x, INT32_MIN, INT32_MAX);
         int32_t wy = clamp_coord((int64_t)cmd->y + w->cam_y, INT32_MIN, INT32_MAX);
-        if (w->selected_catalog_spell >= 1u &&
-            w->selected_catalog_spell <= INQ_SPELL_NAME_COUNT)
-            return inq_world_cast_spell_by_id(w, (uint32_t)(w->selected_catalog_spell - 1u), wx, wy);
-        if (w->hotbar_slot == 9u) {
-            bool clicked_unreachable = false;
-            size_t rev_idx = inq_world_find_resurrect_target(w, wx, wy, &clicked_unreachable);
-            if (clicked_unreachable && inq_world_spell_is_available(w, 49u))
-                return false;
-            uint32_t spell_id = (rev_idx < w->npc_count && inq_world_spell_is_available(w, 49u)) ? 49u : 17u;
-            if (!inq_world_spell_is_available(w, spell_id))
-                return false;
-            return inq_world_cast_spell_by_id(w, spell_id, wx, wy);
+        if (cmd->source == INQ_INPUT_CONTROLLER &&
+            within_radius((int64_t)wx - w->player_x, (int64_t)wy - w->player_y, 48)) {
+            int32_t hx, hy;
+            if (find_nearest_hostile(w, 320, &hx, &hy)) {
+                wx = hx;
+                wy = hy;
+            }
         }
-        return inq_world_cast_spell(w, w->selected_spell, wx, wy);
+        return cast_selected_at(w, wx, wy);
     }
     case INQ_CMD_MOVE_DIR:
         w->pending_kind = INQ_INTERACT_NONE;
@@ -13676,6 +13783,29 @@ bool inq_world_travel_to_target(struct inq_world *w, const char *level_name,
         return true;
     }
     return false;
+}
+
+bool inq_world_swap_inventory(struct inq_world *w, size_t a, size_t b)
+{
+    if (!w || a >= w->inventory_count || b >= w->inventory_count || a == b)
+        return false;
+    struct inq_world_inv_item tmp = w->inventory[a];
+    w->inventory[a] = w->inventory[b];
+    w->inventory[b] = tmp;
+    if (w->alchemy_slot_a == (int32_t)a)
+        w->alchemy_slot_a = (int32_t)b;
+    else if (w->alchemy_slot_a == (int32_t)b)
+        w->alchemy_slot_a = (int32_t)a;
+    return true;
+}
+
+bool inq_world_quick_cast_selected(struct inq_world *w)
+{
+    if (!w || w->dlg.active || w->hp <= 0)
+        return false;
+    int32_t wx = w->player_x, wy = w->player_y;
+    (void)find_nearest_hostile(w, 320, &wx, &wy);
+    return cast_selected_at(w, wx, wy);
 }
 
 uint64_t inq_world_digest(const struct inq_world *w)

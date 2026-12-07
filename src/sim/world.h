@@ -1045,6 +1045,8 @@ void inq_world_close_act_banner(struct inq_world *w);
 const char *inq_world_level_display_name(const struct inq_world *w, const char *level_name);
 bool inq_world_travel_to_target(struct inq_world *w, const char *level_name,
                                 uint32_t vw, uint32_t vh);
+bool inq_world_swap_inventory(struct inq_world *w, size_t a, size_t b);
+bool inq_world_quick_cast_selected(struct inq_world *w);
 
 /* Internal world/combat hooks. */
 bool inq_world_trade_npc_scope(const struct inq_world *w,
