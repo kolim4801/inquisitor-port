@@ -60,11 +60,32 @@ void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color)
     s->clear_color = clear_color;
     s->count = 0u;
     s->overflow_count = 0u;
+    s->use_lightmap = false;
+    s->lightmap_ambient = 0u;
+    s->has_player_light = false;
+    s->player_light_x = 0;
+    s->player_light_y = 0;
+    s->player_light_radius = 0;
+    s->player_light_peak = 0u;
 }
 
 void inq_scene_set_last_blend(struct inq_scene *s, enum inq_blend_mode blend)
 {
     if (s && s->count > 0u) s->cmds[s->count - 1u].blend = blend;
+}
+
+void inq_scene_set_lightmap(struct inq_scene *s, uint8_t ambient,
+                            bool has_player_light, int32_t px, int32_t py,
+                            int32_t radius, uint8_t peak)
+{
+    if (!s) return;
+    s->use_lightmap = true;
+    s->lightmap_ambient = ambient;
+    s->has_player_light = has_player_light;
+    s->player_light_x = px;
+    s->player_light_y = py;
+    s->player_light_radius = radius;
+    s->player_light_peak = peak;
 }
 
 bool inq_scene_push_rect(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,
@@ -434,6 +455,15 @@ static void blend_pixel_mode(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb,
         for (unsigned c = 0u; c < 3u; ++c)
             dst[c] = (uint8_t)(((uint32_t)src[c] * dst[c] + 127u) / 255u);
         break;
+    case INQ_BLEND_SCREEN:
+        for (unsigned c = 0u; c < 3u; ++c) {
+            uint32_t inv = 255u - src[c];
+            uint32_t value = (uint32_t)src[c] + ((uint32_t)dst[c] * inv + 127u) / 255u;
+            dst[c] = (uint8_t)(value > 255u ? 255u : value);
+        }
+        break;
+    case INQ_BLEND_LIGHTMAP_ADD:
+        break;
     case INQ_BLEND_COLORKEY:
     default:
         blend_pixel(dst, sr, sg, sb, sa);
@@ -489,9 +519,12 @@ static inline void blend_white_texel(uint8_t *drow, const uint8_t *sp, enum inq_
     case INQ_BLEND_ADD_ONE:
     case INQ_BLEND_LIGHT_MUL:
     case INQ_BLEND_ADD_SRCCOLOR:
+    case INQ_BLEND_SCREEN:
         if ((sp[0] | sp[1] | sp[2]) != 0u) {
             blend_pixel_mode(drow, sp[0], sp[1], sp[2], sp[3], blend);
         }
+        break;
+    case INQ_BLEND_LIGHTMAP_ADD:
         break;
     case INQ_BLEND_MODULATE:
     default:
@@ -555,6 +588,65 @@ static void apply_cmd_clip(const struct inq_draw_cmd *cmd,
     if (ct1 < *cy1) *cy1 = ct1;
 }
 
+static inline void add_lightmap_texel(uint8_t *cell, uint8_t sp_a, uint32_t tint_a)
+{
+    uint32_t add = 255u - (uint32_t)sp_a;
+    if (add == 0u) return;
+    if (tint_a < 255u) add = (add * tint_a + 127u) / 255u;
+    uint32_t v = (uint32_t)*cell + add;
+    *cell = (uint8_t)(v > 255u ? 255u : v);
+}
+
+static uint8_t *create_scene_lightmap(const struct inq_sw_fb *fb, const struct inq_scene *scene)
+{
+    size_t lm_sz = (size_t)fb->w * (size_t)fb->h;
+    uint8_t *lm = malloc(lm_sz);
+    if (!lm) return NULL;
+    memset(lm, scene->lightmap_ambient, lm_sz);
+    if (scene->has_player_light && scene->player_light_radius > 0 && scene->player_light_peak > 0u) {
+        int64_t r = scene->player_light_radius > 2048 ? 2048 : scene->player_light_radius;
+        uint64_t r2 = (uint64_t)r * (uint64_t)r;
+        uint64_t r4 = r2 * r2;
+        uint64_t half = r4 / 2u;
+        int64_t px = scene->player_light_x;
+        int64_t py = scene->player_light_y;
+        int64_t x0 = px - r + 1; if (x0 < 0) x0 = 0;
+        int64_t y0 = py - r + 1; if (y0 < 0) y0 = 0;
+        int64_t x1 = px + r; if (x1 > (int64_t)fb->w) x1 = (int64_t)fb->w;
+        int64_t y1 = py + r; if (y1 > (int64_t)fb->h) y1 = (int64_t)fb->h;
+        for (int64_t y = y0; y < y1; ++y) {
+            int64_t dy = y - py;
+            uint64_t dy2 = (uint64_t)(dy * dy);
+            size_t row = (size_t)y * (size_t)fb->w;
+            for (int64_t x = x0; x < x1; ++x) {
+                int64_t dx = x - px;
+                uint64_t d2 = (uint64_t)(dx * dx) + dy2;
+                if (d2 < r2) {
+                    uint64_t t = r2 - d2;
+                    uint64_t add = (t * t * (uint64_t)scene->player_light_peak + half) / r4;
+                    uint32_t v = (uint32_t)lm[row + (size_t)x] + (uint32_t)add;
+                    lm[row + (size_t)x] = (uint8_t)(v > 255u ? 255u : v);
+                }
+            }
+        }
+    }
+    return lm;
+}
+
+static void apply_scene_lightmap(struct inq_sw_fb *fb, const uint8_t *lm)
+{
+    size_t count = (size_t)fb->w * (size_t)fb->h;
+    for (size_t i = 0u; i < count; ++i) {
+        uint32_t l = lm[i];
+        if (l < 255u) {
+            uint8_t *px = fb->rgba + i * 4u;
+            px[0] = (uint8_t)(((uint32_t)px[0] * l + 127u) / 255u);
+            px[1] = (uint8_t)(((uint32_t)px[1] * l + 127u) / 255u);
+            px[2] = (uint8_t)(((uint32_t)px[2] * l + 127u) / 255u);
+        }
+    }
+}
+
 bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
 {
     if (!fb || !fb->rgba || fb->w == 0u || fb->h == 0u ||
@@ -577,11 +669,20 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
     build_sorted_order(scene, order);
     size_t fb_stride = (size_t)fb->w * 4u;
 
+    uint8_t *lightmap = scene->use_lightmap ? create_scene_lightmap(fb, scene) : NULL;
+    if (scene->use_lightmap && !lightmap) return false;
+    bool lightmap_applied = false;
+
     for (uint32_t k = 0u; k < scene->count; ++k) {
         const struct inq_draw_cmd *cmd = &scene->cmds[order[k]];
+        if (lightmap && !lightmap_applied && cmd->layer >= 2u) {
+            apply_scene_lightmap(fb, lightmap);
+            lightmap_applied = true;
+        }
+        if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD && (!lightmap || lightmap_applied)) continue;
         if (cmd->kind == INQ_DRAW_QUAD) {
-            static const unsigned corners[2][3] = {{0u, 1u, 3u}, {0u, 3u, 2u}};
-            if (!quad_sprite_valid(cmd->sprite)) return false;
+            static const unsigned corners[2][3] = {{0u, 1u, 2u}, {1u, 2u, 3u}};
+            if (!quad_sprite_valid(cmd->sprite)) { free(lightmap); return false; }
             int64_t qmin_x, qmax_x, qmin_y, qmax_y;
             quad_bounds(cmd->quad, &qmin_x, &qmax_x, &qmin_y, &qmax_y);
             int64_t cx0 = qmin_x < 0 ? 0 : qmin_x;
@@ -639,7 +740,7 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                         tri_lin[t].dy[i] = dyi;
                         tri_lin[t].row_e[i] = dxi * (cy0 - a[1]) - dyi * (cx0 - a[0]);
                     }
-                    int64_t step_tx = (t == 0u ? (-tri_lin[t].dy[1] - tri_lin[t].dy[2]) : (-tri_lin[t].dy[1])) * (int64_t)tex_w;
+                    int64_t step_tx = (t == 0u ? (-tri_lin[t].dy[1]) : (-tri_lin[t].dy[0] - tri_lin[t].dy[2])) * (int64_t)tex_w;
                     int64_t step_ty = (t == 0u ? (-tri_lin[t].dy[2]) : (-tri_lin[t].dy[1] - tri_lin[t].dy[2])) * (int64_t)tex_h;
                     chan_step_init(&tri_lin[t].tx, step_tx, denom);
                     chan_step_init(&tri_lin[t].ty, step_ty, denom);
@@ -697,7 +798,7 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                             uint64_t w0 = (uint64_t)(tri == 0u ? e0[0] : e1[0]);
                             uint64_t w1 = (uint64_t)(tri == 0u ? e0[1] : e1[1]);
                             uint64_t w2 = (uint64_t)(tri == 0u ? e0[2] : e1[2]);
-                            uint64_t num_tx = (tri == 0u ? (w1 + w2) : w1) * tex_w + half_d;
+                            uint64_t num_tx = (tri == 0u ? w1 : (w0 + w2)) * tex_w + half_d;
                             uint64_t num_ty = (tri == 0u ? w2 : (w1 + w2)) * tex_h + half_d;
                             tl->tx.cur_q = num_tx / denom;
                             tl->tx.cur_r = num_tx % denom;
@@ -736,7 +837,9 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                         const uint8_t *sp = cmd->sprite.rgba +
                             (size_t)ty * cmd->sprite.stride_bytes + (size_t)tx * 4u;
                         uint8_t *drow = row + (size_t)px * 4u;
-                        if (white_uniform) {
+                        if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
+                            add_lightmap_texel(&lightmap[(size_t)py * fb->w + (size_t)px], sp[3], uniform_color ? (uint32_t)cmd->corner_color[0].a : a);
+                        } else if (white_uniform) {
                             blend_white_texel(drow, sp, cmd->blend);
                         } else if (!(uniform_color && sp[3] == 0u &&
                                      (cmd->blend == INQ_BLEND_ALPHA ||
@@ -759,8 +862,8 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
             }
 
             struct quad_edge_value area[2] = {
-                quad_edge(&cmd->quad[0], &cmd->quad[2], cmd->quad[6], cmd->quad[7]),
-                quad_edge(&cmd->quad[0], &cmd->quad[6], cmd->quad[4], cmd->quad[5])
+                quad_edge(&cmd->quad[0], &cmd->quad[2], cmd->quad[4], cmd->quad[5]),
+                quad_edge(&cmd->quad[2], &cmd->quad[4], cmd->quad[6], cmd->quad[7])
             };
             if ((area[0].mag_hi | area[0].mag_lo) == 0u &&
                 (area[1].mag_hi | area[1].mag_lo) == 0u) continue;
@@ -777,10 +880,8 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                     else
                         continue;
 
-                    uint32_t tx = quad_interpolate(weight, denom, 0u, tex_w,
-                                                   tri == 0u ? tex_w : 0u);
-                    uint32_t ty = quad_interpolate(weight, denom, 0u,
-                                                   tri == 0u ? 0u : tex_h, tex_h);
+                    uint32_t tx = quad_interpolate(weight, denom, tri == 0u ? 0u : tex_w, tri == 0u ? tex_w : 0u, tri == 0u ? 0u : tex_w);
+                    uint32_t ty = quad_interpolate(weight, denom, 0u, tri == 0u ? 0u : tex_h, tex_h);
                     if (tx > tex_w) tx = tex_w;
                     if (ty > tex_h) ty = tex_h;
                     const uint8_t *sp = cmd->sprite.rgba +
@@ -792,8 +893,12 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                     uint32_t g = quad_interpolate(weight, denom, ca->g, cb->g, cc->g);
                     uint32_t b = quad_interpolate(weight, denom, ca->b, cb->b, cc->b);
                     uint32_t a = quad_interpolate(weight, denom, ca->a, cb->a, cc->a);
-                    modulate_and_blend(row + (size_t)px * 4u, sp, r, g, b, a,
-                                       cmd->blend);
+                    if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
+                        add_lightmap_texel(&lightmap[(size_t)py * fb->w + (size_t)px], sp[3], a);
+                    } else {
+                        modulate_and_blend(row + (size_t)px * 4u, sp, r, g, b, a,
+                                           cmd->blend);
+                    }
                 }
             }
             continue;
@@ -823,7 +928,7 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
         } else if (cmd->kind == INQ_DRAW_SPRITE) {
             struct inq_rect_i32 src;
             if (!resolve_sprite_src(&cmd->sprite, &cmd->src, &src))
-                return false;
+                { free(lightmap); return false; }
             if (src.w == cmd->dst.w && src.h == cmd->dst.h) {
                 const bool white_tint = cmd->color.r == 255u && cmd->color.g == 255u &&
                                         cmd->color.b == 255u && cmd->color.a == 255u;
@@ -838,14 +943,17 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                                           (size_t)ty * (size_t)cmd->sprite.stride_bytes;
                     size_t soff = start_sx * 4u;
                     uint8_t *drow = fb->rgba + (size_t)py * fb_stride + (size_t)cx0 * 4u;
+                    size_t lm_idx = (size_t)py * (size_t)fb->w + (size_t)cx0;
                     for (size_t rem = px_count; rem > 0u; --rem) {
                         const uint8_t *sp = srow + soff;
-                        if (white_tint) {
+                        if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
+                            add_lightmap_texel(&lightmap[lm_idx], sp[3], cmd->color.a);
+                        } else if (white_tint) {
                             blend_white_texel(drow, sp, cmd->blend);
                         } else {
-                            modulate_and_blend(drow, sp, cmd->color.r, cmd->color.g,
-                                               cmd->color.b, cmd->color.a, cmd->blend);
+                            modulate_and_blend(drow, sp, cmd->color.r, cmd->color.g, cmd->color.b, cmd->color.a, cmd->blend);
                         }
+                        lm_idx++;
                         drow += 4u;
                         if (cmd->flip_x) {
                             if (rem > 1u) soff -= 4u;
@@ -867,16 +975,21 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                         uint64_t sx_off = (rx * (uint64_t)src.w) / (uint64_t)cmd->dst.w;
                         if (cmd->flip_x) sx_off = (uint64_t)(src.w - 1u) - sx_off;
                         const uint8_t *sp = srow + (size_t)((uint32_t)src.x + (uint32_t)sx_off) * 4u;
-                        modulate_and_blend(drow, sp, cmd->color.r, cmd->color.g,
-                                           cmd->color.b, cmd->color.a, cmd->blend);
+                        if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
+                            add_lightmap_texel(&lightmap[(size_t)py * (size_t)fb->w + (size_t)px], sp[3], cmd->color.a);
+                        } else {
+                            modulate_and_blend(drow, sp, cmd->color.r, cmd->color.g, cmd->color.b, cmd->color.a, cmd->blend);
+                        }
                         drow += 4u;
                     }
                 }
             }
         } else {
-            return false;
+            { free(lightmap); return false; }
         }
     }
+    if (lightmap && !lightmap_applied) apply_scene_lightmap(fb, lightmap);
+    free(lightmap);
     return true;
 }
 

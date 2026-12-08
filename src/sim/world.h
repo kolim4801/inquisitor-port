@@ -483,6 +483,8 @@ struct inq_world {
     struct inq_img_cache *img_cache;
     char gamedata_dir[512];
     char level_name[64];
+    bool level_outdoor;
+    char level_loading_screen[32];
     enum inq_player_class player_class;
     enum inq_lang lang;
     uint8_t portrait_index;

@@ -393,11 +393,12 @@ static bool scan_quest_text(const struct inq_xml_tok *tok, void *user)
 struct level_xml {
     const char *name;
     bool active, reading_travel, reading_script, has_travel, has_script;
-    bool reading_act;
+    bool reading_act, reading_outdoor, reading_loading, outdoor;
     bool reading_map1, reading_map2, has_map1, has_map2;
     uint8_t start_act;
     int32_t x, y;
     int32_t map1[4], map2[4];
+    char loading_screen[32];
 };
 
 static uint8_t parse_start_act(const char *text, size_t len)
@@ -473,6 +474,19 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
             if (len > 0u)
                 ctx->has_script = true;
         }
+        if (ctx->reading_outdoor) {
+            const char *text = tok->text;
+            size_t len = tok->text_len;
+            trim_slice(&text, &len);
+            ctx->outdoor = slice_equal(text, len, "1") || slice_equal(text, len, "true");
+        }
+        if (ctx->reading_loading) {
+            const char *text = tok->text;
+            size_t len = tok->text_len;
+            trim_slice(&text, &len);
+            copy_slice(ctx->loading_screen, sizeof(ctx->loading_screen), text, len);
+            lower_string(ctx->loading_screen);
+        }
     } else if (tag_is(tok, "level")) {
         if (ctx->active && tok->kind == INQ_XML_TOK_CLOSE) {
             ctx->active = false;
@@ -481,6 +495,8 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
             ctx->reading_act = false;
             ctx->reading_map1 = false;
             ctx->reading_map2 = false;
+            ctx->reading_outdoor = false;
+            ctx->reading_loading = false;
             return true;
         }
         ctx->active = tok->kind == INQ_XML_TOK_OPEN && attr_is(tok, "name", ctx->name);
@@ -495,6 +511,10 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
             ctx->reading_map1 = tok->kind == INQ_XML_TOK_OPEN;
         else if (tag_is(tok, "mapMapping2"))
             ctx->reading_map2 = tok->kind == INQ_XML_TOK_OPEN;
+        else if (tag_is(tok, "outdoor"))
+            ctx->reading_outdoor = tok->kind == INQ_XML_TOK_OPEN;
+        else if (tag_is(tok, "loadingScreen"))
+            ctx->reading_loading = tok->kind == INQ_XML_TOK_OPEN;
     }
     return true;
 }
@@ -2432,12 +2452,17 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
     w->world_min_x = w->world_min_y = 0;
     load_bounds(w);
 
+    w->level_outdoor = false;
+    w->level_loading_screen[0] = '\0';
     struct level_xml level = { .name = w->level_name };
     size_t xml_len;
     char *xml = load_xml(w, "data/levelsinfo.txt", &xml_len);
     if (xml) {
         inq_textxml_scan(xml, xml_len, scan_level, &level);
         free(xml);
+        w->level_outdoor = level.outdoor;
+        snprintf(w->level_loading_screen, sizeof w->level_loading_screen, "%s",
+                 level.loading_screen);
     }
     w->has_map_mapping = false;
     if (level.has_map1 && level.has_map2 &&

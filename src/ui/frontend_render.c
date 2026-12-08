@@ -13,10 +13,12 @@ static const struct inq_rgba8 cream = {245, 227, 188, 255};
 static const struct inq_rgba8 dark = {35, 25, 30, 235};
 static const struct inq_rgba8 dim_tint = {110u, 100u, 105u, 200u};
 
-static enum inq_blend_mode fe_blend_mode(uint8_t blend)
+static enum inq_blend_mode fe_blend_mode(uint8_t blend, uint8_t flags)
 {
+    if (flags == 0xc8u) return INQ_BLEND_LIGHTMAP_ADD;
     switch (blend) {
     case 0x41: return INQ_BLEND_SHADOW_MUL;
+    case 0x42: return INQ_BLEND_SCREEN;
     case 0x62: return INQ_BLEND_PREMUL;
     case 0x22: return INQ_BLEND_ADD_ONE;
     case 0x23: return INQ_BLEND_ADD_SRCCOLOR;
@@ -76,7 +78,7 @@ static void fe_push_ani_frame(struct inq_scene *scene, const struct inq_frontend
     struct inq_rect_i32 dst = dst_override ? *dst_override : inq_fe_scale_rect(fit, box);
     if (dst.w && dst.h && inq_scene_push_sprite(scene, layer, y_sort, sv,
             (struct inq_rect_i32){0, 0, sv.w, sv.h}, dst, dimmed ? dim_tint : white, false))
-        inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+        inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode, ani->blend_flags));
 }
 
 static uint32_t fe_utf8_next_cp(const char **p)
@@ -439,7 +441,7 @@ static void fe_menu_buttons(struct inq_scene *scene, const struct inq_frontend *
                     inq_scene_push_sprite(scene, layer, sort + 1, sv,
                         (struct inq_rect_i32){0, 0, sv.w, sv.h}, btn_rect,
                         dim_fallback ? dim_tint : white, false))
-                    inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+                    inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode, ani->blend_flags));
                 continue;
             }
             frames[i] = (struct fe_frame_override){.ani = ani};
@@ -624,7 +626,7 @@ static void fe_render_load_save(struct inq_scene *scene, const struct inq_fronte
             if (rect.w && rect.h && inq_scene_push_sprite(scene, 0, 1, sv,
                     (struct inq_rect_i32){0, 0, sv.w, sv.h}, rect,
                     state == FE_BUTTON_UNUSE && !exact ? dim_tint : white, false))
-                inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+                inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode, ani->blend_flags));
         } else {
             bool locked = state == FE_BUTTON_LOCK;
             inq_scene_push_rect(scene, 0, 1, rect,
@@ -789,7 +791,7 @@ static void fe_render_options_chrome(struct inq_scene *scene, const struct inq_f
             if (rect.w && rect.h && inq_scene_push_sprite(scene, 1, 1, sv,
                     (struct inq_rect_i32){0, 0, sv.w, sv.h}, rect,
                     disabled && !exact ? dim_tint : white, false))
-                inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode));
+                inq_scene_set_last_blend(scene, fe_blend_mode(ani->blend_mode, ani->blend_flags));
         } else {
             inq_scene_push_rect(scene, 1, 1, rect, locked ? cream : dark);
             fe_draw_centered_text(scene, fe, 1, 2, rect,

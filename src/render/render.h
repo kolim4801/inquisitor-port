@@ -58,7 +58,9 @@ enum inq_blend_mode {
     INQ_BLEND_LIGHT_MUL = 5,
     INQ_BLEND_ADD_SRCCOLOR = 6,
     INQ_BLEND_COLORKEY = 7,
-    INQ_BLEND_MODULATE = 8
+    INQ_BLEND_MODULATE = 8,
+    INQ_BLEND_SCREEN = 9,
+    INQ_BLEND_LIGHTMAP_ADD = 10
 };
 
 struct inq_draw_cmd {
@@ -83,6 +85,13 @@ struct inq_scene {
     struct inq_draw_cmd cmds[INQ_SCENE_MAX_CMDS];
     uint32_t count;
     uint32_t overflow_count;
+    bool use_lightmap;
+    uint8_t lightmap_ambient;
+    bool has_player_light;
+    int32_t player_light_x;
+    int32_t player_light_y;
+    int32_t player_light_radius;
+    uint8_t player_light_peak;
 };
 
 struct inq_sw_fb {
@@ -103,6 +112,9 @@ bool inq_render_calc_aspect_fit(uint32_t logical_w, uint32_t logical_h,
 void inq_scene_init(struct inq_scene *s, struct inq_rgba8 clear_color);
 void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color);
 void inq_scene_set_last_blend(struct inq_scene *s, enum inq_blend_mode blend);
+void inq_scene_set_lightmap(struct inq_scene *s, uint8_t ambient,
+                            bool has_player_light, int32_t px, int32_t py,
+                            int32_t radius, uint8_t peak);
 
 /** Push a filled/alpha-blended rectangle command into the scene. */
 bool inq_scene_push_rect(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,

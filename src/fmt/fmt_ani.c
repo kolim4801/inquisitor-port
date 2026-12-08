@@ -212,6 +212,7 @@ static enum inq_fmt_err parse_anim(const uint8_t *buf, size_t len, size_t *pos,
     if (len - p < 5u)
         return INQ_FMT_ERR_TRUNCATED;
     out->blend_mode = buf[p];
+    out->blend_flags = buf[p + 1u];
     p += 4u;
     if (buf[p] > 1u)
         return INQ_FMT_ERR_BAD_DATA;

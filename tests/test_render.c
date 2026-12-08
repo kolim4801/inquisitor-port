@@ -807,8 +807,8 @@ static int test_world_render_npc_and_panels(void)
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
     /* The translucent gold center is composited over the darker item marker. */
-    CHECK_PIPELINE(pixel_is(&fb, 120u, 120u, (struct inq_rgba8){ 229u, 189u, 68u, 255u }));
-    CHECK_PIPELINE(!pixel_is(&fb, 200u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    CHECK_PIPELINE(pixel_is(&fb, 120u, 120u, (struct inq_rgba8){ 228u, 189u, 68u, 255u }));
+    CHECK_PIPELINE(pixel_is(&fb, 200u, 200u, (struct inq_rgba8){ 0u, 0u, 0u, 255u }));
     uint64_t d_idle = inq_sw_fb_digest(&fb);
     w->npcs[0].moving = true;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
@@ -836,7 +836,7 @@ static int test_world_render_npc_and_panels(void)
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
-    CHECK_PIPELINE(!pixel_is(&fb, 300u, 305u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    CHECK_PIPELINE(!pixel_is(&fb, 300u, 305u, (struct inq_rgba8){ 0u, 0u, 0u, 255u }));
 
     for (int32_t screen = 1; screen <= TAB_COUNT; ++screen) {
         uint64_t digest = 0u;
@@ -1451,13 +1451,13 @@ static int test_world_render_npc_and_panels(void)
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
-    CHECK_PIPELINE(!pixel_is(&fb, 404u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    CHECK_PIPELINE(!pixel_is(&fb, 404u, 200u, (struct inq_rgba8){ 0u, 0u, 0u, 255u }));
     uint64_t d_closed = inq_sw_fb_digest(&fb);
     w->objects[1].opened = true;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
-    CHECK_PIPELINE(!pixel_is(&fb, 404u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    CHECK_PIPELINE(!pixel_is(&fb, 404u, 200u, (struct inq_rgba8){ 0u, 0u, 0u, 255u }));
     uint64_t d_open = inq_sw_fb_digest(&fb);
     CHECK_PIPELINE(d_closed != d_open);
 
@@ -1466,7 +1466,7 @@ static int test_world_render_npc_and_panels(void)
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
-    CHECK_PIPELINE(!pixel_is(&fb, 504u, 200u, (struct inq_rgba8){ 12u, 10u, 14u, 255u }));
+    CHECK_PIPELINE(!pixel_is(&fb, 504u, 200u, (struct inq_rgba8){ 0u, 0u, 0u, 255u }));
 
     inq_world_combat_reset_player(w);
     w->hp = w->max_hp = 100;
@@ -1990,9 +1990,9 @@ static int test_world_render_npc_and_panels(void)
         const int32_t skill_x = skill_box[0] - 112 + 2 + 204 + 8;
         const int32_t dec_x = skill_box[0] - 112 + 2 + 186 + 8;
         const int32_t label_x = skill_box[0] - 112 + 2 + 12;
-        const int32_t above_y = skill_box[1] - 84 + 10;
-        const int32_t skill_y = skill_box[1] - 84 + 23 + 2 + 9;
-        const int32_t gap_y = skill_box[1] - 84 + 23 + 24;
+        const int32_t above_y = skill_box[1] - 84 + 4;
+        const int32_t skill_y = skill_box[1] - 84 + 10 + 2 + 9;
+        const int32_t gap_y = skill_box[1] - 84 + 10 + 22;
         w->ui_gfx.children = &unislots_panel;
         w->ui_gfx.child_count = 1u;
         const int32_t expected_row0 = inq_world_skill_btn_for_row(w, 0u);
@@ -2004,7 +2004,7 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(inq_world_skill_btn_at(w, 800u, 600u, 0, skill_x, gap_y) == -1);
         const int32_t sx_640 = (skill_box[0] + 2 + 204 + 8) * 640 / 1024;
         const int32_t dec_640 = (skill_box[0] + 2 + 186 + 8) * 640 / 1024;
-        const int32_t sy_480 = (skill_box[1] + 23 + 2 + 9) * 480 / 768;
+        const int32_t sy_480 = (skill_box[1] + 10 + 2 + 9) * 480 / 768;
         CHECK_PIPELINE(inq_world_skill_btn_at(w, 640u, 480u, 0, sx_640, sy_480) == expected_row0);
         CHECK_PIPELINE(inq_world_skill_btn_at(w, 640u, 480u, 0, dec_640, sy_480) == -1);
         CHECK_PIPELINE(inq_world_skill_btn_at(w, 640u, 480u, 0, skill_x, sy_480) == -1);
@@ -2239,6 +2239,172 @@ static int test_world_render_npc_and_panels(void)
             cached_last_miss = true;
     }
     CHECK_PIPELINE(cached_last_miss);
+
+    /* --- Parity Check 1: Closed door frame-0 freeze (fixed_frame) --- */
+    struct inq_lgfx saved_level_gfx = w->level_gfx;
+    bool saved_level_outdoor = w->level_outdoor;
+    uint64_t saved_tick = w->tick;
+    int32_t saved_player_x = w->player_x;
+    int32_t saved_player_y = w->player_y;
+    int32_t saved_cam_x = w->cam_x;
+    int32_t saved_cam_y = w->cam_y;
+    size_t saved_npc_count = w->npc_count;
+    struct inq_world_npc saved_npc0 = w->npcs[0];
+
+    w->projs[0] = (struct inq_world_projectile){0};
+
+    struct inq_ani_frame door_frames[2] = {
+        { .path = "tex/hero.tga", .delay_ms = 100u },
+        { .path = "tex/mask.bmp", .delay_ms = 100u }
+    };
+    struct inq_ani closed_door_anims[2] = {
+        { .enabled = 1, .box = { 400, 200, 32, 32 }, .frames = door_frames, .frame_count = 2u },
+        { .enabled = 1, .box = { 400, 200, 32, 32 }, .frames = door_frames, .frame_count = 2u }
+    };
+    door_widget.subs = NULL;
+    door_widget.sub_count = 0u;
+
+    struct inq_lgfx door_gfx = {0};
+    door_gfx.anims = closed_door_anims;
+    door_gfx.anim_count = 2u;
+    door_gfx.widgets = &door_widget;
+    door_gfx.widget_count = 1u;
+
+    w->level_gfx = door_gfx;
+    w->level_outdoor = true;
+    w->cam_x = 200;
+    w->cam_y = 0;
+    w->npc_count = 0u;
+
+    w->objects[1].opened = false;
+
+    w->tick = 0u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_door_t0 = inq_sw_fb_digest(&fb);
+
+    w->tick = 4u;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_door_t4 = inq_sw_fb_digest(&fb);
+
+    CHECK_PIPELINE(d_door_t0 == d_door_t4);
+
+    /* --- Parity Check 2: zgrid depth sort + post-world additive light order --- */
+    int16_t z_cells[4] = { 0, 1, 0, 0 };
+    struct inq_ani_frame z_anim_frame0 = { .path = "tex/mask.bmp", .delay_ms = 100u };
+    struct inq_ani_frame z_anim_frame1 = { .path = "tex/hero.tga", .delay_ms = 100u };
+    struct inq_ani z_root_anims[2] = {
+        {
+            .enabled = 1,
+            .has_zgrid = 1,
+            .blend_mode = 0u,
+            .box = { 580, 180, 80, 160 },
+            .frames = &z_anim_frame0,
+            .frame_count = 1u
+        },
+        {
+            .enabled = 1,
+            .has_zgrid = 0u,
+            .blend_mode = 0x29u,
+            .box = { 580, 180, 80, 40 },
+            .frames = &z_anim_frame1,
+            .frame_count = 1u
+        }
+    };
+    struct inq_lgfx z_gfx = {
+        .root_rect = { 0, 0, 1000, 1000 },
+        .zgrid_mw = 2u,
+        .zgrid_mh = 2u,
+        .zgrid_cw = 500u,
+        .zgrid_ch = 500u,
+        .zgrid_cells = z_cells,
+        .anims = z_root_anims,
+        .anim_count = 2u
+    };
+
+    w->level_gfx = z_gfx;
+    w->cam_x = 300;
+    w->cam_y = 0;
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){
+        .chr_index = 0, .x = 620, .y = 260, .dir = 6u, .moving = false, .dead = false, .hostile = false
+    };
+
+    z_cells[1] = 1; /* anim_idx (0) < K (1) -> anim[0] drawn BEFORE npc */
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_z0 = inq_sw_fb_digest(&fb);
+
+    z_cells[1] = 0; /* anim_idx (0) >= K (0) -> anim[0] drawn AFTER npc */
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_z1 = inq_sw_fb_digest(&fb);
+
+    CHECK_PIPELINE(d_z0 != d_z1);
+
+    z_root_anims[1].enabled = 0;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_post_light = inq_sw_fb_digest(&fb);
+
+    CHECK_PIPELINE(d_z1 != d_post_light);
+
+    /* --- Parity Check 3: Nested sub_children interior/exterior visibility --- */
+    struct inq_ani hut_in_anim = {
+        .enabled = 1, .box = { 470, 470, 60, 60 }, .frames = &idle, .frame_count = 1u
+    };
+    struct inq_ani hut_ex_anim = {
+        .enabled = 1, .box = { 470, 470, 60, 60 }, .frames = &walk, .frame_count = 1u
+    };
+    struct inq_lgfx_node sub_children[2] = {
+        { .name = "hut in", .rect = { 460, 460, 80, 80 }, .anims = &hut_in_anim, .anim_count = 1u },
+        { .name = "hut ex", .rect = { 460, 460, 80, 80 }, .anims = &hut_ex_anim, .anim_count = 1u }
+    };
+    struct inq_lgfx_node parent_child = {
+        .name = "parent", .rect = { 460, 460, 80, 80 }, .children = sub_children, .child_count = 2u
+    };
+    struct inq_lgfx hut_gfx = {
+        .children = &parent_child, .child_count = 1u
+    };
+
+    w->level_gfx = hut_gfx;
+    w->cam_x = 200;
+    w->cam_y = 200;
+    w->npc_count = 0u;
+
+    w->player_x = 500;
+    w->player_y = 500;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_hut_in = inq_sw_fb_digest(&fb);
+
+    w->player_x = 100;
+    w->player_y = 100;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(scene->overflow_count == 0u);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    const uint64_t d_hut_ex = inq_sw_fb_digest(&fb);
+
+    CHECK_PIPELINE(d_hut_in != d_hut_ex);
+
+    /* Restore all saved world fields */
+    w->level_gfx = saved_level_gfx;
+    w->level_outdoor = saved_level_outdoor;
+    w->tick = saved_tick;
+    w->player_x = saved_player_x;
+    w->player_y = saved_player_y;
+    w->cam_x = saved_cam_x;
+    w->cam_y = saved_cam_y;
+    w->npc_count = saved_npc_count;
+    w->npcs[0] = saved_npc0;
+
     result = 0;
 
 cleanup:
@@ -3485,6 +3651,126 @@ cleanup:
 
 #undef CHECK_PIPELINE
 
+static int test_v3_render_quad_blend_lightmap(void)
+{
+#define CHECK_V3(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
+        result = 1; \
+        goto cleanup; \
+    } \
+} while (0)
+
+    int result = 1;
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    uint8_t texels[4u * 4u * 4u];
+    memset(texels, 255, sizeof texels);
+    struct inq_surface_view sprite = { texels, 4u, 4u, 16u };
+
+    CHECK_V3(scene != NULL);
+
+    /* 1. Quad Triangulation {{0,1,2},{1,2,3}} */
+    /* Corner colors: v0=red, v1=black, v2=black, v3=green */
+    struct inq_rgba8 v0 = { 255u, 0u, 0u, 255u };
+    struct inq_rgba8 v1 = { 0u, 0u, 0u, 255u };
+    struct inq_rgba8 v2 = { 0u, 0u, 0u, 255u };
+    struct inq_rgba8 v3 = { 0u, 255u, 0u, 255u };
+    struct inq_rgba8 quad_colors[4] = { v0, v1, v2, v3 };
+
+    /* 1a. Fast linear quad path: 16x16 quad at (0,0) on 32x32 FB */
+    CHECK_V3(inq_sw_fb_create(&fb, 32u, 32u));
+    inq_scene_init(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
+    int32_t quad_fast[8] = { 0, 0, 15, 0, 0, 15, 15, 15 };
+    CHECK_V3(inq_scene_push_quad(scene, 0u, 0, sprite, quad_fast, quad_colors));
+    CHECK_V3(inq_sw_fb_render_scene(&fb, scene));
+
+    const uint8_t *p_fast_4_4 = fb.rgba + (4u * 32u + 4u) * 4u;
+    CHECK_V3(p_fast_4_4[1] == 0u && p_fast_4_4[0] > 0u);
+
+    const uint8_t *p_fast_12_12 = fb.rgba + (12u * 32u + 12u) * 4u;
+    CHECK_V3(p_fast_12_12[0] == 0u && p_fast_12_12[1] > 0u);
+
+    inq_sw_fb_destroy(&fb);
+
+    /* 1b. Large-quad fallback path: quad width > 65536 cutoff */
+    /* e.g., 65538 x 65538 quad starting at (0,0), FB 32x32 */
+    CHECK_V3(inq_sw_fb_create(&fb, 32u, 32u));
+    inq_scene_clear(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
+    int32_t quad_huge[8] = { 0, 0, 65537, 0, 0, 65537, 65537, 65537 };
+    CHECK_V3(inq_scene_push_quad(scene, 0u, 0, sprite, quad_huge, quad_colors));
+    CHECK_V3(inq_sw_fb_render_scene(&fb, scene));
+
+    const uint8_t *p_huge_2_2 = fb.rgba + (2u * 32u + 2u) * 4u;
+    CHECK_V3(p_huge_2_2[1] == 0u && p_huge_2_2[0] > 0u);
+
+    inq_sw_fb_destroy(&fb);
+
+    /* 2. INQ_BLEND_SCREEN */
+    CHECK_V3(inq_sw_fb_create(&fb, 32u, 32u));
+    inq_scene_clear(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
+    /* Base rect {128, 64, 0, 255} over (0,0,32,32) */
+    struct inq_rect_i32 base_rect = { 0, 0, 32u, 32u };
+    struct inq_rgba8 base_color = { 128u, 64u, 0u, 255u };
+    CHECK_V3(inq_scene_push_rect(scene, 0u, 0, base_rect, base_color));
+
+    /* White 1x1 image, tint {100,100,100,255}, blend INQ_BLEND_SCREEN over (0,0,16,16) */
+    uint8_t white_texel[4] = { 255u, 255u, 255u, 255u };
+    struct inq_surface_view white_img = { white_texel, 1u, 1u, 4u };
+    struct inq_rect_i32 screen_src = { 0, 0, 0u, 0u };
+    struct inq_rect_i32 screen_dst = { 0, 0, 16u, 16u };
+    struct inq_rgba8 screen_tint = { 100u, 100u, 100u, 255u };
+    CHECK_V3(inq_scene_push_sprite(scene, 0u, 0, white_img, screen_src, screen_dst, screen_tint, false));
+    inq_scene_set_last_blend(scene, INQ_BLEND_SCREEN);
+    CHECK_V3(inq_sw_fb_render_scene(&fb, scene));
+
+    const uint8_t *p_screen = fb.rgba + (4u * 32u + 4u) * 4u;
+    CHECK_V3(p_screen[0] >= 177u && p_screen[0] <= 179u);
+    CHECK_V3(p_screen[1] >= 138u && p_screen[1] <= 140u);
+    CHECK_V3(p_screen[2] >= 99u && p_screen[2] <= 101u);
+
+    inq_sw_fb_destroy(&fb);
+
+    /* 3. INQ_BLEND_LIGHTMAP_ADD */
+    CHECK_V3(inq_sw_fb_create(&fb, 32u, 32u));
+    inq_scene_clear(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
+    inq_scene_set_lightmap(scene, 50u, false, 0, 0, 0, 0u);
+
+    /* Layer 0: full-FB opaque white (255,255,255,255) base rect */
+    struct inq_rect_i32 full_fb = { 0, 0, 32u, 32u };
+    struct inq_rgba8 white_color = { 255u, 255u, 255u, 255u };
+    CHECK_V3(inq_scene_push_rect(scene, 0u, 0, full_fb, white_color));
+
+    /* Layer 0: INQ_BLEND_LIGHTMAP_ADD sprite over (4,4,8,8) with (0,0,0,0) texels */
+    uint8_t zero_texel[4] = { 0u, 0u, 0u, 0u };
+    struct inq_surface_view zero_img = { zero_texel, 1u, 1u, 4u };
+    struct inq_rect_i32 lm_dst = { 4, 4, 8u, 8u };
+    CHECK_V3(inq_scene_push_sprite(scene, 0u, 0, zero_img, (struct inq_rect_i32){0,0,0,0}, lm_dst, white_color, false));
+    inq_scene_set_last_blend(scene, INQ_BLEND_LIGHTMAP_ADD);
+
+    /* Layer 2: opaque white HUD rect at (20,20,8,8) */
+    struct inq_rect_i32 hud_dst = { 20, 20, 8u, 8u };
+    CHECK_V3(inq_scene_push_rect(scene, 2u, 0, hud_dst, white_color));
+
+    CHECK_V3(inq_sw_fb_render_scene(&fb, scene));
+
+    const uint8_t *p_0_0 = fb.rgba + (0u * 32u + 0u) * 4u;
+    CHECK_V3(p_0_0[0] == 50u && p_0_0[1] == 50u && p_0_0[2] == 50u && p_0_0[3] == 255u);
+
+    const uint8_t *p_6_6 = fb.rgba + (6u * 32u + 6u) * 4u;
+    CHECK_V3(p_6_6[0] == 255u && p_6_6[1] == 255u && p_6_6[2] == 255u && p_6_6[3] == 255u);
+
+    const uint8_t *p_22_22 = fb.rgba + (22u * 32u + 22u) * 4u;
+    CHECK_V3(p_22_22[0] == 255u && p_22_22[1] == 255u && p_22_22[2] == 255u && p_22_22[3] == 255u);
+
+    result = 0;
+cleanup:
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+#undef CHECK_V3
+    return result;
+}
+
 int main(void)
 {
     CHECK(strcmp(inq_render_name(), "render") == 0);
@@ -3629,6 +3915,7 @@ int main(void)
     CHECK(test_l503_fast_paths_and_anim_hash() == 0);
     CHECK(test_l503_modal_visual_fixes() == 0);
     CHECK(test_npc_combat_flyer_and_pill_layout() == 0);
+    CHECK(test_v3_render_quad_blend_lightmap() == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
     return 0;
 }

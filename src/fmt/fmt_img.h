@@ -152,6 +152,7 @@ struct inq_ani {
     uint8_t enabled, has_fx, has_pdc;
     uint8_t has_zgrid;
     uint8_t blend_mode;
+    uint8_t blend_flags;
     uint32_t zgrid_mw, zgrid_mh, zgrid_cw, zgrid_ch;
     uint32_t fx_kind, fx_keyframe_count;
     uint8_t has_fx_color;
