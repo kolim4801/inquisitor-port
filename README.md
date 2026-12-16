@@ -1,35 +1,53 @@
-# Inquisitor Port
+# Inquisitor Port v0.2.0
 
-A clean-room, native pure-C11 and SDL2 port of *Inquisitor* (2009/2012, Cinemax s.r.o. / Wooden Dragon), based on the owner's GOG v1.10.18 copy. It targets Linux on `x86_64` and `aarch64`, with the Khadas VIM1S as the minimum hardware target.
+## Clean-Room & Legal Notice
 
-## Modes and input
+Inquisitor Port is an independent, clean-room, pure C11 / SDL2 re-implementation of *Inquisitor* (2009/2012). It includes **zero copyrighted game assets** and requires a user-owned GOG installation of *Inquisitor* v1.10.18. It is not affiliated with Cinemax s.r.o., Wooden Dragon, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-- **Classic Mode (L0–L5)** preserves strict **1:1 parity** with the original. Mouse and keyboard are the 1:1 reference input.
-- **Eternal Inquisition Mode (L6)** is an opt-in, Diablo II-style endless endgame with saves isolated from Classic Mode. It reuses the owner's `.dat` assets exclusively.
+[Source repository](https://github.com/kolim4801/inquisitor-port) · [Project website](https://goodoldgames.dev/en/page/inquisitor)
 
-The owner-approved D-003 additions also include full touch support across menus and gameplay, full controller support across all screens and gameplay actions, and all four original GOG v1.10.18 languages (`EN`, `CZ`, `FR`, `ES`). Both modes are strictly single-player and have no networking.
+## Overview & Game Features
 
-- **Display default (D-014):** Launches at the lowest HUD-safe original supported resolution (provisional `800×600` baseline, exact lowest HUD-safe floor confirmed in OWN-2 / `OPEN-015`), aspect-fit scaled so figures render largest; higher original resolutions remain selectable in Video Options.
+Classic Mode targets 1:1 parity with the original single-player, three-act campaign in Hillbrandt, Glatzburg, and Alvaron, with three classes and seven magic schools. Mouse and keyboard are the reference controls; touch and controllers are also supported across menus and gameplay.
 
-## Status
+The opt-in L6 **Eternal Inquisition Mode** (`--eternal`) adds an endless endgame with saves isolated from Classic Mode. English, Czech, French, and Spanish are supported using the original GOG data; user testing of the Czech, French, and Spanish installers remains pending under `OWN-3`.
 
-Milestones **L0–L6** are implemented in pure ISO C11 + SDL2:
-- **Classic 1:1 Mode (`L0`–`L5`)**: full 3-Act campaign (`Hillbrandt`, `Glatzburg`, `Alvaron`), `800x600` lowest HUD-safe default (`D-014`), event-driven adaptive pacing (`D-015`), bidirectional Classic `.dpk` saves (`FMT-8`), Wine reference parity (`D-016`), and full controller/touch/4-locale Win-1250/1252 support.
-- **Eternal Inquisition Mode (`L6`, `--eternal`)**: opt-in NG+ tiers (*Penitent*, *Heretic*, *Apocalyptic*), rotating *Heresy Zones* across canonical `.dat` maps, *Inquisition Warrants*, *Abyssal Catacombs*, loot chase + *Consecration Seals* + *Alchemical Cube* + *Uber Trials*, transactional Shared Stash (`128` slots) + 31-entry Holy Grail, Hall of Martyrs / durable Iron Inquisitor permadeath, `/players 1..8` (`F8`), and `/seed` (`F7`).
-- **Verification & Audit**: `54/54` mounted CTests passing, performance/RSS budgets enforced, clean-room `check-clean` green, `OPEN-019`/`B-020` documented in [docs/formats/release-audit.md](docs/formats/release-audit.md), and `aarch64-linux-musl` static build (`2.6 MiB` stripped) verified bit-exact against `x86_64` under `qemu-aarch64`. Externally gated: `OWN-3` (CZ/FR/ES GOG installers) and `OWN-4`/`OWN-5` on-device runs once the physical Khadas VIM1S board is online.
+## Display Styles & Gothic 4:3 Borders (v0.2.0)
 
-## Build and test
+Display options include **Linear**, **Sharp Pixel**, **Integer Sharp**, **Hyllian xBR Lv2 No Blend** (GLES3 / GL 2.1 shader with a deterministic C11 CPU 2x fallback), **CRT Scanlines**, **Curved Screen** (0.031 barrel distortion with pointer un-curving), and **Stretch Fill**.
 
-The build, test, and clean-gate commands (`CMakeLists.txt` and `tools/check-clean.sh`) apply once `L0-01` lands. Run commands from the repository root.
+**Fitted Gothic 4:3 Side Borders** offer `Touch`, `Art`, and `Off` modes on 16:9, 16:10, and wider viewports. Touch mode provides a lower-left compass rose virtual thumbstick and non-HUD action, modal, cutscene, and menu controls. It has strictly zero duplicate bottom-HUD buttons: Portrait, Journal, Inventory, Quickslots 1–10, and Log Scroll remain on the original 800x600 HUD.
+
+| Hotkey | Action |
+| --- | --- |
+| Shift+F11 | Cycle display style |
+| Ctrl+F11 | Toggle fill / fit |
+| Alt+F11 | Cycle border mode |
+| F11 / Alt+Enter | Toggle fullscreen |
+| F12 | Screenshot |
+| F5 / F9 | Quicksave / quickload |
+| F7 / F8 | Eternal seed / players controls |
+
+Display and mode options include `--window <WxH>`, `--display-style <linear|sharp|integer|xbr|crt|crt-curved|xbr-curved>`, `--borders <touch|art|off>`, `--crt`, `--curved`, `--stretch`, `--dump-presented <path.ppm>`, `--dump-frame <path.ppm>`, and `--eternal`. Run `inquisitorport --help` for further options.
+
+## Performance & Multi-Arch Verification (v0.2.0)
+
+The deterministic four-core band rasterizer ([band_pool.h](src/render/band_pool.h), [band_pool.c](src/render/band_pool.c)) uses `INQ_RENDER_THREADS` and exact `div255_round` arithmetic. ARM64 NEON provides eight-pixel Alpha, Colorkey, Shadow, and Premul sprite blitters and a NEON lightmap. The Panfrost GLES3 presenter ([gl_present.c](src/render/gl_present.c)) is designed for zero-stall presentation. Verification reports bit-exact parity across `x86_64`, `aarch64`, one thread, and four threads.
+
+Reported verification covers `x86_64`, ASan+UBSan, and `aarch64-musl` under `qemu-aarch64` and on a Khadas VIM1S Cortex-A35: a 2.83 MiB stripped static binary, 0.74 s cold load, 0.39 ms four-thread NEON p99 frame raster versus 0.63 ms one-thread, 0.20% static-menu idle CPU, 79.2 MiB budget peak RSS, 32.7 MiB RSS in a 600-tick live soak, and +0.4°C thermal change. MSI Claw verification covered 1920x1080 Wayland + GLES3 with `xbr-curved`. `OWN-3` installer testing remains pending.
+
+## Build & Run
+
+Install a C11 compiler, CMake, Ninja, and SDL2 development files. From the repository root, build for Linux `x86_64` and launch using your installed game data:
 
 ```sh
 export TMPDIR=/srv/storage/tmp
 cmake -S . -B /srv/storage/tmp/inquisitor-build -G Ninja
 cmake --build /srv/storage/tmp/inquisitor-build
-ctest --test-dir /srv/storage/tmp/inquisitor-build --output-on-failure
+/srv/storage/tmp/inquisitor-build/inquisitorport --interactive --gamedata /path/to/inquisitor --menu
 ```
 
-Configure a separate build for ASan and UBSan.
+For ASan+UBSan:
 
 ```sh
 cmake -S . -B /srv/storage/tmp/inquisitor-build-san -G Ninja -DINQ_SANITIZE=ON
@@ -37,7 +55,7 @@ cmake --build /srv/storage/tmp/inquisitor-build-san
 ctest --test-dir /srv/storage/tmp/inquisitor-build-san --output-on-failure
 ```
 
-Cross-build for the Khadas VIM1S with the AArch64 musl toolchain once it is available.
+For an `aarch64-musl` static build with the cross-toolchain installed:
 
 ```sh
 cmake -S . -B /srv/storage/tmp/inquisitor-build-arm64-musl -G Ninja \
@@ -45,27 +63,16 @@ cmake -S . -B /srv/storage/tmp/inquisitor-build-arm64-musl -G Ninja \
 cmake --build /srv/storage/tmp/inquisitor-build-arm64-musl
 ```
 
-Run the repository clean gate (`--allow-self-check` is only for a trusted local checkout; to scan an untrusted checkout, run an externally built `check_clean_tool` binary or an external trusted copy of `check-clean.sh` directly, never any script inside the untrusted checkout).
+## Clean-Room & Governance
+
+[DECISIONS.md](DECISIONS.md) records binding decisions and owner approvals; [the master plan](docs/plan/MASTER-PLAN.md) sets parity and hardware budgets. The repository includes the `no_cxx` and `perf_budgets_documented` checks and a clean-room gate:
 
 ```sh
 sh tools/check-clean.sh --allow-self-check .
 ```
 
-## Repository layout
+Use `--allow-self-check` only for a trusted local checkout. For an untrusted checkout, use an externally built `check_clean_tool` or a trusted external copy of the script.
 
-Paths include planned implementation and documentation.
+## Licenses & Credits
 
-| Path | Purpose |
-| --- | --- |
-| `AGENTS.md` | Repository working rules and acceptance criteria |
-| `LEGAL.md` | Clean-room and asset ownership boundaries |
-| `DECISIONS.md` | Binding decisions and owner approvals |
-| `ARCHITECTURE.md` | Engine design and subsystem boundaries |
-| `ROADMAP.md` | Milestones and delivery sequence |
-| `BACKLOG.md` | Work items and completion conditions |
-| `docs/plan/MASTER-PLAN.md` | Parity scope, milestone plan, and VIM1S budgets |
-| `docs/formats/research-notes.md` | Prose notes on original formats |
-| `manifests/` | SHA-256 records for owner-supplied GOG files |
-| `tools/` | Project tooling and repository gates |
-| `src/` | Native C11 engine and game code |
-| `tests/` | Automated tests and replay checks |
+Project code is GPL-3.0-or-later ([LICENSE](LICENSE)); documentation is CC BY 4.0 ([LICENSE-docs](LICENSE-docs)). See [THIRD_PARTY.md](THIRD_PARTY.md) for third-party notices, including Hyllian's xBR shader, and [CREDITS.md](CREDITS.md) for credits.

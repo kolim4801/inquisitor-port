@@ -64,6 +64,11 @@ struct inq_fe_options {
     uint32_t width;
     uint32_t height;
     bool fullscreen;
+    enum inq_display_filter display_filter;
+    bool crt_scanlines;
+    bool curved_screen;
+    bool stretch_fill;
+    enum inq_border_mode borders;
     uint32_t master_volume;
     uint32_t music_volume;
     uint32_t sfx_volume;

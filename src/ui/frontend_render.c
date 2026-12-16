@@ -831,28 +831,69 @@ static void fe_render_options_chrome(struct inq_scene *scene, const struct inq_f
 static void fe_render_options_video(struct inq_scene *scene, const struct inq_frontend *fe,
                                      struct inq_rect_i32 fit)
 {
+    static const char *const filter_labels[] = {
+        [INQ_FILTER_LINEAR] = "Filter: Linear",
+        [INQ_FILTER_SHARP] = "Filter: Sharp Pixel",
+        [INQ_FILTER_INTEGER] = "Filter: Integer Sharp",
+        [INQ_FILTER_XBR] = "Filter: xBR Lv2"
+    };
+    static const char *const border_labels[] = {
+        [INQ_BORDERS_TOUCH] = "4:3 Borders: Touch",
+        [INQ_BORDERS_ART] = "4:3 Borders: Art",
+        [INQ_BORDERS_OFF] = "4:3 Borders: Off"
+    };
     fe_render_options_chrome(scene, fe, fe->has_gfx_opt_video ? &fe->gfx_opt_video : NULL,
                              fit, "menu-options-video", "Video");
     const struct inq_lgfx *gfx = fe->has_gfx_opt_video_row ? &fe->gfx_opt_video_row : NULL;
     const struct inq_ani *gem = gfx ? inq_fe_find_widget_anim(gfx, "menu-fb-video_bt2") : NULL;
+    const struct inq_fe_options *draft = &fe->opt_draft;
     int32_t row_count = inq_fe_opt_video_row_count(fe);
-    for (int32_t vis = 0; vis < row_count && vis < FE_OPT_VIDEO_VISIBLE; ++vis) {
+    int32_t display_start = row_count - FE_OPT_VIDEO_DISPLAY_ROWS;
+    for (int32_t vis = 0; vis < FE_OPT_VIDEO_VISIBLE && fe->opt_scroll + vis < row_count; ++vis) {
+        int32_t row = fe->opt_scroll + vis;
         const int32_t off_x = 503;
         int32_t off_y = 114 + vis * 68;
         uint32_t w, h;
         bool is_fs;
-        if (!inq_fe_opt_video_row_value(fe, vis, &w, &h, &is_fs))
-            continue;
-
-        bool active = is_fs ? fe->opt_draft.fullscreen :
-                              w == fe->opt_draft.width && h == fe->opt_draft.height;
-        bool focused = (fe->focus_index == 0 && fe->opt_selected == vis) ||
+        bool active;
+        bool focused = (fe->focus_index == 0 && fe->opt_selected == row) ||
                        fe->hover_index == 100 + vis;
         char resolution[sizeof "4294967295 x 4294967295"];
-        const char *label = inq_fe_ui_text(fe, "Fullscreen", "Fullscreen");
-        if (!is_fs) {
-            snprintf(resolution, sizeof resolution, "%u x %u", (unsigned)w, (unsigned)h);
-            label = resolution;
+        const char *label;
+        if (inq_fe_opt_video_row_value(fe, row, &w, &h, &is_fs)) {
+            if (is_fs) {
+                active = draft->fullscreen;
+                label = inq_fe_ui_text(fe, "Fullscreen", "Fullscreen");
+            } else {
+                active = w == draft->width && h == draft->height;
+                snprintf(resolution, sizeof resolution, "%u x %u", (unsigned)w, (unsigned)h);
+                label = resolution;
+            }
+        } else {
+            switch (row - display_start) {
+            case FE_OPT_VIDEO_FILTER:
+                active = draft->display_filter != INQ_FILTER_LINEAR;
+                label = filter_labels[draft->display_filter];
+                break;
+            case FE_OPT_VIDEO_SCANLINES:
+                active = draft->crt_scanlines;
+                label = active ? "CRT Scanlines: On" : "CRT Scanlines: Off";
+                break;
+            case FE_OPT_VIDEO_CURVE:
+                active = draft->curved_screen;
+                label = active ? "Curved Screen: On" : "Curved Screen: Off";
+                break;
+            case FE_OPT_VIDEO_BORDERS:
+                active = draft->borders != INQ_BORDERS_OFF;
+                label = border_labels[draft->borders];
+                break;
+            case FE_OPT_VIDEO_ASPECT:
+                active = draft->stretch_fill;
+                label = active ? "Aspect: Stretch" : "Aspect: Fit";
+                break;
+            default:
+                continue;
+            }
         }
 
         if (gfx) {

@@ -7005,7 +7005,7 @@ void inq_world_render_input_overlay(struct inq_scene *scene, struct inq_world *w
 
     vw = vw ? vw : INQ_RENDER_DEFAULT_W;
     vh = vh ? vh : INQ_RENDER_DEFAULT_H;
-    bool show_touch = focus->touch_active && focus->ui_screen == 0;
+    bool show_touch = focus->touch_active && focus->ui_screen == 0 && !focus->side_borders_active;
     bool show_prompt = focus->controller_active && focus->ui_screen != 0;
     bool has_drag_label = focus->drag_active && focus->drag_label[0];
     struct panel_text text = { 0 };

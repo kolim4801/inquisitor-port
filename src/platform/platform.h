@@ -75,6 +75,40 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
 void inq_window_destroy(struct inq_window *win);
 bool inq_window_set_mode(struct inq_window *win, uint32_t width, uint32_t height, bool fullscreen);
 bool inq_window_get_size(const struct inq_window *win, uint32_t *out_w, uint32_t *out_h);
+bool inq_window_has_gl(const struct inq_window *win);
+bool inq_window_get_drawable_size(const struct inq_window *win, uint32_t *out_w, uint32_t *out_h);
+
+enum inq_display_hotkey {
+    INQ_HOTKEY_NONE = 0,
+    INQ_HOTKEY_CYCLE_STYLE,
+    INQ_HOTKEY_TOGGLE_STRETCH,
+    INQ_HOTKEY_CYCLE_BORDERS,
+    INQ_HOTKEY_TOGGLE_FULLSCREEN,
+    INQ_HOTKEY_SCREENSHOT
+};
+enum inq_display_hotkey inq_platform_display_hotkey(const void *sdl_event_ptr);
+
+enum inq_pointer_ev_kind {
+    INQ_PTR_NONE = 0,
+    INQ_PTR_MOUSE_MOVE,
+    INQ_PTR_MOUSE_DOWN,
+    INQ_PTR_MOUSE_UP,
+    INQ_PTR_TOUCH_DOWN,
+    INQ_PTR_TOUCH_MOVE,
+    INQ_PTR_TOUCH_UP,
+    INQ_PTR_FOCUS_LOST
+};
+struct inq_pointer_ev {
+    enum inq_pointer_ev_kind kind;
+    bool is_synthetic;
+    bool shift;
+    uint8_t button; /* 1=L, 2=M, 3=R */
+    int32_t x, y;
+    double nx, ny;
+    int64_t touch_id, finger_id;
+};
+bool inq_platform_extract_pointer_event(const void *sdl_event_ptr,
+                                        struct inq_pointer_ev *out);
 
 uint32_t inq_window_id(const struct inq_window *win);
 

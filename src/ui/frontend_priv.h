@@ -37,6 +37,15 @@ enum {
     FE_OPT_CONTROLS_VISIBLE = 15
 };
 
+enum {
+    FE_OPT_VIDEO_FILTER = 0,
+    FE_OPT_VIDEO_SCANLINES,
+    FE_OPT_VIDEO_CURVE,
+    FE_OPT_VIDEO_BORDERS,
+    FE_OPT_VIDEO_ASPECT,
+    FE_OPT_VIDEO_DISPLAY_ROWS = 5
+};
+
 struct inq_frontend {
     bool has_assets;
     struct inq_vfs *vfs;

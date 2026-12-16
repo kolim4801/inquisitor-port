@@ -102,6 +102,7 @@ struct inq_sw_fb {
 };
 
 struct inq_renderer;
+struct inq_display_layout;
 
 /** Compute centered aspect-fit rectangle for logical_w x logical_h in display_w x display_h. */
 bool inq_render_calc_aspect_fit(uint32_t logical_w, uint32_t logical_h,
@@ -150,6 +151,16 @@ bool inq_renderer_resize(struct inq_renderer *ren, uint32_t logical_w, uint32_t 
 enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer *ren);
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene);
 uint64_t inq_renderer_last_digest(const struct inq_renderer *ren);
+void inq_renderer_set_display_opts(struct inq_renderer *ren, const struct inq_display_opts *opts);
+void inq_renderer_get_display_opts(const struct inq_renderer *ren, struct inq_display_opts *out);
+bool inq_renderer_get_layout(const struct inq_renderer *ren, struct inq_display_layout *out);
+void inq_renderer_set_side_borders(struct inq_renderer *ren, const uint8_t *left_rgba,
+                                   int32_t lw, int32_t lh, const uint8_t *right_rgba,
+                                   int32_t rw, int32_t rh, uint32_t gen, bool visible);
+bool inq_renderer_is_curve_active(const struct inq_renderer *ren);
+bool inq_renderer_is_xbr_gpu_active(const struct inq_renderer *ren);
+bool inq_renderer_dump_presented_ppm(struct inq_renderer *ren, int32_t out_w,
+                                     int32_t out_h, const char *path);
 
 /** Normalize a VFS path and compute the image-cache key used by inq_render_cache_load_vfs. */
 bool inq_render_cache_key(const char *vfs_path, bool luma_alpha,

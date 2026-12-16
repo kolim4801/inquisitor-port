@@ -152,6 +152,7 @@ enum inq_touch_btn {
 struct inq_world_ui_focus {
     bool controller_active;
     bool touch_active;
+    bool side_borders_active;
     int32_t ui_screen;
     int32_t scroll_offset;
     int32_t focus_col;

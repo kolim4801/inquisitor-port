@@ -97,11 +97,37 @@ enum inq_renderer_backend {
     INQ_RENDER_SOFTWARE
 };
 
+enum inq_display_filter {
+    INQ_FILTER_LINEAR = 0,
+    INQ_FILTER_SHARP,
+    INQ_FILTER_INTEGER,
+    INQ_FILTER_XBR
+};
+
+enum inq_border_mode {
+    INQ_BORDERS_TOUCH = 0,
+    INQ_BORDERS_ART,
+    INQ_BORDERS_OFF
+};
+
+struct inq_display_opts {
+    enum inq_display_filter filter;
+    bool crt_scanlines;
+    bool curved_screen;
+    bool stretch_fill;
+    enum inq_border_mode borders;
+};
+
 /** Display, language, and audio settings. */
 struct inq_settings {
     uint32_t width;
     uint32_t height;
     bool fullscreen;
+    enum inq_display_filter display_filter;
+    bool crt_scanlines;
+    bool curved_screen;
+    bool stretch_fill;
+    enum inq_border_mode borders;
     enum inq_lang lang;
     enum inq_renderer_backend renderer;
     uint32_t master_volume;
@@ -134,7 +160,12 @@ enum {
     INQ_SETTINGS_FIELD_PLAYER_VOL  = 1u << 8,
     INQ_SETTINGS_FIELD_NPC_VOL     = 1u << 9,
     INQ_SETTINGS_FIELD_OTHER_VOL   = 1u << 10,
-    INQ_SETTINGS_FIELD_UI_VOL      = 1u << 11
+    INQ_SETTINGS_FIELD_UI_VOL      = 1u << 11,
+    INQ_SETTINGS_FIELD_DISPLAY_FILTER = 1u << 12,
+    INQ_SETTINGS_FIELD_CRT_SCANLINES   = 1u << 13,
+    INQ_SETTINGS_FIELD_CURVED_SCREEN   = 1u << 14,
+    INQ_SETTINGS_FIELD_STRETCH_FILL    = 1u << 15,
+    INQ_SETTINGS_FIELD_BORDERS         = 1u << 16
 };
 
 void inq_settings_merge_fields(struct inq_settings *dst,

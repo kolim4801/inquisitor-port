@@ -228,6 +228,28 @@ static bool parse_bool_val(const char *s, size_t n, bool *out)
     return false;
 }
 
+static const char *const display_filter_names[] = {
+    [INQ_FILTER_LINEAR] = "linear",
+    [INQ_FILTER_SHARP] = "sharp",
+    [INQ_FILTER_INTEGER] = "integer",
+    [INQ_FILTER_XBR] = "xbr"
+};
+
+static const char *const border_mode_names[] = {
+    [INQ_BORDERS_TOUCH] = "touch",
+    [INQ_BORDERS_ART] = "art",
+    [INQ_BORDERS_OFF] = "off"
+};
+
+static int parse_named_value(const char *s, size_t n, const char *const *names, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        if (ascii_ieq(s, n, names[i]))
+            return i;
+    }
+    return -1;
+}
+
 const char *inq_lang_code(enum inq_lang lang)
 {
     switch (lang) {
@@ -245,6 +267,11 @@ void inq_settings_defaults(struct inq_settings *out)
     out->width = 800u;
     out->height = 600u;
     out->fullscreen = false;
+    out->display_filter = INQ_FILTER_LINEAR;
+    out->crt_scanlines = false;
+    out->curved_screen = false;
+    out->stretch_fill = false;
+    out->borders = INQ_BORDERS_TOUCH;
     out->lang = INQ_LANG_EN;
     out->renderer = INQ_RENDER_AUTO;
     out->master_volume = 80u;
@@ -265,6 +292,8 @@ bool inq_settings_validate(const struct inq_settings *cfg, char *err_buf, size_t
     if (!cfg) msg = "missing settings";
     else if (cfg->width < 640u || cfg->width > 7680u) msg = "invalid video width";
     else if (cfg->height < 480u || cfg->height > 4320u) msg = "invalid video height";
+    else if ((unsigned int)cfg->display_filter > INQ_FILTER_XBR) msg = "invalid display filter";
+    else if ((unsigned int)cfg->borders > INQ_BORDERS_OFF) msg = "invalid border mode";
     else if ((unsigned int)cfg->lang > INQ_LANG_ES) msg = "invalid language code";
     else if ((unsigned int)cfg->renderer > INQ_RENDER_SOFTWARE) msg = "invalid renderer backend";
     else if (cfg->master_volume > 100u || cfg->music_volume > 100u ||
@@ -295,13 +324,18 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
     int n = snprintf(buf, cap,
                      "[video]\nwidth=%" PRIu32 "\nheight=%" PRIu32 "\n"
                      "fullscreen=%s\nrenderer=%s\n"
+                     "display_filter=%s\ncrt_scanlines=%s\ncurved_screen=%s\n"
+                     "stretch_fill=%s\nborders=%s\n"
                      "[locale]\nlanguage=%s\n"
                      "[audio]\nmaster_volume=%" PRIu32 "\nmusic_volume=%" PRIu32 "\n"
                      "sfx_volume=%" PRIu32 "\nambient_volume=%" PRIu32 "\n"
                      "ambient_ogg_volume=%" PRIu32 "\nplayer_volume=%" PRIu32 "\n"
                      "npc_volume=%" PRIu32 "\nother_volume=%" PRIu32 "\nui_volume=%" PRIu32 "\n",
                      cfg->width, cfg->height, cfg->fullscreen ? "true" : "false",
-                     renderer_names[cfg->renderer], inq_lang_code(cfg->lang),
+                     renderer_names[cfg->renderer], display_filter_names[cfg->display_filter],
+                     cfg->crt_scanlines ? "true" : "false", cfg->curved_screen ? "true" : "false",
+                     cfg->stretch_fill ? "true" : "false", border_mode_names[cfg->borders],
+                     inq_lang_code(cfg->lang),
                      cfg->master_volume, cfg->music_volume, cfg->sfx_volume,
                      cfg->ambient_volume, cfg->ambient_ogg_volume, cfg->player_volume,
                      cfg->npc_volume, cfg->other_volume, cfg->ui_volume);
@@ -322,6 +356,11 @@ void inq_settings_merge_fields(struct inq_settings *dst,
     if (field_mask & INQ_SETTINGS_FIELD_WIDTH) dst->width = src->width;
     if (field_mask & INQ_SETTINGS_FIELD_HEIGHT) dst->height = src->height;
     if (field_mask & INQ_SETTINGS_FIELD_FULLSCREEN) dst->fullscreen = src->fullscreen;
+    if (field_mask & INQ_SETTINGS_FIELD_DISPLAY_FILTER) dst->display_filter = src->display_filter;
+    if (field_mask & INQ_SETTINGS_FIELD_CRT_SCANLINES) dst->crt_scanlines = src->crt_scanlines;
+    if (field_mask & INQ_SETTINGS_FIELD_CURVED_SCREEN) dst->curved_screen = src->curved_screen;
+    if (field_mask & INQ_SETTINGS_FIELD_STRETCH_FILL) dst->stretch_fill = src->stretch_fill;
+    if (field_mask & INQ_SETTINGS_FIELD_BORDERS) dst->borders = src->borders;
     if (field_mask & INQ_SETTINGS_FIELD_MASTER_VOL) dst->master_volume = src->master_volume;
     if (field_mask & INQ_SETTINGS_FIELD_MUSIC_VOL) dst->music_volume = src->music_volume;
     if (field_mask & INQ_SETTINGS_FIELD_SFX_VOL) dst->sfx_volume = src->sfx_volume;
@@ -348,7 +387,9 @@ static enum ini_sec settings_section(const char *buf, size_t start, size_t end)
 
 enum {
     INQ_SETTINGS_VIDEO_MASK = INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT |
-                              INQ_SETTINGS_FIELD_FULLSCREEN,
+                              INQ_SETTINGS_FIELD_FULLSCREEN | INQ_SETTINGS_FIELD_DISPLAY_FILTER |
+                              INQ_SETTINGS_FIELD_CRT_SCANLINES | INQ_SETTINGS_FIELD_CURVED_SCREEN |
+                              INQ_SETTINGS_FIELD_STRETCH_FILL | INQ_SETTINGS_FIELD_BORDERS,
     INQ_SETTINGS_AUDIO_MASK = INQ_SETTINGS_FIELD_MASTER_VOL | INQ_SETTINGS_FIELD_MUSIC_VOL |
                               INQ_SETTINGS_FIELD_SFX_VOL | INQ_SETTINGS_FIELD_AMBIENT_VOL |
                               INQ_SETTINGS_FIELD_AMB_OGG_VOL | INQ_SETTINGS_FIELD_PLAYER_VOL |
@@ -364,6 +405,11 @@ static const struct settings_field {
     { INQ_SETTINGS_FIELD_WIDTH,       "width",              offsetof(struct inq_settings, width) },
     { INQ_SETTINGS_FIELD_HEIGHT,      "height",             offsetof(struct inq_settings, height) },
     { INQ_SETTINGS_FIELD_FULLSCREEN,  "fullscreen",         offsetof(struct inq_settings, fullscreen) },
+    { INQ_SETTINGS_FIELD_DISPLAY_FILTER, "display_filter",   offsetof(struct inq_settings, display_filter) },
+    { INQ_SETTINGS_FIELD_CRT_SCANLINES,   "crt_scanlines",    offsetof(struct inq_settings, crt_scanlines) },
+    { INQ_SETTINGS_FIELD_CURVED_SCREEN,   "curved_screen",    offsetof(struct inq_settings, curved_screen) },
+    { INQ_SETTINGS_FIELD_STRETCH_FILL,    "stretch_fill",     offsetof(struct inq_settings, stretch_fill) },
+    { INQ_SETTINGS_FIELD_BORDERS,         "borders",          offsetof(struct inq_settings, borders) },
     { INQ_SETTINGS_FIELD_MASTER_VOL,  "master_volume",      offsetof(struct inq_settings, master_volume) },
     { INQ_SETTINGS_FIELD_MUSIC_VOL,   "music_volume",       offsetof(struct inq_settings, music_volume) },
     { INQ_SETTINGS_FIELD_SFX_VOL,     "sfx_volume",         offsetof(struct inq_settings, sfx_volume) },
@@ -411,9 +457,22 @@ static const char *settings_field_value(const struct inq_settings *src,
                                         const struct settings_field *field,
                                         char *number, size_t number_cap)
 {
-    if (field->bit == INQ_SETTINGS_FIELD_FULLSCREEN)
-        return src->fullscreen ? "true" : "false";
-
+    switch (field->bit) {
+    case INQ_SETTINGS_FIELD_FULLSCREEN:
+    case INQ_SETTINGS_FIELD_CRT_SCANLINES:
+    case INQ_SETTINGS_FIELD_CURVED_SCREEN:
+    case INQ_SETTINGS_FIELD_STRETCH_FILL: {
+        bool value;
+        memcpy(&value, (const unsigned char *)src + field->offset, sizeof value);
+        return value ? "true" : "false";
+    }
+    case INQ_SETTINGS_FIELD_DISPLAY_FILTER:
+        return display_filter_names[src->display_filter];
+    case INQ_SETTINGS_FIELD_BORDERS:
+        return border_mode_names[src->borders];
+    default:
+        break;
+    }
     uint32_t value;
     memcpy(&value, (const unsigned char *)src + field->offset, sizeof value);
     snprintf(number, number_cap, "%" PRIu32, value);
@@ -636,6 +695,30 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                         else if (ascii_ieq(val, vl, "gles2")) tmp.renderer = INQ_RENDER_GLES2;
                         else if (ascii_ieq(val, vl, "software")) tmp.renderer = INQ_RENDER_SOFTWARE;
                         else { set_err(err_buf, err_cap, "invalid renderer backend"); return false; }
+                    } else if (ascii_ieq(key, kl, "display_filter")) {
+                        int filter = parse_named_value(val, vl, display_filter_names, INQ_FILTER_XBR + 1);
+                        if (filter < 0) {
+                            set_err(err_buf, err_cap, "invalid display filter"); return false;
+                        }
+                        tmp.display_filter = (enum inq_display_filter)filter;
+                    } else if (ascii_ieq(key, kl, "crt_scanlines")) {
+                        if (!parse_bool_val(val, vl, &tmp.crt_scanlines)) {
+                            set_err(err_buf, err_cap, "invalid CRT scanlines flag"); return false;
+                        }
+                    } else if (ascii_ieq(key, kl, "curved_screen")) {
+                        if (!parse_bool_val(val, vl, &tmp.curved_screen)) {
+                            set_err(err_buf, err_cap, "invalid curved screen flag"); return false;
+                        }
+                    } else if (ascii_ieq(key, kl, "stretch_fill")) {
+                        if (!parse_bool_val(val, vl, &tmp.stretch_fill)) {
+                            set_err(err_buf, err_cap, "invalid stretch fill flag"); return false;
+                        }
+                    } else if (ascii_ieq(key, kl, "borders")) {
+                        int borders = parse_named_value(val, vl, border_mode_names, INQ_BORDERS_OFF + 1);
+                        if (borders < 0) {
+                            set_err(err_buf, err_cap, "invalid border mode"); return false;
+                        }
+                        tmp.borders = (enum inq_border_mode)borders;
                     } else { set_err(err_buf, err_cap, "unknown video setting"); return false; }
                 } else if (sec == SEC_LOCALE) {
                     if (ascii_ieq(key, kl, "language")) {

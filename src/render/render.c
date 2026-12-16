@@ -1,9 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "render.h"
+#include "render/band_pool.h"
+#include "render/display_layout.h"
+#include "render/gl_present.h"
+#include "render/xbr_cpu.h"
 
 #include <stdio.h>
 #include "vfs/vfs.h"
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <SDL.h>
 #include <stdlib.h>
@@ -392,6 +400,12 @@ void inq_sw_fb_destroy(struct inq_sw_fb *fb)
     memset(fb, 0, sizeof *fb);
 }
 
+static inline uint32_t div255_round(uint32_t t)
+{
+    uint32_t u = t + 128u;
+    return (u + (u >> 8)) >> 8;
+}
+
 static void blend_pixel(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa)
 {
     if (sa == 0u) return;
@@ -403,10 +417,10 @@ static void blend_pixel(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_
         return;
     }
     uint32_t inv = 255u - (uint32_t)sa;
-    dst[0] = (uint8_t)(((uint32_t)sr * sa + (uint32_t)dst[0] * inv + 127u) / 255u);
-    dst[1] = (uint8_t)(((uint32_t)sg * sa + (uint32_t)dst[1] * inv + 127u) / 255u);
-    dst[2] = (uint8_t)(((uint32_t)sb * sa + (uint32_t)dst[2] * inv + 127u) / 255u);
-    dst[3] = (uint8_t)((uint32_t)sa + ((uint32_t)dst[3] * inv + 127u) / 255u);
+    dst[0] = (uint8_t)(div255_round((uint32_t)sr * sa + (uint32_t)dst[0] * inv));
+    dst[1] = (uint8_t)(div255_round((uint32_t)sg * sa + (uint32_t)dst[1] * inv));
+    dst[2] = (uint8_t)(div255_round((uint32_t)sb * sa + (uint32_t)dst[2] * inv));
+    dst[3] = (uint8_t)((uint32_t)sa + div255_round((uint32_t)dst[3] * inv));
 }
 
 static void blend_pixel_mode(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb,
@@ -416,20 +430,20 @@ static void blend_pixel_mode(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb,
     switch (mode) {
     case INQ_BLEND_SHADOW_MUL:
         for (unsigned c = 0u; c < 3u; ++c) {
-            uint32_t eff = ((uint32_t)src[c] * sa + 127u) / 255u;
-            dst[c] = (uint8_t)(((uint32_t)dst[c] * (255u - eff) + 127u) / 255u);
+            uint32_t eff = div255_round((uint32_t)src[c] * sa);
+            dst[c] = (uint8_t)(div255_round((uint32_t)dst[c] * (255u - eff)));
         }
         break;
     case INQ_BLEND_PREMUL:
         /* 0x62 assets are authored premultiplied-alpha (including a == 0 additive glow texels); modulate_and_blend scales by tint_a when < 255. */
         for (unsigned c = 0u; c < 4u; ++c) {
-            uint32_t value = src[c] + ((uint32_t)dst[c] * (255u - sa) + 127u) / 255u;
+            uint32_t value = src[c] + div255_round((uint32_t)dst[c] * (255u - sa));
             dst[c] = (uint8_t)(value > 255u ? 255u : value);
         }
         break;
     case INQ_BLEND_ADDITIVE:
         for (unsigned c = 0u; c < 3u; ++c) {
-            uint32_t value = dst[c] + ((uint32_t)src[c] * sa + 127u) / 255u;
+            uint32_t value = dst[c] + div255_round((uint32_t)src[c] * sa);
             dst[c] = (uint8_t)(value > 255u ? 255u : value);
         }
         break;
@@ -441,24 +455,24 @@ static void blend_pixel_mode(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb,
         break;
     case INQ_BLEND_LIGHT_MUL:
         for (unsigned c = 0u; c < 3u; ++c) {
-            uint32_t value = (uint32_t)dst[c] + ((uint32_t)src[c] * dst[c] + 127u) / 255u;
+            uint32_t value = (uint32_t)dst[c] + div255_round((uint32_t)src[c] * dst[c]);
             dst[c] = (uint8_t)(value > 255u ? 255u : value);
         }
         break;
     case INQ_BLEND_ADD_SRCCOLOR:
         for (unsigned c = 0u; c < 3u; ++c) {
-            uint32_t value = (uint32_t)dst[c] + ((uint32_t)src[c] * src[c] + 127u) / 255u;
+            uint32_t value = (uint32_t)dst[c] + div255_round((uint32_t)src[c] * src[c]);
             dst[c] = (uint8_t)(value > 255u ? 255u : value);
         }
         break;
     case INQ_BLEND_MODULATE:
         for (unsigned c = 0u; c < 3u; ++c)
-            dst[c] = (uint8_t)(((uint32_t)src[c] * dst[c] + 127u) / 255u);
+            dst[c] = (uint8_t)(div255_round((uint32_t)src[c] * dst[c]));
         break;
     case INQ_BLEND_SCREEN:
         for (unsigned c = 0u; c < 3u; ++c) {
             uint32_t inv = 255u - src[c];
-            uint32_t value = (uint32_t)src[c] + ((uint32_t)dst[c] * inv + 127u) / 255u;
+            uint32_t value = (uint32_t)src[c] + div255_round((uint32_t)dst[c] * inv);
             dst[c] = (uint8_t)(value > 255u ? 255u : value);
         }
         break;
@@ -478,14 +492,14 @@ static void modulate_and_blend(uint8_t *dst, const uint8_t sp[4],
     if (mode == INQ_BLEND_COLORKEY && sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u)
         return;
     if (mode == INQ_BLEND_PREMUL && a < 255u) {
-        r = (r * a + 127u) / 255u;
-        g = (g * a + 127u) / 255u;
-        b = (b * a + 127u) / 255u;
+        r = div255_round(r * a);
+        g = div255_round(g * a);
+        b = div255_round(b * a);
     }
-    uint8_t tr = (uint8_t)(((uint32_t)sp[0] * r + 127u) / 255u);
-    uint8_t tg = (uint8_t)(((uint32_t)sp[1] * g + 127u) / 255u);
-    uint8_t tb = (uint8_t)(((uint32_t)sp[2] * b + 127u) / 255u);
-    uint8_t ta = (uint8_t)(((uint32_t)sp[3] * a + 127u) / 255u);
+    uint8_t tr = (uint8_t)(div255_round((uint32_t)sp[0] * r));
+    uint8_t tg = (uint8_t)(div255_round((uint32_t)sp[1] * g));
+    uint8_t tb = (uint8_t)(div255_round((uint32_t)sp[2] * b));
+    uint8_t ta = (uint8_t)(div255_round((uint32_t)sp[3] * a));
     blend_pixel_mode(dst, tr, tg, tb, ta, mode);
 }
 
@@ -532,6 +546,90 @@ static inline void blend_white_texel(uint8_t *drow, const uint8_t *sp, enum inq_
         break;
     }
 }
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline uint8x8_t neon_div255(uint16x8_t t)
+{
+    uint16x8_t u = vaddq_u16(t, vdupq_n_u16(128u));
+    return vshrn_n_u16(vaddq_u16(u, vshrq_n_u16(u, 8)), 8);
+}
+
+static inline void neon_alpha_pixels(uint8_t *drow, uint8x8x4_t s, uint8x8_t sa)
+{
+    uint8x8x4_t d = vld4_u8(drow);
+    uint8x8_t inv = vsub_u8(vdup_n_u8(255u), sa);
+    for (unsigned c = 0u; c < 3u; ++c)
+        d.val[c] = neon_div255(vmlal_u8(vmull_u8(s.val[c], sa), d.val[c], inv));
+    d.val[3] = vadd_u8(sa, neon_div255(vmull_u8(d.val[3], inv)));
+    vst4_u8(drow, d);
+}
+
+static void blit_row_alpha_neon(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    for (; px_count >= 8u; px_count -= 8u, drow += 32u, srow += 32u) {
+        uint8x8x4_t s = vld4_u8(srow);
+        uint8x8_t sa = s.val[3];
+        if (vmaxv_u8(sa) == 0u) continue;
+        if (vminv_u8(sa) == 255u) memcpy(drow, srow, 32u);
+        else neon_alpha_pixels(drow, s, sa);
+    }
+    for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
+        blend_pixel(drow, srow[0], srow[1], srow[2], srow[3]);
+}
+
+static void blit_row_colorkey_neon(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    for (; px_count >= 8u; px_count -= 8u, drow += 32u, srow += 32u) {
+        uint8x8x4_t s = vld4_u8(srow);
+        uint8x8_t ck = vand_u8(vand_u8(vcge_u8(s.val[0], vdup_n_u8(248u)),
+                                        vcle_u8(s.val[1], vdup_n_u8(8u))),
+                                vcge_u8(s.val[2], vdup_n_u8(248u)));
+        uint8x8_t sa = vbic_u8(s.val[3], ck);
+        if (vmaxv_u8(sa) == 0u) continue;
+        if (vminv_u8(sa) == 255u) memcpy(drow, srow, 32u);
+        else neon_alpha_pixels(drow, s, sa);
+    }
+    for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
+        blend_white_texel(drow, srow, INQ_BLEND_COLORKEY);
+}
+
+static void blit_row_shadow_mul_neon(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    for (; px_count >= 8u; px_count -= 8u, drow += 32u, srow += 32u) {
+        uint8x8x4_t s = vld4_u8(srow);
+        uint8x8_t sa = s.val[3];
+        if (vmaxv_u8(sa) == 0u) continue;
+        uint8x8x4_t d = vld4_u8(drow);
+        for (unsigned c = 0u; c < 3u; ++c) {
+            uint8x8_t eff = neon_div255(vmull_u8(s.val[c], sa));
+            d.val[c] = neon_div255(vmull_u8(d.val[c], vsub_u8(vdup_n_u8(255u), eff)));
+        }
+        vst4_u8(drow, d);
+    }
+    for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
+        blend_white_texel(drow, srow, INQ_BLEND_SHADOW_MUL);
+}
+
+static void blit_row_premul_neon(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    for (; px_count >= 8u; px_count -= 8u, drow += 32u, srow += 32u) {
+        uint8x8x4_t s = vld4_u8(srow);
+        if (vmaxv_u8(vorr_u8(vorr_u8(s.val[0], s.val[1]),
+                              vorr_u8(s.val[2], s.val[3]))) == 0u) continue;
+        if (vminv_u8(s.val[3]) == 255u) {
+            memcpy(drow, srow, 32u);
+        } else {
+            uint8x8x4_t d = vld4_u8(drow);
+            uint8x8_t inv = vsub_u8(vdup_n_u8(255u), s.val[3]);
+            for (unsigned c = 0u; c < 4u; ++c)
+                d.val[c] = vqadd_u8(s.val[c], neon_div255(vmull_u8(d.val[c], inv)));
+            vst4_u8(drow, d);
+        }
+    }
+    for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
+        blend_white_texel(drow, srow, INQ_BLEND_PREMUL);
+}
+#endif
 
 struct quad_chan_step {
     int64_t step_q;
@@ -592,17 +690,16 @@ static inline void add_lightmap_texel(uint8_t *cell, uint8_t sp_a, uint32_t tint
 {
     uint32_t add = 255u - (uint32_t)sp_a;
     if (add == 0u) return;
-    if (tint_a < 255u) add = (add * tint_a + 127u) / 255u;
+    if (tint_a < 255u) add = div255_round(add * tint_a);
     uint32_t v = (uint32_t)*cell + add;
     *cell = (uint8_t)(v > 255u ? 255u : v);
 }
 
-static uint8_t *create_scene_lightmap(const struct inq_sw_fb *fb, const struct inq_scene *scene)
+static void init_scene_lightmap_band(uint8_t *lm, const struct inq_sw_fb *fb,
+                                     const struct inq_scene *scene, int32_t by0, int32_t by1)
 {
-    size_t lm_sz = (size_t)fb->w * (size_t)fb->h;
-    uint8_t *lm = malloc(lm_sz);
-    if (!lm) return NULL;
-    memset(lm, scene->lightmap_ambient, lm_sz);
+    memset(lm + (size_t)by0 * fb->w, scene->lightmap_ambient,
+           (size_t)(by1 - by0) * fb->w);
     if (scene->has_player_light && scene->player_light_radius > 0 && scene->player_light_peak > 0u) {
         int64_t r = scene->player_light_radius > 2048 ? 2048 : scene->player_light_radius;
         uint64_t r2 = (uint64_t)r * (uint64_t)r;
@@ -611,9 +708,9 @@ static uint8_t *create_scene_lightmap(const struct inq_sw_fb *fb, const struct i
         int64_t px = scene->player_light_x;
         int64_t py = scene->player_light_y;
         int64_t x0 = px - r + 1; if (x0 < 0) x0 = 0;
-        int64_t y0 = py - r + 1; if (y0 < 0) y0 = 0;
+        int64_t y0 = py - r + 1; if (y0 < by0) y0 = by0;
         int64_t x1 = px + r; if (x1 > (int64_t)fb->w) x1 = (int64_t)fb->w;
-        int64_t y1 = py + r; if (y1 > (int64_t)fb->h) y1 = (int64_t)fb->h;
+        int64_t y1 = py + r; if (y1 > by1) y1 = by1;
         for (int64_t y = y0; y < y1; ++y) {
             int64_t dy = y - py;
             uint64_t dy2 = (uint64_t)(dy * dy);
@@ -630,71 +727,93 @@ static uint8_t *create_scene_lightmap(const struct inq_sw_fb *fb, const struct i
             }
         }
     }
-    return lm;
 }
 
-static void apply_scene_lightmap(struct inq_sw_fb *fb, const uint8_t *lm)
+static void apply_scene_lightmap_band(struct inq_sw_fb *fb, const uint8_t *lm,
+                                      int32_t by0, int32_t by1)
 {
-    size_t count = (size_t)fb->w * (size_t)fb->h;
-    for (size_t i = 0u; i < count; ++i) {
-        uint32_t l = lm[i];
+    size_t count = (size_t)(by1 - by0) * fb->w;
+    const uint8_t *lptr = lm + (size_t)by0 * fb->w;
+    uint8_t *dst = fb->rgba + (size_t)by0 * fb->w * 4u;
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; count - i >= 8u; i += 8u) {
+        uint64_t all;
+        memcpy(&all, lptr + i, sizeof all);
+        if (all == UINT64_C(0xffffffffffffffff)) continue;
+        uint8x8x4_t px = vld4_u8(dst + i * 4u);
+        uint8x8_t lv = vld1_u8(lptr + i);
+        for (unsigned c = 0u; c < 3u; ++c) {
+            uint16x8_t u = vmlal_u8(vdupq_n_u16(128u), px.val[c], lv);
+            px.val[c] = vshrn_n_u16(vaddq_u16(u, vshrq_n_u16(u, 8)), 8);
+        }
+        vst4_u8(dst + i * 4u, px);
+    }
+#endif
+    for (; i < count; ++i) {
+        uint32_t l = lptr[i];
         if (l < 255u) {
-            uint8_t *px = fb->rgba + i * 4u;
-            px[0] = (uint8_t)(((uint32_t)px[0] * l + 127u) / 255u);
-            px[1] = (uint8_t)(((uint32_t)px[1] * l + 127u) / 255u);
-            px[2] = (uint8_t)(((uint32_t)px[2] * l + 127u) / 255u);
+            uint8_t *px = dst + i * 4u;
+            for (unsigned c = 0u; c < 3u; ++c)
+                px[c] = (uint8_t)div255_round((uint32_t)px[c] * l);
         }
     }
 }
 
-bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
+struct cmd_bounds {
+    int32_t cx0, cy0, cx1, cy1;
+    struct inq_rect_i32 src;
+    bool valid;
+    bool small_quad;
+};
+
+struct scene_band_job {
+    struct inq_sw_fb *fb;
+    const struct inq_scene *scene;
+    const uint16_t *order;
+    const struct cmd_bounds *bounds;
+    uint8_t *lightmap;
+};
+
+static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
 {
-    if (!fb || !fb->rgba || fb->w == 0u || fb->h == 0u ||
-        fb->w > INQ_RENDER_MAX_DIM || fb->h > INQ_RENDER_MAX_DIM || !scene ||
-        scene->count > INQ_SCENE_MAX_CMDS) {
-        return false;
-    }
-    size_t req = (size_t)fb->w * (size_t)fb->h * 4u;
-    if (fb->size_bytes < req) return false;
-
-    const struct inq_rgba8 cc = scene->clear_color;
-    for (size_t i = 0u; i < req; i += 4u) {
-        fb->rgba[i + 0u] = cc.r;
-        fb->rgba[i + 1u] = cc.g;
-        fb->rgba[i + 2u] = cc.b;
-        fb->rgba[i + 3u] = cc.a;
-    }
-
-    uint16_t order[INQ_SCENE_MAX_CMDS];
-    build_sorted_order(scene, order);
+    struct scene_band_job *job = opaque;
+    struct inq_sw_fb *fb = job->fb;
+    const struct inq_scene *scene = job->scene;
+    const uint16_t *order = job->order;
+    uint8_t *lightmap = job->lightmap;
     size_t fb_stride = (size_t)fb->w * 4u;
-
-    uint8_t *lightmap = scene->use_lightmap ? create_scene_lightmap(fb, scene) : NULL;
-    if (scene->use_lightmap && !lightmap) return false;
+    uint8_t *start = fb->rgba + (size_t)by0 * fb_stride;
+    size_t bytes = (size_t)(by1 - by0) * fb_stride;
+    const struct inq_rgba8 cc = scene->clear_color;
+    if (cc.r == cc.g && cc.g == cc.b && cc.b == cc.a) {
+        memset(start, cc.r, bytes);
+    } else {
+        for (size_t i = 0u; i < bytes; i += 4u) {
+            start[i] = cc.r; start[i + 1u] = cc.g;
+            start[i + 2u] = cc.b; start[i + 3u] = cc.a;
+        }
+    }
+    if (lightmap) init_scene_lightmap_band(lightmap, fb, scene, by0, by1);
     bool lightmap_applied = false;
 
     for (uint32_t k = 0u; k < scene->count; ++k) {
         const struct inq_draw_cmd *cmd = &scene->cmds[order[k]];
         if (lightmap && !lightmap_applied && cmd->layer >= 2u) {
-            apply_scene_lightmap(fb, lightmap);
+            apply_scene_lightmap_band(fb, lightmap, by0, by1);
             lightmap_applied = true;
         }
         if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD && (!lightmap || lightmap_applied)) continue;
+        const struct cmd_bounds *cb = &job->bounds[k];
+        if (!cb->valid || cb->cy1 <= by0 || cb->cy0 >= by1) continue;
+        int64_t cx0 = cb->cx0, cx1 = cb->cx1;
+        int64_t cy0 = cb->cy0 < by0 ? by0 : cb->cy0;
+        int64_t cy1 = cb->cy1 > by1 ? by1 : cb->cy1;
         if (cmd->kind == INQ_DRAW_QUAD) {
             static const unsigned corners[2][3] = {{0u, 1u, 2u}, {1u, 2u, 3u}};
-            if (!quad_sprite_valid(cmd->sprite)) { free(lightmap); return false; }
-            int64_t qmin_x, qmax_x, qmin_y, qmax_y;
-            quad_bounds(cmd->quad, &qmin_x, &qmax_x, &qmin_y, &qmax_y);
-            int64_t cx0 = qmin_x < 0 ? 0 : qmin_x;
-            int64_t cy0 = qmin_y < 0 ? 0 : qmin_y;
-            int64_t cx1 = qmax_x + 1 > (int64_t)fb->w ? (int64_t)fb->w : qmax_x + 1;
-            int64_t cy1 = qmax_y + 1 > (int64_t)fb->h ? (int64_t)fb->h : qmax_y + 1;
-            apply_cmd_clip(cmd, &cx0, &cy0, &cx1, &cy1);
-            if (cx0 >= cx1 || cy0 >= cy1) continue;
-
             uint32_t tex_w = cmd->sprite.w - 1u;
             uint32_t tex_h = cmd->sprite.h - 1u;
-            if (qmax_x - qmin_x <= 65536 && qmax_y - qmin_y <= 65536) {
+            if (cb->small_quad) {
                 bool uniform_color = true;
                 for (unsigned c = 1u; c < 4u; ++c) {
                     if (cmd->corner_color[c].r != cmd->corner_color[0].r ||
@@ -718,7 +837,7 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                     struct quad_chan_step tx;
                     struct quad_chan_step ty;
                     struct quad_chan_step col[4];
-                } tri_lin[2];
+                } tri_lin[2] = {0};
                 for (unsigned t = 0u; t < 2u; ++t) {
                     const int32_t *p0 = &cmd->quad[2u * corners[t][0]];
                     const int32_t *p1 = &cmd->quad[2u * corners[t][1]];
@@ -903,17 +1022,8 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
             }
             continue;
         }
-        if (cmd->dst.w == 0u || cmd->dst.h == 0u) continue;
         int64_t x0 = (int64_t)cmd->dst.x;
         int64_t y0 = (int64_t)cmd->dst.y;
-        int64_t x1 = x0 + (int64_t)cmd->dst.w;
-        int64_t y1 = y0 + (int64_t)cmd->dst.h;
-        int64_t cx0 = (x0 < 0) ? 0 : x0;
-        int64_t cy0 = (y0 < 0) ? 0 : y0;
-        int64_t cx1 = (x1 > (int64_t)fb->w) ? (int64_t)fb->w : x1;
-        int64_t cy1 = (y1 > (int64_t)fb->h) ? (int64_t)fb->h : y1;
-        apply_cmd_clip(cmd, &cx0, &cy0, &cx1, &cy1);
-        if (cx0 >= cx1 || cy0 >= cy1) continue;
 
         if (cmd->kind == INQ_DRAW_RECT) {
             static const uint8_t white_px[4] = {255u, 255u, 255u, 255u};
@@ -926,9 +1036,7 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                 }
             }
         } else if (cmd->kind == INQ_DRAW_SPRITE) {
-            struct inq_rect_i32 src;
-            if (!resolve_sprite_src(&cmd->sprite, &cmd->src, &src))
-                { free(lightmap); return false; }
+            struct inq_rect_i32 src = cb->src;
             if (src.w == cmd->dst.w && src.h == cmd->dst.h) {
                 const bool white_tint = cmd->color.r == 255u && cmd->color.g == 255u &&
                                         cmd->color.b == 255u && cmd->color.a == 255u;
@@ -937,6 +1045,53 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                 const size_t start_sx = cmd->flip_x
                     ? ((size_t)src.x + (size_t)(src.w - 1u) - rx0)
                     : ((size_t)src.x + rx0);
+                if (!cmd->flip_x && white_tint &&
+                    (cmd->blend == INQ_BLEND_ALPHA || cmd->blend == INQ_BLEND_COLORKEY ||
+                     cmd->blend == INQ_BLEND_SHADOW_MUL || cmd->blend == INQ_BLEND_PREMUL)) {
+                    for (int64_t py = cy0; py < cy1; ++py) {
+                        const uint8_t *sp = cmd->sprite.rgba +
+                            ((size_t)src.y + (size_t)(py - y0)) * cmd->sprite.stride_bytes + start_sx * 4u;
+                        uint8_t *d = fb->rgba + (size_t)py * fb_stride + (size_t)cx0 * 4u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                        switch (cmd->blend) {
+                        case INQ_BLEND_ALPHA: blit_row_alpha_neon(d, sp, px_count); break;
+                        case INQ_BLEND_COLORKEY: blit_row_colorkey_neon(d, sp, px_count); break;
+                        case INQ_BLEND_SHADOW_MUL: blit_row_shadow_mul_neon(d, sp, px_count); break;
+                        case INQ_BLEND_PREMUL: blit_row_premul_neon(d, sp, px_count); break;
+                        default: break;
+                        }
+#else
+                        switch (cmd->blend) {
+                        case INQ_BLEND_ALPHA:
+                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+                                blend_pixel(d, sp[0], sp[1], sp[2], sp[3]);
+                            break;
+                        case INQ_BLEND_COLORKEY:
+                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+                                if (!(sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u))
+                                    blend_pixel(d, sp[0], sp[1], sp[2], sp[3]);
+                            break;
+                        case INQ_BLEND_SHADOW_MUL:
+                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+                                if (sp[3] != 0u)
+                                    for (unsigned c = 0u; c < 3u; ++c) {
+                                        uint32_t eff = div255_round((uint32_t)sp[c] * sp[3]);
+                                        d[c] = (uint8_t)div255_round((uint32_t)d[c] * (255u - eff));
+                                    }
+                            break;
+                        case INQ_BLEND_PREMUL:
+                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+                                for (unsigned c = 0u; c < 4u; ++c) {
+                                    uint32_t v = sp[c] + div255_round((uint32_t)d[c] * (255u - sp[3]));
+                                    d[c] = (uint8_t)(v > 255u ? 255u : v);
+                                }
+                            break;
+                        default: break;
+                        }
+#endif
+                    }
+                    continue;
+                }
                 for (int64_t py = cy0; py < cy1; ++py) {
                     uint32_t ty = (uint32_t)src.y + (uint32_t)(py - y0);
                     const uint8_t *srow = cmd->sprite.rgba +
@@ -984,12 +1139,61 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
                     }
                 }
             }
-        } else {
-            { free(lightmap); return false; }
         }
     }
-    if (lightmap && !lightmap_applied) apply_scene_lightmap(fb, lightmap);
-    free(lightmap);
+    if (lightmap && !lightmap_applied) apply_scene_lightmap_band(fb, lightmap, by0, by1);
+}
+
+bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
+{
+    if (!fb || !fb->rgba || fb->w == 0u || fb->h == 0u ||
+        fb->w > INQ_RENDER_MAX_DIM || fb->h > INQ_RENDER_MAX_DIM || !scene ||
+        scene->count > INQ_SCENE_MAX_CMDS) return false;
+    size_t req = (size_t)fb->w * (size_t)fb->h * 4u;
+    if (fb->size_bytes < req) return false;
+    uint16_t order[INQ_SCENE_MAX_CMDS];
+    build_sorted_order(scene, order);
+    struct cmd_bounds bounds[INQ_SCENE_MAX_CMDS] = {0};
+    for (uint32_t k = 0u; k < scene->count; ++k) {
+        const struct inq_draw_cmd *cmd = &scene->cmds[order[k]];
+        struct cmd_bounds *cb = &bounds[k];
+        int64_t x0, y0, x1, y1;
+        if (cmd->kind == INQ_DRAW_QUAD) {
+            if (!quad_sprite_valid(cmd->sprite)) return false;
+            quad_bounds(cmd->quad, &x0, &x1, &y0, &y1);
+            cb->small_quad = x1 - x0 <= 65536 && y1 - y0 <= 65536;
+            ++x1;
+            ++y1;
+        } else if (cmd->kind == INQ_DRAW_RECT || cmd->kind == INQ_DRAW_SPRITE) {
+            if (cmd->kind == INQ_DRAW_SPRITE &&
+                !resolve_sprite_src(&cmd->sprite, &cmd->src, &cb->src)) return false;
+            x0 = cmd->dst.x;
+            y0 = cmd->dst.y;
+            x1 = x0 + (int64_t)cmd->dst.w;
+            y1 = y0 + (int64_t)cmd->dst.h;
+        } else {
+            return false;
+        }
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int64_t)fb->w) x1 = fb->w;
+        if (y1 > (int64_t)fb->h) y1 = fb->h;
+        apply_cmd_clip(cmd, &x0, &y0, &x1, &y1);
+        cb->valid = (cmd->kind == INQ_DRAW_QUAD || (cmd->dst.w > 0u && cmd->dst.h > 0u)) &&
+                    x0 < x1 && y0 < y1;
+        if (cb->valid) {
+            cb->cx0 = (int32_t)x0; cb->cy0 = (int32_t)y0;
+            cb->cx1 = (int32_t)x1; cb->cy1 = (int32_t)y1;
+        }
+    }
+    uint8_t *lightmap = scene->use_lightmap
+        ? inq_band_pool_scratch((size_t)fb->w * fb->h) : NULL;
+    if (scene->use_lightmap && !lightmap) return false;
+    struct scene_band_job job = {fb, scene, order, bounds, lightmap};
+    if (fb->h >= 128u && (scene->count >= 8u || scene->use_lightmap))
+        inq_band_pool_run((int32_t)fb->h, 64, render_scene_band, &job);
+    else
+        render_scene_band(0, (int32_t)fb->h, &job);
     return true;
 }
 
@@ -1014,8 +1218,32 @@ struct inq_renderer {
     struct inq_sw_fb fb;
     SDL_Renderer *sdl_ren;
     SDL_Texture *sdl_tex;
+    SDL_Window *sdl_win;
+    struct inq_gl_presenter *gl_pres;
+    struct inq_display_opts display_opts;
+    bool vsync_hint;
+    const uint8_t *border_px[2];
+    int32_t border_w[2], border_h[2];
+    uint32_t border_gen;
+    bool borders_visible;
+    SDL_Texture *sdl_side_tex[2];
+    int32_t sdl_side_w[2], sdl_side_h[2];
+    uint32_t sdl_side_gen;
+    SDL_Texture *sdl_xbr_tex, *sdl_out_tex;
+    int32_t sdl_out_w, sdl_out_h;
+    enum inq_display_filter sdl_tex_filter;
+    uint8_t *cpu_xbr, *cpu_out;
+    size_t cpu_xbr_cap, cpu_out_cap;
     bool has_presented;
 };
+
+static bool g_vsync_hint = false;
+
+static void set_scale_hint(enum inq_display_filter filter)
+{
+    (void)SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
+                      (filter == INQ_FILTER_SHARP || filter == INQ_FILTER_INTEGER) ? "0" : "1");
+}
 
 static int find_render_driver_index(const char *driver_name)
 {
@@ -1035,6 +1263,7 @@ static bool create_sdl_presenter(SDL_Window *win, int drv_idx, Uint32 flags,
                                  const char *req_name, uint32_t lw, uint32_t lh,
                                  SDL_Renderer **out_ren, SDL_Texture **out_tex)
 {
+    set_scale_hint(INQ_FILTER_LINEAR);
     SDL_Renderer *sr = SDL_CreateRenderer(win, drv_idx, flags);
     if (!sr) return false;
     SDL_RendererInfo info;
@@ -1057,6 +1286,7 @@ static bool create_sdl_presenter(SDL_Window *win, int drv_idx, Uint32 flags,
 
 void inq_renderer_set_vsync_hint(bool enable)
 {
+    g_vsync_hint = enable;
     (void)SDL_SetHint(SDL_HINT_RENDER_VSYNC, enable ? "1" : "0");
 }
 
@@ -1082,20 +1312,24 @@ struct inq_renderer *inq_renderer_create(void *native_sdl_window,
     }
 
     SDL_Window *win = (SDL_Window *)native_sdl_window;
-    if (requested == INQ_RENDER_GLES2) {
-        int gles_idx = find_render_driver_index("opengles2");
-        if (!win || gles_idx < 0 ||
-            !create_sdl_presenter(win, gles_idx, SDL_RENDERER_ACCELERATED,
-                                  "opengles2", lw, lh, &ren->sdl_ren, &ren->sdl_tex)) {
-            inq_sw_fb_destroy(&ren->fb);
-            free(ren);
-            return NULL;
+    ren->display_opts = (struct inq_display_opts){ INQ_FILTER_LINEAR, false, false, false, INQ_BORDERS_TOUCH };
+    ren->vsync_hint = g_vsync_hint;
+    ren->sdl_win = win;
+    ren->sdl_tex_filter = INQ_FILTER_LINEAR;
+    if (!win && requested == INQ_RENDER_GLES2) {
+        inq_renderer_destroy(ren);
+        return NULL;
+    }
+    if (win && requested != INQ_RENDER_SOFTWARE &&
+        (SDL_GetWindowFlags(win) & SDL_WINDOW_OPENGL) != 0u) {
+        ren->gl_pres = inq_gl_present_create(win, &ren->display_opts, ren->vsync_hint);
+        if (ren->gl_pres) {
+            ren->active = INQ_RENDER_GLES2;
+            return ren;
         }
-        ren->active = INQ_RENDER_GLES2;
-        return ren;
     }
 
-    if (requested == INQ_RENDER_AUTO && win) {
+    if (requested != INQ_RENDER_SOFTWARE && win) {
         int gles_idx = find_render_driver_index("opengles2");
         if (gles_idx >= 0 &&
             create_sdl_presenter(win, gles_idx, SDL_RENDERER_ACCELERATED,
@@ -1103,6 +1337,11 @@ struct inq_renderer *inq_renderer_create(void *native_sdl_window,
             ren->active = INQ_RENDER_GLES2;
             return ren;
         }
+    }
+
+    if (requested == INQ_RENDER_GLES2) {
+        inq_renderer_destroy(ren);
+        return NULL;
     }
 
     ren->active = INQ_RENDER_SOFTWARE;
@@ -1121,6 +1360,12 @@ struct inq_renderer *inq_renderer_create(void *native_sdl_window,
 void inq_renderer_destroy(struct inq_renderer *ren)
 {
     if (!ren) return;
+    if (ren->gl_pres) inq_gl_present_destroy(ren->gl_pres);
+    for (int i = 0; i < 2; ++i) if (ren->sdl_side_tex[i]) SDL_DestroyTexture(ren->sdl_side_tex[i]);
+    if (ren->sdl_xbr_tex) SDL_DestroyTexture(ren->sdl_xbr_tex);
+    if (ren->sdl_out_tex) SDL_DestroyTexture(ren->sdl_out_tex);
+    free(ren->cpu_xbr);
+    free(ren->cpu_out);
     if (ren->sdl_tex) SDL_DestroyTexture(ren->sdl_tex);
     if (ren->sdl_ren) SDL_DestroyRenderer(ren->sdl_ren);
     inq_sw_fb_destroy(&ren->fb);
@@ -1137,6 +1382,7 @@ bool inq_renderer_resize(struct inq_renderer *ren, uint32_t logical_w, uint32_t 
     if (!inq_sw_fb_create(&fb, logical_w, logical_h)) return false;
     SDL_Texture *tex = NULL;
     if (ren->sdl_ren) {
+        set_scale_hint(ren->display_opts.filter);
         tex = SDL_CreateTexture(ren->sdl_ren, SDL_PIXELFORMAT_RGBA32,
                                 SDL_TEXTUREACCESS_STREAMING, (int)logical_w, (int)logical_h);
         if (!tex) {
@@ -1149,6 +1395,8 @@ bool inq_renderer_resize(struct inq_renderer *ren, uint32_t logical_w, uint32_t 
     ren->fb = fb;
     ren->sdl_tex = tex;
     if (old_tex) SDL_DestroyTexture(old_tex);
+    if (ren->sdl_xbr_tex) SDL_DestroyTexture(ren->sdl_xbr_tex);
+    ren->sdl_xbr_tex = NULL;
     inq_sw_fb_destroy(&old_fb);
     ren->has_presented = false;
     return true;
@@ -1159,28 +1407,256 @@ enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer 
     return ren ? ren->active : INQ_RENDER_SOFTWARE;
 }
 
+void inq_renderer_set_display_opts(struct inq_renderer *ren, const struct inq_display_opts *opts)
+{
+    if (!ren || !opts) return;
+    ren->display_opts = *opts;
+    if (ren->display_opts.filter < INQ_FILTER_LINEAR || ren->display_opts.filter > INQ_FILTER_XBR)
+        ren->display_opts.filter = INQ_FILTER_LINEAR;
+    if (ren->display_opts.borders < INQ_BORDERS_TOUCH || ren->display_opts.borders > INQ_BORDERS_OFF)
+        ren->display_opts.borders = INQ_BORDERS_TOUCH;
+    if (ren->gl_pres) {
+        inq_gl_present_set_opts(ren->gl_pres, &ren->display_opts);
+        if (ren->display_opts.filter == INQ_FILTER_XBR) (void)inq_gl_present_prepare_xbr(ren->gl_pres);
+    }
+}
+
+void inq_renderer_get_display_opts(const struct inq_renderer *ren, struct inq_display_opts *out)
+{
+    if (ren && out) *out = ren->display_opts;
+}
+
+bool inq_renderer_get_layout(const struct inq_renderer *ren, struct inq_display_layout *out)
+{
+    if (!ren || !out) return false;
+    int ww = (int)ren->fb.w, wh = (int)ren->fb.h, dw, dh;
+    if (ren->sdl_win) SDL_GetWindowSize(ren->sdl_win, &ww, &wh);
+    if (ww <= 0 || wh <= 0) { ww = (int)ren->fb.w; wh = (int)ren->fb.h; }
+    dw = ww; dh = wh;
+    if (ren->gl_pres) SDL_GL_GetDrawableSize(ren->sdl_win, &dw, &dh);
+    else if (ren->sdl_ren && SDL_GetRendererOutputSize(ren->sdl_ren, &dw, &dh) != 0) { dw = ww; dh = wh; }
+    if (dw <= 0 || dh <= 0) { dw = ww; dh = wh; }
+    *out = inq_display_calc_layout(ww, wh, dw, dh, (int32_t)ren->fb.w,
+                                   (int32_t)ren->fb.h, &ren->display_opts);
+    return true;
+}
+
+void inq_renderer_set_side_borders(struct inq_renderer *ren, const uint8_t *left_rgba,
+                                   int32_t lw, int32_t lh, const uint8_t *right_rgba,
+                                   int32_t rw, int32_t rh, uint32_t gen, bool visible)
+{
+    if (!ren) return;
+    ren->border_px[0] = left_rgba; ren->border_px[1] = right_rgba;
+    ren->border_w[0] = lw; ren->border_h[0] = lh;
+    ren->border_w[1] = rw; ren->border_h[1] = rh;
+    ren->border_gen = gen; ren->borders_visible = visible;
+}
+
+bool inq_renderer_is_curve_active(const struct inq_renderer *ren)
+{
+    return ren && ren->display_opts.curved_screen &&
+           (!ren->gl_pres || inq_gl_present_is_curve_active(ren->gl_pres));
+}
+
+bool inq_renderer_is_xbr_gpu_active(const struct inq_renderer *ren)
+{
+    return ren && ren->gl_pres && inq_gl_present_is_xbr_gpu(ren->gl_pres);
+}
+
+static bool reserve_pixels(uint8_t **buf, size_t *cap, int32_t w, int32_t h)
+{
+    if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4u / (size_t)h) return false;
+    size_t n = (size_t)w * (size_t)h * 4u;
+    if (*cap < n) {
+        uint8_t *p = realloc(*buf, n);
+        if (!p) return false;
+        *buf = p; *cap = n;
+    }
+    return true;
+}
+
+static bool prepare_xbr(struct inq_renderer *ren)
+{
+    int32_t w = (int32_t)ren->fb.w, h = (int32_t)ren->fb.h;
+    return reserve_pixels(&ren->cpu_xbr, &ren->cpu_xbr_cap, w * 2, h * 2) &&
+           inq_xbr_scale_rgba(ren->fb.rgba, w, h, ren->cpu_xbr, 2);
+}
+
+struct compose_rect_job {
+    uint8_t *dst;
+    int32_t dw, sw, sh;
+    struct inq_rect_i32 rect;
+    const uint8_t *src;
+    bool linear, curve, scanlines;
+    int64_t x0, x1, y0;
+};
+
+static void compose_rect_band(int32_t by0, int32_t by1, void *opaque)
+{
+    const struct compose_rect_job *ctx = opaque;
+    uint8_t *dst = ctx->dst;
+    int32_t dw = ctx->dw, sw = ctx->sw, sh = ctx->sh;
+    struct inq_rect_i32 rect = ctx->rect;
+    const uint8_t *src = ctx->src;
+    bool linear = ctx->linear, curve = ctx->curve, scanlines = ctx->scanlines;
+    int64_t x0 = ctx->x0, x1 = ctx->x1;
+    for (int64_t y = ctx->y0 + by0; y < ctx->y0 + by1; ++y) for (int64_t x = x0; x < x1; ++x) {
+        double u = ((double)(x - rect.x) + 0.5) / rect.w;
+        double v = ((double)(y - rect.y) + 0.5) / rect.h;
+        if (curve) {
+            double nx = u - 0.5, ny = v - 0.5;
+            double f = 1.0 + INQ_MONITOR_CURVE * (nx * nx + ny * ny);
+            u = 0.5 + nx * f; v = 0.5 + ny * f;
+        }
+        if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue;
+        double sx = u * sw - 0.5, sy = v * sh - 0.5;
+        if (!linear) { sx = u * sw; sy = v * sh; }
+        if (sx < 0.0) sx = 0.0;
+        if (sy < 0.0) sy = 0.0;
+        if (sx > sw - 1) sx = sw - 1;
+        if (sy > sh - 1) sy = sh - 1;
+        int32_t ix = (int32_t)sx, iy = (int32_t)sy;
+        int32_t jx = ix + (ix + 1 < sw), jy = iy + (iy + 1 < sh);
+        double fx = linear ? sx - ix : 0.0, fy = linear ? sy - iy : 0.0;
+        uint8_t *p = dst + ((size_t)y * (size_t)dw + (size_t)x) * 4u;
+        for (int c = 0; c < 3; ++c) {
+            double a = src[((size_t)iy * (size_t)sw + (size_t)ix) * 4u + (size_t)c] * (1.0 - fx) +
+                       src[((size_t)iy * (size_t)sw + (size_t)jx) * 4u + (size_t)c] * fx;
+            double b = src[((size_t)jy * (size_t)sw + (size_t)ix) * 4u + (size_t)c] * (1.0 - fx) +
+                       src[((size_t)jy * (size_t)sw + (size_t)jx) * 4u + (size_t)c] * fx;
+            unsigned value = (unsigned)(a * (1.0 - fy) + b * fy + 0.5);
+            p[c] = (uint8_t)(scanlines && (y & 1) ? value * 217u / 256u : value);
+        }
+        p[3] = 255u;
+    }
+}
+
+static void compose_rect(uint8_t *dst, int32_t dw, int32_t dh, struct inq_rect_i32 rect,
+                         const uint8_t *src, int32_t sw, int32_t sh, bool linear,
+                         bool curve, bool scanlines)
+{
+    if (!src || sw <= 0 || sh <= 0 || !rect.w || !rect.h) return;
+    int64_t x0 = rect.x < 0 ? 0 : rect.x, y0 = rect.y < 0 ? 0 : rect.y;
+    int64_t x1 = (int64_t)rect.x + rect.w, y1 = (int64_t)rect.y + rect.h;
+    if (x1 > dw) x1 = dw;
+    if (y1 > dh) y1 = dh;
+    if (x0 >= x1 || y0 >= y1) return;
+    struct compose_rect_job ctx = {dst, dw, sw, sh, rect, src, linear, curve, scanlines, x0, x1, y0};
+    if (y1 - y0 >= 128)
+        inq_band_pool_run((int32_t)(y1 - y0), 64, compose_rect_band, &ctx);
+    else
+        compose_rect_band(0, (int32_t)(y1 - y0), &ctx);
+
+}
+
+static bool compose_presented_rgba(struct inq_renderer *ren, int32_t out_w, int32_t out_h,
+                                   const struct inq_display_layout *layout, const uint8_t **out_buf)
+{
+    if (!reserve_pixels(&ren->cpu_out, &ren->cpu_out_cap, out_w, out_h)) return false;
+    size_t pixels = (size_t)out_w * (size_t)out_h;
+    memset(ren->cpu_out, 0, pixels * 4u);
+    for (size_t i = 0; i < pixels; ++i) ren->cpu_out[i * 4u + 3u] = 255u;
+    if (layout->borders_visible && ren->borders_visible) {
+        compose_rect(ren->cpu_out, out_w, out_h, layout->left, ren->border_px[0], ren->border_w[0], ren->border_h[0], true, false, false);
+        compose_rect(ren->cpu_out, out_w, out_h, layout->right, ren->border_px[1], ren->border_w[1], ren->border_h[1], true, false, false);
+    }
+    const uint8_t *src = ren->fb.rgba;
+    int32_t w = (int32_t)ren->fb.w, h = (int32_t)ren->fb.h;
+    if (ren->display_opts.filter == INQ_FILTER_XBR) {
+        if (!prepare_xbr(ren)) return false;
+        src = ren->cpu_xbr; w *= 2; h *= 2;
+    }
+    bool linear = ren->display_opts.filter == INQ_FILTER_LINEAR || ren->display_opts.filter == INQ_FILTER_XBR;
+    compose_rect(ren->cpu_out, out_w, out_h, layout->game, src, w, h, linear,
+                 ren->display_opts.curved_screen, ren->display_opts.crt_scanlines);
+    *out_buf = ren->cpu_out;
+    return true;
+}
+
+static SDL_Rect sdl_rect(struct inq_rect_i32 r)
+{
+    SDL_Rect out = { r.x, r.y, (int)r.w, (int)r.h };
+    return out;
+}
+
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene)
 {
     if (!ren || !inq_sw_fb_render_scene(&ren->fb, scene))
         return false;
     ren->has_presented = true;
+    struct inq_display_layout layout;
+    if (!inq_renderer_get_layout(ren, &layout)) return false;
+    if (ren->gl_pres) {
+        inq_gl_present_set_borders(ren->gl_pres, ren->border_px[0], ren->border_w[0], ren->border_h[0],
+                                   ren->border_px[1], ren->border_w[1], ren->border_h[1], ren->border_gen,
+                                   layout.borders_visible && ren->borders_visible);
+        return inq_gl_present_draw(ren->gl_pres, ren->fb.rgba, (int32_t)ren->fb.w, (int32_t)ren->fb.h, &layout);
+    }
     if (ren->sdl_ren && ren->sdl_tex) {
         int out_w = 0, out_h = 0;
         if (SDL_GetRendererOutputSize(ren->sdl_ren, &out_w, &out_h) != 0 ||
             out_w <= 0 || out_h <= 0) {
             return false;
         }
-        struct inq_rect_i32 dst;
-        if (!inq_render_calc_aspect_fit(ren->fb.w, ren->fb.h,
-                                        (uint32_t)out_w, (uint32_t)out_h, &dst)) {
-            return false;
+        if (ren->display_opts.crt_scanlines || ren->display_opts.curved_screen) {
+            const uint8_t *pixels;
+            if (!compose_presented_rgba(ren, out_w, out_h, &layout, &pixels) || out_w > INT32_MAX / 4) return false;
+            if (!ren->sdl_out_tex || ren->sdl_out_w != out_w || ren->sdl_out_h != out_h) {
+                if (ren->sdl_out_tex) SDL_DestroyTexture(ren->sdl_out_tex);
+                set_scale_hint(INQ_FILTER_SHARP);
+                ren->sdl_out_tex = SDL_CreateTexture(ren->sdl_ren, SDL_PIXELFORMAT_RGBA32,
+                                                     SDL_TEXTUREACCESS_STREAMING, out_w, out_h);
+                ren->sdl_out_w = out_w; ren->sdl_out_h = out_h;
+            }
+            if (!ren->sdl_out_tex || SDL_UpdateTexture(ren->sdl_out_tex, NULL, pixels, out_w * 4) != 0 ||
+                SDL_RenderCopy(ren->sdl_ren, ren->sdl_out_tex, NULL, NULL) != 0) return false;
+            SDL_RenderPresent(ren->sdl_ren);
+            return true;
         }
-        if (SDL_UpdateTexture(ren->sdl_tex, NULL, ren->fb.rgba, (int)(ren->fb.w * 4u)) != 0)
-            return false;
-        SDL_Rect sr = { dst.x, dst.y, (int)dst.w, (int)dst.h };
+        if (ren->sdl_tex_filter != ren->display_opts.filter) {
+            set_scale_hint(ren->display_opts.filter);
+            SDL_Texture *tex = SDL_CreateTexture(ren->sdl_ren, SDL_PIXELFORMAT_RGBA32,
+                                                  SDL_TEXTUREACCESS_STREAMING, (int)ren->fb.w, (int)ren->fb.h);
+            if (!tex) return false;
+            SDL_DestroyTexture(ren->sdl_tex); ren->sdl_tex = tex;
+            if (ren->sdl_xbr_tex) SDL_DestroyTexture(ren->sdl_xbr_tex);
+            ren->sdl_xbr_tex = NULL;
+            ren->sdl_tex_filter = ren->display_opts.filter;
+        }
+        SDL_Texture *game = ren->sdl_tex;
+        const uint8_t *pixels = ren->fb.rgba;
+        int pitch = (int)ren->fb.w * 4;
+        if (ren->display_opts.filter == INQ_FILTER_XBR) {
+            if (!prepare_xbr(ren)) return false;
+            if (!ren->sdl_xbr_tex) {
+                set_scale_hint(INQ_FILTER_XBR);
+                ren->sdl_xbr_tex = SDL_CreateTexture(ren->sdl_ren, SDL_PIXELFORMAT_RGBA32,
+                    SDL_TEXTUREACCESS_STREAMING, (int)ren->fb.w * 2, (int)ren->fb.h * 2);
+            }
+            game = ren->sdl_xbr_tex; pixels = ren->cpu_xbr; pitch *= 2;
+        }
+        if (!game || SDL_UpdateTexture(game, NULL, pixels, pitch) != 0) return false;
         SDL_SetRenderDrawColor(ren->sdl_ren, 0, 0, 0, 255);
         if (SDL_RenderClear(ren->sdl_ren) != 0) return false;
-        if (SDL_RenderCopy(ren->sdl_ren, ren->sdl_tex, NULL, &sr) != 0) return false;
+        if (layout.borders_visible && ren->borders_visible) {
+            for (int i = 0; i < 2; ++i) {
+                int32_t w = ren->border_w[i], h = ren->border_h[i];
+                if (!ren->border_px[i] || w <= 0 || h <= 0 || w > INT32_MAX / 4) continue;
+                if (!ren->sdl_side_tex[i] || ren->sdl_side_w[i] != w || ren->sdl_side_h[i] != h) {
+                    if (ren->sdl_side_tex[i]) SDL_DestroyTexture(ren->sdl_side_tex[i]);
+                    set_scale_hint(INQ_FILTER_LINEAR);
+                    ren->sdl_side_tex[i] = SDL_CreateTexture(ren->sdl_ren, SDL_PIXELFORMAT_RGBA32,
+                                                             SDL_TEXTUREACCESS_STREAMING, w, h);
+                    ren->sdl_side_w[i] = w; ren->sdl_side_h[i] = h;
+                }
+                if (!ren->sdl_side_tex[i] || SDL_UpdateTexture(ren->sdl_side_tex[i], NULL, ren->border_px[i], w * 4) != 0) return false;
+                SDL_Rect side = sdl_rect(i == 0 ? layout.left : layout.right);
+                if (side.w > 0 && side.h > 0 && SDL_RenderCopy(ren->sdl_ren, ren->sdl_side_tex[i], NULL, &side) != 0) return false;
+            }
+            ren->sdl_side_gen = ren->border_gen;
+        }
+        SDL_Rect sr = sdl_rect(layout.game);
+        if (SDL_RenderCopy(ren->sdl_ren, game, NULL, &sr) != 0) return false;
         SDL_RenderPresent(ren->sdl_ren);
     }
     return true;
@@ -1270,11 +1746,9 @@ enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
     return INQ_FMT_OK;
 }
 
-bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path)
+static bool write_rgba_ppm(const uint8_t *rgba, uint32_t w, uint32_t h, const char *path)
 {
-    if (!fb || !fb->rgba || !fb->w || !fb->h || !path || !path[0] ||
-        fb->w > SIZE_MAX / 4u / fb->h ||
-        fb->size_bytes < (size_t)fb->w * fb->h * 4u)
+    if (!rgba || !w || !h || !path || !path[0] || w > SIZE_MAX / 4u / h)
         return false;
 
     size_t path_len = strlen(path);
@@ -1283,7 +1757,7 @@ bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path)
     char *tmp_path = malloc(tmp_size);
     if (!tmp_path) return false;
 
-    size_t row_size = (size_t)fb->w * 3u;
+    size_t row_size = (size_t)w * 3u;
     uint8_t *row = malloc(row_size);
     if (!row) {
         free(tmp_path);
@@ -1306,9 +1780,9 @@ bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path)
     }
 
     bool ok = fprintf(fp, "P6\n%u %u\n255\n",
-                      (unsigned)fb->w, (unsigned)fb->h) >= 0;
-    const uint8_t *pixel = fb->rgba;
-    for (uint32_t y = 0u; ok && y < fb->h; ++y) {
+                      (unsigned)w, (unsigned)h) >= 0;
+    const uint8_t *pixel = rgba;
+    for (uint32_t y = 0u; ok && y < h; ++y) {
         for (size_t i = 0u; i < row_size; i += 3u, pixel += 4u) {
             row[i] = pixel[0];
             row[i + 1u] = pixel[1];
@@ -1325,9 +1799,53 @@ bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path)
     return ok;
 }
 
+bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path)
+{
+    if (!fb || !fb->h || fb->w > SIZE_MAX / 4u / fb->h ||
+        fb->size_bytes < (size_t)fb->w * fb->h * 4u)
+        return false;
+    return write_rgba_ppm(fb->rgba, fb->w, fb->h, path);
+}
+
 bool inq_renderer_dump_ppm(const struct inq_renderer *ren, const char *path)
 {
     return ren && path ? inq_sw_fb_write_ppm(&ren->fb, path) : false;
+}
+
+bool inq_renderer_dump_presented_ppm(struct inq_renderer *ren, int32_t out_w,
+                                     int32_t out_h, const char *path)
+{
+    if (!ren || !ren->has_presented || !path || !path[0]) return false;
+
+    struct inq_display_layout layout;
+    inq_renderer_get_layout(ren, &layout);
+    if (ren->gl_pres && ((out_w <= 0 || out_h <= 0) ||
+        (out_w == layout.drawable_w && out_h == layout.drawable_h))) {
+        uint8_t *rgba = NULL;
+        int32_t rw = 0, rh = 0;
+        inq_gl_present_set_borders(ren->gl_pres, ren->border_px[0], ren->border_w[0],
+                                   ren->border_h[0], ren->border_px[1], ren->border_w[1],
+                                   ren->border_h[1], ren->border_gen,
+                                   layout.borders_visible && ren->borders_visible);
+        if (inq_gl_present_readback_rgba(ren->gl_pres, ren->fb.rgba, (int32_t)ren->fb.w,
+                                         (int32_t)ren->fb.h, &layout, &rgba, &rw, &rh) &&
+            rw > 0 && rh > 0) {
+            bool ok = write_rgba_ppm(rgba, (uint32_t)rw, (uint32_t)rh, path);
+            free(rgba);
+            return ok;
+        }
+        free(rgba);
+    }
+
+    int32_t tw = (out_w > 0) ? out_w : (int32_t)ren->fb.w;
+    int32_t th = (out_h > 0) ? out_h : (int32_t)ren->fb.h;
+    if (tw > (int32_t)INQ_RENDER_MAX_DIM) tw = INQ_RENDER_MAX_DIM;
+    if (th > (int32_t)INQ_RENDER_MAX_DIM) th = INQ_RENDER_MAX_DIM;
+    struct inq_display_layout dl = inq_display_calc_layout(tw, th, tw, th,
+        (int32_t)ren->fb.w, (int32_t)ren->fb.h, &ren->display_opts);
+    const uint8_t *buf = NULL;
+    if (!compose_presented_rgba(ren, tw, th, &dl, &buf)) return false;
+    return write_rgba_ppm(buf, (uint32_t)tw, (uint32_t)th, path);
 }
 
 static uint32_t bfi_decode_utf8(const char **text)

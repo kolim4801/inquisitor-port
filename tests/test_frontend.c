@@ -111,7 +111,10 @@ static struct inq_fe_action options_click(struct inq_frontend *fe, int32_t ctrl)
 
 static bool options_equal(const struct inq_fe_options *a, const struct inq_fe_options *b)
 {
-    if (a->width != b->width || a->height != b->height || a->fullscreen != b->fullscreen)
+    if (a->width != b->width || a->height != b->height || a->fullscreen != b->fullscreen ||
+        a->display_filter != b->display_filter || a->crt_scanlines != b->crt_scanlines ||
+        a->curved_screen != b->curved_screen || a->stretch_fill != b->stretch_fill ||
+        a->borders != b->borders)
         return false;
     for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row) {
         if (inq_fe_opt_audio_row_volume(a, row) != inq_fe_opt_audio_row_volume(b, row))
@@ -287,7 +290,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
         const struct inq_rect_i32 preset = inq_fe_opt_video_row_rect(fe, 1, fit);
         const struct inq_rect_i32 fullscreen = inq_fe_opt_video_row_rect(fe, 6, fit);
         uint64_t digests[4];
-        CHECK(inq_fe_opt_video_row_count(fe) == 7);
+        CHECK(inq_fe_opt_video_row_count(fe) == 12);
         CHECK(frame(fe, fb, 1u, digests, 0u));
         CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, preset).kind == INQ_FE_ACT_NONE);
         CHECK(fe->opt_draft.width == 1024u && fe->opt_draft.height == 768u);
@@ -311,7 +314,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     inq_frontend_set_options(fe, &opts);
     CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
     CHECK(fe->screen == INQ_FE_OPTIONS_VIDEO && fe->opt_selected == 6);
-    CHECK(inq_fe_opt_video_row_count(fe) == 8);
+    CHECK(inq_fe_opt_video_row_count(fe) == 13);
     uint32_t width, height;
     bool fullscreen;
     CHECK(inq_fe_opt_video_row_value(fe, 6, &width, &height, &fullscreen));
@@ -336,12 +339,42 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     CHECK(glyphs == 8u);
     uint64_t custom_digest;
     CHECK(frame(fe, fb, 1u, &custom_digest, 0u) && custom_digest != 0u);
+    CHECK(send(fe, INQ_CMD_MENU_NAV, 1, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(send(fe, INQ_CMD_MENU_NAV, 1, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->opt_selected == 8 && fe->opt_scroll > 0);
+    const enum inq_display_filter filters[] = {
+        INQ_FILTER_SHARP, INQ_FILTER_INTEGER, INQ_FILTER_XBR, INQ_FILTER_LINEAR
+    };
+    for (size_t i = 0; i < sizeof filters / sizeof filters[0]; ++i) {
+        CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+        CHECK(fe->opt_draft.display_filter == filters[i]);
+    }
+    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.crt_scanlines);
+    CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.curved_screen);
+    CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.borders == INQ_BORDERS_ART);
+    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE &&
+          fe->opt_draft.borders == INQ_BORDERS_OFF);
+    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE &&
+          fe->opt_draft.borders == INQ_BORDERS_TOUCH);
+    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.stretch_fill);
+    opts.display_filter = INQ_FILTER_SHARP;
+    opts.crt_scanlines = true;
+    opts.curved_screen = true;
+    opts.stretch_fill = true;
+    opts.borders = INQ_BORDERS_ART;
+    struct inq_fe_action action = options_click(fe, 1);
+    CHECK(action.kind == INQ_FE_ACT_OPTIONS_APPLY && options_equal(&action.options, &opts));
+    inq_frontend_get_options(fe, &committed);
+    CHECK(options_equal(&committed, &opts));
+    CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
     CHECK(options_click(fe, 2).kind == INQ_FE_ACT_NONE);
     inq_frontend_get_options(fe, &committed);
     CHECK(options_equal(&committed, &opts));
     inq_fe_options_defaults(&opts);
     CHECK(options_equal(&fe->opt_draft, &opts));
-    struct inq_fe_action action = options_click(fe, 1);
+    action = options_click(fe, 1);
     CHECK(action.kind == INQ_FE_ACT_OPTIONS_APPLY && options_equal(&action.options, &opts));
     CHECK(fe->screen == INQ_FE_OPTIONS && fe->focus_index == 0);
     inq_frontend_get_options(fe, &committed);

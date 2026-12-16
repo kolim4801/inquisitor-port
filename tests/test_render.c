@@ -3,6 +3,7 @@
 #define _XOPEN_SOURCE 700
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +14,12 @@
 #include "core/core.h"
 #include "fmt/fmt_img.h"
 #include "render/render.h"
+#include "render/band_pool.h"
+#include "render/display_layout.h"
+#include "render/xbr_cpu.h"
 #include "sim/world.h"
 #include "ui/world_render.h"
+#include "ui/side_borders.h"
 #include "vfs/vfs.h"
 
 #define CHECK(cond)                                             \
@@ -3771,6 +3776,287 @@ cleanup:
     return result;
 }
 
+static int test_display_layout_and_curve(void)
+{
+    struct inq_display_opts opts = { 0 };
+    opts.filter = INQ_FILTER_LINEAR;
+    opts.borders = INQ_BORDERS_TOUCH;
+    struct inq_display_layout l = inq_display_calc_layout(1920, 1080, 1920, 1080, 800, 600, &opts);
+    CHECK(l.borders_visible && l.game.x == 240 && l.game.y == 0 && l.game.w == 1440 && l.game.h == 1080);
+    CHECK(l.left.x == 0 && l.left.y == 0 && l.left.w == 240 && l.left.h == 1080);
+    CHECK(l.right.x == 1680 && l.right.y == 0 && l.right.w == 240 && l.right.h == 1080);
+    opts.borders = INQ_BORDERS_OFF;
+    l = inq_display_calc_layout(1920, 1080, 1920, 1080, 800, 600, &opts);
+    CHECK(!l.borders_visible && l.left.w == 0 && l.right.w == 0);
+    CHECK(l.game.x == 240 && l.game.y == 0 && l.game.w == 1440 && l.game.h == 1080);
+    opts.stretch_fill = true;
+    l = inq_display_calc_layout(1920, 1080, 1920, 1080, 800, 600, &opts);
+    CHECK(!l.borders_visible && l.game.x == 0 && l.game.y == 0 && l.game.w == 1920 && l.game.h == 1080);
+    opts.stretch_fill = false;
+    opts.filter = INQ_FILTER_INTEGER;
+    l = inq_display_calc_layout(1920, 1200, 1920, 1200, 800, 600, &opts);
+    CHECK(l.game.w == 1600 && l.game.h == 1200);
+    l = inq_display_calc_layout(1920, 1080, 1920, 1080, 800, 600, &opts);
+    CHECK(l.game.w == 800 && l.game.h == 600);
+    opts.filter = INQ_FILTER_LINEAR;
+    opts.curved_screen = true;
+    l = inq_display_calc_layout(1920, 1080, 1920, 1080, 800, 600, &opts);
+    const int points[][2] = { {400, 300}, {200, 150}, {600, 450}, {120, 480} };
+    for (size_t i = 0; i < sizeof points / sizeof points[0]; ++i) {
+        int32_t x, y;
+        CHECK(inq_display_game_to_window(&l, points[i][0], points[i][1], &x, &y));
+        struct inq_display_point p = inq_display_hit_window(&l, x, y);
+        CHECK(p.region == INQ_REGION_GAME && fabs(p.game_x - points[i][0]) <= 1.0 && fabs(p.game_y - points[i][1]) <= 1.0);
+    }
+    struct inq_side_presses held = { 0 };
+    CHECK(!inq_display_mouse_deliver(&held, 1, true, true, INQ_REGION_LEFT));
+    CHECK(!inq_display_mouse_deliver(&held, 1, true, true, INQ_REGION_GAME));
+    CHECK(!inq_display_mouse_deliver(&held, 1, false, true, INQ_REGION_GAME));
+    CHECK(inq_display_mouse_deliver(&held, 1, true, true, INQ_REGION_GAME));
+    CHECK(inq_display_mouse_deliver(&held, 1, false, true, INQ_REGION_LEFT));
+    return 0;
+}
+
+static int test_xbr_cpu_and_side_borders(void)
+{
+    uint8_t src[8 * 8 * 4], dst[16 * 16 * 4] = { 0 };
+    for (size_t i = 0; i < sizeof src; ++i) src[i] = (uint8_t)(i | 1u);
+    CHECK(inq_xbr_scale_rgba(src, 8, 8, dst, 2));
+    for (size_t i = 0; i < sizeof dst; ++i) CHECK(dst[i] != 0);
+    CHECK(!inq_xbr_scale_rgba(src, 8, 8, dst, 4));
+    struct inq_side_borders sb;
+    inq_side_borders_init(&sb);
+    struct inq_border_state st = { 0 };
+    st.game_w = 800; st.game_h = 600; st.border_px_w = 240; st.border_px_h = 1080;
+    const enum inq_border_mode modes[] = { INQ_BORDERS_TOUCH, INQ_BORDERS_ART };
+    const char *forbidden[] = { "INV", "INVENTORY", "JOUR", "JOURNAL", "CHAR", "CHARACTER", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
+        st.mode = modes[m];
+        for (int c = INQ_BORDER_CTX_GAMEPLAY; c <= INQ_BORDER_CTX_FRONTEND; ++c) {
+            st.context = (enum inq_border_context)c;
+            CHECK(inq_side_borders_update(&sb, &st));
+            uint32_t generation = sb.generation;
+            CHECK(inq_side_borders_update(&sb, &st));
+            CHECK(sb.generation == generation);
+            st.paused = !st.paused;
+            CHECK(inq_side_borders_update(&sb, &st));
+            CHECK(sb.generation == generation + 1u);
+            for (int side = INQ_REGION_LEFT; side <= INQ_REGION_RIGHT; ++side) {
+                enum inq_display_region region = (enum inq_display_region)side;
+                for (size_t i = 0; i < inq_side_borders_button_count(&sb, region); ++i) {
+                    const struct inq_border_button *b = inq_side_borders_button_at(&sb, region, i);
+                    CHECK(b != NULL);
+                    for (size_t j = 0; j < sizeof forbidden / sizeof forbidden[0]; ++j)
+                        CHECK(strcmp(b->label, forbidden[j]) != 0);
+                }
+            }
+        }
+    }
+    st.mode = INQ_BORDERS_TOUCH; st.context = INQ_BORDER_CTX_GAMEPLAY;
+    CHECK(inq_side_borders_update(&sb, &st));
+    enum inq_border_action action; bool changed; int8_t dx, dy;
+    CHECK(inq_side_borders_pointer_touch(&sb, 1, 2, INQ_REGION_LEFT, sb.stick_cx + sb.stick_radius / 2.0, sb.stick_cy, INQ_BORDER_TOUCH_DOWN, &action, &changed, &dx, &dy));
+    CHECK(sb.stick_active && dx == 1 && dy == 0 && changed);
+    CHECK(inq_side_borders_pointer_touch(&sb, 1, 2, INQ_REGION_OUTSIDE, -25.0, sb.stick_cy - 30.0, INQ_BORDER_TOUCH_MOVE, &action, &changed, &dx, &dy));
+    CHECK(inq_side_borders_pointer_touch(&sb, 1, 2, INQ_REGION_OUTSIDE, -25.0, sb.stick_cy - 30.0, INQ_BORDER_TOUCH_UP, &action, &changed, &dx, &dy));
+    CHECK(!sb.stick_active && dx == 0 && dy == 0 && changed);
+    const struct inq_border_button *pause = NULL;
+    for (size_t i = 0; i < inq_side_borders_button_count(&sb, INQ_REGION_LEFT); ++i) {
+        const struct inq_border_button *b = inq_side_borders_button_at(&sb, INQ_REGION_LEFT, i);
+        if (strcmp(b->label, "PAUSE") == 0) pause = b;
+    }
+    CHECK(pause != NULL);
+    double x = pause->x + pause->w / 2.0, y = pause->y + pause->h / 2.0;
+    CHECK(inq_side_borders_pointer_touch(&sb, 1, 2, INQ_REGION_LEFT, x, y, INQ_BORDER_TOUCH_DOWN, &action, &changed, &dx, &dy));
+    CHECK(inq_side_borders_pointer_touch(&sb, 1, 2, INQ_REGION_LEFT, x, y, INQ_BORDER_TOUCH_UP, &action, &changed, &dx, &dy));
+    CHECK(action == INQ_BORDER_ACT_TOGGLE_PAUSE);
+    inq_side_borders_destroy(&sb);
+    return 0;
+}
+
+static int test_render_digest_invariance_and_dump_presented(void)
+{
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    CHECK(scene != NULL);
+    inq_scene_init(scene, (struct inq_rgba8){ 12u, 34u, 56u, 255u });
+    CHECK(inq_scene_push_rect(scene, 0u, 0, (struct inq_rect_i32){ 0, 0, 40u, 40u }, (struct inq_rgba8){ 200u, 100u, 50u, 255u }));
+    struct inq_renderer *ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 800u, 600u);
+    CHECK(ren != NULL && inq_renderer_present(ren, scene));
+    uint64_t baseline_digest = inq_renderer_last_digest(ren);
+    const enum inq_display_filter filters[] = { INQ_FILTER_LINEAR, INQ_FILTER_SHARP, INQ_FILTER_INTEGER, INQ_FILTER_XBR };
+    const enum inq_border_mode borders[] = { INQ_BORDERS_TOUCH, INQ_BORDERS_ART, INQ_BORDERS_OFF };
+    struct inq_display_opts opts;
+    inq_renderer_get_display_opts(ren, &opts);
+    opts.crt_scanlines = true; opts.curved_screen = true; opts.stretch_fill = true;
+    for (size_t i = 0; i < sizeof filters / sizeof filters[0]; ++i) {
+        opts.filter = filters[i];
+        for (size_t j = 0; j < sizeof borders / sizeof borders[0]; ++j) {
+            opts.borders = borders[j];
+            inq_renderer_set_display_opts(ren, &opts);
+            CHECK(inq_renderer_present(ren, scene));
+            CHECK(inq_renderer_last_digest(ren) == baseline_digest);
+        }
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    if (is_disallowed_tmp(tmpdir)) tmpdir = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/tmp";
+    char tmp_path[4096];
+    int len = snprintf(tmp_path, sizeof tmp_path, "%s/inq_test_presented_%lld.ppm", tmpdir, (long long)getpid());
+    CHECK(len >= 0 && (size_t)len < sizeof tmp_path);
+    CHECK(inq_renderer_dump_presented_ppm(ren, 1280, 720, tmp_path));
+    const char hdr[] = "P6\n1280 720\n255\n";
+    char actual[sizeof hdr - 1u];
+    FILE *fp = fopen(tmp_path, "rb");
+    CHECK(fp != NULL && fread(actual, 1u, sizeof actual, fp) == sizeof actual);
+    CHECK(memcmp(actual, hdr, sizeof actual) == 0);
+    CHECK(fseek(fp, 0, SEEK_END) == 0 && ftell(fp) == (long)(strlen(hdr) + 1280u * 720u * 3u));
+    CHECK(fclose(fp) == 0 && remove(tmp_path) == 0);
+    inq_renderer_destroy(ren);
+    free(scene);
+    return 0;
+}
+
+static int test_band_pool_and_parallel_determinism(uint64_t *render_digest)
+{
+    for (uint32_t t = 0u; t <= 65535u; ++t) {
+        uint32_t u = t + 128u;
+        CHECK(((u + (u >> 8)) >> 8) == (t + 127u) / 255u);
+    }
+
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    CHECK(scene != NULL);
+    uint8_t texels[64u * 64u * 4u];
+    for (size_t i = 0; i < 64u * 64u; ++i) {
+        texels[i * 4u] = (uint8_t)(i * 13u);
+        texels[i * 4u + 1u] = (uint8_t)(i * 7u);
+        texels[i * 4u + 2u] = (uint8_t)(i * 3u);
+        texels[i * 4u + 3u] = (uint8_t)(i * 11u);
+    }
+    struct inq_surface_view sprite = { texels, 64u, 64u, 256u };
+    uint8_t wide_texels[4u][69u * 40u * 4u];
+    const enum inq_blend_mode wide_blends[] = { INQ_BLEND_ALPHA, INQ_BLEND_COLORKEY,
+        INQ_BLEND_SHADOW_MUL, INQ_BLEND_PREMUL };
+    for (size_t mode = 0; mode < 4u; ++mode) {
+        for (size_t y = 0; y < 40u; ++y) {
+            for (size_t x = 0; x < 69u; ++x) {
+                uint8_t *px = &wide_texels[mode][(y * 69u + x) * 4u];
+                px[0] = (uint8_t)(x * 17u + y * 3u);
+                px[1] = (uint8_t)(x * 7u + y * 11u);
+                px[2] = (uint8_t)(x * 5u + y * 19u);
+                px[3] = y % 3u == 0u ? 0u : y % 3u == 1u ? 255u : (uint8_t)(1u + (x * 13u + y) % 254u);
+                if (mode == 1u && x % 3u == 0u) {
+                    px[0] = 252u; px[1] = 4u; px[2] = 250u;
+                } else if (mode == 3u && y % 3u == 0u) {
+                    px[0] = px[1] = px[2] = 0u;
+                } else if (mode == 3u && y % 3u == 2u) {
+                    px[0] = 255u;
+                }
+            }
+        }
+    }
+    const struct inq_rect_i32 full = { 0, 0, 0u, 0u };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    const struct inq_rgba8 colors[4] = {
+        { 255u, 80u, 40u, 255u }, { 40u, 255u, 80u, 220u },
+        { 80u, 40u, 255u, 200u }, { 255u, 255u, 120u, 255u }
+    };
+    const int32_t quad1[8] = { 20, 140, 400, 140, 20, 360, 400, 360 };
+    const int32_t quad2[8] = { 410, 140, 760, 155, 420, 345, 770, 360 };
+    inq_scene_init(scene, (struct inq_rgba8){ 21u, 37u, 53u, 255u });
+    inq_scene_set_lightmap(scene, 110u, true, 390, 290, 180, 120u);
+    CHECK(inq_scene_push_quad(scene, 0u, 0, sprite, quad1, colors));
+    CHECK(inq_scene_push_quad(scene, 0u, 1, sprite, quad2, colors));
+    CHECK(inq_scene_push_rect(scene, 0u, 2, (struct inq_rect_i32){ 100, 145, 300u, 170u },
+                              (struct inq_rgba8){ 70u, 90u, 160u, 130u }));
+    CHECK(inq_scene_push_rect(scene, 1u, 3, (struct inq_rect_i32){ 350, 295, 200u, 160u },
+                              (struct inq_rgba8){ 190u, 40u, 100u, 170u }));
+    const enum inq_blend_mode blends[] = { INQ_BLEND_ALPHA, INQ_BLEND_COLORKEY,
+        INQ_BLEND_ADDITIVE, INQ_BLEND_SHADOW_MUL, INQ_BLEND_LIGHTMAP_ADD };
+    for (size_t i = 0; i < sizeof blends / sizeof blends[0]; ++i) {
+        struct inq_rect_i32 dst = { 80 + (int32_t)i * 110, 125 + (int32_t)i * 45,
+                                    i < 2u ? 64u : 130u, i < 2u ? 64u : 160u };
+        CHECK(inq_scene_push_sprite(scene, 0u, (int32_t)(10u + i), sprite, full, dst, white, i >= 2u));
+        inq_scene_set_last_blend(scene, blends[i]);
+    }
+    for (int32_t i = 0; i < 3; ++i) {
+        CHECK(inq_scene_push_sprite(scene, (uint8_t)(2 + i % 2), i, sprite, full,
+                                    (struct inq_rect_i32){ 650, 120 + i * 150, 100u, 90u }, white, false));
+    }
+    for (size_t i = 0; i < 4u; ++i) {
+        struct inq_surface_view wide = { wide_texels[i], 69u, 40u, 69u * 4u };
+        CHECK(inq_scene_push_sprite(scene, 3u, (int32_t)(10u + i), wide, full,
+                                    (struct inq_rect_i32){ 40 + (int32_t)i * 100, 135, 69u, 40u }, white, false));
+        inq_scene_set_last_blend(scene, wide_blends[i]);
+    }
+    struct inq_sw_fb fb1 = { 0 }, fb4 = { 0 };
+    CHECK(inq_sw_fb_create(&fb1, 800u, 600u));
+    CHECK(inq_sw_fb_create(&fb4, 800u, 600u));
+    inq_band_pool_set_threads(1);
+    CHECK(inq_sw_fb_render_scene(&fb1, scene));
+    uint64_t digest1 = inq_sw_fb_digest(&fb1);
+    inq_band_pool_set_threads(4);
+    CHECK(inq_sw_fb_render_scene(&fb4, scene));
+    uint64_t digest4 = inq_sw_fb_digest(&fb4);
+    CHECK(digest1 != 0u && digest1 == digest4);
+    CHECK(memcmp(fb1.rgba, fb4.rgba, fb1.size_bytes) == 0);
+    *render_digest = digest1;
+
+    size_t src_size = 320u * 240u * 4u, dst_size = 640u * 480u * 4u;
+    uint8_t *src = malloc(src_size), *out1 = malloc(dst_size), *out4 = malloc(dst_size);
+    CHECK(src != NULL && out1 != NULL && out4 != NULL);
+    for (size_t i = 0; i < src_size; ++i) src[i] = (uint8_t)(i * 37u + i / 127u);
+    inq_band_pool_set_threads(1);
+    CHECK(inq_xbr_scale_rgba(src, 320, 240, out1, 2));
+    inq_band_pool_set_threads(4);
+    CHECK(inq_xbr_scale_rgba(src, 320, 240, out4, 2));
+    CHECK(memcmp(out1, out4, dst_size) == 0);
+    free(src); free(out1); free(out4);
+
+    struct inq_renderer *ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 800u, 600u);
+    CHECK(ren != NULL);
+    struct inq_display_opts opts;
+    inq_renderer_get_display_opts(ren, &opts);
+    opts.filter = INQ_FILTER_LINEAR; opts.crt_scanlines = true;
+    opts.curved_screen = true; opts.borders = INQ_BORDERS_TOUCH;
+    inq_renderer_set_display_opts(ren, &opts);
+    struct inq_side_borders sb;
+    inq_side_borders_init(&sb);
+    struct inq_border_state st = { 0 };
+    st.mode = INQ_BORDERS_TOUCH; st.context = INQ_BORDER_CTX_GAMEPLAY;
+    st.game_w = 800; st.game_h = 600; st.border_px_w = 160; st.border_px_h = 720;
+    st.display_opts = opts;
+    CHECK(inq_side_borders_update(&sb, &st));
+    inq_renderer_set_side_borders(ren, sb.left_rgba, sb.panel_w, sb.panel_h,
+                                  sb.right_rgba, sb.panel_w, sb.panel_h, sb.generation, true);
+    const char *tmpdir = getenv("TMPDIR");
+    if (is_disallowed_tmp(tmpdir)) tmpdir = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/tmp";
+    char path1[4096], path4[4096];
+    int n1 = snprintf(path1, sizeof path1, "%s/inq_band_1_%lld.ppm", tmpdir, (long long)getpid());
+    int n4 = snprintf(path4, sizeof path4, "%s/inq_band_4_%lld.ppm", tmpdir, (long long)getpid());
+    CHECK(n1 >= 0 && (size_t)n1 < sizeof path1 && n4 >= 0 && (size_t)n4 < sizeof path4);
+    inq_band_pool_set_threads(1);
+    CHECK(inq_renderer_present(ren, scene));
+    CHECK(inq_renderer_dump_presented_ppm(ren, 1280, 720, path1));
+    inq_band_pool_set_threads(4);
+    CHECK(inq_renderer_present(ren, scene));
+    CHECK(inq_renderer_dump_presented_ppm(ren, 1280, 720, path4));
+    FILE *f1 = fopen(path1, "rb"), *f4 = fopen(path4, "rb");
+    CHECK(f1 != NULL && f4 != NULL);
+    int c1, c4;
+    do {
+        c1 = fgetc(f1); c4 = fgetc(f4);
+        CHECK(c1 == c4);
+    } while (c1 != EOF);
+    CHECK(!ferror(f1) && !ferror(f4));
+    CHECK(fclose(f1) == 0 && fclose(f4) == 0);
+    CHECK(remove(path1) == 0 && remove(path4) == 0);
+    inq_side_borders_destroy(&sb);
+    inq_renderer_destroy(ren);
+    inq_sw_fb_destroy(&fb1); inq_sw_fb_destroy(&fb4);
+    free(scene);
+    inq_band_pool_set_threads(0);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(strcmp(inq_render_name(), "render") == 0);
@@ -3902,6 +4188,9 @@ int main(void)
     inq_renderer_destroy(ren);
     free(s1);
     free(s2);
+    CHECK(test_display_layout_and_curve() == 0);
+    CHECK(test_xbr_cpu_and_side_borders() == 0);
+    CHECK(test_render_digest_invariance_and_dump_presented() == 0);
     CHECK(test_vfs_image_pipeline() == 0);
     CHECK(test_quad_rasterizer() == 0);
     CHECK(test_ppm_and_bfi_text() == 0);
@@ -3916,6 +4205,8 @@ int main(void)
     CHECK(test_l503_modal_visual_fixes() == 0);
     CHECK(test_npc_combat_flyer_and_pill_layout() == 0);
     CHECK(test_v3_render_quad_blend_lightmap() == 0);
-    printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)d_ren);
+    uint64_t render_digest = 0u;
+    CHECK(test_band_pool_and_parallel_determinism(&render_digest) == 0);
+    printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)render_digest);
     return 0;
 }

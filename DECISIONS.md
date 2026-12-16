@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | D-001 | Binding | Implement in a clean room from prose specifications in `docs/formats/*.md`. |
 | D-002 | Binding | Preserve strict 1:1 Classic Mode parity against the owner's GOG v1.10.18 EN baseline. OWN-1 EN was fulfilled on 2026-11-26. CZ, FR, and ES are tracked under OWN-3. |
-| D-003 | Binding, owner-approved 2026-11-26 | Approved additions are limited to D-003a through D-003d below. Record prior owner approval here for any further addition. |
+| D-003 | Binding, owner-approved 2026-11-26 | Approved additions are limited to D-003a through D-003e below. Record prior owner approval here for any further addition. |
 | D-004 | Binding | Single-player only, with no networking stack. |
 | D-005 | Binding | Pure C11, SDL2, CMake with Ninja, and Linux `x86_64` and `aarch64`. No C++ or Python. |
 | D-006 | Binding | Use storage-backed builds in `build/` or `/srv/storage/tmp`. Set `TMPDIR=/srv/storage/tmp` and never build in `/tmp`. |
@@ -29,3 +29,8 @@
   4. Magic Find, Relics, Class Sets, socketed *Consecration Seals* (Runewords via Smithing), and *Alchemical Cube* transmutation.
   5. *Uber Inquisition Trials*, with Sealed Indictments and multi-boss Pinnacle Trials.
   6. Cross-class Shared Stash, Holy Grail Codex, a `/players 1..8` scaling knob, Hardcore *Iron Inquisitor* with Hall of Martyrs, Prestige Ranks, and deterministic shareable seeds (`seed=0x...`).
+- **D-003e** — Binding, owner-approved 2026-12-16: JA2-matching display styles Linear, Sharp Pixel, Integer Sharp, Hyllian xBR Lv2 No Blend, CRT Scanlines, and Curved CRT monitor curvature; Aspect Fit and Stretch Fill; fitted gothic 4:3 side borders with ergonomic zero-duplicate touch controls; and a public open-source GitHub release at `kolim4801/inquisitor-port`.
+
+## D-009 addendum
+
+Hyllian's `xbr-lv2-noblend.glsl` is MIT licensed, Copyright 2011-2016 Hyllian, approximately 8.5 KiB of text source, and GPL-3.0-compatible. It introduces no external runtime library or static LGPL linkage. SDL2 uses the zlib license; optional Ogg/Vorbis/Vorbisfile use BSD-3-Clause; optional FFmpeg libraries use LGPL-2.1-or-later and are linked dynamically only when `INQ_STATIC_LINK=OFF`. Dependency binary sizes depend on the target distribution and build; no codec libraries are bundled in release packages.

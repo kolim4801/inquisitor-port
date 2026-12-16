@@ -1366,6 +1366,7 @@ static uint64_t g_sdl_epoch = 0u;
 struct inq_window {
     SDL_Window *sdl_win;
     Uint32 sdl_id;
+    bool has_gl;
     bool close_requested;
     bool damaged;
     bool destroy_pending;
@@ -1483,17 +1484,45 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
     if (!g_plat_init || !g_sdl_init || width == 0u || height == 0u ||
         width > (uint32_t)INT_MAX || height > (uint32_t)INT_MAX)
         return NULL;
-    Uint32 flags = SDL_WINDOW_SHOWN | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
-    SDL_Window *sw = SDL_CreateWindow(title ? title : "Inquisitor",
-                                      SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                      (int)width, (int)height, flags);
+    Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                   (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+    const char *drv = SDL_GetCurrentVideoDriver();
+    bool dummy = drv && strcmp(drv, "dummy") == 0;
+    bool has_gl = false;
+    SDL_Window *sw = NULL;
+    if (!dummy) {
+        int i;
+        for (i = 0; i < 3 && !sw; ++i) {
+            SDL_GL_ResetAttributes();
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, i < 2 ? SDL_GL_CONTEXT_PROFILE_ES : 0);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, i == 0 ? 3 : 2);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, i == 2 ? 1 : 0);
+            SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+            sw = SDL_CreateWindow(title ? title : "Inquisitor", SDL_WINDOWPOS_CENTERED,
+                                  SDL_WINDOWPOS_CENTERED, (int)width, (int)height,
+                                  flags | SDL_WINDOW_OPENGL);
+            if (sw) {
+                SDL_GLContext ctx = SDL_GL_CreateContext(sw);
+                if (ctx) SDL_GL_DeleteContext(ctx);
+                else { SDL_DestroyWindow(sw); sw = NULL; }
+            }
+        }
+        has_gl = sw != NULL;
+    }
+    if (!sw) {
+        SDL_GL_ResetAttributes();
+        sw = SDL_CreateWindow(title ? title : "Inquisitor", SDL_WINDOWPOS_CENTERED,
+                              SDL_WINDOWPOS_CENTERED, (int)width, (int)height, flags);
+    }
     if (!sw) return NULL;
+    if (!fullscreen) SDL_SetWindowMinimumSize(sw, 640, 480);
     struct inq_window *win = calloc(1u, sizeof *win);
     if (!win) {
         SDL_DestroyWindow(sw);
         return NULL;
     }
     win->sdl_win = sw;
+    win->has_gl = has_gl;
     win->sdl_id = SDL_GetWindowID(sw);
     win->prev = NULL;
     win->next = g_win_head;
@@ -1550,6 +1579,87 @@ bool inq_window_get_size(const struct inq_window *win, uint32_t *out_w, uint32_t
     *out_w = (uint32_t)w;
     *out_h = (uint32_t)h;
     return true;
+}
+
+bool inq_window_has_gl(const struct inq_window *win)
+{
+    return win && !win->destroy_pending && win->sdl_win && win->has_gl;
+}
+
+bool inq_window_get_drawable_size(const struct inq_window *win, uint32_t *out_w, uint32_t *out_h)
+{
+    int w, h;
+    if (!win || win->destroy_pending || !win->sdl_win || !out_w || !out_h) return false;
+    if (win->has_gl) SDL_GL_GetDrawableSize(win->sdl_win, &w, &h);
+    else SDL_GetWindowSize(win->sdl_win, &w, &h);
+    if (w <= 0 || h <= 0) return false;
+    *out_w = (uint32_t)w; *out_h = (uint32_t)h;
+    return true;
+}
+
+bool inq_platform_extract_pointer_event(const void *sdl_event_ptr,
+                                        struct inq_pointer_ev *out)
+{
+    const SDL_Event *ev = sdl_event_ptr;
+    if (!out) return false;
+    *out = (struct inq_pointer_ev){0};
+    if (!ev) return false;
+    switch (ev->type) {
+    case SDL_MOUSEMOTION:
+        out->kind = INQ_PTR_MOUSE_MOVE;
+        out->is_synthetic = ev->motion.which == SDL_TOUCH_MOUSEID;
+        out->x = ev->motion.x;
+        out->y = ev->motion.y;
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+        out->kind = ev->type == SDL_MOUSEBUTTONDOWN ? INQ_PTR_MOUSE_DOWN : INQ_PTR_MOUSE_UP;
+        out->is_synthetic = ev->button.which == SDL_TOUCH_MOUSEID;
+        out->button = ev->button.button;
+        out->shift = (SDL_GetModState() & KMOD_SHIFT) != 0;
+        out->x = ev->button.x;
+        out->y = ev->button.y;
+        break;
+    case SDL_FINGERDOWN:
+    case SDL_FINGERMOTION:
+    case SDL_FINGERUP:
+        out->kind = ev->type == SDL_FINGERDOWN ? INQ_PTR_TOUCH_DOWN :
+                    ev->type == SDL_FINGERMOTION ? INQ_PTR_TOUCH_MOVE : INQ_PTR_TOUCH_UP;
+        out->is_synthetic = ev->tfinger.touchId == SDL_MOUSE_TOUCHID;
+        out->nx = ev->tfinger.x;
+        out->ny = ev->tfinger.y;
+        out->touch_id = (int64_t)ev->tfinger.touchId;
+        out->finger_id = (int64_t)ev->tfinger.fingerId;
+        break;
+    case SDL_WINDOWEVENT:
+        if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+            ev->window.event == SDL_WINDOWEVENT_MINIMIZED ||
+            ev->window.event == SDL_WINDOWEVENT_HIDDEN)
+            out->kind = INQ_PTR_FOCUS_LOST;
+        break;
+    default:
+        break;
+    }
+    return out->kind != INQ_PTR_NONE;
+}
+
+enum inq_display_hotkey inq_platform_display_hotkey(const void *sdl_event_ptr)
+{
+    const SDL_Event *ev = sdl_event_ptr;
+    SDL_Keymod mod;
+    SDL_Keycode key;
+    if (!ev || ev->type != SDL_KEYDOWN || ev->key.repeat) return INQ_HOTKEY_NONE;
+    mod = (SDL_Keymod)(ev->key.keysym.mod & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT));
+    key = ev->key.keysym.sym;
+    if (key == SDLK_F11) {
+        if (mod == KMOD_NONE) return INQ_HOTKEY_TOGGLE_FULLSCREEN;
+        if ((mod & KMOD_SHIFT) && !(mod & (KMOD_CTRL | KMOD_ALT))) return INQ_HOTKEY_CYCLE_STYLE;
+        if ((mod & KMOD_CTRL) && !(mod & (KMOD_SHIFT | KMOD_ALT))) return INQ_HOTKEY_TOGGLE_STRETCH;
+        if ((mod & KMOD_ALT) && !(mod & (KMOD_SHIFT | KMOD_CTRL))) return INQ_HOTKEY_CYCLE_BORDERS;
+    }
+    if ((mod & KMOD_ALT) && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) return INQ_HOTKEY_TOGGLE_FULLSCREEN;
+    if (key == SDLK_F12 && mod == KMOD_NONE) return INQ_HOTKEY_SCREENSHOT;
+    return INQ_HOTKEY_NONE;
 }
 
 void *inq_window_native_handle(struct inq_window *win)

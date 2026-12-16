@@ -24,13 +24,21 @@ static bool options_subscreen(enum inq_fe_screen screen)
     return screen >= INQ_FE_OPTIONS_VIDEO && screen <= INQ_FE_OPTIONS_CONTROLS;
 }
 
+static void keep_option_row_visible(struct inq_frontend *fe, int32_t visible_rows)
+{
+    if (fe->opt_selected < fe->opt_scroll)
+        fe->opt_scroll = fe->opt_selected;
+    else if (fe->opt_selected >= fe->opt_scroll + visible_rows)
+        fe->opt_scroll = fe->opt_selected - visible_rows + 1;
+}
+
 static void reset_options_draft(struct inq_frontend *fe, enum inq_fe_screen screen)
 {
     fe->opt_draft = fe->options;
     fe->opt_selected = 0;
     fe->opt_scroll = 0;
     if (screen == INQ_FE_OPTIONS_VIDEO) {
-        int32_t resolutions = inq_fe_opt_video_row_count(fe) - 1;
+        int32_t resolutions = inq_fe_opt_video_row_count(fe) - FE_OPT_VIDEO_DISPLAY_ROWS - 1;
         for (int32_t row = 0; row < resolutions; ++row) {
             uint32_t width = 0, height = 0;
             if (inq_fe_opt_video_row_value(fe, row, &width, &height, NULL) &&
@@ -39,6 +47,7 @@ static void reset_options_draft(struct inq_frontend *fe, enum inq_fe_screen scre
                 break;
             }
         }
+        keep_option_row_visible(fe, FE_OPT_VIDEO_VISIBLE);
     }
 }
 
@@ -841,6 +850,7 @@ uint32_t inq_fe_opt_audio_row_volume(const struct inq_fe_options *opts, int32_t 
 
 static uint32_t *audio_row_volume(struct inq_fe_options *opts, int32_t row)
 {
+    if (row < 0 || row >= FE_OPT_AUDIO_COUNT) return NULL;
     return (uint32_t *)((unsigned char *)opts + audio_volume_offsets[row]);
 }
 
@@ -849,6 +859,8 @@ void inq_fe_options_defaults(struct inq_fe_options *out)
     if (out) {
         *out = (struct inq_fe_options){
             .width = 800, .height = 600, .fullscreen = false,
+            .display_filter = INQ_FILTER_LINEAR, .crt_scanlines = false,
+            .curved_screen = false, .stretch_fill = false, .borders = INQ_BORDERS_TOUCH,
             .master_volume = 80, .music_volume = 70, .sfx_volume = 80,
             .ambient_volume = 100u, .ambient_ogg_volume = 100u, .player_volume = 100u,
             .npc_volume = 100u, .other_volume = 100u, .ui_volume = 100u
@@ -870,6 +882,10 @@ void inq_frontend_set_options(struct inq_frontend *fe, const struct inq_fe_optio
         fe->options.width = 800;
         fe->options.height = 600;
     }
+    if ((unsigned int)fe->options.display_filter > INQ_FILTER_XBR)
+        fe->options.display_filter = INQ_FILTER_LINEAR;
+    if ((unsigned int)fe->options.borders > INQ_BORDERS_OFF)
+        fe->options.borders = INQ_BORDERS_TOUCH;
     for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row) {
         uint32_t *volume = audio_row_volume(&fe->options, row);
         if (*volume > 100)
@@ -1157,6 +1173,11 @@ static void hash_options(struct inq_hash64 *hash, const struct inq_fe_options *o
     inq_hash64_u32_le(hash, opts->width);
     inq_hash64_u32_le(hash, opts->height);
     inq_hash64_u32_le(hash, opts->fullscreen);
+    inq_hash64_u32_le(hash, opts->display_filter);
+    inq_hash64_u32_le(hash, opts->crt_scanlines);
+    inq_hash64_u32_le(hash, opts->curved_screen);
+    inq_hash64_u32_le(hash, opts->stretch_fill);
+    inq_hash64_u32_le(hash, opts->borders);
     for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row)
         inq_hash64_u32_le(hash, inq_fe_opt_audio_row_volume(opts, row));
 }
@@ -1260,7 +1281,7 @@ static const uint32_t video_presets[FE_OPT_VIDEO_PRESETS][2] = {
     {800, 600}, {1024, 768}, {1280, 720}, {1280, 960}, {1600, 1200}, {1920, 1080}
 };
 
-int32_t inq_fe_opt_video_row_count(const struct inq_frontend *fe)
+static int32_t video_resolution_fullscreen_count(const struct inq_frontend *fe)
 {
     uint32_t width = fe->options.width, height = fe->options.height;
     if (valid_video_size(width, height)) {
@@ -1273,10 +1294,15 @@ int32_t inq_fe_opt_video_row_count(const struct inq_frontend *fe)
     return FE_OPT_VIDEO_PRESETS + 1;
 }
 
+int32_t inq_fe_opt_video_row_count(const struct inq_frontend *fe)
+{
+    return video_resolution_fullscreen_count(fe) + FE_OPT_VIDEO_DISPLAY_ROWS;
+}
+
 bool inq_fe_opt_video_row_value(const struct inq_frontend *fe, int32_t row,
                                uint32_t *out_w, uint32_t *out_h, bool *out_is_fullscreen)
 {
-    int32_t count = inq_fe_opt_video_row_count(fe);
+    int32_t count = video_resolution_fullscreen_count(fe);
     if (row < 0 || row >= count)
         return false;
     bool fullscreen = row == count - 1;
@@ -1374,8 +1400,11 @@ struct inq_rect_i32 inq_fe_opt_controls_row_rect(const struct inq_frontend *fe,
 
 int32_t inq_fe_opt_max_scroll(const struct inq_frontend *fe, enum inq_fe_screen screen)
 {
-    (void)fe;
     switch (screen) {
+    case INQ_FE_OPTIONS_VIDEO: {
+        int32_t count = inq_fe_opt_video_row_count(fe);
+        return count > FE_OPT_VIDEO_VISIBLE ? count - FE_OPT_VIDEO_VISIBLE : 0;
+    }
     case INQ_FE_OPTIONS_AUDIO:
         return FE_OPT_AUDIO_COUNT - FE_OPT_AUDIO_VISIBLE;
     case INQ_FE_OPTIONS_CONTROLS:
@@ -1591,24 +1620,51 @@ static void scroll_options_list(struct inq_frontend *fe, int64_t delta)
 {
     fe->opt_scroll = inq_fe_clamp_i32((int64_t)fe->opt_scroll + delta, 0,
                                      inq_fe_opt_max_scroll(fe, fe->screen));
-    if (fe->screen == INQ_FE_OPTIONS_AUDIO) {
+    if (fe->screen != INQ_FE_OPTIONS_CONTROLS) {
+        int32_t visible_rows = fe->screen == INQ_FE_OPTIONS_AUDIO ?
+                               FE_OPT_AUDIO_VISIBLE : FE_OPT_VIDEO_VISIBLE;
         fe->opt_selected = inq_fe_clamp_i32(fe->opt_selected, fe->opt_scroll,
-                                           fe->opt_scroll + FE_OPT_AUDIO_VISIBLE - 1);
+                                           fe->opt_scroll + visible_rows - 1);
     }
     fe->hover_index = -1;
 }
 
-static void activate_video_row(struct inq_frontend *fe)
+static void activate_video_row(struct inq_frontend *fe, int32_t direction)
 {
+    struct inq_fe_options *draft = &fe->opt_draft;
     uint32_t width, height;
     bool fullscreen;
-    if (!inq_fe_opt_video_row_value(fe, fe->opt_selected, &width, &height, &fullscreen))
-        return;
-    if (fullscreen) {
-        fe->opt_draft.fullscreen = !fe->opt_draft.fullscreen;
+    if (inq_fe_opt_video_row_value(fe, fe->opt_selected, &width, &height, &fullscreen)) {
+        if (fullscreen) {
+            draft->fullscreen = !draft->fullscreen;
+        } else if (direction == 0) {
+            draft->width = width;
+            draft->height = height;
+        } else {
+            return;
+        }
     } else {
-        fe->opt_draft.width = width;
-        fe->opt_draft.height = height;
+        switch (fe->opt_selected - video_resolution_fullscreen_count(fe)) {
+        case FE_OPT_VIDEO_FILTER:
+            draft->display_filter = (draft->display_filter +
+                (direction < 0 ? INQ_FILTER_XBR : 1)) % (INQ_FILTER_XBR + 1);
+            break;
+        case FE_OPT_VIDEO_SCANLINES:
+            draft->crt_scanlines = !draft->crt_scanlines;
+            break;
+        case FE_OPT_VIDEO_CURVE:
+            draft->curved_screen = !draft->curved_screen;
+            break;
+        case FE_OPT_VIDEO_BORDERS:
+            draft->borders = (draft->borders +
+                (direction < 0 ? INQ_BORDERS_OFF : 1)) % (INQ_BORDERS_OFF + 1);
+            break;
+        case FE_OPT_VIDEO_ASPECT:
+            draft->stretch_fill = !draft->stretch_fill;
+            break;
+        default:
+            return;
+        }
     }
     fe_push_sfx(fe, INQ_FE_SFX_CLICK);
 }
@@ -1617,6 +1673,7 @@ static void change_audio_volume(struct inq_frontend *fe, int64_t value,
                                 struct inq_fe_action *out_action)
 {
     uint32_t *volume = audio_row_volume(&fe->opt_draft, fe->opt_selected);
+    if (!volume) return;
     uint32_t next = (uint32_t)inq_fe_clamp_i32(value, 0, 100);
     if (*volume == next)
         return;
@@ -1662,10 +1719,16 @@ static void activate_options_sub_ctrl(struct inq_frontend *fe, int32_t ctrl,
             fe->opt_draft.width = defs.width;
             fe->opt_draft.height = defs.height;
             fe->opt_draft.fullscreen = defs.fullscreen;
+            fe->opt_draft.display_filter = defs.display_filter;
+            fe->opt_draft.crt_scanlines = defs.crt_scanlines;
+            fe->opt_draft.curved_screen = defs.curved_screen;
+            fe->opt_draft.stretch_fill = defs.stretch_fill;
+            fe->opt_draft.borders = defs.borders;
             fe->opt_selected = 0;
+            fe->opt_scroll = 0;
         }
         fe_push_sfx(fe, INQ_FE_SFX_CLICK);
-    } else if (audio) {
+    } else {
         scroll_options_list(fe, ctrl == 3 ? -1 : 1);
     }
 }
@@ -1709,7 +1772,7 @@ static void apply_options_subscreen_pointer(struct inq_frontend *fe,
     } else if (audio) {
         vis = hit_test(fe, cmd, fit, FE_OPT_AUDIO_VISIBLE, inq_fe_opt_audio_row_rect);
     } else {
-        vis = hit_test(fe, cmd, fit, inq_fe_opt_video_row_count(fe), inq_fe_opt_video_row_rect);
+        vis = hit_test(fe, cmd, fit, FE_OPT_VIDEO_VISIBLE, inq_fe_opt_video_row_rect);
     }
     if (vis < 0)
         return;
@@ -1731,7 +1794,7 @@ static void apply_options_subscreen_pointer(struct inq_frontend *fe,
         fe->focus_index = 0;
         fe->opt_selected = fe->opt_scroll + vis;
         if (!audio) {
-            activate_video_row(fe);
+            activate_video_row(fe, 0);
         } else if (part == 2) {
             struct inq_rect_i32 thumb0 = inq_fe_opt_audio_thumb_rect(fe, vis, 0u, fit);
             struct inq_rect_i32 thumb100 = inq_fe_opt_audio_thumb_rect(fe, vis, 100u, fit);
@@ -1778,10 +1841,10 @@ static bool apply_options_subscreen_cmd(struct inq_frontend *fe, const struct in
         if (controls || fe->focus_index > 0)
             activate_options_sub_ctrl(fe, controls ? 0 : fe->focus_index - 1, out_action);
         else if (!audio)
-            activate_video_row(fe);
+            activate_video_row(fe, 0);
         return true;
     case INQ_CMD_SCROLL:
-        if ((audio || controls) && cmd->dy)
+        if (cmd->dy)
             scroll_options_list(fe, cmd->dy > 0 ? -1 : 1);
         return true;
     case INQ_CMD_SCREEN_PREV_TAB:
@@ -1817,19 +1880,14 @@ static bool apply_options_subscreen_cmd(struct inq_frontend *fe, const struct in
             fe->focus_index = 0;
             fe->opt_selected = last;
         }
-        if (audio) {
-            if (fe->opt_selected < fe->opt_scroll)
-                fe->opt_scroll = fe->opt_selected;
-            else if (fe->opt_selected >= fe->opt_scroll + FE_OPT_AUDIO_VISIBLE)
-                fe->opt_scroll = fe->opt_selected - FE_OPT_AUDIO_VISIBLE + 1;
-        }
+        keep_option_row_visible(fe, audio ? FE_OPT_AUDIO_VISIBLE : FE_OPT_VIDEO_VISIBLE);
     } else if (fe->focus_index > 0) {
         fe->focus_index = (fe->focus_index - 1 + (step < 0 ? 2 : 1)) % 3 + 1;
     } else if (audio) {
         int64_t volume = inq_fe_opt_audio_row_volume(&fe->opt_draft, fe->opt_selected);
         change_audio_volume(fe, volume + (step < 0 ? -10 : 10), out_action);
-    } else if (fe->opt_selected == last) {
-        activate_video_row(fe);
+    } else {
+        activate_video_row(fe, step);
     }
     return true;
 }

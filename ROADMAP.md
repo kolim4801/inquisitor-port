@@ -2,6 +2,12 @@
 
 Baseline 2026-11-26
 
+## v0.2.0 Status
+
+- **Complete — Display Styles:** `Linear`, `Sharp`, `Integer`, Hyllian `xbr-lv2-noblend` GPU and CPU, `CRT` scanlines, `Curved` (0.031 screen curvature and pointer uncurving), and `Stretch`. Fitted Gothic 4:3 Side Borders offer `Touch`, `Art`, and `Off`, with a lower-left compass stick and strictly zero duplicate HUD buttons.
+- **Complete — Performance Optimization:** deterministic 4-core `band_pool` rasterizer, exact `div255_round` arithmetic, ARM64 NEON lightmap and four NEON sprite blitters (`Alpha`, `Colorkey`, `Shadow`, `Premul`), and zero-stall Panfrost `gl_present.c`.
+- **Externally gated sign-off:** `OWN-4`/`OWN-5` physical VIM1S CPU, memory, idle, soak, and 1080p CPU benchmarks, plus MSI Claw 1080p Wayland GLES3 verification. The `vim1s-cross` static `sdl2-musl` build has only the `dummy` video driver; `OWN-3` CZ/FR/ES GOG installers also remain externally gated.
+
 ## Dispatch Rules
 
 - One repo, one writer. Limit each slice to `<= 35` tool calls and `<= 45` minutes.

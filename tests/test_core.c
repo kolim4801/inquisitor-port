@@ -811,6 +811,8 @@ int main(void)
     char err[128];
     inq_settings_defaults(&cfg);
     CHECK(cfg.width == 800u && cfg.height == 600u && !cfg.fullscreen && cfg.lang == INQ_LANG_EN);
+    CHECK(cfg.display_filter == INQ_FILTER_LINEAR && !cfg.crt_scanlines &&
+          !cfg.curved_screen && !cfg.stretch_fill && cfg.borders == INQ_BORDERS_TOUCH);
     CHECK(cfg.master_volume == 80u && cfg.music_volume == 70u && cfg.sfx_volume == 80u);
     CHECK(cfg.ambient_volume == 100u && cfg.ambient_ogg_volume == 100u &&
           cfg.player_volume == 100u && cfg.npc_volume == 100u &&
@@ -902,6 +904,34 @@ int main(void)
     CHECK(patched_cfg.width == 1280u && patched_cfg.height == 720u &&
           patched_cfg.music_volume == 50u);
 
+    changed = cfg;
+    changed.display_filter = INQ_FILTER_XBR;
+    changed.crt_scanlines = true;
+    changed.curved_screen = true;
+    changed.stretch_fill = true;
+    changed.borders = INQ_BORDERS_ART;
+    changed.width = 1920u;
+    CHECK(inq_settings_patch_buf(ini_ok, strlen(ini_ok), &changed,
+                                 INQ_SETTINGS_FIELD_DISPLAY_FILTER | INQ_SETTINGS_FIELD_CRT_SCANLINES |
+                                 INQ_SETTINGS_FIELD_CURVED_SCREEN | INQ_SETTINGS_FIELD_STRETCH_FILL |
+                                 INQ_SETTINGS_FIELD_BORDERS, patched_ini, sizeof patched_ini,
+                                 &patched_len, err, sizeof err));
+    CHECK(inq_settings_parse_buf(patched_ini, patched_len, &patched_cfg, err, sizeof err));
+    CHECK(patched_cfg.width == cfg.width && patched_cfg.height == cfg.height &&
+          patched_cfg.fullscreen == cfg.fullscreen && patched_cfg.renderer == cfg.renderer &&
+          patched_cfg.lang == cfg.lang && patched_cfg.master_volume == cfg.master_volume &&
+          patched_cfg.music_volume == cfg.music_volume && patched_cfg.sfx_volume == cfg.sfx_volume &&
+          patched_cfg.ambient_volume == cfg.ambient_volume &&
+          patched_cfg.ambient_ogg_volume == cfg.ambient_ogg_volume &&
+          patched_cfg.player_volume == cfg.player_volume && patched_cfg.npc_volume == cfg.npc_volume &&
+          patched_cfg.other_volume == cfg.other_volume && patched_cfg.ui_volume == cfg.ui_volume &&
+          patched_cfg.display_filter == INQ_FILTER_XBR && patched_cfg.crt_scanlines &&
+          patched_cfg.curved_screen && patched_cfg.stretch_fill && patched_cfg.borders == INQ_BORDERS_ART);
+    cfg.display_filter = INQ_FILTER_XBR;
+    cfg.crt_scanlines = true;
+    cfg.curved_screen = true;
+    cfg.stretch_fill = true;
+    cfg.borders = INQ_BORDERS_ART;
     CHECK(inq_settings_validate(&cfg, err, sizeof err));
     char ini_formatted[512], small[8];
     size_t ini_len = 0u;
@@ -918,7 +948,9 @@ int main(void)
           roundtrip.ambient_volume == cfg.ambient_volume &&
           roundtrip.ambient_ogg_volume == cfg.ambient_ogg_volume &&
           roundtrip.player_volume == cfg.player_volume && roundtrip.npc_volume == cfg.npc_volume &&
-          roundtrip.other_volume == cfg.other_volume && roundtrip.ui_volume == cfg.ui_volume);
+          roundtrip.other_volume == cfg.other_volume && roundtrip.ui_volume == cfg.ui_volume &&
+          roundtrip.display_filter == INQ_FILTER_XBR && roundtrip.crt_scanlines &&
+          roundtrip.curved_screen && roundtrip.stretch_fill && roundtrip.borders == INQ_BORDERS_ART);
     memset(small, 'x', sizeof small);
     CHECK(!inq_settings_format_buf(&cfg, small, sizeof small, &ini_len, err, sizeof err));
     CHECK(ini_len == 0u && small[0] == '\0' && err[0] != '\0');
@@ -940,6 +972,8 @@ int main(void)
     CHECK(!inq_settings_validate(&invalid, err, sizeof err) && err[0] != '\0');
 
     CHECK(!inq_settings_parse_buf("[bogus]\nx=1\n", 12u, &cfg, err, sizeof err) && err[0] != '\0');
+    CHECK(!inq_settings_parse_buf("[video]\ndisplay_filter=bogus\n", strlen("[video]\ndisplay_filter=bogus\n"), &cfg, err, sizeof err));
+    CHECK(!inq_settings_parse_buf("[video]\nborders=bogus\n", strlen("[video]\nborders=bogus\n"), &cfg, err, sizeof err));
     CHECK(!inq_settings_parse_buf("[video]\nwidth=100\n", 18u, &cfg, err, sizeof err));
     CHECK(!inq_settings_parse_buf(ini_ok, (size_t)INQ_SETTINGS_MAX_BYTES + 1u, &cfg, err, sizeof err));
     CHECK(!inq_settings_load_file("/nonexistent/inq/settings.ini", &cfg, err, sizeof err));

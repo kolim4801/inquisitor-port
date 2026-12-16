@@ -170,13 +170,13 @@ Dispatch one repo and one writer per slice. Allow `<= 35` tool calls and target 
 | `OWN-1` | EN GOG v1.10.18 `(16215)` — **FULFILLED 2026-11-26** |
 | `OWN-2` | Wine black-box reference probes, including the lowest HUD-safe resolution |
 | `OWN-3` | CZ/FR/ES GOG v1.10.18 manifests and locale census |
-| `OWN-4` | Real VIM1S hardware gate (L4) |
-| `OWN-5` | Final real VIM1S full-parity and L6 sign-off (L5/L6) |
+| `OWN-4` | Physical VIM1S measurements and cross-architecture parity recorded in `docs/formats/release-audit.md`; live KMSDRM/Wayland presentation and the full L4 gate remain. |
+| `OWN-5` | Physical VIM1S measurements recorded in `docs/formats/release-audit.md`; final full-parity and L6 sign-off remain (L5/L6). |
 
 | ID | Open item |
 | --- | --- |
-| `OPEN-001` | Check credits and attribution against GOG metadata |
-| `OPEN-002` | Reconcile CZ/FR/ES installers and extras (`OWN-3`) |
+| `OPEN-001` | **Closed** — attribution, including Hyllian xBR Lv2 No Blend, recorded in `CREDITS.md` and `THIRD_PARTY.md`. |
+| `OPEN-002` | **Externally Blocked** — EN v1.10.18 `OWN-1` complete; Win-1250/1252 lookup and UI bounds tested; CZ/FR/ES installers are not on the host (`OWN-3`). |
 | `OPEN-003` | `DRPK` archive index, offsets, and compression (`FMT-1`) |
 | `OPEN-004` | `01_anims.dat` and `01_frames*.dat` frames, anchors, and layers (`FMT-2`) |
 | `OPEN-005` | `01_img_*.dat` images, palettes, UI, and fonts (`FMT-3`) |
@@ -189,7 +189,7 @@ Dispatch one repo and one writer per slice. Allow `<= 35` tool calls and target 
 | `OPEN-012` | Exhaustive named census of acts, quests, NPCs, items, and spells (`OWN-2`) |
 | `OPEN-013` | Inquisition trial and evidence state machine, including four torture devices (`OWN-2`) |
 | `OPEN-014` | Companion AI and global party commands (`A`/`F`/`G`/`Z`/auto-potion) (`OWN-2`) |
-| `OPEN-015` | OWN-2 confirmed **`800x600`** as the lowest HUD-safe resolution under `D-014` (`640x480` clips quick-slots 7–9 and the bottom HUD). Only VIM1S KMSDRM/GLES2 hardware stack bring-up remains open under `OWN-4`. |
+| `OPEN-015` | OWN-2 confirmed **`800x600`** as the lowest HUD-safe resolution under `D-014` (`640x480` clips quick-slots 7–9 and the bottom HUD). Live VIM1S KMSDRM/Wayland presentation remains open under `OWN-4`; the tested static SDL2 sysroot has only the dummy video driver. |
 | `OPEN-016` | Complete screen/options/`d3dparams.ini`/`gfx.ini` graph (`OWN-2`) |
 | `OPEN-017` | EN/CZ/FR/ES Win-1250/1252 font and glyph parity (`OWN-3`) |
 | `OPEN-018` | Controller and full-touch ergonomic mapping (`D-003a`/`D-003b`) |
