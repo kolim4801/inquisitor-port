@@ -1812,23 +1812,93 @@ bool inq_renderer_dump_ppm(const struct inq_renderer *ren, const char *path)
     return ren && path ? inq_sw_fb_write_ppm(&ren->fb, path) : false;
 }
 
+static struct inq_rect_i32 scale_layout_rect(struct inq_rect_i32 r, int32_t src_w,
+                                              int32_t src_h, int32_t dst_w,
+                                              int32_t dst_h, bool min_one)
+{
+    if (r.w == 0u || r.h == 0u || src_w <= 0 || src_h <= 0 ||
+        dst_w <= 0 || dst_h <= 0) return (struct inq_rect_i32){0};
+
+    int64_t sx0 = r.x;
+    int64_t sy0 = r.y;
+    int64_t sx1 = (int64_t)r.x + (int64_t)r.w;
+    int64_t sy1 = (int64_t)r.y + (int64_t)r.h;
+    int64_t x0 = (sx0 * dst_w + src_w / 2) / src_w;
+    int64_t x1 = (sx1 * dst_w + src_w / 2) / src_w;
+    int64_t y0 = (sy0 * dst_h + src_h / 2) / src_h;
+    int64_t y1 = (sy1 * dst_h + src_h / 2) / src_h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > dst_w) x1 = dst_w;
+    if (y1 > dst_h) y1 = dst_h;
+    if (min_one) {
+        if (x1 <= x0) {
+            if (x0 >= dst_w) x0 = dst_w - 1;
+            x1 = x0 + 1;
+        }
+        if (y1 <= y0) {
+            if (y0 >= dst_h) y0 = dst_h - 1;
+            y1 = y0 + 1;
+        }
+    }
+    if (x1 <= x0 || y1 <= y0) return (struct inq_rect_i32){0};
+    return (struct inq_rect_i32){(int32_t)x0, (int32_t)y0,
+                                 (uint32_t)(x1 - x0), (uint32_t)(y1 - y0)};
+}
+
+static struct inq_display_layout scale_display_layout(const struct inq_display_layout *src,
+                                                       int32_t dst_w, int32_t dst_h)
+{
+    struct inq_display_layout out = *src;
+    out.window_w = out.drawable_w = dst_w;
+    out.window_h = out.drawable_h = dst_h;
+    out.game = scale_layout_rect(src->game, src->drawable_w, src->drawable_h, dst_w, dst_h, true);
+    out.left = scale_layout_rect(src->left, src->drawable_w, src->drawable_h, dst_w, dst_h, false);
+    out.right = scale_layout_rect(src->right, src->drawable_w, src->drawable_h, dst_w, dst_h, false);
+    out.borders_visible = src->borders_visible &&
+        ((out.left.w > 0u && out.left.h > 0u) || (out.right.w > 0u && out.right.h > 0u));
+    return out;
+}
+
 bool inq_renderer_dump_presented_ppm(struct inq_renderer *ren, int32_t out_w,
                                      int32_t out_h, const char *path)
 {
     if (!ren || !ren->has_presented || !path || !path[0]) return false;
 
-    struct inq_display_layout layout;
+    struct inq_display_layout layout = {0};
     inq_renderer_get_layout(ren, &layout);
-    if (ren->gl_pres && ((out_w <= 0 || out_h <= 0) ||
-        (out_w == layout.drawable_w && out_h == layout.drawable_h))) {
+    int32_t req_w = (out_w > 0) ? out_w : (layout.drawable_w > 0 ? layout.drawable_w : (int32_t)ren->fb.w);
+    int32_t req_h = (out_h > 0) ? out_h : (layout.drawable_h > 0 ? layout.drawable_h : (int32_t)ren->fb.h);
+    if (req_w <= 0 || req_h <= 0) return false;
+    bool match_presented = (layout.drawable_w > 0 && layout.drawable_h > 0 &&
+                            req_w == layout.drawable_w && req_h == layout.drawable_h);
+
+    int32_t tw = req_w;
+    int32_t th = req_h;
+    if (tw > (int32_t)INQ_RENDER_MAX_DIM || th > (int32_t)INQ_RENDER_MAX_DIM) {
+        int32_t max_dim = (tw > th) ? tw : th;
+        tw = (int32_t)(((int64_t)tw * (int64_t)INQ_RENDER_MAX_DIM + max_dim / 2) / max_dim);
+        th = (int32_t)(((int64_t)th * (int64_t)INQ_RENDER_MAX_DIM + max_dim / 2) / max_dim);
+        if (tw < 1) tw = 1;
+        if (th < 1) th = 1;
+    }
+
+    struct inq_display_layout dl =
+        match_presented
+            ? ((tw == layout.drawable_w && th == layout.drawable_h)
+                   ? layout : scale_display_layout(&layout, tw, th))
+            : inq_display_calc_layout(tw, th, tw, th,
+                (int32_t)ren->fb.w, (int32_t)ren->fb.h, &ren->display_opts);
+    /* GL readback uses capped dl directly so drawables above INQ_RENDER_MAX_DIM still dump via GPU. */
+    if (ren->gl_pres && match_presented) {
         uint8_t *rgba = NULL;
         int32_t rw = 0, rh = 0;
         inq_gl_present_set_borders(ren->gl_pres, ren->border_px[0], ren->border_w[0],
                                    ren->border_h[0], ren->border_px[1], ren->border_w[1],
                                    ren->border_h[1], ren->border_gen,
-                                   layout.borders_visible && ren->borders_visible);
+                                   dl.borders_visible && ren->borders_visible);
         if (inq_gl_present_readback_rgba(ren->gl_pres, ren->fb.rgba, (int32_t)ren->fb.w,
-                                         (int32_t)ren->fb.h, &layout, &rgba, &rw, &rh) &&
+                                         (int32_t)ren->fb.h, &dl, &rgba, &rw, &rh) &&
             rw > 0 && rh > 0) {
             bool ok = write_rgba_ppm(rgba, (uint32_t)rw, (uint32_t)rh, path);
             free(rgba);
@@ -1837,12 +1907,6 @@ bool inq_renderer_dump_presented_ppm(struct inq_renderer *ren, int32_t out_w,
         free(rgba);
     }
 
-    int32_t tw = (out_w > 0) ? out_w : (int32_t)ren->fb.w;
-    int32_t th = (out_h > 0) ? out_h : (int32_t)ren->fb.h;
-    if (tw > (int32_t)INQ_RENDER_MAX_DIM) tw = INQ_RENDER_MAX_DIM;
-    if (th > (int32_t)INQ_RENDER_MAX_DIM) th = INQ_RENDER_MAX_DIM;
-    struct inq_display_layout dl = inq_display_calc_layout(tw, th, tw, th,
-        (int32_t)ren->fb.w, (int32_t)ren->fb.h, &ren->display_opts);
     const uint8_t *buf = NULL;
     if (!compose_presented_rgba(ren, tw, th, &dl, &buf)) return false;
     return write_rgba_ppm(buf, (uint32_t)tw, (uint32_t)th, path);

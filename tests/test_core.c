@@ -810,7 +810,7 @@ int main(void)
     struct inq_settings cfg;
     char err[128];
     inq_settings_defaults(&cfg);
-    CHECK(cfg.width == 800u && cfg.height == 600u && !cfg.fullscreen && cfg.lang == INQ_LANG_EN);
+    CHECK(cfg.width == 800u && cfg.height == 600u && cfg.fullscreen && cfg.lang == INQ_LANG_EN);
     CHECK(cfg.display_filter == INQ_FILTER_LINEAR && !cfg.crt_scanlines &&
           !cfg.curved_screen && !cfg.stretch_fill && cfg.borders == INQ_BORDERS_TOUCH);
     CHECK(cfg.master_volume == 80u && cfg.music_volume == 70u && cfg.sfx_volume == 80u);
@@ -836,6 +836,11 @@ int main(void)
     CHECK(cfg.ambient_volume == 0u && cfg.ambient_ogg_volume == 100u &&
           cfg.player_volume == 61u && cfg.npc_volume == 62u &&
           cfg.other_volume == 63u && cfg.ui_volume == 64u);
+
+    struct inq_settings windowed_cfg;
+    static const char windowed_ini[] = "[video]\nfullscreen=false\n";
+    CHECK(inq_settings_parse_buf(windowed_ini, sizeof windowed_ini - 1u, &windowed_cfg, err, sizeof err));
+    CHECK(!windowed_cfg.fullscreen);
 
     struct inq_settings disk_cfg = cfg;
     disk_cfg.width = 1280u;

@@ -266,7 +266,7 @@ void inq_settings_defaults(struct inq_settings *out)
     if (!out) return;
     out->width = 800u;
     out->height = 600u;
-    out->fullscreen = false;
+    out->fullscreen = true;
     out->display_filter = INQ_FILTER_LINEAR;
     out->crt_scanlines = false;
     out->curved_screen = false;

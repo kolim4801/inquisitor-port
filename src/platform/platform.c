@@ -1757,6 +1757,16 @@ int inq_platform_keydown_fkey(const void *sdl_event_ptr)
     }
 }
 
+#if defined(__linux__)
+static bool is_linux_no_udev_error(const char *err)
+{
+    return err != NULL &&
+           (strcmp(err, "Could not initialize UDEV") == 0 ||
+            strcmp(err, "UDEV not initialized") == 0 ||
+            strcmp(err, "Can't create udev") == 0);
+}
+#endif
+
 static bool window_wait_events_impl(struct inq_window *win, int32_t timeout_ms,
                                     inq_platform_event_fn on_event, void *event_ctx,
                                     struct inq_event_wait_result *out,
@@ -1784,7 +1794,23 @@ static bool window_wait_events_impl(struct inq_window *win, int32_t timeout_ms,
 #endif
             SDL_ClearError();
             received = SDL_WaitEventTimeout(&ev, (int)timeout_ms);
-            if (!received && SDL_GetError()[0] != '\0') ok = false;
+            if (!received) {
+                if (SDL_WasInit(SDL_INIT_EVENTS) == 0u) {
+                    ok = false;
+                } else {
+                    const char *err = SDL_GetError();
+                    if (err[0] != '\0') {
+#if defined(__linux__)
+                        if (is_linux_no_udev_error(err)) {
+                            SDL_ClearError();
+                        } else
+#endif
+                        {
+                            ok = false;
+                        }
+                    }
+                }
+            }
         }
         if (ok && received) {
             do {

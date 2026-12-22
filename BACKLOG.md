@@ -27,6 +27,6 @@
 | B-023 [ADDITION] [ENDGAME] | Implement the D2 Loot Chase, Consecration Seals Runewords, Alchemical Cube, and Uber Trials. Verify loot rules, seal combinations, recipes, and trial progression. | D-003d, B-010, B-021 / L6 |
 | B-024 [ADDITION] [ENDGAME] | Implement Shared Stash, Holy Grail Codex, `/players 1..8`, Hardcore Iron Inquisitor and Hall of Martyrs, Prestige Ranks, and deterministic shareable seeds. Verify persistence and seed reproducibility and confirm that L6 saves and shared state are strictly isolated from Classic 1:1 saves. | D-003d, B-012, B-019, B-021–B-023 / L6 |
 
-`OPEN-001` is closed: `CREDITS.md` and `THIRD_PARTY.md` record attribution, including Hyllian xBR Lv2 No Blend. Physical VIM1S and MSI Claw observations and remaining `OWN-4`/`OWN-5` gates are recorded in `docs/formats/release-audit.md`.
+`OPEN-001` is closed: `CREDITS.md` and `THIRD_PARTY.md` record attribution, including Hyllian xBR Lv2 No Blend. `OWN-4` and `OWN-5` live Khadas VIM1S Wayland/Panfrost GLES2 benchmarks and soaks (five cold runs, 10-minute Classic and 10-minute Eternal Hillbrandt thermal soaks) and MSI Claw (`1920x1200` Wayland GLES3) verification are recorded in `docs/formats/release-audit.md`. The live VIM1S KMSDRM presentation, software-backend, and active combat/town matrix (`L4-06`/`L5-04`/`L6-08`) and `OWN-3` CZ/FR/ES GOG installers remain open.
 
 Owner approval excludes online play and networking, split-screen, balance changes inside Classic 1:1 Mode, and unapproved external art packs.

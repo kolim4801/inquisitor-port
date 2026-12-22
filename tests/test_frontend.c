@@ -270,6 +270,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     const struct inq_rect_i32 sidebar = inq_fe_main_btn_rect(fe, 4, fit);
     struct inq_fe_options opts, committed;
     inq_fe_options_defaults(&opts);
+    CHECK(opts.fullscreen);
     CHECK(opts.master_volume == 80u && opts.music_volume == 70u && opts.sfx_volume == 80u);
     CHECK(opts.ambient_volume == 100u && opts.ambient_ogg_volume == 100u &&
           opts.player_volume == 100u && opts.npc_volume == 100u &&
@@ -296,7 +297,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
         CHECK(fe->opt_draft.width == 1024u && fe->opt_draft.height == 768u);
         CHECK(frame(fe, fb, 1u, digests, 1u));
         CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, fullscreen).kind == INQ_FE_ACT_NONE);
-        CHECK(fe->opt_draft.fullscreen);
+        CHECK(!fe->opt_draft.fullscreen);
         CHECK(frame(fe, fb, 1u, digests, 2u));
         CHECK(point(fe, INQ_CMD_CURSOR_MOVE, preset).kind == INQ_FE_ACT_NONE);
         CHECK(frame(fe, fb, 1u, digests, 3u));

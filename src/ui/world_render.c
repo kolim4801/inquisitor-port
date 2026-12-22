@@ -1215,21 +1215,23 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
         world->player_w > 0u && world->player_h > 0u) {
         int64_t sx = (int64_t)world->player_x - world->cam_x + world->player_off_x;
         int64_t sy = (int64_t)world->player_y - world->cam_y + world->player_off_y;
-        if (ctx->fg && ctx->fg_count < FG_SORT_MAX) {
-            struct fg_item *it = &ctx->fg[ctx->fg_count++];
-            memset(it, 0, sizeof(*it));
-            it->kind = FG_PLAYER;
-            it->x0 = sx; it->y0 = sy;
-            it->x1 = sx + (int64_t)world->player_w; it->y1 = sy + (int64_t)world->player_h;
-            it->world_x = world->player_x; it->world_y = world->player_y;
-            it->fallback_y = world->player_y;
-            it->draw_x = sx; it->draw_y = sy;
-        } else {
-            struct inq_surface_view sv = {
-                world->player_rgba, world->player_w, world->player_h, world->player_w * 4u
-            };
-            push_actor_tinted(scene, clamp_i32(500000 + world->player_y), sv, sx, sy, false, vw, vh,
-                              world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
+        if (actor_visible(sx, sy, world->player_w, world->player_h, vw, vh)) {
+            if (ctx->fg && ctx->fg_count < FG_SORT_MAX) {
+                struct fg_item *it = &ctx->fg[ctx->fg_count++];
+                memset(it, 0, sizeof(*it));
+                it->kind = FG_PLAYER;
+                it->x0 = sx; it->y0 = sy;
+                it->x1 = sx + (int64_t)world->player_w; it->y1 = sy + (int64_t)world->player_h;
+                it->world_x = world->player_x; it->world_y = world->player_y;
+                it->fallback_y = world->player_y;
+                it->draw_x = sx; it->draw_y = sy;
+            } else {
+                struct inq_surface_view sv = {
+                    world->player_rgba, world->player_w, world->player_h, world->player_w * 4u
+                };
+                push_actor_tinted(scene, clamp_i32(500000 + world->player_y), sv, sx, sy, false, vw, vh,
+                                  world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
+            }
         }
     }
 }

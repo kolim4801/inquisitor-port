@@ -858,7 +858,7 @@ void inq_fe_options_defaults(struct inq_fe_options *out)
 {
     if (out) {
         *out = (struct inq_fe_options){
-            .width = 800, .height = 600, .fullscreen = false,
+            .width = 800, .height = 600, .fullscreen = true,
             .display_filter = INQ_FILTER_LINEAR, .crt_scanlines = false,
             .curved_screen = false, .stretch_fill = false, .borders = INQ_BORDERS_TOUCH,
             .master_volume = 80, .music_volume = 70, .sfx_volume = 80,

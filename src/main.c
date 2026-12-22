@@ -5333,6 +5333,8 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
 
 struct interactive_opts {
     uint32_t window_w, window_h;
+    bool has_cli_fullscreen;
+    bool cli_fullscreen;
     const char *dump_presented_path;
     bool has_display_filter; enum inq_display_filter cli_display_filter;
     bool has_borders; enum inq_border_mode cli_borders;
@@ -5801,8 +5803,19 @@ cleanup:
             fputs("inquisitorport: frame dump failed\n", stderr);
             rc = 1;
         }
+        int32_t dump_w = 0;
+        int32_t dump_h = 0;
+        if (!active_cfg.fullscreen) {
+            struct inq_display_layout dl = {0};
+            if (!inq_renderer_get_layout(ren, &dl) || dl.drawable_w <= 0 || dl.drawable_h <= 0) {
+                bool use_cli_win = iopts && iopts->window_w > 0u &&
+                                   active_cfg.width == cfg->width && active_cfg.height == cfg->height;
+                dump_w = (int32_t)(use_cli_win ? iopts->window_w : active_cfg.width);
+                dump_h = (int32_t)(use_cli_win ? iopts->window_h : active_cfg.height);
+            }
+        }
         if (rc == 0 && ctx->dump_presented_path != NULL &&
-            !inq_renderer_dump_presented_ppm(ren, (int32_t)init_win_w, (int32_t)init_win_h,
+            !inq_renderer_dump_presented_ppm(ren, dump_w, dump_h,
                                              ctx->dump_presented_path)) {
             fputs("inquisitorport: failed to dump presented frame\n", stderr);
             rc = 1;
@@ -5891,7 +5904,7 @@ int main(int argc, char *argv[])
                    "[--d3dparams <path>] [--gfx-ini <path>] "
                    "[--gamedata <dir>] [--menu] [--level <name>] [--spawn <x,y>] "
                    "[--class <paladin|priest|thief>] [--lang <en|cz|fr|es>] "
-                   "[--window <WxH>] [--display-style <linear|sharp|integer|xbr|crt|crt-curved|xbr-curved>] "
+                   "[--window <WxH>] [--fullscreen] [--display-style <linear|sharp|integer|xbr|crt|crt-curved|xbr-curved>] "
                    "[--borders <touch|art|off>] [--crt] [--curved] [--stretch] "
                    "[--dump-frame <path.ppm>] [--dump-presented <path.ppm>]%s\n",
                    disk_supported ? " [--save-file <path>|--save-dir <dir>] [--load-save <path>]" : "");
@@ -5935,6 +5948,11 @@ int main(int argc, char *argv[])
             interactive = true;
         } else if (strcmp(arg, "--menu") == 0) {
             iopts.start_menu = true;
+        } else if (strcmp(arg, "--fullscreen") == 0) {
+            iopts.window_w = 0u;
+            iopts.window_h = 0u;
+            iopts.has_cli_fullscreen = true;
+            iopts.cli_fullscreen = true;
         } else if (strcmp(arg, "--window") == 0) {
             unsigned long w, h;
             char *end;
@@ -5952,6 +5970,8 @@ int main(int argc, char *argv[])
                 fputs("inquisitorport: invalid --window value\n", stderr); return 2;
             }
             iopts.window_w = (uint32_t)w; iopts.window_h = (uint32_t)h;
+            iopts.has_cli_fullscreen = true;
+            iopts.cli_fullscreen = false;
         } else if (strcmp(arg, "--display-style") == 0) {
             const char *value = i + 1 < argc ? argv[++i] : "";
             iopts.has_display_filter = true;
@@ -6242,6 +6262,10 @@ int main(int argc, char *argv[])
                 inq_settings_apply_d3dparams(&cfg, &iopts.d3dparams, false);
             }
         }
+    }
+
+    if (iopts.has_cli_fullscreen) {
+        cfg.fullscreen = iopts.cli_fullscreen;
     }
 
     if (has_lang_override)

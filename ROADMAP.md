@@ -6,7 +6,8 @@ Baseline 2026-11-26
 
 - **Complete — Display Styles:** `Linear`, `Sharp`, `Integer`, Hyllian `xbr-lv2-noblend` GPU and CPU, `CRT` scanlines, `Curved` (0.031 screen curvature and pointer uncurving), and `Stretch`. Fitted Gothic 4:3 Side Borders offer `Touch`, `Art`, and `Off`, with a lower-left compass stick and strictly zero duplicate HUD buttons.
 - **Complete — Performance Optimization:** deterministic 4-core `band_pool` rasterizer, exact `div255_round` arithmetic, ARM64 NEON lightmap and four NEON sprite blitters (`Alpha`, `Colorkey`, `Shadow`, `Premul`), and zero-stall Panfrost `gl_present.c`.
-- **Externally gated sign-off:** `OWN-4`/`OWN-5` physical VIM1S CPU, memory, idle, soak, and 1080p CPU benchmarks, plus MSI Claw 1080p Wayland GLES3 verification. The `vim1s-cross` static `sdl2-musl` build has only the `dummy` video driver; `OWN-3` CZ/FR/ES GOG installers also remain externally gated.
+- **Verified (Live GLES2 Soaks) — `OWN-4` / `OWN-5`:** Physical Khadas VIM1S live Wayland/Panfrost GLES2 + ALSA Vorbis at `1024x768` fullscreen HDMI: 5 cold runs took `3.06–3.07 s` at `127.2 MiB` RSS; the 10-min Classic Hillbrandt soak used `129.05 MiB` RSS at `45.5->46.8->46.3 C`, and the 10-min Eternal Heretic p4 Hillbrandt soak used `128.86 MiB` RSS at `45.9->46.8->45.8 C`. MSI Claw `1920x1200` Wayland GLES3 is also verified. Live VIM1S KMSDRM presentation, software-backend, and active combat/town matrix (`L4-06`/`L5-04`/`L6-08`) and `OWN-3` CZ/FR/ES GOG installers remain open.
+- `cmake/toolchain-aarch64-musl.cmake` remains the portable static build with the `dummy` video driver.
 
 ## Dispatch Rules
 

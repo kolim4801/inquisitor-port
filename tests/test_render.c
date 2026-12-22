@@ -3611,16 +3611,35 @@ static int test_npc_combat_flyer_and_pill_layout(void)
     }
     CHECK_PIPELINE(idle->present && idle->ani.frame_count > 0u);
     CHECK_PIPELINE((int64_t)idle->ani.box[1] + idle->ani.box[3] <= -5);
+    const struct inq_ani_frame *flyer_frame = &idle->ani.frames[0];
+    CHECK_PIPELINE(flyer_frame->path[0] != '\0');
+    const bool flyer_flip_x = flyer_frame->has_quad &&
+                              flyer_frame->quad[0] > flyer_frame->quad[2] &&
+                              flyer_frame->quad[4] > flyer_frame->quad[6];
+    const int32_t sx = npc->x - w->cam_x;
     const int32_t sy = npc->y - w->cam_y;
-    const int64_t expected_y = (int64_t)sy + idle->ani.box[1] + idle->ani.frames[0].dy;
+    const int64_t expected_y = (int64_t)sy + idle->ani.box[1] + flyer_frame->dy;
     inq_world_render_scene(scene, w, 800u, 600u, 0, 0, 0, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
+    struct inq_surface_view flyer_sv = {0};
+    CHECK_PIPELINE(inq_render_cache_load_vfs(w->img_cache, w->vfs,
+                                             flyer_frame->path, false,
+                                             &flyer_sv) == INQ_FMT_OK);
+    CHECK_PIPELINE(flyer_sv.rgba != NULL && flyer_sv.w > 0u && flyer_sv.h > 0u);
+    const int64_t flyer_offset_x = (int64_t)idle->ani.box[0] + flyer_frame->dx;
+    const int64_t expected_x = flyer_flip_x
+        ? (int64_t)sx - (flyer_offset_x + (int64_t)flyer_sv.w)
+        : (int64_t)sx + flyer_offset_x;
     bool saw_flyer = false;
     for (uint32_t i = 0u; i < scene->count; ++i) {
         const struct inq_draw_cmd *cmd = &scene->cmds[i];
         if (cmd->kind == INQ_DRAW_SPRITE && cmd->layer == 1u &&
-            cmd->y_sort_key == npc->y) {
-            CHECK_PIPELINE(cmd->dst.y == expected_y);
+            cmd->sprite.rgba == flyer_sv.rgba &&
+            cmd->sprite.w == flyer_sv.w && cmd->sprite.h == flyer_sv.h &&
+            cmd->dst.x == expected_x && cmd->dst.y == expected_y &&
+            cmd->dst.w == flyer_sv.w && cmd->dst.h == flyer_sv.h &&
+            cmd->flip_x == flyer_flip_x) {
+            CHECK_PIPELINE(cmd->y_sort_key == 0);
             saw_flyer = true;
         }
     }
