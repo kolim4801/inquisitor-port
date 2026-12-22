@@ -2,7 +2,9 @@
 
 Baseline 2026-11-26
 
-## v0.2.0 Status
+## v0.2.1 Status
+
+- **Complete — v0.2.1 Release:** always-fullscreen default (`fullscreen=true`, `--fullscreen`, `--window <WxH>`), proportionally scaled GL/CPU presented-frame dumps, stateless Linux no-udev SDL wait handling, and strict `CMAKE_SYSROOT` mode in `cmake/toolchain-aarch64-gnu.cmake`.
 
 - **Complete — Display Styles:** `Linear`, `Sharp`, `Integer`, Hyllian `xbr-lv2-noblend` GPU and CPU, `CRT` scanlines, `Curved` (0.031 screen curvature and pointer uncurving), and `Stretch`. Fitted Gothic 4:3 Side Borders offer `Touch`, `Art`, and `Off`, with a lower-left compass stick and strictly zero duplicate HUD buttons.
 - **Complete — Performance Optimization:** deterministic 4-core `band_pool` rasterizer, exact `div255_round` arithmetic, ARM64 NEON lightmap and four NEON sprite blitters (`Alpha`, `Colorkey`, `Shadow`, `Premul`), and zero-stall Panfrost `gl_present.c`.

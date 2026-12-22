@@ -36,7 +36,7 @@
 | `OWN-3` (CZ / FR / ES GOG installers) | **Externally Blocked** | All Win-1250/Win-1252 lookup tables, UTF-8 transcoding, `--lang cz\|fr\|es` CLI, and UI bounds verified in unit/mounted tests | Owner CZ/FR/ES GOG installers not present on host |
 | `OWN-4` / `OWN-5` (physical VIM1S; MSI Claw presentation) | **Verified (Live GLES2 Soaks); Full L4–L6 Matrix Noted** | Live Khadas VIM1S Wayland/Panfrost GLES2 + ALSA Vorbis (1024x768 fullscreen HDMI, 5 cold Act I runs, 10-min Classic Hillbrandt soak, 10-min Eternal Heretic p4 Hillbrandt soak), static aarch64-musl 4T-NEON/idle/1080p-CPU benchmarks, and MSI Claw 1920x1200 Wayland GLES3 (xbr-curved + borders=art) and strict private 0700 save-dir support | Live VIM1S KMSDRM presentation, software-backend 10-min soak, and active combat/town soak (L4-06/L5-04/L6-08) |
 
-Physical VIM1S `v0.2.0` observations (`OWN-4` / `OWN-5`):
+Physical VIM1S `v0.2.1` observations (`OWN-4` / `OWN-5`):
 
 - The stripped static `aarch64-musl` binary is `2,965,416 B` (`2.83 MiB`), with zero `NEEDED` entries.
 - `x86_64`, `qemu-aarch64`, and physical VIM1S Cortex-A35 match bit-exactly: `test_render` `0x530fb1027def8ac2` (1T/4T, NEON lightmap, and four NEON sprite blitters), Classic `0x6a3681f3ff9c4ffc`, and Eternal `0xedb01c8015cb8bea`.
