@@ -3227,6 +3227,10 @@ void inq_world_destroy(struct inq_world *w)
         w->fg_scratch_free(w->fg_scratch);
     w->fg_scratch = NULL;
     w->fg_scratch_free = NULL;
+    if (w->prewarm_worker && w->prewarm_worker_free)
+        w->prewarm_worker_free(w->prewarm_worker);
+    w->prewarm_worker = NULL;
+    w->prewarm_worker_free = NULL;
     for (size_t i = 0; i < INQ_WORLD_MAX_LP2_LAYERS; ++i) {
         inq_lp2_free(&w->lp2_layers[i].lp2);
         free(w->lp2_layers[i].raw);
@@ -6249,6 +6253,8 @@ void inq_world_reset_presentation_motion(struct inq_world *w)
     w->render_alpha_q16 = 65536u;
     w->smooth_cam_x = (double)w->cam_x;
     w->smooth_cam_y = (double)w->cam_y;
+    w->smooth_cam_vx = 0.0;
+    w->smooth_cam_vy = 0.0;
     w->smooth_cam_valid = false;
 }
 
@@ -6258,7 +6264,8 @@ bool inq_world_has_interpolated_motion(const struct inq_world *w)
         return false;
     if (w->smooth_camera_enabled && w->smooth_cam_valid &&
         (fabs((double)w->cam_x - w->smooth_cam_x) >= 0.25 ||
-         fabs((double)w->cam_y - w->smooth_cam_y) >= 0.25))
+         fabs((double)w->cam_y - w->smooth_cam_y) >= 0.25 ||
+         fabs(w->smooth_cam_vx) >= 2.0 || fabs(w->smooth_cam_vy) >= 2.0))
         return true;
     if (!w->interp_valid)
         return false;
@@ -6329,6 +6336,8 @@ void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
         w->smooth_cam_valid = false;
         w->smooth_cam_x = (double)w->cam_x;
         w->smooth_cam_y = (double)w->cam_y;
+        w->smooth_cam_vx = 0.0;
+        w->smooth_cam_vy = 0.0;
         return;
     }
 
@@ -6344,16 +6353,29 @@ void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
         fabs(target_y - w->smooth_cam_y) > 256.0) {
         w->smooth_cam_x = target_x;
         w->smooth_cam_y = target_y;
+        w->smooth_cam_vx = 0.0;
+        w->smooth_cam_vy = 0.0;
         w->smooth_cam_valid = true;
     } else if (dt_sec > 0.0 && dt_sec < 1.0) {
-        double k = 1.0 - exp(-14.0 * dt_sec);
-        w->smooth_cam_x += (target_x - w->smooth_cam_x) * k;
-        w->smooth_cam_y += (target_y - w->smooth_cam_y) * k;
+        double e = exp(-16.0 * dt_sec);
+        double dx = w->smooth_cam_x - target_x;
+        double dy = w->smooth_cam_y - target_y;
+        double c2x = w->smooth_cam_vx + 16.0 * dx;
+        double c2y = w->smooth_cam_vy + 16.0 * dy;
+        w->smooth_cam_x = target_x + (dx + c2x * dt_sec) * e;
+        w->smooth_cam_y = target_y + (dy + c2y * dt_sec) * e;
+        w->smooth_cam_vx = (c2x - 16.0 * (dx + c2x * dt_sec)) * e;
+        w->smooth_cam_vy = (c2y - 16.0 * (dy + c2y * dt_sec)) * e;
     }
     if (fabs(target_x - w->smooth_cam_x) < 0.25 &&
-        fabs(target_y - w->smooth_cam_y) < 0.25) {
+        fabs(w->smooth_cam_vx) < 2.0) {
         w->smooth_cam_x = target_x;
+        w->smooth_cam_vx = 0.0;
+    }
+    if (fabs(target_y - w->smooth_cam_y) < 0.25 &&
+        fabs(w->smooth_cam_vy) < 2.0) {
         w->smooth_cam_y = target_y;
+        w->smooth_cam_vy = 0.0;
     }
 
     vw = vw ? vw : 800u;
@@ -6362,8 +6384,14 @@ void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
                                 w->world_min_x, w->world_max_x);
     int32_t max_y = clamp_coord((int64_t)w->world_max_y - vh,
                                 w->world_min_y, w->world_max_y);
-    w->smooth_cam_x = fmax((double)w->world_min_x, fmin(w->smooth_cam_x, (double)max_x));
-    w->smooth_cam_y = fmax((double)w->world_min_y, fmin(w->smooth_cam_y, (double)max_y));
+    double clamped_x = fmax((double)w->world_min_x, fmin(w->smooth_cam_x, (double)max_x));
+    double clamped_y = fmax((double)w->world_min_y, fmin(w->smooth_cam_y, (double)max_y));
+    if (clamped_x != w->smooth_cam_x)
+        w->smooth_cam_vx = 0.0;
+    if (clamped_y != w->smooth_cam_y)
+        w->smooth_cam_vy = 0.0;
+    w->smooth_cam_x = clamped_x;
+    w->smooth_cam_y = clamped_y;
 }
 
 void inq_world_invalidate_player_sprite_cache(struct inq_world *w)

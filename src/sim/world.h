@@ -638,6 +638,8 @@ struct inq_world {
     bool cursor_ani_failed[7];
     void *fg_scratch;
     void (*fg_scratch_free)(void *);
+    void *prewarm_worker;
+    void (*prewarm_worker_free)(void *);
     int32_t prewarm_cam_x, prewarm_cam_y;
     bool prewarm_done;
     uint32_t prewarm_level_gen;
@@ -650,6 +652,7 @@ struct inq_world {
     uint32_t render_alpha_q16;
     bool smooth_camera_enabled;
     double smooth_cam_x, smooth_cam_y;
+    double smooth_cam_vx, smooth_cam_vy;
     bool smooth_cam_valid;
     bool suppress_scene_cursor;
     struct inq_world_audio_cue audio_cues[INQ_WORLD_AUDIO_QUEUE_MAX];

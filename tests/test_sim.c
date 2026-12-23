@@ -476,6 +476,33 @@ static int test_presentation_motion_and_lru(void)
     CHECK(inq_world_digest(w) == digest);
     CHECK(!inq_world_has_interpolated_motion(w));
 
+    w->cam_x = 0;
+    inq_world_reset_presentation_motion(w);
+    inq_world_update_presentation(w, 65536u, 0.016, 800u, 600u);
+    CHECK(w->smooth_cam_x == 0.0 && w->smooth_cam_vx == 0.0);
+    w->prev_cam_x = w->cam_x = 100;
+    w->interp_valid = true;
+    w->smooth_camera_enabled = true;
+    inq_world_update_presentation(w, 65536u, 0.016, 800u, 600u);
+    CHECK(w->smooth_cam_x > 0.0 && w->smooth_cam_x < 100.0 &&
+          w->smooth_cam_vx > 0.0);
+    CHECK(inq_world_has_interpolated_motion(w));
+    CHECK(w->smooth_cam_x <= 100.0 + 1e-6);
+    const uint64_t moving_digest = inq_world_digest(w);
+    for (unsigned int i = 1u; i < 60u; ++i) {
+        inq_world_update_presentation(w, 65536u, 0.016, 800u, 600u);
+        CHECK(w->smooth_cam_x <= 100.0 + 1e-6);
+    }
+    CHECK(w->smooth_cam_x == 100.0 && w->smooth_cam_vx == 0.0);
+    CHECK(!inq_world_has_interpolated_motion(w));
+    CHECK(inq_world_digest(w) == moving_digest);
+
+    w->smooth_cam_vx = 10.0;
+    w->smooth_cam_vy = 10.0;
+    w->prev_cam_x = w->cam_x = 400;
+    inq_world_update_presentation(w, 65536u, 0.016, 800u, 600u);
+    CHECK(w->smooth_cam_vx == 0.0 && w->smooth_cam_vy == 0.0);
+
     w->smooth_cam_valid = true;
     w->smooth_cam_x = 7.0;
     inq_world_update_presentation(w, 65536u, 0.5, 800u, 600u);

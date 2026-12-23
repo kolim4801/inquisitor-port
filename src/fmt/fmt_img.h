@@ -132,10 +132,12 @@ enum inq_ani_kind {
 };
 
 struct inq_ani_frame {
+    uint64_t cache_key;
     int32_t dx, dy;
     int32_t quad[8];
     uint32_t delay_ms;
     uint16_t color_key;
+    uint16_t path_len;
     uint8_t has_quad;
     char path[INQ_FMT_PATH_MAX];
 };
@@ -261,6 +263,8 @@ void inq_lgfx_free(struct inq_lgfx *lgfx);
 
 struct inq_img_cache;
 
+uint64_t inq_img_cache_key_norm(const char *norm_path, size_t len, bool luma_alpha);
+
 /** Create a byte-budgeted image cache, returning NULL on failure. */
 struct inq_img_cache *inq_img_cache_create(size_t max_bytes, size_t bucket_hint);
 
@@ -275,6 +279,10 @@ void inq_img_cache_end_frame(struct inq_img_cache *c);
 
 /** Copy current LRU usage and counters to out. */
 void inq_img_cache_stats(const struct inq_img_cache *cache, struct inq_lru_stats *out);
+
+enum inq_fmt_err inq_img_cache_put_rgba(struct inq_img_cache *cache, uint64_t key,
+                                       const struct inq_img_info *info,
+                                       const uint8_t *rgba, size_t rgba_bytes);
 
 /** Decode and cache a TGA image under key. */
 enum inq_fmt_err inq_img_cache_put_tga(struct inq_img_cache *cache, uint64_t key,

@@ -6,10 +6,12 @@
 
 #include <SDL.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct inq_gl_presenter;
 struct inq_scene;
+struct inq_surface_view;
 
 struct inq_gl_presenter *inq_gl_present_create(SDL_Window *win,
                                                const struct inq_display_opts *opts,
@@ -19,6 +21,8 @@ void inq_gl_present_set_opts(struct inq_gl_presenter *gp,
                             const struct inq_display_opts *opts);
 bool inq_gl_present_prepare_xbr(struct inq_gl_presenter *gp);
 bool inq_gl_present_prepare_scene(struct inq_gl_presenter *gp);
+size_t inq_gl_present_preupload_sprites(struct inq_gl_presenter *p,
+                                        const struct inq_surface_view *sprites, size_t count);
 bool inq_gl_present_is_xbr_gpu(const struct inq_gl_presenter *gp);
 bool inq_gl_present_is_scene_gpu(const struct inq_gl_presenter *gp);
 bool inq_gl_present_is_curve_active(const struct inq_gl_presenter *gp);

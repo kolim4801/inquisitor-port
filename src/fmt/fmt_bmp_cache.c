@@ -101,6 +101,15 @@ struct inq_img_cache { struct inq_lru_cache *lru; };
 
 static _Atomic uint_least64_t g_next_img_cache_id = 1u;
 
+uint64_t inq_img_cache_key_norm(const char *norm_path, size_t len, bool luma_alpha)
+{
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    inq_hash64_bytes(&hash, norm_path, len);
+    inq_hash64_u32_le(&hash, luma_alpha ? 1u : 0u);
+    return inq_hash64_finish(&hash);
+}
+
 struct inq_img_cache *inq_img_cache_create(size_t max_bytes, size_t bucket_hint)
 {
     size_t cap = (max_bytes == 0u || max_bytes > INQ_SPRITE_CACHE_MAX_BYTES)
@@ -146,6 +155,40 @@ struct img_fill {
     bool bmp, luma_alpha;
     enum inq_fmt_err err;
 };
+
+struct rgba_fill {
+    struct inq_img_slot slot;
+    const uint8_t *rgba;
+};
+
+static void fill_rgba(uint8_t *dst, size_t len, void *opaque)
+{
+    const struct rgba_fill *ctx = opaque;
+    memcpy(dst, &ctx->slot, sizeof ctx->slot);
+    memcpy(dst + sizeof ctx->slot, ctx->rgba, len - sizeof ctx->slot);
+}
+
+enum inq_fmt_err inq_img_cache_put_rgba(struct inq_img_cache *c, uint64_t key,
+                                       const struct inq_img_info *info,
+                                       const uint8_t *rgba, size_t rgba_bytes)
+{
+    if (!c || !info || !rgba || info->w == 0u || info->h == 0u)
+        return INQ_FMT_ERR_INVALID_ARG;
+    size_t npx, bytes;
+    if (!inq_mul_size(info->w, info->h, &npx) || !inq_mul_size(npx, 4u, &bytes) ||
+        bytes != rgba_bytes || bytes > INQ_FMT_IMG_MAX_BYTES ||
+        bytes > SIZE_MAX - sizeof(struct inq_img_slot))
+        return INQ_FMT_ERR_OVERFLOW;
+    struct rgba_fill ctx = {.slot = {.info = *info}, .rgba = rgba};
+    do {
+        ctx.slot.cache_id =
+            (uint64_t)atomic_fetch_add_explicit(&g_next_img_cache_id, 1u, memory_order_relaxed)
+            & ((UINT64_C(1) << 62) - 1u);
+    } while (ctx.slot.cache_id == 0u);
+    if (!inq_lru_put_fill(c->lru, key, sizeof ctx.slot + bytes, 0u, fill_rgba, &ctx))
+        return INQ_FMT_ERR_OOM;
+    return INQ_FMT_OK;
+}
 
 static void fill_image(uint8_t *dst, size_t len, void *opaque)
 {

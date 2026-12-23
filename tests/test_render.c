@@ -34,6 +34,11 @@
 
 static void free_world_fg_scratch(struct inq_world *w)
 {
+    if (w && w->prewarm_worker && w->prewarm_worker_free) {
+        w->prewarm_worker_free(w->prewarm_worker);
+        w->prewarm_worker = NULL;
+        w->prewarm_worker_free = NULL;
+    }
     if (w && w->fg_scratch && w->fg_scratch_free) {
         w->fg_scratch_free(w->fg_scratch);
         w->fg_scratch = NULL;
@@ -197,6 +202,24 @@ static int test_vfs_image_pipeline(void)
     CHECK_PIPELINE(hero.cache_id == hero_cache_id);
     inq_img_cache_stats(cache, &after);
     CHECK_PIPELINE(after.hits > before.hits);
+    char norm[INQ_FMT_PATH_MAX];
+    size_t norm_len = 0u;
+    uint64_t key = 0u;
+    struct inq_surface_view keyed;
+    CHECK_PIPELINE(inq_render_cache_key("tex/hero.tga", false, norm, &norm_len, &key));
+    CHECK_PIPELINE(inq_render_cache_load_vfs_keyed(cache, vfs, norm, norm_len, key,
+                                                   false, &keyed) == INQ_FMT_OK);
+    CHECK_PIPELINE(keyed.cache_id == hero.cache_id && keyed.w == hero.w && keyed.h == hero.h);
+    for (size_t y = 0u; y < hero.h; ++y) {
+        CHECK_PIPELINE(memcmp(keyed.rgba + y * keyed.stride_bytes,
+                              hero.rgba + y * hero.stride_bytes, (size_t)hero.w * 4u) == 0);
+    }
+    CHECK_PIPELINE(inq_render_cache_key("tex/mask.bmp", false, norm, &norm_len, &key));
+    inq_img_cache_stats(cache, &before);
+    CHECK_PIPELINE(inq_render_cache_load_vfs_keyed(cache, vfs, norm, norm_len, key,
+                                                   false, &keyed) == INQ_FMT_OK);
+    inq_img_cache_stats(cache, &after);
+    CHECK_PIPELINE(after.misses > before.misses && keyed.cache_id != 0u && keyed.rgba != NULL);
 
     struct inq_surface_view missing = { .w = 77u, .h = 88u, .stride_bytes = 308u };
     CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "tex/missing.tga", false, &missing)
@@ -828,6 +851,17 @@ static int test_world_render_npc_and_panels(void)
     CHECK_PIPELINE(pixel_is(&fb, 120u, 120u, (struct inq_rgba8){ 228u, 189u, 68u, 255u }));
     CHECK_PIPELINE(pixel_is(&fb, 200u, 200u, (struct inq_rgba8){ 0u, 0u, 0u, 255u }));
     uint64_t d_idle = inq_sw_fb_digest(&fb);
+    w->npcs[0].x += 8;
+    w->cam_x += 4;
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t cached_digest = inq_sw_fb_digest(&fb);
+    free_world_fg_scratch(w);
+    inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
+    CHECK_PIPELINE(inq_sw_fb_render_scene(&fb, scene));
+    CHECK_PIPELINE(inq_sw_fb_digest(&fb) == cached_digest);
+    w->npcs[0].x -= 8;
+    w->cam_x -= 4;
     w->npcs[0].moving = true;
     inq_world_render_scene(scene, w, 800u, 600u, 100, 100, 0, false, 0, NULL, NULL);
     CHECK_PIPELINE(scene->overflow_count == 0u);
@@ -4006,6 +4040,9 @@ static int test_smoothness_render_paths(void)
     CHECK(inq_sw_fb_create(&fb, 160u, 120u));
     struct inq_renderer *ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 160u, 120u);
     CHECK(ren != NULL);
+    CHECK(inq_renderer_preupload_sprites(ren, &sv, 1u) == 0u);
+    CHECK(inq_renderer_preupload_sprites(NULL, &sv, 1u) == 0u);
+    CHECK(inq_renderer_preupload_sprites(ren, NULL, 1u) == 0u);
     inq_renderer_set_gpu_scene(ren, true);
     CHECK(!inq_renderer_is_gpu_scene_active(ren));
     inq_renderer_set_cursor_overlay(ren, sv, 4, 4, true);

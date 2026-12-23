@@ -153,6 +153,8 @@ enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer 
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene);
 void inq_renderer_set_gpu_scene(struct inq_renderer *ren, bool enable);
 bool inq_renderer_is_gpu_scene_active(const struct inq_renderer *ren);
+size_t inq_renderer_preupload_sprites(struct inq_renderer *ren,
+                                      const struct inq_surface_view *sprites, size_t count);
 /* Update the software framebuffer so its digest is available after a GPU-scene present. */
 bool inq_renderer_sync_sw(struct inq_renderer *ren, const struct inq_scene *scene);
 void inq_renderer_set_cursor_overlay(struct inq_renderer *ren, struct inq_surface_view sprite,
@@ -175,6 +177,12 @@ bool inq_renderer_dump_presented_ppm(struct inq_renderer *ren, int32_t out_w,
 bool inq_render_cache_key(const char *vfs_path, bool luma_alpha,
                           char norm_out[INQ_FMT_PATH_MAX], size_t *len_out,
                           uint64_t *key_out);
+
+enum inq_fmt_err inq_render_cache_load_vfs_keyed(struct inq_img_cache *cache,
+                                                 struct inq_vfs *vfs,
+                                                 const char *norm_path, size_t norm_len,
+                                                 uint64_t key, bool luma_alpha,
+                                                 struct inq_surface_view *out_view);
 
 /** Load and decode a VFS TGA/BMP sprite into cache, populating a borrowed surface view. */
 enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,

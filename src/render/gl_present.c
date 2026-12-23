@@ -167,7 +167,12 @@ struct inq_gl_presenter *inq_gl_present_create(SDL_Window *win, const struct inq
     p->gl.GenTextures(2, p->game_tex); p->gl.GenTextures(2, p->border_tex);
     if (!p->vbo || !p->game_tex[0] || !p->game_tex[1] || !p->border_tex[0] ||
         !p->border_tex[1] || p->gl.GetError() != GL_NO_ERROR) goto fail;
-    p->border_dirty = true; (void)SDL_GL_SetSwapInterval(vsync ? 1 : 0);
+    p->border_dirty = true;
+    if (vsync) {
+        if (SDL_GL_SetSwapInterval(-1) != 0) (void)SDL_GL_SetSwapInterval(1);
+    } else {
+        (void)SDL_GL_SetSwapInterval(0);
+    }
     return p;
 fail:
     if (vs && p->gl.DeleteShader) p->gl.DeleteShader(vs);
@@ -215,6 +220,12 @@ bool inq_gl_present_prepare_scene(struct inq_gl_presenter *p)
             p->gl_scene = inq_gl_scene_create();
     }
     return p->gl_scene != NULL;
+}
+size_t inq_gl_present_preupload_sprites(struct inq_gl_presenter *p,
+                                        const struct inq_surface_view *sprites, size_t count)
+{
+    if (!p || !p->gl_scene || !sprites || count == 0u || !make_current(p)) return 0u;
+    return inq_gl_scene_preupload_sprites(p->gl_scene, sprites, count);
 }
 bool inq_gl_present_is_xbr_gpu(const struct inq_gl_presenter *p) { return p && p->opts.filter == INQ_FILTER_XBR && p->xbr; }
 bool inq_gl_present_is_scene_gpu(const struct inq_gl_presenter *p) { return p && p->last_scene_gpu; }

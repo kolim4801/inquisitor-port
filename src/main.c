@@ -325,6 +325,8 @@ struct interactive_ctx {
     int32_t quicksave_menu_index;
     bool have_rendered;
     struct visual_snapshot last_visual;
+    struct visual_snapshot pending_visual;
+    bool has_pending_visual;
 };
 
 static int32_t clamp_i32_local(int32_t v, int32_t lo, int32_t hi)
@@ -646,6 +648,8 @@ static bool visual_equal_ignore_cursor(const struct visual_snapshot *a,
 static void mark_dirty_if_visual_changed(struct interactive_ctx *ctx)
 {
     struct visual_snapshot cur = compute_visual_snapshot(ctx);
+    ctx->pending_visual = cur;
+    ctx->has_pending_visual = true;
     if (!ctx->have_rendered || !visual_equal(&cur, &ctx->last_visual))
         inq_pacer_mark_dirty(&ctx->pacer);
 }
@@ -1140,7 +1144,10 @@ static bool frontend_shows_save_scan_error(const struct interactive_ctx *ctx)
 static void pump_frontend_save_slot_scan(struct interactive_ctx *ctx, bool allow_pending_status,
                                          uint64_t budget_ns)
 {
-    if (!ctx || !ctx->frontend || !ctx->slot_scan)
+    if (!ctx)
+        return;
+    ctx->has_pending_visual = false;
+    if (!ctx->frontend || !ctx->slot_scan)
         return;
 
     uint64_t io_start_ns = inq_monotonic_ns();
@@ -1274,7 +1281,10 @@ static enum inq_save_read_status refresh_frontend_disk_save(struct interactive_c
                                                             uint64_t now_ns,
                                                             bool throttle)
 {
-    if (!ctx || !ctx->frontend)
+    if (!ctx)
+        return INQ_SAVE_READ_MISSING;
+    ctx->has_pending_visual = false;
+    if (!ctx->frontend)
         return INQ_SAVE_READ_MISSING;
     if ((ctx->save_file_path == NULL && !ctx->has_save_dir) ||
         !inq_world_save_disk_supported()) {
@@ -4731,6 +4741,7 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
 
 static void flush_due_input_timers(struct interactive_ctx *ctx, uint64_t up_to_ns)
 {
+    ctx->has_pending_visual = false;
     if (tick_limit_reached(ctx) || ctx->quit_requested) return;
     for (size_t i = 0u; i < INQ_INPUT_QUEUE_CAP; ++i) {
         if (tick_limit_reached(ctx) || ctx->quit_requested) break;
@@ -4749,6 +4760,7 @@ static void flush_due_input_timers(struct interactive_ctx *ctx, uint64_t up_to_n
 
 static void advance_clock_to(struct interactive_ctx *ctx, uint64_t target_ns)
 {
+    ctx->has_pending_visual = false;
     if (ctx->pacer.mode == INQ_PACE_EVENT_ONLY || tick_limit_reached(ctx)) return;
     if (target_ns <= ctx->last_clock_ns) return;
     uint64_t delta_ns = target_ns - ctx->last_clock_ns;
@@ -4838,7 +4850,9 @@ static void border_panel_point(const struct inq_display_layout *l,
 static void on_interactive_event(const void *ev_ptr, void *opaque)
 {
     struct interactive_ctx *ctx = (struct interactive_ctx *)opaque;
-    if (!ctx || !ev_ptr || tick_limit_reached(ctx) || ctx->quit_requested) return;
+    if (!ctx) return;
+    ctx->has_pending_visual = false;
+    if (!ev_ptr || tick_limit_reached(ctx) || ctx->quit_requested) return;
     uint64_t now_ns = inq_monotonic_ns();
     uint64_t ev_ns = inq_platform_event_time_ns(ev_ptr, now_ns);
     if (ev_ns < ctx->last_clock_ns) ev_ns = ctx->last_clock_ns;
@@ -5659,9 +5673,11 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                     iopts->gfx_ini_path);
             goto cleanup;
         }
-        if (!deterministic_dump)
+        if (!deterministic_dump && pace_mode != INQ_PACE_EVENT_ONLY) {
             inq_world_prewarm_sprites(ctx->world, active_cfg.width, active_cfg.height,
-                                      64u, UINT64_C(15000000));
+                                      32u, UINT64_C(10000000));
+            inq_world_prewarm_sprites_async(ctx->world, active_cfg.width, active_cfg.height, 64u);
+        }
         if (iopts->save_file_path != NULL) {
             char save_err[96];
             if (!inq_world_save_check_path(iopts->save_file_path, ctx->save_mode,
@@ -5734,8 +5750,30 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
     for (;;) {
         if (inq_pacer_should_render(&ctx->pacer)) {
+            struct visual_snapshot vis = ctx->has_pending_visual
+                ? ctx->pending_visual : compute_visual_snapshot(ctx);
+            ctx->has_pending_visual = false;
             bool cold_first_frame = !ctx->have_rendered && ctx->ticks_executed == 0u;
-            struct visual_snapshot vis = compute_visual_snapshot(ctx);
+            if (!deterministic_dump && ctx->pacer.mode != INQ_PACE_EVENT_ONLY && ctx->world) {
+                struct inq_world *world = ctx->world;
+                if (!world->prewarm_done || world->level_gen != world->prewarm_level_gen) {
+                    inq_world_prewarm_sprites(world, active_cfg.width, active_cfg.height,
+                                              32u, UINT64_C(10000000));
+                    inq_world_prewarm_sprites_async(world, active_cfg.width, active_cfg.height, 64u);
+                } else if (ctx->ui_screen == 0 &&
+                           (llabs((int64_t)world->cam_x - world->prewarm_cam_x) >=
+                                (int64_t)(active_cfg.width / 3u) ||
+                            llabs((int64_t)world->cam_y - world->prewarm_cam_y) >=
+                                (int64_t)(active_cfg.height / 3u))) {
+                    inq_world_prewarm_sprites_async(world, active_cfg.width, active_cfg.height, 24u);
+                }
+                if (ctx->ui_screen == 0) {
+                    struct inq_surface_view pre_views[2];
+                    size_t pre_n = inq_world_pump_prewarm(world, 4u, pre_views, 2u);
+                    if (pre_n > 0u && inq_renderer_is_gpu_scene_active(ren))
+                        (void)inq_renderer_preupload_sprites(ren, pre_views, pre_n);
+                }
+            }
             bool can_gl_cursor = !deterministic_dump && ctx->world && !vis.fe_open &&
                                  vis.ui_screen != 8 && inq_renderer_is_gpu_scene_active(ren);
             if (cursor_overlay_active && can_gl_cursor && ctx->have_rendered &&
@@ -5752,20 +5790,6 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 continue;
             }
 
-            if (ctx->world && !deterministic_dump) {
-                struct inq_world *world = ctx->world;
-                if (!world->prewarm_done || world->level_gen != world->prewarm_level_gen) {
-                    inq_world_prewarm_sprites(world, active_cfg.width, active_cfg.height,
-                                              64u, UINT64_C(15000000));
-                } else if (ctx->ui_screen == 0 &&
-                           (llabs((int64_t)world->cam_x - world->prewarm_cam_x) >=
-                                (int64_t)(active_cfg.width / 3u) ||
-                            llabs((int64_t)world->cam_y - world->prewarm_cam_y) >=
-                                (int64_t)(active_cfg.height / 3u))) {
-                    inq_world_prewarm_sprites(world, active_cfg.width, active_cfg.height,
-                                              6u, UINT64_C(1500000));
-                }
-            }
             if (ctx->world) {
                 bool allow_interp = interactive_allows_interpolation(ctx, deterministic_dump);
                 uint64_t pnow = inq_monotonic_ns();
@@ -5926,6 +5950,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             if (!ctx->video_paused) {
                 uint64_t dt_ns = step_now > ctx->video_last_ns ? step_now - ctx->video_last_ns : 0u;
                 ctx->video_last_ns = step_now;
+                ctx->has_pending_visual = false;
                 (void)inq_video_advance(ctx->video_player, dt_ns);
                 pump_cutscene_audio(ctx);
                 ctx->video_frame_seq = inq_video_frame_seq(ctx->video_player);

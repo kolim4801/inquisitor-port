@@ -149,6 +149,9 @@ static enum inq_fmt_err parse_frame(const uint8_t *buf, size_t len, size_t *pos,
     } else if (!inq_fmt_norm_path((const char *)buf + p, slen, frame->path, sizeof frame->path)) {
         return INQ_FMT_ERR_BAD_DATA;
     }
+    size_t plen = strlen(frame->path);
+    frame->path_len = (uint16_t)plen;
+    frame->cache_key = inq_img_cache_key_norm(frame->path, plen, false);
     p += slen;
     if (!ver) {
         frame->dx = inq_i32le(buf + p);
@@ -331,6 +334,9 @@ static enum inq_fmt_err parse_ax(const uint8_t *buf, size_t len, size_t *pos,
         if (!end || !inq_fmt_norm_path(path, (size_t)(end - path),
                                       frame->path, sizeof frame->path))
             return INQ_FMT_ERR_BAD_DATA;
+        size_t plen = strlen(frame->path);
+        frame->path_len = (uint16_t)plen;
+        frame->cache_key = inq_img_cache_key_norm(frame->path, plen, false);
     }
     *pos = len;
     return INQ_FMT_OK;

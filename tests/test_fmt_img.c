@@ -129,6 +129,40 @@ static int test_cache(struct inq_hash64 *h)
     inq_img_cache_destroy(c); CHECK(ok && s.hits == 8 && s.misses == 1 && s.evictions > 0 && s.used_bytes <= 512);
     inq_hash64_u64_le(h, s.hits); return 0;
 }
+static int test_cache_key_norm_and_put_rgba(void)
+{
+    uint64_t key = inq_img_cache_key_norm("graphics/a.tga", 14u, false);
+    CHECK(key != 0u && key == inq_img_cache_key_norm("graphics/a.tga", 14u, false));
+    CHECK(key != inq_img_cache_key_norm("graphics/a.tga", 14u, true));
+    CHECK(key != inq_img_cache_key_norm("graphics/b.tga", 14u, false));
+
+    struct inq_img_cache *cache = inq_img_cache_create(512u, 4u);
+    CHECK(cache);
+    struct inq_img_info info = {.w = 4u, .h = 4u}, got;
+    uint8_t rgba[4u * 4u * 4u];
+    memset(rgba, 0x35, sizeof(rgba));
+    CHECK(inq_img_cache_put_rgba(NULL, key, &info, rgba, sizeof(rgba)) == INQ_FMT_ERR_INVALID_ARG);
+    CHECK(inq_img_cache_put_rgba(cache, key, NULL, rgba, sizeof(rgba)) == INQ_FMT_ERR_INVALID_ARG);
+    CHECK(inq_img_cache_put_rgba(cache, key, &info, NULL, sizeof(rgba)) == INQ_FMT_ERR_INVALID_ARG);
+    info.w = 0u;
+    CHECK(inq_img_cache_put_rgba(cache, key, &info, rgba, sizeof(rgba)) == INQ_FMT_ERR_INVALID_ARG);
+    info.w = 4u; info.h = 0u;
+    CHECK(inq_img_cache_put_rgba(cache, key, &info, rgba, sizeof(rgba)) == INQ_FMT_ERR_INVALID_ARG);
+    info.h = 4u;
+    CHECK(inq_img_cache_put_rgba(cache, key, &info, rgba, sizeof(rgba) - 1u) == INQ_FMT_ERR_OVERFLOW);
+    CHECK(inq_img_cache_put_rgba(cache, key, &info, rgba, sizeof(rgba)) == INQ_FMT_OK);
+    uint64_t id = 0u, updated_id = 0u;
+    const uint8_t *pixels = inq_img_cache_get_id(cache, key, &got, &id);
+    CHECK(pixels && got.w == 4u && got.h == 4u && id != 0u &&
+          memcmp(pixels, rgba, sizeof(rgba)) == 0);
+    memset(rgba, 0xa7, sizeof(rgba));
+    CHECK(inq_img_cache_put_rgba(cache, key, &info, rgba, sizeof(rgba)) == INQ_FMT_OK);
+    pixels = inq_img_cache_get_id(cache, key, &got, &updated_id);
+    CHECK(pixels && got.w == 4u && got.h == 4u && updated_id != 0u && updated_id != id &&
+          memcmp(pixels, rgba, sizeof(rgba)) == 0);
+    inq_img_cache_destroy(cache);
+    return 0;
+}
 #define REJECT(parse, release, expected) do { \
     enum inq_fmt_err status = (parse); \
     release; \
@@ -238,7 +272,11 @@ static int test_ani(struct inq_hash64 *h)
         int ok = status == INQ_FMT_OK && ani.version == 1 && ani.has_fx == 1 && !ani.has_pdc &&
                  ani.frame_count == 1 && ani.frames[0].has_quad == quad &&
                  ani.frames[0].delay_ms == 9 && ani.frames[0].dx == 10 && ani.frames[0].dy == 11 &&
-                 !strcmp(ani.frames[0].path, "ui/btn/ok.tga");
+                 !strcmp(ani.frames[0].path, "ui/btn/ok.tga") &&
+                 ani.frames[0].path_len == strlen(ani.frames[0].path) &&
+                 ani.frames[0].cache_key != 0u &&
+                 ani.frames[0].cache_key == inq_img_cache_key_norm(ani.frames[0].path,
+                                                                  ani.frames[0].path_len, false);
         if (ok && quad == 1) {
             ok = ani.frames[0].quad[0] == 10 && ani.frames[0].quad[1] == 11;
             for (size_t q = 2; q < 8; ++q)
@@ -564,6 +602,7 @@ int main(void)
 {
     struct inq_hash64 h; inq_hash64_init(&h);
     CHECK(!test_tga(&h) && !test_bmp(&h) && !test_bfi(&h) && !test_cache(&h));
+    CHECK(!test_cache_key_norm_and_put_rgba());
     CHECK(!test_fpf(&h) && !test_ani(&h) && !test_lgfx(&h));
     printf("FMT_IMG_DIGEST=0x%016llx\n", (unsigned long long)inq_hash64_finish(&h)); return 0;
 }

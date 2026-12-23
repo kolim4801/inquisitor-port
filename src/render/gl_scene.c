@@ -23,6 +23,7 @@
     X(void, BlendEquation, (GLenum)) \
     X(void, BlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum)) \
     X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum)) \
+    X(void, BufferSubData, (GLenum, GLintptr, GLsizeiptr, const void *)) \
     X(void, Clear, (GLbitfield)) \
     X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) \
     X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) \
@@ -72,9 +73,17 @@ struct gl_api {
 };
 #undef DECL
 
-#define BATCH_VERTS (256u * 6u)
-#define CACHE_ENTRIES 512u
+#define FRAME_VERTS (INQ_SCENE_MAX_CMDS * 6u)
+#define FRAME_RUNS (INQ_SCENE_MAX_CMDS + 4u)
+#define CACHE_ENTRIES 1024u
+#define CACHE_BUCKETS 2048u
+#define HASH_EMPTY 0xFFFFu
+#define HASH_TOMB 0xFFFEu
 #define CACHE_BYTES (48u * 1024u * 1024u)
+#define ATLAS_PAGES 4u
+#define ATLAS_DIM 1024u
+#define ATLAS_MAX_SPRITE 256u
+#define ATLAS_PAD 1u
 
 struct vertex {
     float x, y, u, v;
@@ -92,6 +101,33 @@ struct cache_entry {
     GLuint tex;
     uint32_t w, h;
     size_t bytes;
+    int8_t atlas_page;
+    uint16_t atlas_x, atlas_y;
+};
+
+struct atlas_page {
+    GLuint tex;
+    uint16_t shelf_x, shelf_y, shelf_h;
+    uint64_t last_used, last_used_frame;
+    bool allocated;
+};
+
+struct tex_ref {
+    GLuint tex;
+    uint32_t tex_w, tex_h, off_x, off_y;
+};
+
+struct draw_run {
+    GLuint tex;
+    enum inq_blend_mode blend;
+    bool has_clip;
+    struct inq_rect_i32 clip;
+    uint32_t first, count;
+};
+
+struct batch {
+    uint32_t vert_count, run_count;
+    bool uses_dynamic_tex;
 };
 
 struct inq_gl_scene {
@@ -105,17 +141,17 @@ struct inq_gl_scene {
     uint32_t dynamic_w, dynamic_h;
 
     struct cache_entry cache[CACHE_ENTRIES];
+    uint16_t cache_hash[CACHE_BUCKETS];
+    size_t cache_tombs;
     size_t cache_count, cache_bytes;
     uint64_t cache_clock;
+    struct atlas_page atlas[ATLAS_PAGES];
+    uint64_t frame_seq;
     uint8_t *scratch;
     size_t scratch_cap;
 
-    struct vertex vertices[BATCH_VERTS];
-    size_t vertex_count;
-    GLuint batch_tex;
-    enum inq_blend_mode batch_blend;
-    struct inq_rect_i32 batch_clip;
-    bool batch_scissor;
+    struct vertex *frame_verts;
+    struct draw_run *runs;
 };
 
 struct blend_state {
@@ -296,6 +332,11 @@ struct inq_gl_scene *inq_gl_scene_create(void)
     gs->window = SDL_GL_GetCurrentWindow();
     struct gl_api *gl = &gs->gl;
 
+    for (size_t i = 0u; i < CACHE_BUCKETS; ++i) gs->cache_hash[i] = HASH_EMPTY;
+    gs->frame_verts = malloc(FRAME_VERTS * sizeof gs->frame_verts[0]);
+    gs->runs = malloc(FRAME_RUNS * sizeof gs->runs[0]);
+    if (!gs->frame_verts || !gs->runs) goto fail;
+
 #define LOAD(ret, name, args) \
     if (!load_proc(&gl->name, sizeof gl->name, "gl" #name)) goto fail;
     GL_PROCS(LOAD)
@@ -344,40 +385,58 @@ fail:
     return NULL;
 }
 
-struct batch {
-    GLuint tex;
-    enum inq_blend_mode blend;
-    bool has_clip;
-    struct inq_rect_i32 clip;
-    uint32_t count;
-};
-
-static void draw_vertices(struct inq_gl_scene *gs, uint32_t count)
+static bool same_rect(const struct inq_rect_i32 *a, const struct inq_rect_i32 *b)
 {
-    struct gl_api *gl = &gs->gl;
-    gl->BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * sizeof gs->vertices[0]),
-                   gs->vertices, GL_STREAM_DRAW);
-    gl->DrawArrays(GL_TRIANGLES, 0, (GLsizei)count);
+    return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
 }
 
-static void flush_batch(struct inq_gl_scene *gs, struct batch *batch)
+static void upload_vertices(struct inq_gl_scene *gs, uint32_t count)
 {
-    if (batch->count == 0u) return;
+    struct gl_api *gl = &gs->gl;
+    GLsizeiptr bytes = (GLsizeiptr)(count * sizeof gs->frame_verts[0]);
+    gl->BufferData(GL_ARRAY_BUFFER, bytes, NULL, GL_STREAM_DRAW);
+    gl->BufferSubData(GL_ARRAY_BUFFER, 0, bytes, gs->frame_verts);
+}
+
+static void flush_runs(struct inq_gl_scene *gs, struct batch *batch)
+{
+    if (batch->run_count == 0u) return;
 
     struct gl_api *gl = &gs->gl;
-    const struct blend_state *blend = &blends[batch->blend];
-    if (batch->has_clip) {
-        const struct inq_rect_i32 *clip = &batch->clip;
-        gl->Enable(GL_SCISSOR_TEST);
-        gl->Scissor(clip->x, clip->y, (GLsizei)clip->w, (GLsizei)clip->h);
-    } else {
-        gl->Disable(GL_SCISSOR_TEST);
+    const struct draw_run *last = NULL;
+    upload_vertices(gs, batch->vert_count);
+    for (uint32_t i = 0u; i < batch->run_count; ++i) {
+        const struct draw_run *run = &gs->runs[i];
+        if (!last || run->tex != last->tex) gl->BindTexture(GL_TEXTURE_2D, run->tex);
+        if (!last || run->blend != last->blend) {
+            const struct blend_state *blend = &blends[run->blend];
+            const struct blend_state *prev = last ? &blends[last->blend] : NULL;
+            if (!prev || blend->mode != prev->mode) gl->Uniform1i(gs->scene_mode, blend->mode);
+            if (!prev || blend->src_rgb != prev->src_rgb || blend->dst_rgb != prev->dst_rgb ||
+                blend->src_a != prev->src_a || blend->dst_a != prev->dst_a)
+                gl->BlendFuncSeparate(blend->src_rgb, blend->dst_rgb, blend->src_a, blend->dst_a);
+        }
+        if (!last || run->has_clip != last->has_clip) {
+            if (run->has_clip) gl->Enable(GL_SCISSOR_TEST);
+            else gl->Disable(GL_SCISSOR_TEST);
+        }
+        if (run->has_clip &&
+            (!last || !last->has_clip || !same_rect(&run->clip, &last->clip))) {
+            const struct inq_rect_i32 *clip = &run->clip;
+            gl->Scissor(clip->x, clip->y, (GLsizei)clip->w, (GLsizei)clip->h);
+        }
+        gl->DrawArrays(GL_TRIANGLES, (GLint)run->first, (GLsizei)run->count);
+        last = run;
     }
-    gl->BindTexture(GL_TEXTURE_2D, batch->tex);
-    gl->Uniform1i(gs->scene_mode, blend->mode);
-    gl->BlendFuncSeparate(blend->src_rgb, blend->dst_rgb, blend->src_a, blend->dst_a);
-    draw_vertices(gs, batch->count * 6u);
-    batch->count = 0u;
+    *batch = (struct batch){0};
+}
+
+static bool batch_uses_tex(const struct inq_gl_scene *gs, const struct batch *batch, GLuint tex)
+{
+    for (uint32_t i = 0u; i < batch->run_count; ++i) {
+        if (gs->runs[i].tex == tex) return true;
+    }
+    return false;
 }
 
 static bool clip_to_target(int64_t x0, int64_t y0, int64_t x1, int64_t y1,
@@ -393,34 +452,190 @@ static bool clip_to_target(int64_t x0, int64_t y0, int64_t x1, int64_t y1,
     return true;
 }
 
+static uint32_t cache_bucket(uint64_t id)
+{
+    return (uint32_t)((id * UINT64_C(11400714819323198485)) >> 53) & (CACHE_BUCKETS - 1u);
+}
+
+static uint16_t *cache_hash_find(struct inq_gl_scene *gs, uint64_t id)
+{
+    uint32_t start = cache_bucket(id);
+    uint32_t bucket = start;
+    do {
+        uint16_t slot = gs->cache_hash[bucket];
+        if (slot == HASH_EMPTY) break;
+        if (slot != HASH_TOMB && gs->cache[slot].id == id) return &gs->cache_hash[bucket];
+        bucket = (bucket + 1u) & (CACHE_BUCKETS - 1u);
+    } while (bucket != start);
+    return NULL;
+}
+
+/* The caller inserts only IDs that are absent from the table. */
+static bool cache_hash_place(struct inq_gl_scene *gs, uint64_t id, uint16_t slot_idx)
+{
+    uint32_t start = cache_bucket(id);
+    uint32_t bucket = start;
+    do {
+        uint16_t *slot = &gs->cache_hash[bucket];
+        if (*slot == HASH_EMPTY || *slot == HASH_TOMB) {
+            if (*slot == HASH_TOMB) --gs->cache_tombs;
+            *slot = slot_idx;
+            return true;
+        }
+        bucket = (bucket + 1u) & (CACHE_BUCKETS - 1u);
+    } while (bucket != start);
+    return false;
+}
+
+static void cache_hash_rebuild(struct inq_gl_scene *gs)
+{
+    for (size_t i = 0u; i < CACHE_BUCKETS; ++i) gs->cache_hash[i] = HASH_EMPTY;
+    gs->cache_tombs = 0u;
+    for (size_t i = 0u; i < gs->cache_count; ++i)
+        cache_hash_place(gs, gs->cache[i].id, (uint16_t)i);
+}
+
+static void cache_hash_insert(struct inq_gl_scene *gs, uint64_t id, uint16_t slot_idx)
+{
+    if (gs->cache_tombs > 512u) cache_hash_rebuild(gs);
+    if (!cache_hash_place(gs, id, slot_idx)) {
+        cache_hash_rebuild(gs);
+        cache_hash_place(gs, id, slot_idx);
+    }
+}
+
+static void cache_hash_erase(struct inq_gl_scene *gs, uint64_t id)
+{
+    uint16_t *slot = cache_hash_find(gs, id);
+    if (slot) {
+        *slot = HASH_TOMB;
+        ++gs->cache_tombs;
+    }
+}
+
 static void drop_cache_entry(struct inq_gl_scene *gs, struct batch *batch, size_t index)
 {
     const struct cache_entry *entry = &gs->cache[index];
-    if (batch->tex == entry->tex) flush_batch(gs, batch);
-    gs->gl.DeleteTextures(1, &entry->tex);
+    if (entry->atlas_page < 0) {
+        if (batch_uses_tex(gs, batch, entry->tex)) flush_runs(gs, batch);
+        gs->gl.DeleteTextures(1, &entry->tex);
+    }
     gs->cache_bytes -= entry->bytes;
-    gs->cache[index] = gs->cache[--gs->cache_count];
+    cache_hash_erase(gs, entry->id);
+    --gs->cache_count;
+    if (index != gs->cache_count) {
+        gs->cache[index] = gs->cache[gs->cache_count];
+        *cache_hash_find(gs, gs->cache[index].id) = (uint16_t)index;
+    }
 }
 
-static GLuint sprite_texture(struct inq_gl_scene *gs, struct batch *batch,
-                             const struct inq_surface_view *sprite)
+static bool atlas_alloc_page(struct inq_gl_scene *gs, size_t page_idx)
 {
+    uint8_t *zero = calloc(ATLAS_DIM * ATLAS_DIM * 4u, 1);
+    if (!zero) return false;
+
+    struct gl_api *gl = &gs->gl;
+    GLuint tex = 0;
+    gl->GenTextures(1, &tex);
+    if (!tex) {
+        free(zero);
+        return false;
+    }
+    gl->BindTexture(GL_TEXTURE_2D, tex);
+    texture_params(gl);
+    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ATLAS_DIM, ATLAS_DIM, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, zero);
+    free(zero);
+    if (gl->GetError() != GL_NO_ERROR) {
+        gl->DeleteTextures(1, &tex);
+        return false;
+    }
+
+    gs->atlas[page_idx] = (struct atlas_page){
+        .tex = tex, .shelf_x = ATLAS_PAD, .shelf_y = ATLAS_PAD, .allocated = true
+    };
+    return true;
+}
+
+static bool atlas_try_place(struct atlas_page *page, uint32_t w, uint32_t h,
+                            uint16_t *ox, uint16_t *oy)
+{
+    uint32_t x = page->shelf_x, y = page->shelf_y, shelf_h = page->shelf_h;
+    if (x + w + ATLAS_PAD > ATLAS_DIM) {
+        y += shelf_h + ATLAS_PAD;
+        x = ATLAS_PAD;
+        shelf_h = 0u;
+    }
+    if (y + h + ATLAS_PAD > ATLAS_DIM) return false;
+    *ox = (uint16_t)x;
+    *oy = (uint16_t)y;
+    page->shelf_x = (uint16_t)(x + w + ATLAS_PAD);
+    page->shelf_y = (uint16_t)y;
+    page->shelf_h = (uint16_t)(shelf_h > h ? shelf_h : h);
+    return true;
+}
+
+static int8_t atlas_place(struct inq_gl_scene *gs, struct batch *batch, uint32_t w,
+                          uint32_t h, uint16_t *ox, uint16_t *oy)
+{
+    size_t unused = ATLAS_PAGES, oldest = ATLAS_PAGES;
+    for (size_t i = 0u; i < ATLAS_PAGES; ++i) {
+        struct atlas_page *page = &gs->atlas[i];
+        if (!page->allocated) {
+            if (unused == ATLAS_PAGES) unused = i;
+        } else {
+            if (atlas_try_place(page, w, h, ox, oy)) return (int8_t)i;
+            if (page->last_used_frame != gs->frame_seq &&
+                (oldest == ATLAS_PAGES || page->last_used < gs->atlas[oldest].last_used))
+                oldest = i;
+        }
+    }
+    if (unused != ATLAS_PAGES) {
+        if (!atlas_alloc_page(gs, unused)) return -2;
+        if (atlas_try_place(&gs->atlas[unused], w, h, ox, oy)) return (int8_t)unused;
+    }
+    if (oldest == ATLAS_PAGES) return -1;
+
+    struct atlas_page *page = &gs->atlas[oldest];
+    if (batch_uses_tex(gs, batch, page->tex)) flush_runs(gs, batch);
+    size_t kept = 0u;
+    for (size_t i = 0u; i < gs->cache_count; ++i) {
+        const struct cache_entry *entry = &gs->cache[i];
+        if (entry->atlas_page == (int8_t)oldest) gs->cache_bytes -= entry->bytes;
+        else gs->cache[kept++] = *entry;
+    }
+    gs->cache_count = kept;
+    cache_hash_rebuild(gs);
+    page->shelf_x = page->shelf_y = ATLAS_PAD;
+    page->shelf_h = 0u;
+    return atlas_try_place(page, w, h, ox, oy) ? (int8_t)oldest : -1;
+}
+
+static struct tex_ref cache_touch(struct inq_gl_scene *gs, struct cache_entry *entry)
+{
+    entry->used = ++gs->cache_clock;
+    if (entry->atlas_page < 0)
+        return (struct tex_ref){entry->tex, entry->w, entry->h, 0u, 0u};
+
+    struct atlas_page *page = &gs->atlas[entry->atlas_page];
+    page->last_used = entry->used;
+    page->last_used_frame = gs->frame_seq;
+    return (struct tex_ref){entry->tex, ATLAS_DIM, ATLAS_DIM, entry->atlas_x, entry->atlas_y};
+}
+
+static struct tex_ref sprite_texture(struct inq_gl_scene *gs, struct batch *batch,
+                                    const struct inq_surface_view *sprite)
+{
+    const struct tex_ref invalid = {0};
     uint32_t w = sprite->w, h = sprite->h;
     if (!sprite->rgba || w == 0u || h == 0u ||
         w > INQ_RENDER_MAX_DIM || h > INQ_RENDER_MAX_DIM ||
-        sprite->stride_bytes < w * 4u) return 0;
+        sprite->stride_bytes < w * 4u) return invalid;
 
-    size_t index = 0u;
-    if (sprite->cache_id != 0u) {
-        for (; index < gs->cache_count; ++index) {
-            struct cache_entry *entry = &gs->cache[index];
-            if (entry->id != sprite->cache_id) continue;
-            if (entry->w == w && entry->h == h) {
-                entry->used = ++gs->cache_clock;
-                return entry->tex;
-            }
-            break;
-        }
+    const uint16_t *slot = sprite->cache_id ? cache_hash_find(gs, sprite->cache_id) : NULL;
+    if (slot) {
+        struct cache_entry *entry = &gs->cache[*slot];
+        if (entry->w == w && entry->h == h) return cache_touch(gs, entry);
     }
 
     size_t row_bytes = (size_t)w * 4u;
@@ -429,7 +644,7 @@ static GLuint sprite_texture(struct inq_gl_scene *gs, struct batch *batch,
     if (sprite->stride_bytes != row_bytes) {
         if (gs->scratch_cap < bytes) {
             uint8_t *scratch = realloc(gs->scratch, bytes);
-            if (!scratch) return 0;
+            if (!scratch) return invalid;
             gs->scratch = scratch;
             gs->scratch_cap = bytes;
         }
@@ -441,27 +656,33 @@ static GLuint sprite_texture(struct inq_gl_scene *gs, struct batch *batch,
     }
 
     struct gl_api *gl = &gs->gl;
-    if (sprite->cache_id != 0u && index < gs->cache_count) {
-        drop_cache_entry(gs, batch, index);
-    }
+    if (slot) drop_cache_entry(gs, batch, *slot);
     /* A valid sprite can exceed the cache budget on its own. */
     if (sprite->cache_id == 0u || bytes > CACHE_BYTES) {
-        if (batch->tex == gs->dynamic_tex) flush_batch(gs, batch);
+        if (batch->uses_dynamic_tex) flush_runs(gs, batch);
         gl->BindTexture(GL_TEXTURE_2D, gs->dynamic_tex);
         if (gs->dynamic_w == w && gs->dynamic_h == h) {
             gl->TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h,
                               GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         } else {
-            gs->dynamic_w = gs->dynamic_h = 0u;
             texture_params(gl);
             gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
                            GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-            if (gl->GetError() != GL_NO_ERROR) return 0;
-            gs->dynamic_w = w;
-            gs->dynamic_h = h;
         }
-        return gs->dynamic_tex;
+        if (gl->GetError() != GL_NO_ERROR) {
+            gs->dynamic_w = gs->dynamic_h = 0u;
+            return invalid;
+        }
+        gs->dynamic_w = w;
+        gs->dynamic_h = h;
+        return (struct tex_ref){gs->dynamic_tex, w, h, 0u, 0u};
     }
+
+    uint16_t ox = 0u, oy = 0u;
+    int8_t page_idx = -1;
+    if (w <= ATLAS_MAX_SPRITE && h <= ATLAS_MAX_SPRITE)
+        page_idx = atlas_place(gs, batch, w, h, &ox, &oy);
+    if (page_idx == -2) return invalid;
 
     while (gs->cache_bytes + bytes > CACHE_BYTES || gs->cache_count >= CACHE_ENTRIES) {
         size_t oldest = 0u;
@@ -471,22 +692,54 @@ static GLuint sprite_texture(struct inq_gl_scene *gs, struct batch *batch,
         drop_cache_entry(gs, batch, oldest);
     }
     GLuint tex = 0;
-    gl->GenTextures(1, &tex);
-    if (!tex) return 0;
-    gl->BindTexture(GL_TEXTURE_2D, tex);
-    texture_params(gl);
-    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
-                   GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    if (gl->GetError() != GL_NO_ERROR) {
-        gl->DeleteTextures(1, &tex);
-        return 0;
+    if (page_idx >= 0) {
+        tex = gs->atlas[page_idx].tex;
+        gl->BindTexture(GL_TEXTURE_2D, tex);
+        gl->TexSubImage2D(GL_TEXTURE_2D, 0, (GLint)ox, (GLint)oy, (GLsizei)w, (GLsizei)h,
+                          GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (gl->GetError() != GL_NO_ERROR) return invalid;
+    } else {
+        gl->GenTextures(1, &tex);
+        if (!tex) return invalid;
+        gl->BindTexture(GL_TEXTURE_2D, tex);
+        texture_params(gl);
+        gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
+                       GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (gl->GetError() != GL_NO_ERROR) {
+            gl->DeleteTextures(1, &tex);
+            return invalid;
+        }
     }
-    gs->cache[gs->cache_count++] = (struct cache_entry){
-        .id = sprite->cache_id, .used = ++gs->cache_clock,
-        .tex = tex, .w = w, .h = h, .bytes = bytes
+    struct cache_entry *entry = &gs->cache[gs->cache_count];
+    *entry = (struct cache_entry){
+        .id = sprite->cache_id, .tex = tex, .w = w, .h = h, .bytes = bytes,
+        .atlas_page = page_idx, .atlas_x = ox, .atlas_y = oy
     };
+    cache_hash_insert(gs, entry->id, (uint16_t)gs->cache_count);
+    ++gs->cache_count;
     gs->cache_bytes += bytes;
-    return tex;
+    return cache_touch(gs, entry);
+}
+
+size_t inq_gl_scene_preupload_sprites(struct inq_gl_scene *gs,
+                                     const struct inq_surface_view *sprites, size_t count)
+{
+    if (!gs || !sprites || count == 0u) return 0u;
+    SDL_GLContext previous_ctx = SDL_GL_GetCurrentContext();
+    SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
+    bool switched = previous_ctx != gs->ctx;
+    if (switched && SDL_GL_MakeCurrent(gs->window, gs->ctx) != 0) return 0u;
+
+    gs->gl.ActiveTexture(GL_TEXTURE0);
+    gs->gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    struct batch empty_batch = {0};
+    size_t uploaded = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        if (sprites[i].cache_id == 0u || cache_hash_find(gs, sprites[i].cache_id)) continue;
+        if (sprite_texture(gs, &empty_batch, &sprites[i]).tex) ++uploaded;
+    }
+    if (switched) SDL_GL_MakeCurrent(previous_ctx ? previous_window : gs->window, previous_ctx);
+    return uploaded;
 }
 
 static struct vertex make_vertex(float x, float y, float u, float v, struct inq_rgba8 color)
@@ -519,18 +772,22 @@ static void emit_quad(struct inq_gl_scene *gs, struct batch *batch, GLuint tex,
                       enum inq_blend_mode blend, const struct inq_rect_i32 *clip,
                       const struct vertex corners[4])
 {
-    if (batch->count == BATCH_VERTS / 6u || batch->tex != tex || batch->blend != blend ||
-        batch->has_clip != (clip != NULL) ||
-        (clip && (batch->clip.x != clip->x || batch->clip.y != clip->y ||
-                  batch->clip.w != clip->w || batch->clip.h != clip->h))) {
-        flush_batch(gs, batch);
+    if (batch->vert_count + 6u > FRAME_VERTS || batch->run_count == FRAME_RUNS)
+        flush_runs(gs, batch);
+
+    struct draw_run *run = batch->run_count ? &gs->runs[batch->run_count - 1u] : NULL;
+    if (!run || run->tex != tex || run->blend != blend || run->has_clip != (clip != NULL) ||
+        (clip && !same_rect(&run->clip, clip))) {
+        run = &gs->runs[batch->run_count++];
+        *run = (struct draw_run){
+            .tex = tex, .blend = blend, .has_clip = clip != NULL, .first = batch->vert_count
+        };
+        if (clip) run->clip = *clip;
     }
-    batch->tex = tex;
-    batch->blend = blend;
-    batch->has_clip = clip != NULL;
-    if (clip) batch->clip = *clip;
-    write_quad(&gs->vertices[batch->count * 6u], corners);
-    ++batch->count;
+    write_quad(&gs->frame_verts[batch->vert_count], corners);
+    run->count += 6u;
+    batch->vert_count += 6u;
+    if (tex == gs->dynamic_tex) batch->uses_dynamic_tex = true;
 }
 
 static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
@@ -559,31 +816,38 @@ static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
             (uint64_t)src.x + src.w > sprite->w || (uint64_t)src.y + src.h > sprite->h)
             return false;
         if (cmd->dst.w == 0u || cmd->dst.h == 0u) return false;
-        tex = sprite_texture(gs, batch, sprite);
+        struct tex_ref ref = sprite_texture(gs, batch, sprite);
+        tex = ref.tex;
         if (!tex) return false;
+        uint32_t sx = (uint32_t)src.x + ref.off_x, sy = (uint32_t)src.y + ref.off_y;
         double u_shift = (src.w != cmd->dst.w)
             ? (0.5 - 0.5 * (double)src.w) / (double)cmd->dst.w : 0.0;
         double v_shift = (src.h != cmd->dst.h)
             ? (0.5 - 0.5 * (double)src.h) / (double)cmd->dst.h : 0.0;
         float u_left = (float)((cmd->flip_x
-            ? ((double)((uint32_t)src.x + src.w) - u_shift)
-            : ((double)src.x + u_shift)) / (double)sprite->w);
+            ? ((double)(sx + src.w) - u_shift)
+            : ((double)sx + u_shift)) / (double)ref.tex_w);
         float u_right = (float)((cmd->flip_x
-            ? ((double)src.x - u_shift)
-            : ((double)((uint32_t)src.x + src.w) + u_shift)) / (double)sprite->w);
-        float v0 = (float)(((double)src.y + v_shift) / (double)sprite->h);
-        float v1 = (float)(((double)((uint32_t)src.y + src.h) + v_shift) / (double)sprite->h);
+            ? ((double)sx - u_shift)
+            : ((double)(sx + src.w) + u_shift)) / (double)ref.tex_w);
+        float v0 = (float)(((double)sy + v_shift) / (double)ref.tex_h);
+        float v1 = (float)(((double)(sy + src.h) + v_shift) / (double)ref.tex_h);
         rect_corners(corners, cmd->dst, u_left, v0, u_right, v1, cmd->color);
         break;
     }
-    case INQ_DRAW_QUAD:
-        tex = sprite_texture(gs, batch, &cmd->sprite);
+    case INQ_DRAW_QUAD: {
+        const struct inq_surface_view *sprite = &cmd->sprite;
+        struct tex_ref ref = sprite_texture(gs, batch, sprite);
+        tex = ref.tex;
         if (!tex) return false;
         for (uint32_t i = 0u; i < 4u; ++i) {
+            float u = (float)(ref.off_x + (i % 2u) * sprite->w) / (float)ref.tex_w;
+            float v = (float)(ref.off_y + (i / 2u) * sprite->h) / (float)ref.tex_h;
             corners[i] = make_vertex((float)cmd->quad[2u * i], (float)cmd->quad[2u * i + 1u],
-                                     (float)(i % 2u), (float)(i / 2u), cmd->corner_color[i]);
+                                     u, v, cmd->corner_color[i]);
         }
         break;
+    }
     default:
         return false;
     }
@@ -649,18 +913,17 @@ static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *s
     struct vertex corners[4];
     rect_corners(corners, bounds, 0.0f, 0.0f, 1.0f, 1.0f,
                  (struct inq_rgba8){255, 255, 255, 255});
-    write_quad(gs->vertices, corners);
-    draw_vertices(gs, 6u);
+    write_quad(gs->frame_verts, corners);
+    upload_vertices(gs, 6u);
+    gl->DrawArrays(GL_TRIANGLES, 0, 6);
 }
 
 static void apply_lightmap(struct inq_gl_scene *gs, struct batch *batch, int32_t gw, int32_t gh)
 {
-    flush_batch(gs, batch);
     struct vertex corners[4];
     rect_corners(corners, (struct inq_rect_i32){0, 0, (uint32_t)gw, (uint32_t)gh},
                  0.0f, 0.0f, 1.0f, 1.0f, (struct inq_rgba8){255, 255, 255, 255});
     emit_quad(gs, batch, gs->lightmap_target.tex, INQ_BLEND_MODULATE, NULL, corners);
-    flush_batch(gs, batch);
 }
 
 bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
@@ -669,6 +932,7 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
     if (!gs || !scene || !out_tex || gw <= 0 || gh <= 0 ||
         gw > (int32_t)INQ_RENDER_MAX_DIM || gh > (int32_t)INQ_RENDER_MAX_DIM ||
         scene->count > INQ_SCENE_MAX_CMDS) return false;
+    ++gs->frame_seq;
 
     SDL_GLContext previous_ctx = SDL_GL_GetCurrentContext();
     SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
@@ -677,11 +941,8 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
 
     struct gl_api *gl = &gs->gl;
     bool ok = false;
-    /* resize_target also checks GL errors. */
-    while (gl->GetError() != GL_NO_ERROR) {}
     gl->ActiveTexture(GL_TEXTURE0);
     if (!resize_target(gl, &gs->scene_target, gw, gh)) goto restore;
-    while (gl->GetError() != GL_NO_ERROR) {}
 
     uint16_t order[INQ_SCENE_MAX_CMDS];
     build_sorted_order(scene, order);
@@ -716,7 +977,7 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
             if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD &&
                 !emit_command(gs, &batch, cmd, gw, gh)) goto cleanup;
         }
-        flush_batch(gs, &batch);
+        flush_runs(gs, &batch);
     }
 
     gl->BindFramebuffer(GL_FRAMEBUFFER, gs->scene_target.fbo);
@@ -737,8 +998,9 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
         if (!emit_command(gs, &batch, cmd, gw, gh)) goto cleanup;
     }
     if (scene->use_lightmap && !lightmap_applied) apply_lightmap(gs, &batch, gw, gh);
-    flush_batch(gs, &batch);
+    flush_runs(gs, &batch);
     ok = true;
+    if (gl->GetError() != GL_NO_ERROR) ok = false;
 
 cleanup:
     gl->Disable(GL_SCISSOR_TEST);
@@ -748,7 +1010,6 @@ cleanup:
     gl->DisableVertexAttribArray(0);
 restore:
     gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (gl->GetError() != GL_NO_ERROR) ok = false;
     if (switched &&
         SDL_GL_MakeCurrent(previous_ctx ? previous_window : gs->window, previous_ctx) != 0)
         ok = false;
@@ -770,7 +1031,10 @@ void inq_gl_scene_destroy(struct inq_gl_scene *gs)
         if (gs->white_tex) gl->DeleteTextures(1, &gs->white_tex);
         if (gs->dynamic_tex) gl->DeleteTextures(1, &gs->dynamic_tex);
         for (size_t i = 0; i < gs->cache_count; ++i) {
-            gl->DeleteTextures(1, &gs->cache[i].tex);
+            if (gs->cache[i].atlas_page < 0) gl->DeleteTextures(1, &gs->cache[i].tex);
+        }
+        for (size_t i = 0; i < ATLAS_PAGES; ++i) {
+            if (gs->atlas[i].allocated) gl->DeleteTextures(1, &gs->atlas[i].tex);
         }
         if (gs->vbo) gl->DeleteBuffers(1, &gs->vbo);
         if (gs->scene_prog) gl->DeleteProgram(gs->scene_prog);
@@ -780,5 +1044,7 @@ void inq_gl_scene_destroy(struct inq_gl_scene *gs)
         }
     }
     free(gs->scratch);
+    free(gs->frame_verts);
+    free(gs->runs);
     free(gs);
 }

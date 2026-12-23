@@ -1774,6 +1774,13 @@ bool inq_renderer_is_gpu_scene_active(const struct inq_renderer *ren)
     return ren && ren->gl_pres && ren->last_scene_gpu;
 }
 
+size_t inq_renderer_preupload_sprites(struct inq_renderer *ren,
+                                      const struct inq_surface_view *sprites, size_t count)
+{
+    if (!ren || !ren->gl_pres || !ren->gpu_scene_enabled || !ren->last_scene_gpu) return 0u;
+    return inq_gl_present_preupload_sprites(ren->gl_pres, sprites, count);
+}
+
 bool inq_renderer_sync_sw(struct inq_renderer *ren, const struct inq_scene *scene)
 {
     if (!ren || !sw_fb_render_scene_cached(&ren->fb, scene, &ren->bg_cache)) return false;
@@ -2047,11 +2054,7 @@ bool inq_render_cache_key(const char *vfs_path, bool luma_alpha,
         return false;
     norm[len] = '\0';
 
-    struct inq_hash64 hash;
-    inq_hash64_init(&hash);
-    inq_hash64_bytes(&hash, norm, len);
-    inq_hash64_u32_le(&hash, luma_alpha ? 1u : 0u);
-    *key_out = inq_hash64_finish(&hash);
+    *key_out = inq_img_cache_key_norm(norm, len, luma_alpha);
     if (len_out)
         *len_out = len;
     return true;
@@ -2073,19 +2076,32 @@ enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
     if (!inq_render_cache_key(vfs_path, luma_alpha, norm, &len, &key))
         return INQ_FMT_ERR_INVALID_ARG;
 
+    return inq_render_cache_load_vfs_keyed(cache, vfs, norm, len, key, luma_alpha, out_view);
+}
+
+enum inq_fmt_err inq_render_cache_load_vfs_keyed(struct inq_img_cache *cache,
+                                                 struct inq_vfs *vfs,
+                                                 const char *norm_path, size_t norm_len,
+                                                 uint64_t key, bool luma_alpha,
+                                                 struct inq_surface_view *out_view)
+{
+    if (!cache || !vfs || !norm_path || !out_view)
+        return INQ_FMT_ERR_INVALID_ARG;
+    *out_view = (struct inq_surface_view){0};
+
     struct inq_img_info info;
     uint64_t cache_id = 0u;
     const uint8_t *px = inq_img_cache_get_id(cache, key, &info, &cache_id);
     if (!px) {
         uint8_t *raw = NULL;
         size_t raw_len = 0;
-        if (inq_vfs_read_alloc(vfs, norm, &raw, &raw_len) != INQ_VFS_OK) {
+        if (inq_vfs_read_alloc(vfs, norm_path, &raw, &raw_len) != INQ_VFS_OK) {
             free(raw);
             return INQ_FMT_ERR_BAD_DATA;
         }
 
         bool bmp = (raw_len >= 2u && raw[0] == 'B' && raw[1] == 'M') ||
-                   (len >= 4u && strcmp(norm + len - 4u, ".bmp") == 0);
+                   (norm_len >= 4u && strcmp(norm_path + norm_len - 4u, ".bmp") == 0);
         enum inq_fmt_err err = bmp
             ? inq_img_cache_put_bmp(cache, key, raw, raw_len, luma_alpha)
             : inq_img_cache_put_tga(cache, key, raw, raw_len);

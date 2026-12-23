@@ -160,6 +160,9 @@ static enum inq_fmt_err parse_indexed_slot(const uint8_t *buf, size_t start,
         if (!nul || !inq_fmt_norm_path(path, (size_t)(nul - path),
                                       frame->path, sizeof frame->path))
             return INQ_FMT_ERR_BAD_DATA;
+        size_t plen = strlen(frame->path);
+        frame->path_len = (uint16_t)plen;
+        frame->cache_key = inq_img_cache_key_norm(frame->path, plen, false);
         frame->color_key = inq_u16le(buf + sub);
         size_t bytes = (size_t)(nul - path) + 1;
         slot->paths[i] = malloc(bytes);

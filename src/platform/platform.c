@@ -14,6 +14,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1839,6 +1840,27 @@ static bool window_wait_events_impl(struct inq_window *win, int32_t timeout_ms,
         }
         if (ok && received) {
             do {
+                if (ev.type == SDL_MOUSEMOTION) {
+                    SDL_Event next;
+                    while (SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) == 1 &&
+                           next.type == SDL_MOUSEMOTION &&
+                           next.motion.windowID == ev.motion.windowID &&
+                           next.motion.which == ev.motion.which &&
+                           next.motion.state == ev.motion.state) {
+                        if (!SDL_PollEvent(&next)) break;
+                        int64_t rx = (int64_t)ev.motion.xrel + (int64_t)next.motion.xrel;
+                        int64_t ry = (int64_t)ev.motion.yrel + (int64_t)next.motion.yrel;
+                        if (rx > INT32_MAX) rx = INT32_MAX;
+                        else if (rx < INT32_MIN) rx = INT32_MIN;
+                        if (ry > INT32_MAX) ry = INT32_MAX;
+                        else if (ry < INT32_MIN) ry = INT32_MIN;
+                        ev.motion.timestamp = next.motion.timestamp;
+                        ev.motion.x = next.motion.x;
+                        ev.motion.y = next.motion.y;
+                        ev.motion.xrel = (Sint32)rx;
+                        ev.motion.yrel = (Sint32)ry;
+                    }
+                }
                 handle_sdl_event(&ev, &any_damaged);
                 result.received_event = true;
                 if (on_event) on_event(&ev, event_ctx);

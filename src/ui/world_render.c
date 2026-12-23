@@ -12,6 +12,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,6 +118,18 @@ static bool load_sprite(struct inq_world *world, const char *path, bool luma_alp
                                      luma_alpha, sv) == INQ_FMT_OK;
 }
 
+static bool load_ani_frame_sprite(struct inq_world *world, const struct inq_ani_frame *frame,
+                                  struct inq_surface_view *out)
+{
+    if (!world || !frame || !out)
+        return false;
+    if (frame->cache_key != 0u && frame->path_len > 0u)
+        return inq_render_cache_load_vfs_keyed(world->img_cache, world->vfs, frame->path,
+                                               frame->path_len, frame->cache_key, false,
+                                               out) == INQ_FMT_OK;
+    return load_sprite(world, frame->path, false, out);
+}
+
 static void push_full_sprite(struct inq_scene *scene, uint8_t layer, int32_t y_sort,
                              struct inq_surface_view sv, struct inq_rect_i32 dst)
 {
@@ -187,7 +200,7 @@ static void push_ani_frame(struct inq_scene *scene, struct inq_world *world,
     }
 
     struct inq_surface_view sv;
-    if (!load_sprite(world, frame->path, false, &sv))
+    if (!load_ani_frame_sprite(world, frame, &sv))
         return;
 
     int64_t w = bw > 0 ? bw : sv.w;
@@ -952,6 +965,24 @@ static bool probe_sprite_dims(struct inq_world *world, const char *path,
     return true;
 }
 
+static bool probe_ani_frame_dims(struct inq_world *world, const struct inq_ani_frame *frame,
+                                 uint32_t *out_w, uint32_t *out_h)
+{
+    if (!world || !frame || !out_w || !out_h)
+        return false;
+    struct inq_img_info info;
+    if (frame->cache_key != 0u &&
+        inq_img_cache_peek_info(world->img_cache, frame->cache_key, &info)) {
+        if (info.w == 0u || info.h == 0u ||
+            info.w > INQ_RENDER_MAX_DIM || info.h > INQ_RENDER_MAX_DIM)
+            return false;
+        *out_w = info.w;
+        *out_h = info.h;
+        return true;
+    }
+    return probe_sprite_dims(world, frame->path, out_w, out_h);
+}
+
 static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
 {
     int32_t cam_x = world_render_cam_x(world);
@@ -976,7 +1007,7 @@ static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
                     (size_t)(proj->anim_tick / 2u) % ani->frame_count;
                 const struct inq_ani_frame *frame = &ani->frames[frame_idx];
                 struct inq_surface_view sv;
-                if (!load_sprite(world, frame->path, false, &sv) || sv.w == 0u || sv.h == 0u)
+                if (!load_ani_frame_sprite(world, frame, &sv) || sv.w == 0u || sv.h == 0u)
                     continue;
                 struct inq_rect_i32 dst = {
                     clamp_i32(px - sv.w / 2u + frame->dx),
@@ -999,21 +1030,238 @@ static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
 
 enum { FG_SORT_MAX = 512u, LEVEL_RECUR_MAX = 8u };
 
+enum {
+    PREWARM_PENDING_CAP = 128u,
+    PREWARM_DONE_CAP = 32u
+};
+
+struct prewarm_job {
+    char norm[INQ_FMT_PATH_MAX];
+    size_t norm_len;
+    uint64_t key;
+    uint32_t gen;
+};
+
+struct prewarm_done {
+    uint64_t key;
+    struct inq_img_info info;
+    uint8_t *rgba;
+    size_t rgba_bytes;
+    uint32_t gen;
+};
+
+struct prewarm_worker {
+    const struct inq_vfs *vfs;
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool stop;
+    uint32_t active_gen;
+    struct prewarm_job pending[PREWARM_PENDING_CAP];
+    size_t p_head, p_count;
+    struct prewarm_done done[PREWARM_DONE_CAP];
+    size_t d_head, d_count;
+    bool has_inflight;
+    uint64_t inflight_key;
+    uint32_t inflight_gen;
+};
+
+static void prewarm_worker_destroy(void *ptr)
+{
+    struct prewarm_worker *w = ptr;
+    pthread_mutex_lock(&w->mu);
+    w->stop = true;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    pthread_join(w->thread, NULL);
+
+    for (size_t i = 0u; i < w->d_count; ++i)
+        free(w->done[(w->d_head + i) % PREWARM_DONE_CAP].rgba);
+    pthread_cond_destroy(&w->cv);
+    pthread_mutex_destroy(&w->mu);
+    free(w);
+}
+
+static uint8_t *decode_prewarm_job(const struct inq_vfs *vfs,
+                                   const struct prewarm_job *job,
+                                   struct inq_img_info *out_info,
+                                   size_t *out_bytes)
+{
+    uint8_t *raw = NULL;
+    uint8_t *rgba = NULL;
+    size_t raw_len = 0u;
+    if (inq_vfs_read_alloc(vfs, job->norm, &raw, &raw_len) != INQ_VFS_OK)
+        goto fail;
+    bool bmp = (raw_len >= 2u && raw[0] == 'B' && raw[1] == 'M') ||
+               (job->norm_len >= 4u && strcmp(job->norm + job->norm_len - 4u, ".bmp") == 0);
+    enum inq_fmt_err err = bmp ? inq_bmp_probe(raw, raw_len, out_info)
+                               : inq_tga_probe(raw, raw_len, out_info);
+    if (err != INQ_FMT_OK || out_info->w == 0u || out_info->h == 0u ||
+        out_info->w > INQ_RENDER_MAX_DIM || out_info->h > INQ_RENDER_MAX_DIM ||
+        (size_t)out_info->w > SIZE_MAX / 4u / (size_t)out_info->h)
+        goto fail;
+    size_t rgba_bytes = (size_t)out_info->w * (size_t)out_info->h * 4u;
+    if (rgba_bytes > INQ_FMT_IMG_MAX_BYTES)
+        goto fail;
+    rgba = malloc(rgba_bytes);
+    if (!rgba)
+        goto fail;
+    err = bmp ? inq_bmp_decode_into(raw, raw_len, rgba, rgba_bytes, out_info)
+              : inq_tga_decode_into(raw, raw_len, rgba, rgba_bytes, out_info);
+    if (err != INQ_FMT_OK)
+        goto fail;
+    free(raw);
+    *out_bytes = rgba_bytes;
+    return rgba;
+
+fail:
+    free(raw);
+    free(rgba);
+    return NULL;
+}
+
+static void *prewarm_worker_main(void *arg)
+{
+    struct prewarm_worker *w = arg;
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        while (!w->stop && (w->p_count == 0u || w->d_count >= PREWARM_DONE_CAP))
+            pthread_cond_wait(&w->cv, &w->mu);
+        if (w->stop) {
+            pthread_mutex_unlock(&w->mu);
+            break;
+        }
+        struct prewarm_job job = w->pending[w->p_head];
+        w->p_head = (w->p_head + 1u) % PREWARM_PENDING_CAP;
+        --w->p_count;
+        bool current = job.gen == w->active_gen;
+        if (current) {
+            w->has_inflight = true;
+            w->inflight_key = job.key;
+            w->inflight_gen = job.gen;
+        }
+        pthread_mutex_unlock(&w->mu);
+        if (!current)
+            continue;
+
+        struct inq_img_info info = {0};
+        size_t rgba_bytes = 0u;
+        uint8_t *rgba = decode_prewarm_job(w->vfs, &job, &info, &rgba_bytes);
+
+        pthread_mutex_lock(&w->mu);
+        w->has_inflight = false;
+        if (rgba && !w->stop && job.gen == w->active_gen && w->d_count < PREWARM_DONE_CAP) {
+            size_t tail = (w->d_head + w->d_count) % PREWARM_DONE_CAP;
+            w->done[tail] = (struct prewarm_done){
+                job.key, info, rgba, rgba_bytes, job.gen
+            };
+            ++w->d_count;
+        } else {
+            free(rgba);
+        }
+        pthread_mutex_unlock(&w->mu);
+    }
+    return NULL;
+}
+
+static struct prewarm_worker *prewarm_worker_ensure(struct inq_world *world)
+{
+    if (world->prewarm_worker)
+        return world->prewarm_worker;
+
+    struct prewarm_worker *w = calloc(1u, sizeof *w);
+    if (!w)
+        return NULL;
+    w->vfs = world->vfs;
+    w->active_gen = world->level_gen;
+    if (pthread_mutex_init(&w->mu, NULL) != 0)
+        goto fail_alloc;
+    if (pthread_cond_init(&w->cv, NULL) != 0)
+        goto fail_mutex;
+    if (pthread_create(&w->thread, NULL, prewarm_worker_main, w) != 0)
+        goto fail_cond;
+
+    world->prewarm_worker = w;
+    world->prewarm_worker_free = prewarm_worker_destroy;
+    return w;
+
+fail_cond:
+    pthread_cond_destroy(&w->cv);
+fail_mutex:
+    pthread_mutex_destroy(&w->mu);
+fail_alloc:
+    free(w);
+    return NULL;
+}
+
 struct prewarm_ctx {
     struct inq_world *world;
+    struct prewarm_worker *worker;
     int64_t min_x, max_x, min_y, max_y;
     uint64_t start_ns, budget_ns;
-    uint32_t decoded, max_decodes;
+    uint32_t count, max_count;
 };
 
 static bool prewarm_stopped(const struct prewarm_ctx *ctx)
 {
-    return ctx->decoded >= ctx->max_decodes ||
+    return ctx->count >= ctx->max_count ||
            (ctx->budget_ns > 0u && prewarm_now_ns() - ctx->start_ns >= ctx->budget_ns);
+}
+
+static void prewarm_enqueue_path(struct prewarm_ctx *ctx, const char *path,
+                                 size_t len, uint64_t key)
+{
+    char norm[INQ_FMT_PATH_MAX];
+    if (key == 0u || len == 0u) {
+        if (!inq_render_cache_key(path, false, norm, &len, &key))
+            return;
+        path = norm;
+    }
+    struct inq_img_info info;
+    if (len >= sizeof norm || inq_img_cache_peek_info(ctx->world->img_cache, key, &info))
+        return;
+
+    struct prewarm_worker *w = ctx->worker;
+    uint32_t gen = ctx->world->level_gen;
+    pthread_mutex_lock(&w->mu);
+    if (w->p_count < PREWARM_PENDING_CAP) {
+        if (w->has_inflight && w->inflight_key == key && w->inflight_gen == gen) {
+            pthread_mutex_unlock(&w->mu);
+            return;
+        }
+        for (size_t i = 0u; i < w->p_count; ++i) {
+            const struct prewarm_job *pending = &w->pending[(w->p_head + i) % PREWARM_PENDING_CAP];
+            if (pending->key == key && pending->gen == gen) {
+                pthread_mutex_unlock(&w->mu);
+                return;
+            }
+        }
+        for (size_t i = 0u; i < w->d_count; ++i) {
+            const struct prewarm_done *done = &w->done[(w->d_head + i) % PREWARM_DONE_CAP];
+            if (done->key == key && done->gen == gen) {
+                pthread_mutex_unlock(&w->mu);
+                return;
+            }
+        }
+        size_t tail = (w->p_head + w->p_count) % PREWARM_PENDING_CAP;
+        struct prewarm_job *job = &w->pending[tail];
+        memcpy(job->norm, path, len);
+        job->norm[len] = '\0';
+        job->norm_len = len;
+        job->key = key;
+        job->gen = gen;
+        ++w->p_count;
+        ++ctx->count;
+    }
+    pthread_mutex_unlock(&w->mu);
 }
 
 static void prewarm_path(struct prewarm_ctx *ctx, const char *path)
 {
+    if (ctx->worker) {
+        prewarm_enqueue_path(ctx, path, 0u, 0u);
+        return;
+    }
     char norm[INQ_FMT_PATH_MAX];
     uint64_t key;
     struct inq_img_info info;
@@ -1024,14 +1272,22 @@ static void prewarm_path(struct prewarm_ctx *ctx, const char *path)
         return;
     (void)inq_render_cache_load_vfs(ctx->world->img_cache, ctx->world->vfs,
                                     path, false, &view);
-    ++ctx->decoded;
+    ++ctx->count;
+}
+
+static void prewarm_frame(struct prewarm_ctx *ctx, const struct inq_ani_frame *frame)
+{
+    if (ctx->worker)
+        prewarm_enqueue_path(ctx, frame->path, frame->path_len, frame->cache_key);
+    else
+        prewarm_path(ctx, frame->path);
 }
 
 static void prewarm_anims(struct prewarm_ctx *ctx, const struct inq_ani *anims, size_t count)
 {
     for (size_t i = 0u; i < count && !prewarm_stopped(ctx); ++i) {
         for (size_t f = 0u; f < anims[i].frame_count && !prewarm_stopped(ctx); ++f)
-            prewarm_path(ctx, anims[i].frames[f].path);
+            prewarm_frame(ctx, &anims[i].frames[f]);
     }
 }
 
@@ -1051,36 +1307,121 @@ static void prewarm_nodes(struct prewarm_ctx *ctx, const struct inq_lgfx_node *n
     }
 }
 
+static void prewarm_sprites(struct prewarm_ctx *ctx, uint32_t vw, uint32_t vh)
+{
+    struct inq_world *world = ctx->world;
+    ctx->min_x = (int64_t)world->cam_x - vw / 2u;
+    ctx->max_x = (int64_t)world->cam_x + vw + vw / 2u;
+    ctx->min_y = (int64_t)world->cam_y - vh / 2u;
+    ctx->max_y = (int64_t)world->cam_y + vh + vh / 2u;
+    const struct inq_lgfx *gfx = &world->level_gfx;
+    prewarm_anims(ctx, gfx->anims, gfx->anim_count);
+    prewarm_nodes(ctx, gfx->children, gfx->child_count, 0u);
+    for (size_t i = 0u; i < world->npc_count && !prewarm_stopped(ctx); ++i) {
+        const struct inq_world_npc *npc = &world->npcs[i];
+        if (npc->x < ctx->min_x || npc->x > ctx->max_x ||
+            npc->y < ctx->min_y || npc->y > ctx->max_y ||
+            npc->chr_index < 0 || (size_t)npc->chr_index >= world->chr_count)
+            continue;
+        const struct inq_chr_slot *slot = NULL;
+        size_t fidx = 0u;
+        const char *path = npc_combat_frame_path(&world->chrs[npc->chr_index].chr, npc,
+                                                 world->tick, NULL, &slot, &fidx, NULL);
+        if (slot && slot->ani.frames && fidx < slot->ani.frame_count &&
+            path == slot->ani.frames[fidx].path)
+            prewarm_frame(ctx, &slot->ani.frames[fidx]);
+        else
+            prewarm_path(ctx, path);
+    }
+    world->prewarm_cam_x = world->cam_x;
+    world->prewarm_cam_y = world->cam_y;
+    world->prewarm_level_gen = world->level_gen;
+    world->prewarm_done = true;
+}
+
 void inq_world_prewarm_sprites(struct inq_world *world, uint32_t vw, uint32_t vh,
                                uint32_t max_decodes, uint64_t budget_ns)
 {
     if (!world || !world->vfs || !world->img_cache || max_decodes == 0u)
         return;
     struct prewarm_ctx ctx = {
-        .world = world,
-        .min_x = (int64_t)world->cam_x - vw / 2u,
-        .max_x = (int64_t)world->cam_x + vw + vw / 2u,
-        .min_y = (int64_t)world->cam_y - vh / 2u,
-        .max_y = (int64_t)world->cam_y + vh + vh / 2u,
-        .start_ns = prewarm_now_ns(), .budget_ns = budget_ns,
-        .decoded = 0u, .max_decodes = max_decodes
+        .world = world, .start_ns = prewarm_now_ns(), .budget_ns = budget_ns,
+        .max_count = max_decodes
     };
-    const struct inq_lgfx *gfx = &world->level_gfx;
-    prewarm_anims(&ctx, gfx->anims, gfx->anim_count);
-    prewarm_nodes(&ctx, gfx->children, gfx->child_count, 0u);
-    for (size_t i = 0u; i < world->npc_count && !prewarm_stopped(&ctx); ++i) {
-        const struct inq_world_npc *npc = &world->npcs[i];
-        if (npc->x < ctx.min_x || npc->x > ctx.max_x ||
-            npc->y < ctx.min_y || npc->y > ctx.max_y ||
-            npc->chr_index < 0 || (size_t)npc->chr_index >= world->chr_count)
-            continue;
-        prewarm_path(&ctx, npc_combat_frame_path(&world->chrs[npc->chr_index].chr,
-                                                  npc, world->tick, NULL, NULL, NULL, NULL));
+    prewarm_sprites(&ctx, vw, vh);
+}
+
+void inq_world_prewarm_sprites_async(struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    uint32_t max_enqueue)
+{
+    if (!world || !world->vfs || !world->img_cache || max_enqueue == 0u)
+        return;
+    struct prewarm_worker *w = prewarm_worker_ensure(world);
+    if (!w)
+        return;
+
+    pthread_mutex_lock(&w->mu);
+    if (w->active_gen != world->level_gen) {
+        w->active_gen = world->level_gen;
+        w->p_count = 0u;
     }
-    world->prewarm_cam_x = world->cam_x;
-    world->prewarm_cam_y = world->cam_y;
-    world->prewarm_level_gen = world->level_gen;
-    world->prewarm_done = true;
+    pthread_mutex_unlock(&w->mu);
+
+    struct prewarm_ctx ctx = { .world = world, .worker = w, .max_count = max_enqueue };
+    prewarm_sprites(&ctx, vw, vh);
+    if (ctx.count > 0u)
+        pthread_cond_signal(&w->cv);
+}
+
+size_t inq_world_pump_prewarm(struct inq_world *world, size_t max_commits,
+                             struct inq_surface_view *out_views, size_t max_views)
+{
+    if (!world || !world->prewarm_worker || !world->img_cache || max_commits == 0u)
+        return 0u;
+    if (max_commits > PREWARM_DONE_CAP)
+        max_commits = PREWARM_DONE_CAP;
+
+    struct prewarm_worker *w = world->prewarm_worker;
+    struct prewarm_done popped[PREWARM_DONE_CAP];
+    pthread_mutex_lock(&w->mu);
+    size_t count = w->d_count < max_commits ? w->d_count : max_commits;
+    for (size_t i = 0u; i < count; ++i)
+        popped[i] = w->done[(w->d_head + i) % PREWARM_DONE_CAP];
+    w->d_head = (w->d_head + count) % PREWARM_DONE_CAP;
+    w->d_count -= count;
+    if (w->p_count > 0u && w->d_count < PREWARM_DONE_CAP)
+        pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+
+    uint64_t committed_keys[PREWARM_DONE_CAP];
+    size_t committed_count = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const struct prewarm_done *done = &popped[i];
+        struct inq_img_info info;
+        if (done->gen == world->level_gen &&
+            !inq_img_cache_peek_info(world->img_cache, done->key, &info) &&
+            inq_img_cache_put_rgba(world->img_cache, done->key, &done->info,
+                                   done->rgba, done->rgba_bytes) == INQ_FMT_OK)
+            committed_keys[committed_count++] = done->key;
+        free(done->rgba);
+    }
+
+    if (!out_views || max_views == 0u)
+        return committed_count;
+    /* A later commit in the batch can evict an earlier one. */
+    size_t view_count = 0u;
+    for (size_t i = 0u; i < committed_count && view_count < max_views; ++i) {
+        struct inq_img_info info;
+        uint64_t cache_id;
+        const uint8_t *rgba = inq_img_cache_get_id(world->img_cache, committed_keys[i],
+                                                  &info, &cache_id);
+        if (rgba && cache_id != 0u) {
+            out_views[view_count++] = (struct inq_surface_view){
+                rgba, info.w, info.h, info.w * 4u, cache_id
+            };
+        }
+    }
+    return view_count;
 }
 
 enum fg_kind { FG_ANIM = 0, FG_NPC = 1, FG_ITEM = 2, FG_PLAYER = 3 };
@@ -1101,6 +1442,7 @@ struct fg_item {
     const struct inq_ani *ani;
     size_t fidx, fx_idx;
     const char *path;
+    struct inq_surface_view sv;
     bool flip_x;
     int64_t draw_x, draw_y;
 };
@@ -1112,6 +1454,12 @@ struct fg_sort_scratch {
     bool emitted[FG_SORT_MAX];
     uint32_t heap[FG_SORT_MAX];
     size_t heap_len;
+    bool anim_cache_valid;
+    uint32_t cached_level_gen;
+    size_t cached_anim_count, cached_words;
+    uint64_t cached_anim_hash;
+    uint64_t cached_anim_adj[FG_SORT_MAX * ((FG_SORT_MAX + 63u) / 64u)];
+    uint32_t cached_anim_indeg[FG_SORT_MAX];
 };
 
 struct fg_collect {
@@ -1124,6 +1472,7 @@ struct fg_collect {
     bool has_lightmap_masks;
     struct fg_item *fg;
     size_t fg_count;
+    size_t anim_count;
 };
 
 static struct world_zgrid_ref compute_zgrid_ref(bool is_root, const int32_t rect[4],
@@ -1198,7 +1547,7 @@ static bool compute_anim_screen_box(struct inq_world *world, const struct inq_an
         *y1 = by + ani->box[3];
     } else {
         uint32_t sw = 0u, sh = 0u;
-        if (!probe_sprite_dims(world, frame->path, &sw, &sh))
+        if (!probe_ani_frame_dims(world, frame, &sw, &sh))
             return false;
         *x0 = bx;
         *y0 = by;
@@ -1330,7 +1679,11 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
                                                  world->tick, &flip_x, &slot, &fidx,
                                                  &use_box);
         struct inq_surface_view sv;
-        if (!path || !probe_sprite_dims(world, path, &sv.w, &sv.h))
+        const struct inq_ani_frame *frame =
+            slot && slot->ani.frame_count > fidx && slot->ani.frames[fidx].cache_key != 0u &&
+            path == slot->ani.frames[fidx].path ? &slot->ani.frames[fidx] : NULL;
+        if (!path || !(frame ? probe_ani_frame_dims(world, frame, &sv.w, &sv.h)
+                             : probe_sprite_dims(world, path, &sv.w, &sv.h)))
             continue;
         int64_t draw_x = sx - (int64_t)(sv.w / 2u);
         int64_t draw_y = sy - (int64_t)sv.h + 8;
@@ -1345,7 +1698,8 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
         }
         if (!actor_visible(draw_x, draw_y, sv.w, sv.h, vw, vh))
             continue;
-        if (!load_sprite(world, path, false, &sv))
+        if (!(frame ? load_ani_frame_sprite(world, frame, &sv)
+                    : load_sprite(world, path, false, &sv)))
             continue;
 
         bool is_party = inq_world_is_party_member(world, n);
@@ -1369,6 +1723,7 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
         if (ctx->fg && ctx->fg_count < FG_SORT_MAX) {
             struct fg_item *item = &ctx->fg[ctx->fg_count++];
             memset(item, 0, sizeof(*item));
+            item->sv = sv;
             item->kind = FG_NPC;
             item->x0 = draw_x; item->y0 = draw_y;
             item->x1 = draw_x + (int64_t)sv.w; item->y1 = draw_y + (int64_t)sv.h;
@@ -1500,50 +1855,34 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
     memset(emitted, 0, N * sizeof(*emitted));
     sc->heap_len = 0u;
 
-    for (size_t i = 1; i < N; ++i) {
-        if (fg[i].kind == FG_ANIM && fg[i - 1].kind == FG_ANIM && fg[i].node_id == fg[i - 1].node_id) {
-            size_t from = i - 1;
-            size_t to = i;
-            size_t w = to / 64u;
-            uint64_t bit = 1ULL << (to % 64u);
-            if (!(adj[from * words + w] & bit)) {
-                adj[from * words + w] |= bit;
-                indeg[to]++;
-            }
-        }
+    size_t anim_n = ctx->anim_count <= N ? ctx->anim_count : 0u;
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    inq_hash64_u32_le(&hash, world->level_gen);
+    inq_hash64_u64_le(&hash, (uint64_t)anim_n);
+    for (size_t i = 0; i < anim_n; ++i) {
+        inq_hash64_u32_le(&hash, fg[i].node_id);
+        inq_hash64_u64_le(&hash, (uint64_t)fg[i].anim_idx);
+        inq_hash64_i64_le(&hash, fg[i].fallback_y);
+        inq_hash64_i64_le(&hash, fg[i].x0 - ctx->off_x);
+        inq_hash64_i64_le(&hash, fg[i].y0 - ctx->off_y);
+        inq_hash64_i64_le(&hash, fg[i].x1 - ctx->off_x);
+        inq_hash64_i64_le(&hash, fg[i].y1 - ctx->off_y);
+    }
+    uint64_t anim_hash = inq_hash64_finish(&hash);
+    bool cache_hit = sc->anim_cache_valid && sc->cached_level_gen == world->level_gen &&
+                     sc->cached_anim_count == anim_n && sc->cached_words == words &&
+                     sc->cached_anim_hash == anim_hash;
+    if (cache_hit) {
+        memcpy(adj, sc->cached_anim_adj, anim_n * words * sizeof(*adj));
+        memcpy(indeg, sc->cached_anim_indeg, anim_n * sizeof(*indeg));
     }
 
-    for (size_t i = 0; i < N; ++i) {
-        for (size_t j = i + 1; j < N; ++j) {
-            const struct fg_item *a = &fg[i];
-            const struct fg_item *b = &fg[j];
-            if (a->x0 < b->x1 && b->x0 < a->x1 && a->y0 < b->y1 && b->y0 < a->y1) {
-                size_t from, to;
-                if (a->kind == FG_ANIM && b->kind != FG_ANIM) {
-                    int32_t K = zgrid_lookup_k(&a->zgrid, b->world_x, b->world_y);
-                    bool anim_first = (K >= 0) ? ((int32_t)a->anim_idx < K) : (a->fallback_y <= b->world_y);
-                    from = anim_first ? i : j;
-                    to = anim_first ? j : i;
-                } else if (a->kind != FG_ANIM && b->kind == FG_ANIM) {
-                    int32_t K = zgrid_lookup_k(&b->zgrid, a->world_x, a->world_y);
-                    bool anim_first = (K >= 0) ? ((int32_t)b->anim_idx < K) : (b->fallback_y <= a->world_y);
-                    from = anim_first ? j : i;
-                    to = anim_first ? i : j;
-                } else if (a->kind != FG_ANIM && b->kind != FG_ANIM) {
-                    bool i_first = (a->world_y <= b->world_y);
-                    from = i_first ? i : j;
-                    to = i_first ? j : i;
-                } else {
-                    bool i_first;
-                    if (a->fallback_y != b->fallback_y)
-                        i_first = a->fallback_y < b->fallback_y;
-                    else if (a->node_id != b->node_id)
-                        i_first = a->node_id < b->node_id;
-                    else
-                        i_first = a->anim_idx <= b->anim_idx;
-                    from = i_first ? i : j;
-                    to = i_first ? j : i;
-                }
+    if (!cache_hit) {
+        for (size_t i = 1; i < anim_n; ++i) {
+            if (fg[i].kind == FG_ANIM && fg[i - 1].kind == FG_ANIM && fg[i].node_id == fg[i - 1].node_id) {
+                size_t from = i - 1;
+                size_t to = i;
                 size_t w = to / 64u;
                 uint64_t bit = 1ULL << (to % 64u);
                 if (!(adj[from * words + w] & bit)) {
@@ -1551,6 +1890,62 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
                     indeg[to]++;
                 }
             }
+        }
+    }
+
+    for (unsigned phase = 0; phase < 2u; ++phase) {
+        if (phase != 0u || !cache_hit) {
+            size_t limit = phase == 0u ? anim_n : N;
+            for (size_t i = 0; i < limit; ++i) {
+                size_t first = phase == 0u ? i + 1u : (i < anim_n ? anim_n : i + 1u);
+                for (size_t j = first; j < limit; ++j) {
+                    const struct fg_item *a = &fg[i];
+                    const struct fg_item *b = &fg[j];
+                    if (a->x0 < b->x1 && b->x0 < a->x1 && a->y0 < b->y1 && b->y0 < a->y1) {
+                        size_t from, to;
+                        if (a->kind == FG_ANIM && b->kind != FG_ANIM) {
+                            int32_t K = zgrid_lookup_k(&a->zgrid, b->world_x, b->world_y);
+                            bool anim_first = (K >= 0) ? ((int32_t)a->anim_idx < K) : (a->fallback_y <= b->world_y);
+                            from = anim_first ? i : j;
+                            to = anim_first ? j : i;
+                        } else if (a->kind != FG_ANIM && b->kind == FG_ANIM) {
+                            int32_t K = zgrid_lookup_k(&b->zgrid, a->world_x, a->world_y);
+                            bool anim_first = (K >= 0) ? ((int32_t)b->anim_idx < K) : (b->fallback_y <= a->world_y);
+                            from = anim_first ? j : i;
+                            to = anim_first ? i : j;
+                        } else if (a->kind != FG_ANIM && b->kind != FG_ANIM) {
+                            bool i_first = (a->world_y <= b->world_y);
+                            from = i_first ? i : j;
+                            to = i_first ? j : i;
+                        } else {
+                            bool i_first;
+                            if (a->fallback_y != b->fallback_y)
+                                i_first = a->fallback_y < b->fallback_y;
+                            else if (a->node_id != b->node_id)
+                                i_first = a->node_id < b->node_id;
+                            else
+                                i_first = a->anim_idx <= b->anim_idx;
+                            from = i_first ? i : j;
+                            to = i_first ? j : i;
+                        }
+                        size_t w = to / 64u;
+                        uint64_t bit = 1ULL << (to % 64u);
+                        if (!(adj[from * words + w] & bit)) {
+                            adj[from * words + w] |= bit;
+                            indeg[to]++;
+                        }
+                    }
+                }
+            }
+        }
+        if (phase == 0u && !cache_hit) {
+            memcpy(sc->cached_anim_adj, adj, anim_n * words * sizeof(*adj));
+            memcpy(sc->cached_anim_indeg, indeg, anim_n * sizeof(*indeg));
+            sc->cached_level_gen = world->level_gen;
+            sc->cached_anim_count = anim_n;
+            sc->cached_words = words;
+            sc->cached_anim_hash = anim_hash;
+            sc->anim_cache_valid = true;
         }
     }
 
@@ -1597,7 +1992,9 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
             push_ani_frame(scene, world, 1u, ys, item->ani, item->fidx, item->fx_idx, ctx->off_x, ctx->off_y, ctx->vw, ctx->vh);
         } else if (item->kind == FG_NPC) {
             struct inq_surface_view sv;
-            if (load_sprite(world, item->path, false, &sv)) {
+            if (item->sv.rgba != NULL) {
+                push_actor(scene, ys, item->sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh);
+            } else if (load_sprite(world, item->path, false, &sv)) {
                 push_actor(scene, ys, sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh);
             }
         } else if (item->kind == FG_ITEM) {
@@ -1678,6 +2075,7 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
         }
     }
 
+    ctx.anim_count = ctx.fg_count;
     collect_actors_into_fg(&ctx);
     emit_fg_sorted(&ctx, sc);
 
@@ -6878,7 +7276,7 @@ bool inq_world_resolve_cursor_sprite(struct inq_world *world,
         if (world->cursor_ani_loaded[cursor_kind]) {
             size_t fidx = (size_t)((world->tick / 4u) % ani->frame_count);
             const struct inq_ani_frame *frame = &ani->frames[fidx];
-            if (load_sprite(world, frame->path, false, out_sv)) {
+            if (load_ani_frame_sprite(world, frame, out_sv)) {
                 *out_x = clamp_i32((int64_t)cursor_x + frame->dx);
                 *out_y = clamp_i32((int64_t)cursor_y + frame->dy);
                 return true;
