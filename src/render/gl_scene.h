@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef INQ_GL_SCENE_H
+#define INQ_GL_SCENE_H
+#include "render/render.h"
+#include <stdbool.h>
+#include <stdint.h>
+struct inq_gl_scene;
+struct inq_gl_scene *inq_gl_scene_create(void);
+void inq_gl_scene_destroy(struct inq_gl_scene *gs);
+/* Renders scene into a top-down logical (gw x gh) FBO texture matching CPU fb.rgba layout.
+ * Returns true and sets *out_tex to the GL texture handle on success; false triggers SW fallback. */
+bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
+                         int32_t gw, int32_t gh, uint32_t *out_tex);
+#endif

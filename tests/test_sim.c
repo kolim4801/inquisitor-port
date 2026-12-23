@@ -451,8 +451,63 @@ static int test_player_anim_triggers(void)
     return 0;
 }
 
+static int test_presentation_motion_and_lru(void)
+{
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    CHECK(!inq_world_has_interpolated_motion(w));
+
+    w->world_max_x = w->world_max_y = 2000;
+    w->prev_player_x = 400;
+    w->player_x = 408;
+    w->prev_cam_x = 0;
+    w->cam_x = 8;
+    w->interp_valid = true;
+    CHECK(inq_world_has_interpolated_motion(w));
+    w->smooth_camera_enabled = true;
+    w->smooth_cam_valid = true;
+    w->smooth_cam_x = 0.0;
+    inq_world_update_presentation(w, 32768u, 0.016, 800u, 600u);
+    CHECK(w->render_alpha_q16 == 32768u && w->smooth_cam_valid);
+    CHECK(w->smooth_cam_x > 0.0 && w->smooth_cam_x < 4.0);
+    const uint64_t digest = inq_world_digest(w);
+    inq_world_update_presentation(w, 65536u, 0.0, 800u, 600u);
+    inq_world_reset_presentation_motion(w);
+    CHECK(inq_world_digest(w) == digest);
+    CHECK(!inq_world_has_interpolated_motion(w));
+
+    w->smooth_cam_valid = true;
+    w->smooth_cam_x = 7.0;
+    inq_world_update_presentation(w, 65536u, 0.5, 800u, 600u);
+    CHECK(w->smooth_cam_x == (double)w->cam_x);
+    CHECK(!inq_world_has_interpolated_motion(w));
+
+    w->smooth_camera_enabled = false;
+    w->prev_player_x = 100;
+    w->player_x = 500;
+    w->prev_cam_x = 0;
+    w->cam_x = 400;
+    w->interp_valid = true;
+    inq_world_update_presentation(w, 16384u, 0.016, 800u, 600u);
+    CHECK(!w->interp_valid && w->render_alpha_q16 == 65536u);
+    CHECK(!w->smooth_cam_valid && w->prev_player_x == 500);
+
+    w->player_lru[0].rgba = malloc(4u);
+    CHECK(w->player_lru[0].rgba != NULL);
+    w->player_lru[0].valid = true;
+    w->player_lru[0].cache_id = (UINT64_C(1) << 62) | 1u;
+    w->player_rgba = w->player_lru[0].rgba;
+    w->player_cache_id = w->player_lru[0].cache_id;
+    inq_world_invalidate_player_sprite_cache(w);
+    CHECK(!w->player_lru[0].valid && w->player_rgba == NULL && w->player_cache_id == 0u);
+    inq_world_destroy(w);
+    free(w);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_presentation_motion_and_lru() == 0);
     struct inq_tick_clock clk;
     inq_tick_clock_init(&clk);
     CHECK(clk.accum_sub_ns == 0u && clk.total_steps == 0u);

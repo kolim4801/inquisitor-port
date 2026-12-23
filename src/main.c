@@ -538,9 +538,18 @@ static struct visual_snapshot compute_visual_snapshot(const struct interactive_c
     return v;
 }
 
-static bool visual_equal(const struct visual_snapshot *a, const struct visual_snapshot *b)
+static bool visual_cursor_changed(const struct visual_snapshot *a, const struct visual_snapshot *b)
 {
-    if (a->has_world != b->has_world ||
+    return a->cursor_x != b->cursor_x || a->cursor_y != b->cursor_y ||
+           a->cursor_visible != b->cursor_visible ||
+           (a->has_world && a->world_cursor_phase != b->world_cursor_phase);
+}
+
+static bool visual_equal_ex(const struct visual_snapshot *a, const struct visual_snapshot *b,
+                            bool ignore_cursor)
+{
+    if ((!ignore_cursor && visual_cursor_changed(a, b)) ||
+        a->has_world != b->has_world ||
         (a->has_world &&
          (a->world_px != b->world_px || a->world_py != b->world_py ||
           a->world_dir != b->world_dir || a->world_moving != b->world_moving ||
@@ -548,7 +557,6 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
           a->world_portrait_index != b->world_portrait_index ||
           strcmp(a->world_player_name, b->world_player_name) != 0 ||
           a->world_anim_frame != b->world_anim_frame ||
-          a->world_cursor_phase != b->world_cursor_phase ||
           a->world_anim_mode != b->world_anim_mode ||
           a->world_cached_anim_src != b->world_cached_anim_src ||
           a->world_vis_anim_hash != b->world_vis_anim_hash ||
@@ -604,8 +612,6 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
            a->crt_scanlines == b->crt_scanlines && a->curved_screen == b->curved_screen &&
            a->stretch_fill == b->stretch_fill && a->borders_visible == b->borders_visible &&
            a->tap_rmb_mode == b->tap_rmb_mode && a->border_gen == b->border_gen &&
-           a->cursor_x == b->cursor_x && a->cursor_y == b->cursor_y &&
-           a->cursor_visible == b->cursor_visible &&
            a->active_source == b->active_source && a->world_trade_mode == b->world_trade_mode &&
            a->ui_focus_col == b->ui_focus_col && a->ui_focus_row == b->ui_focus_row &&
            a->drag_kind == b->drag_kind && strcmp(a->drag_label, b->drag_label) == 0 &&
@@ -624,6 +630,17 @@ static bool visual_equal(const struct visual_snapshot *a, const struct visual_sn
            a->eternal_players == b->eternal_players &&
            a->eternal_seed == b->eternal_seed && a->eternal_kills == b->eternal_kills &&
            a->eternal_prestige == b->eternal_prestige;
+}
+
+static bool visual_equal(const struct visual_snapshot *a, const struct visual_snapshot *b)
+{
+    return visual_equal_ex(a, b, false);
+}
+
+static bool visual_equal_ignore_cursor(const struct visual_snapshot *a,
+                                       const struct visual_snapshot *b)
+{
+    return visual_equal_ex(a, b, true);
 }
 
 static void mark_dirty_if_visual_changed(struct interactive_ctx *ctx)
@@ -2591,6 +2608,14 @@ static bool activate_skillbook_utility(struct interactive_ctx *ctx, int32_t skil
     return true;
 }
 
+static bool apply_live_world_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
+{
+    int32_t cam_x = 0, cam_y = 0;
+    inq_world_render_cam(ctx->world, &cam_x, &cam_y);
+    return inq_world_apply_cmd_at_cam(ctx->world, cmd, ctx->cfg->width, ctx->cfg->height,
+                                      cam_x, cam_y);
+}
+
 static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd)
 {
     struct inq_world *w = ctx->world;
@@ -2936,7 +2961,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             !ctx->manual_paused && !ctx->static_menu_mode) {
             struct inq_input_cmd mcmd = *cmd;
             mcmd.kind = (cmd->param & 2u) != 0u ? INQ_CMD_PRIMARY_ACTION : INQ_CMD_MOVE_TO;
-            (void)inq_world_apply_cmd(w, &mcmd, ctx->cfg->width, ctx->cfg->height);
+            (void)apply_live_world_cmd(ctx, &mcmd);
             break;
         }
         clear_ui_drag(ctx);
@@ -3012,7 +3037,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                 break;
             struct inq_input_cmd mcmd = *cmd;
             mcmd.kind = INQ_CMD_MOVE_TO;
-            (void)inq_world_apply_cmd(w, &mcmd, ctx->cfg->width, ctx->cfg->height);
+            (void)apply_live_world_cmd(ctx, &mcmd);
             break;
         }
         ctx->drag_active = true;
@@ -3026,7 +3051,7 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             if ((cmd->param & 2u) == 0u) {
                 struct inq_input_cmd mcmd = *cmd;
                 mcmd.kind = INQ_CMD_MOVE_TO;
-                (void)inq_world_apply_cmd(w, &mcmd, ctx->cfg->width, ctx->cfg->height);
+                (void)apply_live_world_cmd(ctx, &mcmd);
             }
             break;
         }
@@ -4415,7 +4440,7 @@ static void dispatch_game_cmd(struct interactive_ctx *ctx, const struct inq_inpu
 {
     bool consumed;
     if (ctx->world) {
-        consumed = inq_world_apply_cmd(ctx->world, cmd, ctx->cfg->width, ctx->cfg->height);
+        consumed = apply_live_world_cmd(ctx, cmd);
         (void)apply_world_ui_action(ctx, at_time_ns);
         poll_world_act_banner(ctx, at_time_ns);
     } else {
@@ -5061,7 +5086,7 @@ static void draw_ui_label(struct inq_scene *scene, uint8_t layer, int32_t y_sort
         atlas_ready = true;
     }
     if (!scene || !text || scale == 0u) return;
-    struct inq_surface_view atlas = { atlas_rgba, 78u, 5u, 78u * 4u };
+    struct inq_surface_view atlas = { atlas_rgba, 78u, 5u, 78u * 4u, 0u };
     int32_t cx = x;
     for (size_t i = 0u; text[i] != '\0'; ++i) {
         char ch = text[i];
@@ -5212,7 +5237,7 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                 inq_scene_init(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
                 struct inq_rect_i32 dst = { 0 };
                 if (inq_render_calc_aspect_fit(vf.w, vf.h, cfg->width, cfg->height, &dst)) {
-                    struct inq_surface_view sv = { vf.rgba, vf.w, vf.h, vf.stride_bytes };
+                    struct inq_surface_view sv = { vf.rgba, vf.w, vf.h, vf.stride_bytes, 0u };
                     (void)inq_scene_push_sprite(scene, 3u, 0, sv,
                                                (struct inq_rect_i32){ 0, 0, vf.w, vf.h },
                                                dst, (struct inq_rgba8){ 255u, 255u, 255u, 255u },
@@ -5335,6 +5360,8 @@ struct interactive_opts {
     uint32_t window_w, window_h;
     bool has_cli_fullscreen;
     bool cli_fullscreen;
+    bool has_cli_vsync, cli_vsync;
+    bool has_cli_smooth_camera, cli_smooth_camera;
     const char *dump_presented_path;
     bool has_display_filter; enum inq_display_filter cli_display_filter;
     bool has_borders; enum inq_border_mode cli_borders;
@@ -5412,6 +5439,33 @@ static bool configure_save_dir(struct interactive_ctx *ctx, const char *dir, boo
     return true;
 }
 
+static bool interactive_allows_interpolation(const struct interactive_ctx *ctx,
+                                             bool deterministic_dump)
+{
+    return !deterministic_dump && ctx->pacer.mode != INQ_PACE_EVENT_ONLY &&
+           ctx->world && !ctx->manual_paused && ctx->ui_screen == 0 &&
+           !(ctx->frontend && inq_frontend_is_open(ctx->frontend));
+}
+
+static bool update_cursor_overlay(struct inq_renderer *ren, struct inq_world *world,
+                                  const struct inq_settings *cfg,
+                                  const struct visual_snapshot *vis)
+{
+    if (!vis->cursor_visible) {
+        inq_renderer_set_cursor_overlay(ren, (struct inq_surface_view){0}, 0, 0, false);
+        return true;
+    }
+
+    struct inq_surface_view sprite;
+    int32_t x, y;
+    if (!inq_world_resolve_cursor_sprite(world, cfg->width, cfg->height,
+                                         vis->cursor_x, vis->cursor_y,
+                                         vis->ui_screen, vis->paused, &sprite, &x, &y))
+        return false;
+    inq_renderer_set_cursor_overlay(ren, sprite, x, y, true);
+    return true;
+}
+
 static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                            enum inq_pace_mode pace_mode,
                            bool has_max_ticks, uint64_t max_ticks,
@@ -5447,6 +5501,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
     int rc = 1;
     uint64_t frames = 0u;
+    bool cursor_overlay_active = false;
+    uint64_t last_present_ns = 0u;
     ctx->save_mode = (iopts && iopts->eternal_enabled)
         ? INQ_SAVE_MODE_ETERNAL : INQ_SAVE_MODE_CLASSIC;
     ctx->eternal_enabled = iopts && iopts->eternal_enabled;
@@ -5471,8 +5527,13 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     if (iopts && iopts->has_d3dparams) {
         ctx->d3dparams = iopts->d3dparams;
         ctx->has_d3dparams = true;
-        inq_renderer_set_vsync_hint(inq_d3dparams_wants_vsync(&ctx->d3dparams));
     }
+    if (iopts && iopts->has_cli_vsync)
+        inq_renderer_set_vsync_hint(iopts->cli_vsync);
+    else if (iopts && iopts->has_d3dparams)
+        inq_renderer_set_vsync_hint(inq_d3dparams_wants_vsync(&ctx->d3dparams));
+    else
+        inq_renderer_set_vsync_hint(active_cfg.vsync);
     ren = inq_renderer_create(inq_window_native_handle(win), cfg->renderer,
                               cfg->width, cfg->height);
     if (!ren) {
@@ -5480,15 +5541,20 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         goto cleanup;
     }
 
+    ctx->dump_frame_path = iopts ? iopts->dump_frame_path : NULL;
+    ctx->dump_presented_path = iopts ? iopts->dump_presented_path : NULL;
     inq_renderer_set_display_opts(ren, &(struct inq_display_opts){
         active_cfg.display_filter, active_cfg.crt_scanlines, active_cfg.curved_screen,
         active_cfg.stretch_fill, active_cfg.borders });
+    bool deterministic_dump = (ctx->dump_frame_path != NULL || ctx->dump_presented_path != NULL);
+    inq_renderer_set_gpu_scene(ren, ctx->dump_frame_path == NULL);
+    uint32_t display_hz = inq_window_refresh_hz(win);
+    if (display_hz == 0u) display_hz = 60u;
+    uint64_t frame_ns = UINT64_C(1000000000) / display_hz;
     ctx->cfg = &active_cfg;
     ctx->win = win;
     ctx->ren = ren;
     ctx->gamedata_dir = iopts ? iopts->gamedata_dir : NULL;
-    ctx->dump_frame_path = iopts ? iopts->dump_frame_path : NULL;
-    ctx->dump_presented_path = iopts ? iopts->dump_presented_path : NULL;
     ctx->save_file_path = iopts ? iopts->save_file_path : NULL;
     if (iopts && iopts->load_save_path)
         (void)snprintf(ctx->active_save_path, sizeof ctx->active_save_path, "%s",
@@ -5593,6 +5659,9 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                     iopts->gfx_ini_path);
             goto cleanup;
         }
+        if (!deterministic_dump)
+            inq_world_prewarm_sprites(ctx->world, active_cfg.width, active_cfg.height,
+                                      64u, UINT64_C(15000000));
         if (iopts->save_file_path != NULL) {
             char save_err[96];
             if (!inq_world_save_check_path(iopts->save_file_path, ctx->save_mode,
@@ -5667,9 +5736,78 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         if (inq_pacer_should_render(&ctx->pacer)) {
             bool cold_first_frame = !ctx->have_rendered && ctx->ticks_executed == 0u;
             struct visual_snapshot vis = compute_visual_snapshot(ctx);
+            bool can_gl_cursor = !deterministic_dump && ctx->world && !vis.fe_open &&
+                                 vis.ui_screen != 8 && inq_renderer_is_gpu_scene_active(ren);
+            if (cursor_overlay_active && can_gl_cursor && ctx->have_rendered &&
+                visual_equal_ignore_cursor(&vis, &ctx->last_visual) &&
+                !inq_world_has_interpolated_motion(ctx->world) &&
+                visual_cursor_changed(&vis, &ctx->last_visual) &&
+                update_cursor_overlay(ren, ctx->world, &active_cfg, &vis) &&
+                inq_renderer_present_cursor_only(ren)) {
+                ctx->last_visual = vis;
+                inq_pacer_note_rendered(&ctx->pacer);
+                frames++;
+                last_present_ns = inq_monotonic_ns();
+                if (tick_limit_reached(ctx)) break;
+                continue;
+            }
+
+            if (ctx->world && !deterministic_dump) {
+                struct inq_world *world = ctx->world;
+                if (!world->prewarm_done || world->level_gen != world->prewarm_level_gen) {
+                    inq_world_prewarm_sprites(world, active_cfg.width, active_cfg.height,
+                                              64u, UINT64_C(15000000));
+                } else if (ctx->ui_screen == 0 &&
+                           (llabs((int64_t)world->cam_x - world->prewarm_cam_x) >=
+                                (int64_t)(active_cfg.width / 3u) ||
+                            llabs((int64_t)world->cam_y - world->prewarm_cam_y) >=
+                                (int64_t)(active_cfg.height / 3u))) {
+                    inq_world_prewarm_sprites(world, active_cfg.width, active_cfg.height,
+                                              6u, UINT64_C(1500000));
+                }
+            }
+            if (ctx->world) {
+                bool allow_interp = interactive_allows_interpolation(ctx, deterministic_dump);
+                uint64_t pnow = inq_monotonic_ns();
+                ctx->world->smooth_camera_enabled = allow_interp && active_cfg.smooth_camera;
+                uint32_t alpha_q16 = 65536u;
+                if (allow_interp && ctx->world->interp_valid && !tick_limit_reached(ctx)) {
+                    /* The simulation clock only commits whole steps during gameplay. */
+                    uint64_t elapsed_ns = pnow > ctx->last_clock_ns
+                        ? pnow - ctx->last_clock_ns : 0u;
+                    if (elapsed_ns <= INQ_SIM_SUBNS_PER_STEP / INQ_SIM_HZ) {
+                        uint64_t sub_ns = ctx->clock.accum_sub_ns + elapsed_ns * INQ_SIM_HZ;
+                        uint64_t a = sub_ns * UINT64_C(65536) / INQ_SIM_SUBNS_PER_STEP;
+                        alpha_q16 = a > 65536u ? 65536u : (uint32_t)a;
+                    }
+                }
+                double dt_sec = (last_present_ns && pnow > last_present_ns)
+                    ? (double)(pnow - last_present_ns) * 1e-9 : 1.0 / (double)display_hz;
+                if (dt_sec > 0.1) dt_sec = 0.1;
+                inq_world_update_presentation(ctx->world, alpha_q16, dt_sec,
+                                              active_cfg.width, active_cfg.height);
+            }
+            bool use_overlay = can_gl_cursor &&
+                               update_cursor_overlay(ren, ctx->world, &active_cfg, &vis);
+            if (!use_overlay)
+                inq_renderer_set_cursor_overlay(ren, (struct inq_surface_view){0}, 0, 0, false);
+            if (ctx->world)
+                ctx->world->suppress_scene_cursor = use_overlay;
+
             render_interactive_scene(scene, &active_cfg, ctx, &vis);
+            /* Scene construction can evict a cursor resolved before the cache was pinned. */
+            if (use_overlay && vis.cursor_visible &&
+                !update_cursor_overlay(ren, ctx->world, &active_cfg, &vis)) {
+                if (ctx->world->img_cache)
+                    inq_img_cache_end_frame(ctx->world->img_cache);
+                use_overlay = false;
+                ctx->world->suppress_scene_cursor = false;
+                inq_renderer_set_cursor_overlay(ren, (struct inq_surface_view){0}, 0, 0, false);
+                render_interactive_scene(scene, &active_cfg, ctx, &vis);
+            }
             update_side_borders(ctx);
             bool presented = inq_renderer_present(ren, scene);
+            cursor_overlay_active = use_overlay && inq_renderer_is_gpu_scene_active(ren);
             if (vis.fe_open && ctx->frontend)
                 inq_frontend_end_frame(ctx->frontend);
             else if (ctx->world && ctx->world->img_cache)
@@ -5678,6 +5816,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 fputs("inquisitorport: renderer present failed\n", stderr);
                 goto cleanup;
             }
+            last_present_ns = inq_monotonic_ns();
             ctx->last_visual = vis;
             ctx->have_rendered = true;
             inq_pacer_note_rendered(&ctx->pacer);
@@ -5727,7 +5866,31 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             if (vid_ns < next_timer_ns)
                 next_timer_ns = vid_ns;
         }
+        bool interp_motion = interactive_allows_interpolation(ctx, deterministic_dump) &&
+                             inq_world_has_interpolated_motion(ctx->world);
+        uint64_t next_interp_ns = UINT64_MAX;
+        if (interp_motion) {
+            next_interp_ns = (last_present_ns && last_present_ns <= UINT64_MAX - frame_ns)
+                ? last_present_ns + frame_ns : now_ns;
+            if (next_interp_ns < next_timer_ns)
+                next_timer_ns = next_interp_ns;
+        }
         int32_t timeout_ms = inq_pacer_next_timeout_ms(&ctx->pacer, now_ns, next_timer_ns);
+        uint64_t earliest_ns = next_timer_ns;
+        if (ctx->pacer.mode != INQ_PACE_EVENT_ONLY && ctx->pacer.have_tick &&
+            ctx->pacer.next_tick_ns < earliest_ns) {
+            earliest_ns = ctx->pacer.next_tick_ns;
+        }
+        if (interp_motion && timeout_ms > 0 &&
+            earliest_ns != UINT64_MAX && earliest_ns > now_ns) {
+            uint64_t rem_ns = earliest_ns - now_ns;
+            if (rem_ns < UINT64_C(2000000)) {
+                inq_sleep_ns(rem_ns);
+                timeout_ms = 0;
+            } else if (timeout_ms > 1) {
+                timeout_ms -= 1;
+            }
+        }
         struct inq_event_wait_result wait_res = {0};
         if (!inq_window_wait_events(win, timeout_ms, on_interactive_event, ctx, &wait_res)) {
             fputs("inquisitorport: event wait failed\n", stderr);
@@ -5786,6 +5949,14 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             (void)refresh_frontend_disk_save(ctx, step_now, !wait_res.window_damaged);
         }
         mark_dirty_if_visual_changed(ctx);
+        if (!inq_pacer_should_render(&ctx->pacer) && !tick_limit_reached(ctx) &&
+            interactive_allows_interpolation(ctx, deterministic_dump) &&
+            inq_world_has_interpolated_motion(ctx->world) &&
+            (last_present_ns == 0u ||
+             (last_present_ns <= UINT64_MAX - frame_ns &&
+              step_now >= last_present_ns + frame_ns))) {
+            inq_pacer_mark_dirty(&ctx->pacer);
+        }
         if (!inq_pacer_should_render(&ctx->pacer) && tick_limit_reached(ctx)) {
             break;
         }
@@ -5798,6 +5969,19 @@ cleanup:
     ctx->slot_scan = NULL;
     inq_world_save_free(&loaded);
     if (ren) {
+        if (rc == 0 && ctx->have_rendered && inq_renderer_is_gpu_scene_active(ren)) {
+            if (ctx->world) {
+                ctx->world->suppress_scene_cursor = false;
+                ctx->world->render_alpha_q16 = 65536u;
+                ctx->world->smooth_cam_valid = false;
+            }
+            render_interactive_scene(scene, &active_cfg, ctx, &ctx->last_visual);
+            (void)inq_renderer_sync_sw(ren, scene);
+            if (ctx->last_visual.fe_open && ctx->frontend)
+                inq_frontend_end_frame(ctx->frontend);
+            else if (ctx->world && ctx->world->img_cache)
+                inq_img_cache_end_frame(ctx->world->img_cache);
+        }
         if (rc == 0 && ctx->dump_frame_path != NULL &&
             !inq_renderer_dump_ppm(ren, ctx->dump_frame_path)) {
             fputs("inquisitorport: frame dump failed\n", stderr);
@@ -5904,7 +6088,9 @@ int main(int argc, char *argv[])
                    "[--d3dparams <path>] [--gfx-ini <path>] "
                    "[--gamedata <dir>] [--menu] [--level <name>] [--spawn <x,y>] "
                    "[--class <paladin|priest|thief>] [--lang <en|cz|fr|es>] "
-                   "[--window <WxH>] [--fullscreen] [--display-style <linear|sharp|integer|xbr|crt|crt-curved|xbr-curved>] "
+                   "[--window <WxH>] [--fullscreen] [--vsync|--no-vsync] "
+                   "[--smooth-camera|--no-smooth-camera] "
+                   "[--display-style <linear|sharp|integer|xbr|crt|crt-curved|xbr-curved>] "
                    "[--borders <touch|art|off>] [--crt] [--curved] [--stretch] "
                    "[--dump-frame <path.ppm>] [--dump-presented <path.ppm>]%s\n",
                    disk_supported ? " [--save-file <path>|--save-dir <dir>] [--load-save <path>]" : "");
@@ -5972,6 +6158,12 @@ int main(int argc, char *argv[])
             iopts.window_w = (uint32_t)w; iopts.window_h = (uint32_t)h;
             iopts.has_cli_fullscreen = true;
             iopts.cli_fullscreen = false;
+        } else if (strcmp(arg, "--vsync") == 0 || strcmp(arg, "--no-vsync") == 0) {
+            iopts.has_cli_vsync = true;
+            iopts.cli_vsync = strcmp(arg, "--vsync") == 0;
+        } else if (strcmp(arg, "--smooth-camera") == 0 || strcmp(arg, "--no-smooth-camera") == 0) {
+            iopts.has_cli_smooth_camera = true;
+            iopts.cli_smooth_camera = strcmp(arg, "--smooth-camera") == 0;
         } else if (strcmp(arg, "--display-style") == 0) {
             const char *value = i + 1 < argc ? argv[++i] : "";
             iopts.has_display_filter = true;
@@ -6267,6 +6459,10 @@ int main(int argc, char *argv[])
     if (iopts.has_cli_fullscreen) {
         cfg.fullscreen = iopts.cli_fullscreen;
     }
+    if (iopts.has_cli_vsync)
+        cfg.vsync = iopts.cli_vsync;
+    if (iopts.has_cli_smooth_camera)
+        cfg.smooth_camera = iopts.cli_smooth_camera;
 
     if (has_lang_override)
         cfg.lang = lang_override;

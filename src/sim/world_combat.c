@@ -560,7 +560,7 @@ void inq_world_combat_free_player_lp2_extras(struct inq_world *w)
     }
     w->player_ranged_weapon = false;
     w->cached_anim_src = 0u;
-    w->cached_valid = false;
+    inq_world_invalidate_player_sprite_cache(w);
 }
 
 void inq_world_combat_reload_extra_lp2(struct inq_world *w)
@@ -653,7 +653,7 @@ void inq_world_combat_commit_player_lp2(struct inq_world *w, struct inq_world_lp
         w->lp2_layers[i + 1u] = staged[i];
         staged[i] = (struct inq_world_lp2_layer){0};
     }
-    w->cached_valid = false;
+    inq_world_invalidate_player_sprite_cache(w);
     if (w->vfs && w->lp2_layers[0].loaded)
         inq_world_combat_reload_extra_lp2(w);
 }
@@ -673,12 +673,12 @@ bool inq_world_combat_reload_player_lp2(struct inq_world *w)
     memcpy(old, &w->lp2_layers[1], sizeof old);
     memcpy(&w->lp2_layers[1], staged, sizeof staged);
     memset(staged, 0, sizeof staged);
-    w->cached_valid = false;
+    inq_world_invalidate_player_sprite_cache(w);
     if (!inq_world_ensure_player_sprite(w)) {
         for (size_t i = 0; i < 3u; ++i)
             free_layer(&w->lp2_layers[i + 1u]);
         memcpy(&w->lp2_layers[1], old, sizeof old);
-        w->cached_valid = false;
+        inq_world_invalidate_player_sprite_cache(w);
         (void)inq_world_ensure_player_sprite(w);
         return false;
     }
@@ -2102,7 +2102,7 @@ void inq_world_trigger_player_anim(struct inq_world *w, enum inq_player_anim_mod
     w->anim_frame = 0u;
     w->anim_elapsed_ms = 0u;
     w->player_idle_wait_ms = 0u;
-    w->cached_valid = false;
+    inq_world_invalidate_player_sprite_cache(w);
 }
 
 void inq_world_combat_after_offensive_action(struct inq_world *w)

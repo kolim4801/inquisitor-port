@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 struct inq_scene;
+struct inq_surface_view;
 struct inq_world;
 struct inq_eternal_state;
 
@@ -180,6 +181,16 @@ uint32_t inq_world_cursor_anim_phase(const struct inq_world *world,
                                      uint32_t vw, uint32_t vh,
                                      int32_t cursor_x, int32_t cursor_y,
                                      int32_t ui_screen, bool paused);
+
+void inq_world_prewarm_sprites(struct inq_world *world, uint32_t vw, uint32_t vh,
+                               uint32_t max_decodes, uint64_t budget_ns);
+
+bool inq_world_resolve_cursor_sprite(struct inq_world *world,
+                                      uint32_t vw, uint32_t vh,
+                                      int32_t cursor_x, int32_t cursor_y,
+                                      int32_t ui_screen, bool paused,
+                                      struct inq_surface_view *out_sv,
+                                      int32_t *out_x, int32_t *out_y);
 
 void inq_world_render_scene(struct inq_scene *scene,
                             struct inq_world *world,

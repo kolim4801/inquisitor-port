@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _POSIX_C_SOURCE 200809L
 #include "ui/world_render.h"
 
 #include "core/core.h"
@@ -10,9 +11,19 @@
 
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static uint64_t prewarm_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0u;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
 
 static const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
 
@@ -23,6 +34,79 @@ static int32_t clamp_i32(int64_t v)
     if (v > INT32_MAX)
         return INT32_MAX;
     return (int32_t)v;
+}
+
+static inline int32_t render_lerp_i32(int32_t prev, int32_t cur, uint32_t alpha_q16)
+{
+    if (alpha_q16 >= 65536u || prev == cur)
+        return cur;
+
+    int64_t delta = (int64_t)cur - (int64_t)prev;
+    return (int32_t)((int64_t)prev + (delta * (int64_t)alpha_q16) / 65536);
+}
+
+static inline int32_t world_render_cam_x(const struct inq_world *w)
+{
+    int32_t cx, cy;
+    inq_world_render_cam(w, &cx, &cy);
+    return cx;
+}
+
+static inline int32_t world_render_cam_y(const struct inq_world *w)
+{
+    int32_t cx, cy;
+    inq_world_render_cam(w, &cx, &cy);
+    return cy;
+}
+
+static inline int32_t world_render_player_x(const struct inq_world *w)
+{
+    if (!w->interp_valid || w->render_alpha_q16 >= 65536u)
+        return w->player_x;
+    return render_lerp_i32(w->prev_player_x, w->player_x, w->render_alpha_q16);
+}
+
+static inline int32_t world_render_player_y(const struct inq_world *w)
+{
+    if (!w->interp_valid || w->render_alpha_q16 >= 65536u)
+        return w->player_y;
+    return render_lerp_i32(w->prev_player_y, w->player_y, w->render_alpha_q16);
+}
+
+static inline int32_t world_render_npc_x(const struct inq_world *w, size_t idx)
+{
+    if (idx >= INQ_WORLD_MAX_NPCS)
+        return 0;
+    if (!w->interp_valid || w->render_alpha_q16 >= 65536u)
+        return w->npcs[idx].x;
+    return render_lerp_i32(w->prev_npc_x[idx], w->npcs[idx].x, w->render_alpha_q16);
+}
+
+static inline int32_t world_render_npc_y(const struct inq_world *w, size_t idx)
+{
+    if (idx >= INQ_WORLD_MAX_NPCS)
+        return 0;
+    if (!w->interp_valid || w->render_alpha_q16 >= 65536u)
+        return w->npcs[idx].y;
+    return render_lerp_i32(w->prev_npc_y[idx], w->npcs[idx].y, w->render_alpha_q16);
+}
+
+static inline int32_t world_render_proj_x(const struct inq_world *w, size_t idx)
+{
+    if (idx >= INQ_WORLD_MAX_PROJS)
+        return 0;
+    if (!w->interp_valid || w->render_alpha_q16 >= 65536u || !w->prev_proj_active[idx])
+        return w->projs[idx].x;
+    return render_lerp_i32(w->prev_proj_x[idx], w->projs[idx].x, w->render_alpha_q16);
+}
+
+static inline int32_t world_render_proj_y(const struct inq_world *w, size_t idx)
+{
+    if (idx >= INQ_WORLD_MAX_PROJS)
+        return 0;
+    if (!w->interp_valid || w->render_alpha_q16 >= 65536u || !w->prev_proj_active[idx])
+        return w->projs[idx].y;
+    return render_lerp_i32(w->prev_proj_y[idx], w->projs[idx].y, w->render_alpha_q16);
 }
 
 static bool load_sprite(struct inq_world *world, const char *path, bool luma_alpha,
@@ -59,7 +143,7 @@ static enum inq_blend_mode map_ani_blend(uint8_t mode, uint8_t flags)
     }
 }
 
-static bool quad_visible(const int64_t corners[8], uint32_t vw, uint32_t vh)
+static bool quad_visible(const int64_t corners[8], int64_t vw, int64_t vh)
 {
     int64_t min_x = INT64_MAX, max_x = INT64_MIN;
     int64_t min_y = INT64_MAX, max_y = INT64_MIN;
@@ -69,7 +153,7 @@ static bool quad_visible(const int64_t corners[8], uint32_t vw, uint32_t vh)
         if (corners[k + 1u] < min_y) min_y = corners[k + 1u];
         if (corners[k + 1u] > max_y) max_y = corners[k + 1u];
     }
-    return max_x >= 0 && min_x < (int64_t)vw && max_y >= 0 && min_y < (int64_t)vh &&
+    return max_x >= 0 && min_x < vw && max_y >= 0 && min_y < vh &&
            min_x >= INT32_MIN && max_x <= INT32_MAX &&
            min_y >= INT32_MIN && max_y <= INT32_MAX;
 }
@@ -214,11 +298,15 @@ static bool player_inside(const struct inq_world *world, const int32_t rect[4],
            world->player_y >= rect[1] && world->player_y <= bottom;
 }
 
-static bool overlaps_view(const struct inq_world *world, const int32_t rect[4],
-                          int64_t right, int64_t bottom, uint32_t vw, uint32_t vh)
+struct world_view_bounds {
+    int64_t min_x, min_y, max_x, max_y;
+};
+
+static bool overlaps_view(struct world_view_bounds view, const int32_t rect[4],
+                          int64_t right, int64_t bottom)
 {
-    return right >= world->cam_x && rect[0] <= (int64_t)world->cam_x + vw &&
-           bottom >= world->cam_y && rect[1] <= (int64_t)world->cam_y + vh;
+    return right >= view.min_x && rect[0] <= view.max_x &&
+           bottom >= view.min_y && rect[1] <= view.max_y;
 }
 
 static unsigned char ascii_lower(unsigned char c)
@@ -313,9 +401,10 @@ static uint8_t muc_device_group(uint8_t dev)
     return (uint8_t)((dev + 1u) / 2u);
 }
 
-static void select_level_children(const struct inq_world *world,
-                                  const struct inq_lgfx_node *children, size_t count,
-                                  bool is_root_level, uint32_t vw, uint32_t vh, bool *active)
+static void select_level_children_in_view(const struct inq_world *world,
+                                          const struct inq_lgfx_node *children, size_t count,
+                                          bool is_root_level, struct world_view_bounds view,
+                                          bool *active)
 {
     if (is_root_level) {
         const struct inq_lgfx *gfx = &world->level_gfx;
@@ -326,7 +415,7 @@ static void select_level_children(const struct inq_world *world,
             const struct inq_lgfx_zone *zone = &gfx->zones[z];
             const int32_t *rect = zone->rect;
             if (!player_inside(world, rect, rect[2], rect[3]) &&
-                !overlaps_view(world, rect, rect[2], rect[3], vw, vh))
+                !overlaps_view(view, rect, rect[2], rect[3]))
                 continue;
             for (size_t i = 0; i < zone->layer_id_count; ++i) {
                 uint32_t lid = zone->layer_ids[i];
@@ -337,15 +426,15 @@ static void select_level_children(const struct inq_world *world,
         if (gfx->zone_count == 0u) {
             for (size_t c = 1u; c < count; ++c) {
                 const int32_t *rect = children[c].rect;
-                active[c] = overlaps_view(world, rect, (int64_t)rect[0] + rect[2],
-                                          (int64_t)rect[1] + rect[3], vw, vh);
+                active[c] = overlaps_view(view, rect, (int64_t)rect[0] + rect[2],
+                                          (int64_t)rect[1] + rect[3]);
             }
         }
     } else {
         for (size_t c = 0; c < count; ++c) {
             const int32_t *rect = children[c].rect;
-            active[c] = overlaps_view(world, rect, (int64_t)rect[0] + rect[2],
-                                      (int64_t)rect[1] + rect[3], vw, vh);
+            active[c] = overlaps_view(view, rect, (int64_t)rect[0] + rect[2],
+                                      (int64_t)rect[1] + rect[3]);
         }
     }
 
@@ -381,6 +470,16 @@ static void select_level_children(const struct inq_world *world,
         else
             active[c] = active[c] && (dev == active_dev);
     }
+}
+
+static void select_level_children(const struct inq_world *world,
+                                  const struct inq_lgfx_node *children, size_t count,
+                                  bool is_root_level, uint32_t vw, uint32_t vh, bool *active)
+{
+    int64_t cam_x = world_render_cam_x(world);
+    int64_t cam_y = world_render_cam_y(world);
+    struct world_view_bounds view = { cam_x, cam_y, cam_x + vw, cam_y + vh };
+    select_level_children_in_view(world, children, count, is_root_level, view, active);
 }
 
 static const struct inq_world_object *find_object_for_widget(const struct inq_world *world,
@@ -478,7 +577,7 @@ static uint8_t level_node_muc_filter(const struct inq_world *world, const struct
 }
 
 static bool level_anim_visible(const struct inq_ani *ani, size_t fidx,
-                               int64_t off_x, int64_t off_y, uint32_t vw, uint32_t vh)
+                               int64_t off_x, int64_t off_y, int64_t vw, int64_t vh)
 {
     const struct inq_ani_frame *frame = &ani->frames[fidx];
     int64_t bx = (int64_t)ani->box[0] + off_x;
@@ -494,8 +593,8 @@ static bool level_anim_visible(const struct inq_ani *ani, size_t fidx,
         return quad_visible(corners, vw, vh);
     }
     if (bw > 0 && bh > 0)
-        return !(bx + bw <= 0 || bx >= (int64_t)vw || by + bh <= 0 || by >= (int64_t)vh);
-    return !(bx >= (int64_t)vw || by >= (int64_t)vh || bx + 1024 <= 0 || by + 1024 <= 0);
+        return !(bx + bw <= 0 || bx >= vw || by + bh <= 0 || by >= vh);
+    return !(bx >= vw || by >= vh || bx + 1024 <= 0 || by + 1024 <= 0);
 }
 
 static size_t resolve_node_anim_frame(int fixed_frame, size_t frame_count, uint64_t tick)
@@ -855,13 +954,15 @@ static bool probe_sprite_dims(struct inq_world *world, const char *path,
 
 static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
 {
+    int32_t cam_x = world_render_cam_x(world);
+    int32_t cam_y = world_render_cam_y(world);
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
         const struct inq_world_projectile *proj = &world->projs[i];
         if (!proj->active)
             continue;
         const struct inq_pro *pro = inq_world_load_pro(world, proj->proj_name, proj->dir);
-        int64_t px = (int64_t)proj->x - world->cam_x;
-        int64_t py = (int64_t)proj->y - world->cam_y;
+        int64_t px = (int64_t)world_render_proj_x(world, i) - cam_x;
+        int64_t py = (int64_t)world_render_proj_y(world, i) - cam_y;
         bool drew_sprite = false;
         if (pro && pro->phase_count > 0u) {
             size_t ph_idx = proj->impacted && pro->phase_count > 1u ? 1u : 0u;
@@ -897,6 +998,91 @@ static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
 }
 
 enum { FG_SORT_MAX = 512u, LEVEL_RECUR_MAX = 8u };
+
+struct prewarm_ctx {
+    struct inq_world *world;
+    int64_t min_x, max_x, min_y, max_y;
+    uint64_t start_ns, budget_ns;
+    uint32_t decoded, max_decodes;
+};
+
+static bool prewarm_stopped(const struct prewarm_ctx *ctx)
+{
+    return ctx->decoded >= ctx->max_decodes ||
+           (ctx->budget_ns > 0u && prewarm_now_ns() - ctx->start_ns >= ctx->budget_ns);
+}
+
+static void prewarm_path(struct prewarm_ctx *ctx, const char *path)
+{
+    char norm[INQ_FMT_PATH_MAX];
+    uint64_t key;
+    struct inq_img_info info;
+    struct inq_surface_view view;
+    if (prewarm_stopped(ctx) ||
+        !inq_render_cache_key(path, false, norm, NULL, &key) ||
+        inq_img_cache_peek_info(ctx->world->img_cache, key, &info))
+        return;
+    (void)inq_render_cache_load_vfs(ctx->world->img_cache, ctx->world->vfs,
+                                    path, false, &view);
+    ++ctx->decoded;
+}
+
+static void prewarm_anims(struct prewarm_ctx *ctx, const struct inq_ani *anims, size_t count)
+{
+    for (size_t i = 0u; i < count && !prewarm_stopped(ctx); ++i) {
+        for (size_t f = 0u; f < anims[i].frame_count && !prewarm_stopped(ctx); ++f)
+            prewarm_path(ctx, anims[i].frames[f].path);
+    }
+}
+
+static void prewarm_nodes(struct prewarm_ctx *ctx, const struct inq_lgfx_node *nodes,
+                          size_t count, uint32_t depth)
+{
+    for (size_t i = 0u; i < count && !prewarm_stopped(ctx); ++i) {
+        const struct inq_lgfx_node *node = &nodes[i];
+        const int32_t *r = node->rect;
+        if ((int64_t)r[0] > ctx->max_x || (int64_t)r[1] > ctx->max_y ||
+            (int64_t)r[0] + r[2] < ctx->min_x ||
+            (int64_t)r[1] + r[3] < ctx->min_y)
+            continue;
+        prewarm_anims(ctx, node->anims, node->anim_count);
+        if (depth + 1u < LEVEL_RECUR_MAX)
+            prewarm_nodes(ctx, node->children, node->child_count, depth + 1u);
+    }
+}
+
+void inq_world_prewarm_sprites(struct inq_world *world, uint32_t vw, uint32_t vh,
+                               uint32_t max_decodes, uint64_t budget_ns)
+{
+    if (!world || !world->vfs || !world->img_cache || max_decodes == 0u)
+        return;
+    struct prewarm_ctx ctx = {
+        .world = world,
+        .min_x = (int64_t)world->cam_x - vw / 2u,
+        .max_x = (int64_t)world->cam_x + vw + vw / 2u,
+        .min_y = (int64_t)world->cam_y - vh / 2u,
+        .max_y = (int64_t)world->cam_y + vh + vh / 2u,
+        .start_ns = prewarm_now_ns(), .budget_ns = budget_ns,
+        .decoded = 0u, .max_decodes = max_decodes
+    };
+    const struct inq_lgfx *gfx = &world->level_gfx;
+    prewarm_anims(&ctx, gfx->anims, gfx->anim_count);
+    prewarm_nodes(&ctx, gfx->children, gfx->child_count, 0u);
+    for (size_t i = 0u; i < world->npc_count && !prewarm_stopped(&ctx); ++i) {
+        const struct inq_world_npc *npc = &world->npcs[i];
+        if (npc->x < ctx.min_x || npc->x > ctx.max_x ||
+            npc->y < ctx.min_y || npc->y > ctx.max_y ||
+            npc->chr_index < 0 || (size_t)npc->chr_index >= world->chr_count)
+            continue;
+        prewarm_path(&ctx, npc_combat_frame_path(&world->chrs[npc->chr_index].chr,
+                                                  npc, world->tick, NULL, NULL, NULL, NULL));
+    }
+    world->prewarm_cam_x = world->cam_x;
+    world->prewarm_cam_y = world->cam_y;
+    world->prewarm_level_gen = world->level_gen;
+    world->prewarm_done = true;
+}
+
 enum fg_kind { FG_ANIM = 0, FG_NPC = 1, FG_ITEM = 2, FG_PLAYER = 3 };
 
 struct world_zgrid_ref {
@@ -917,6 +1103,15 @@ struct fg_item {
     const char *path;
     bool flip_x;
     int64_t draw_x, draw_y;
+};
+
+struct fg_sort_scratch {
+    struct fg_item fg[FG_SORT_MAX];
+    uint64_t adj[FG_SORT_MAX * ((FG_SORT_MAX + 63u) / 64u)];
+    uint32_t indeg[FG_SORT_MAX];
+    bool emitted[FG_SORT_MAX];
+    uint32_t heap[FG_SORT_MAX];
+    size_t heap_len;
 };
 
 struct fg_collect {
@@ -1120,8 +1315,10 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
         const struct inq_world_npc *npc = &world->npcs[n];
         if (npc->chr_index < 0 || (size_t)npc->chr_index >= world->chr_count)
             continue;
-        int64_t sx = (int64_t)npc->x - world->cam_x;
-        int64_t sy = (int64_t)npc->y - world->cam_y;
+        int32_t nx = world_render_npc_x(world, n);
+        int32_t ny = world_render_npc_y(world, n);
+        int64_t sx = nx + ctx->off_x;
+        int64_t sy = ny + ctx->off_y;
         if (sx < -200 || sx >= (int64_t)vw + 200 ||
             sy < -160 || sy >= (int64_t)vh + 260)
             continue;
@@ -1175,12 +1372,12 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
             item->kind = FG_NPC;
             item->x0 = draw_x; item->y0 = draw_y;
             item->x1 = draw_x + (int64_t)sv.w; item->y1 = draw_y + (int64_t)sv.h;
-            item->world_x = npc->x; item->world_y = npc->y;
-            item->fallback_y = npc->y;
+            item->world_x = nx; item->world_y = ny;
+            item->fallback_y = ny;
             item->path = path; item->flip_x = flip_x;
             item->draw_x = draw_x; item->draw_y = draw_y;
         } else {
-            push_actor(scene, clamp_i32(500000 + npc->y), sv, draw_x, draw_y, flip_x, vw, vh);
+            push_actor(scene, clamp_i32(INT64_C(500000) + ny), sv, draw_x, draw_y, flip_x, vw, vh);
         }
     }
 
@@ -1188,8 +1385,8 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
         const struct inq_world_item *item = &world->ground_items[i];
         if (item->collected || item->kind != 0u)
             continue;
-        int64_t x = (int64_t)item->x - world->cam_x;
-        int64_t y = (int64_t)item->y - world->cam_y;
+        int64_t x = item->x + ctx->off_x;
+        int64_t y = item->y + ctx->off_y;
         if (x < -16 || y < -16 || x > (int64_t)vw + 16 || y > (int64_t)vh + 16)
             continue;
         if (ctx->fg && ctx->fg_count < FG_SORT_MAX) {
@@ -1213,8 +1410,10 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
 
     if (inq_world_ensure_player_sprite(world) && world->player_rgba &&
         world->player_w > 0u && world->player_h > 0u) {
-        int64_t sx = (int64_t)world->player_x - world->cam_x + world->player_off_x;
-        int64_t sy = (int64_t)world->player_y - world->cam_y + world->player_off_y;
+        int32_t px = world_render_player_x(world);
+        int32_t py = world_render_player_y(world);
+        int64_t sx = px + ctx->off_x + world->player_off_x;
+        int64_t sy = py + ctx->off_y + world->player_off_y;
         if (actor_visible(sx, sy, world->player_w, world->player_h, vw, vh)) {
             if (ctx->fg && ctx->fg_count < FG_SORT_MAX) {
                 struct fg_item *it = &ctx->fg[ctx->fg_count++];
@@ -1222,63 +1421,84 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
                 it->kind = FG_PLAYER;
                 it->x0 = sx; it->y0 = sy;
                 it->x1 = sx + (int64_t)world->player_w; it->y1 = sy + (int64_t)world->player_h;
-                it->world_x = world->player_x; it->world_y = world->player_y;
-                it->fallback_y = world->player_y;
+                it->world_x = px; it->world_y = py;
+                it->fallback_y = py;
                 it->draw_x = sx; it->draw_y = sy;
             } else {
                 struct inq_surface_view sv = {
-                    world->player_rgba, world->player_w, world->player_h, world->player_w * 4u
+                    world->player_rgba, world->player_w, world->player_h,
+                    world->player_w * 4u, world->player_cache_id
                 };
-                push_actor_tinted(scene, clamp_i32(500000 + world->player_y), sv, sx, sy, false, vw, vh,
+                push_actor_tinted(scene, clamp_i32(INT64_C(500000) + py), sv, sx, sy, false, vw, vh,
                                   world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
             }
         }
     }
 }
 
-static void emit_fg_sorted(struct fg_collect *ctx)
+static bool fg_index_less(const struct fg_sort_scratch *sc, uint32_t a, uint32_t b)
+{
+    const struct fg_item *left = &sc->fg[a];
+    const struct fg_item *right = &sc->fg[b];
+    if (left->fallback_y != right->fallback_y)
+        return left->fallback_y < right->fallback_y;
+    if ((left->kind != FG_ANIM) != (right->kind != FG_ANIM))
+        return (left->kind != FG_ANIM) < (right->kind != FG_ANIM);
+    if (left->node_id != right->node_id)
+        return left->node_id < right->node_id;
+    if (left->anim_idx != right->anim_idx)
+        return left->anim_idx < right->anim_idx;
+    return a < b;
+}
+
+static void heap_push(struct fg_sort_scratch *sc, uint32_t index)
+{
+    size_t pos = sc->heap_len++;
+    while (pos > 0u) {
+        size_t parent = (pos - 1u) / 2u;
+        if (!fg_index_less(sc, index, sc->heap[parent]))
+            break;
+        sc->heap[pos] = sc->heap[parent];
+        pos = parent;
+    }
+    sc->heap[pos] = index;
+}
+
+static uint32_t heap_pop(struct fg_sort_scratch *sc)
+{
+    uint32_t best = sc->heap[0];
+    uint32_t tail = sc->heap[--sc->heap_len];
+    size_t pos = 0u;
+    for (size_t child = 1u; child < sc->heap_len; child = pos * 2u + 1u) {
+        size_t right = child + 1u;
+        if (right < sc->heap_len && fg_index_less(sc, sc->heap[right], sc->heap[child]))
+            child = right;
+        if (!fg_index_less(sc, sc->heap[child], tail))
+            break;
+        sc->heap[pos] = sc->heap[child];
+        pos = child;
+    }
+    sc->heap[pos] = tail;
+    return best;
+}
+
+static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
 {
     size_t N = ctx->fg_count;
-    if (N == 0u || !ctx->fg)
+    if (N == 0u || !sc)
         return;
-    struct fg_item *fg = ctx->fg;
+    struct fg_item *fg = sc->fg;
     struct inq_scene *scene = ctx->scene;
     struct inq_world *world = ctx->world;
 
     size_t words = (N + 63u) / 64u;
-    uint64_t *adj = calloc(N * words, sizeof(*adj));
-    uint32_t *indeg = calloc(N, sizeof(*indeg));
-    bool *emitted = calloc(N, sizeof(*emitted));
-
-    if (!adj || !indeg || !emitted) {
-        free(adj); free(indeg); free(emitted);
-        for (size_t i = 0; i < N; ++i) {
-            const struct fg_item *item = &fg[i];
-            int32_t ys = clamp_i32(500000 + item->fallback_y);
-            if (item->kind == FG_ANIM) {
-                push_ani_frame(scene, world, 1u, ys, item->ani, item->fidx, item->fx_idx, ctx->off_x, ctx->off_y, ctx->vw, ctx->vh);
-            } else if (item->kind == FG_NPC) {
-                struct inq_surface_view sv;
-                if (load_sprite(world, item->path, false, &sv)) {
-                    push_actor(scene, ys, sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh);
-                }
-            } else if (item->kind == FG_ITEM) {
-                (void)inq_scene_push_rect(scene, 1u, ys,
-                                          (struct inq_rect_i32){ clamp_i32(item->draw_x - 3), clamp_i32(item->draw_y - 3), 6u, 6u },
-                                          (struct inq_rgba8){ 80u, 55u, 20u, 220u });
-                (void)inq_scene_push_rect(scene, 1u, ys,
-                                          (struct inq_rect_i32){ clamp_i32(item->draw_x - 2), clamp_i32(item->draw_y - 2), 4u, 4u },
-                                          (struct inq_rgba8){ 235u, 195u, 70u, 245u });
-            } else if (item->kind == FG_PLAYER) {
-                struct inq_surface_view sv = {
-                    world->player_rgba, world->player_w, world->player_h, world->player_w * 4u
-                };
-                push_actor_tinted(scene, ys, sv, item->draw_x, item->draw_y, false, ctx->vw, ctx->vh,
-                                  world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
-            }
-        }
-        return;
-    }
+    uint64_t *adj = sc->adj;
+    uint32_t *indeg = sc->indeg;
+    bool *emitted = sc->emitted;
+    memset(adj, 0, N * words * sizeof(*adj));
+    memset(indeg, 0, N * sizeof(*indeg));
+    memset(emitted, 0, N * sizeof(*emitted));
+    sc->heap_len = 0u;
 
     for (size_t i = 1; i < N; ++i) {
         if (fg[i].kind == FG_ANIM && fg[i - 1].kind == FG_ANIM && fg[i].node_id == fg[i - 1].node_id) {
@@ -1334,27 +1554,18 @@ static void emit_fg_sorted(struct fg_collect *ctx)
         }
     }
 
+    for (size_t k = 0; k < N; ++k) {
+        if (indeg[k] == 0u)
+            heap_push(sc, (uint32_t)k);
+    }
+
     for (size_t step = 0; step < N; ++step) {
         int best = -1;
-        for (size_t k = 0; k < N; ++k) {
-            if (emitted[k] || indeg[k] != 0u)
-                continue;
-            if (best < 0) {
-                best = (int)k;
-            } else {
-                const struct fg_item *bk = &fg[best];
-                const struct fg_item *ck = &fg[k];
-                if (ck->fallback_y != bk->fallback_y) {
-                    if (ck->fallback_y < bk->fallback_y) best = (int)k;
-                } else if ((ck->kind != FG_ANIM) != (bk->kind != FG_ANIM)) {
-                    if ((ck->kind != FG_ANIM) < (bk->kind != FG_ANIM)) best = (int)k;
-                } else if (ck->node_id != bk->node_id) {
-                    if (ck->node_id < bk->node_id) best = (int)k;
-                } else if (ck->anim_idx != bk->anim_idx) {
-                    if (ck->anim_idx < bk->anim_idx) best = (int)k;
-                } else if (k < (size_t)best) {
-                    best = (int)k;
-                }
+        while (sc->heap_len > 0u) {
+            uint32_t index = heap_pop(sc);
+            if (!emitted[index]) {
+                best = (int)index;
+                break;
             }
         }
 
@@ -1398,7 +1609,8 @@ static void emit_fg_sorted(struct fg_collect *ctx)
                                       (struct inq_rgba8){ 235u, 195u, 70u, 245u });
         } else if (item->kind == FG_PLAYER) {
             struct inq_surface_view sv = {
-                world->player_rgba, world->player_w, world->player_h, world->player_w * 4u
+                world->player_rgba, world->player_w, world->player_h,
+                world->player_w * 4u, world->player_cache_id
             };
             push_actor_tinted(scene, ys, sv, item->draw_x, item->draw_y, false, ctx->vw, ctx->vh,
                               world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
@@ -1410,15 +1622,13 @@ static void emit_fg_sorted(struct fg_collect *ctx)
                 if ((mask & 1u) == 0u)
                     continue;
                 size_t target = w * 64u + (size_t)b;
-                if (target < N && indeg[target] > 0u)
-                    indeg[target]--;
+                if (target < N && indeg[target] > 0u && --indeg[target] == 0u &&
+                    !emitted[target])
+                    heap_push(sc, (uint32_t)target);
             }
         }
     }
 
-    free(adj);
-    free(indeg);
-    free(emitted);
 }
 
 static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_world *world,
@@ -1428,11 +1638,16 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
     memset(&ctx, 0, sizeof(ctx));
     ctx.scene = scene;
     ctx.world = world;
-    ctx.off_x = -(int64_t)world->cam_x;
-    ctx.off_y = -(int64_t)world->cam_y;
+    ctx.off_x = -(int64_t)world_render_cam_x(world);
+    ctx.off_y = -(int64_t)world_render_cam_y(world);
     ctx.vw = vw;
     ctx.vh = vh;
-    ctx.fg = calloc(FG_SORT_MAX, sizeof(*ctx.fg));
+    if (!world->fg_scratch) {
+        world->fg_scratch = calloc(1, sizeof(struct fg_sort_scratch));
+        world->fg_scratch_free = free;
+    }
+    struct fg_sort_scratch *sc = world->fg_scratch;
+    ctx.fg = sc ? sc->fg : NULL;
 
     const struct inq_lgfx *gfx = &world->level_gfx;
     if (gfx->anim_count > 0u) {
@@ -1464,16 +1679,15 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
     }
 
     collect_actors_into_fg(&ctx);
-    emit_fg_sorted(&ctx);
-    free(ctx.fg);
+    emit_fg_sorted(&ctx, sc);
 
     push_projectiles(scene, world);
 
     if (!world->level_outdoor && ctx.has_lightmap_masks) {
         uint8_t ambient = strcmp(world->level_loading_screen, "mucirna") == 0 ? 124u : 26u;
         inq_scene_set_lightmap(scene, ambient, world->hp > 0,
-                               clamp_i32((int64_t)world->player_x - world->cam_x),
-                               clamp_i32((int64_t)world->player_y - world->cam_y - 32),
+                               clamp_i32(world_render_player_x(world) + ctx.off_x),
+                               clamp_i32(world_render_player_y(world) + ctx.off_y - 32),
                                195, 185u);
     }
 }
@@ -6147,13 +6361,16 @@ static void push_fullscreen_automap(struct inq_scene *scene, struct inq_world *w
     for (size_t i = 0; i < world->npc_count; ++i) {
         const struct inq_world_npc *npc = &world->npcs[i];
         if (!npc->dead && npc->chr_index >= 0)
-            push_fullscreen_automap_marker(scene, world, vw, vh, npc->x, npc->y, 16, 4u,
+            push_fullscreen_automap_marker(scene, world, vw, vh,
+                                           world_render_npc_x(world, i), world_render_npc_y(world, i),
+                                           16, 4u,
                                            npc->hostile ? (struct inq_rgba8){ 215u, 55u, 55u, 255u }
                                                         : (struct inq_rgba8){ 75u, 200u, 95u, 255u });
     }
 
     int32_t mx, my;
-    inq_world_automap_world_to_uv(world, world->player_x, world->player_y, &mx, &my);
+    inq_world_automap_world_to_uv(world, world_render_player_x(world), world_render_player_y(world),
+                                  &mx, &my);
     int32_t px = (int32_t)((int64_t)mx * vw / 1024);
     int32_t py = (int32_t)((int64_t)my * vh / 768);
     const struct inq_lgfx *player = &world->automap_player_gfx;
@@ -6422,7 +6639,8 @@ static void hash_level_nodes(struct inq_hash64 *h, const struct inq_world *world
     if (count > 256u && !heap_active)
         return;
     bool *active = heap_active ? heap_active : stack_active;
-    select_level_children(world, children, count, is_root_level, vw, vh, active);
+    struct world_view_bounds view = { -off_x, -off_y, -off_x + vw, -off_y + vh };
+    select_level_children_in_view(world, children, count, is_root_level, view, active);
     for (size_t c = 0; c < count; ++c) {
         if (!active[c])
             continue;
@@ -6615,10 +6833,64 @@ uint32_t inq_world_cursor_anim_phase(const struct inq_world *world,
     if (!world || !world->vfs || ui_screen != 0 || paused ||
         cursor_on_hud(world, vw ? vw : 800u, vh ? vh : 600u, cursor_x, cursor_y))
         return 0u;
-    enum world_cursor_kind kind = world_cursor_at(world, (int64_t)cursor_x + world->cam_x,
-                                                 (int64_t)cursor_y + world->cam_y);
+    enum world_cursor_kind kind = world_cursor_at(world, (int64_t)cursor_x + world_render_cam_x(world),
+                                                 (int64_t)cursor_y + world_render_cam_y(world));
     return kind == WORLD_CURSOR_DEFAULT ? 0u :
            (((uint32_t)kind << 24) | (uint32_t)(world->tick / 4u));
+}
+
+bool inq_world_resolve_cursor_sprite(struct inq_world *world,
+                                      uint32_t vw, uint32_t vh,
+                                      int32_t cursor_x, int32_t cursor_y,
+                                      int32_t ui_screen, bool paused,
+                                      struct inq_surface_view *out_sv,
+                                      int32_t *out_x, int32_t *out_y)
+{
+    if (!world || !out_sv || !out_x || !out_y)
+        return false;
+
+    vw = vw ? vw : 800u;
+    vh = vh ? vh : 600u;
+
+    enum world_cursor_kind cursor_kind = WORLD_CURSOR_DEFAULT;
+    if (ui_screen == 0 && !paused && !cursor_on_hud(world, vw, vh, cursor_x, cursor_y))
+        cursor_kind = world_cursor_at(world, (int64_t)cursor_x + world_render_cam_x(world),
+                                      (int64_t)cursor_y + world_render_cam_y(world));
+    if (cursor_kind != WORLD_CURSOR_DEFAULT && world->vfs) {
+        static const char *const paths[WORLD_CURSOR_COUNT] = {
+            NULL, "graphics/ui/cursor/kradeni.ani", "graphics/ui/cursor/fight_pri.ani",
+            "graphics/ui/cursor/dialog_pri.ani", "graphics/ui/cursor/pick_pri.ani",
+            "graphics/ui/cursor/stairs_pri.ani", "graphics/ui/cursor/open_pri.ani"
+        };
+        struct inq_ani *ani = &world->cursor_anis[cursor_kind];
+        if (!world->cursor_ani_loaded[cursor_kind] && !world->cursor_ani_failed[cursor_kind]) {
+            uint8_t *raw = NULL;
+            size_t raw_len = 0u;
+            if (inq_vfs_read_alloc(world->vfs, paths[cursor_kind], &raw, &raw_len) == INQ_VFS_OK &&
+                inq_ani_parse(raw, raw_len, ani) == INQ_FMT_OK && ani->frame_count > 0u && ani->frames) {
+                world->cursor_ani_loaded[cursor_kind] = true;
+            } else {
+                inq_ani_free(ani);
+                world->cursor_ani_failed[cursor_kind] = true;
+            }
+            free(raw);
+        }
+        if (world->cursor_ani_loaded[cursor_kind]) {
+            size_t fidx = (size_t)((world->tick / 4u) % ani->frame_count);
+            const struct inq_ani_frame *frame = &ani->frames[fidx];
+            if (load_sprite(world, frame->path, false, out_sv)) {
+                *out_x = clamp_i32((int64_t)cursor_x + frame->dx);
+                *out_y = clamp_i32((int64_t)cursor_y + frame->dy);
+                return true;
+            }
+        }
+    }
+
+    if (!load_sprite(world, "graphics/ui/cursor/default/default_pri.tga", false, out_sv))
+        return false;
+    *out_x = cursor_x;
+    *out_y = cursor_y;
+    return true;
 }
 
 void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
@@ -6633,44 +6905,18 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
         return;
     inq_img_cache_begin_frame(world->img_cache);
 
-    enum world_cursor_kind cursor_kind = WORLD_CURSOR_DEFAULT;
-    if (ui_screen == 0 && !paused && !cursor_on_hud(world, vw, vh, cursor_x, cursor_y))
-        cursor_kind = world_cursor_at(world, (int64_t)cursor_x + world->cam_x,
-                                      (int64_t)cursor_y + world->cam_y);
-    struct inq_surface_view cursor;
-    bool drew_cursor = false;
-    if (cursor_kind != WORLD_CURSOR_DEFAULT && world->vfs) {
-        static const char *const paths[WORLD_CURSOR_COUNT] = {
-            NULL, "graphics/ui/cursor/kradeni.ani", "graphics/ui/cursor/fight_pri.ani",
-            "graphics/ui/cursor/dialog_pri.ani", "graphics/ui/cursor/pick_pri.ani",
-            "graphics/ui/cursor/stairs_pri.ani", "graphics/ui/cursor/open_pri.ani"
-        };
-        struct inq_ani ani = {0};
-        uint8_t *raw = NULL;
-        size_t raw_len = 0u;
-        if (inq_vfs_read_alloc(world->vfs, paths[cursor_kind], &raw, &raw_len) == INQ_VFS_OK &&
-            inq_ani_parse(raw, raw_len, &ani) == INQ_FMT_OK && ani.frame_count > 0u) {
-            size_t fidx = (size_t)((world->tick / 4u) % ani.frame_count);
-            const struct inq_ani_frame *frame = &ani.frames[fidx];
-            if (load_sprite(world, frame->path, false, &cursor)) {
-                push_full_sprite(scene, 4u, 0, cursor,
-                    (struct inq_rect_i32){ clamp_i32((int64_t)cursor_x + frame->dx),
-                                           clamp_i32((int64_t)cursor_y + frame->dy),
-                                           cursor.w, cursor.h });
-                drew_cursor = true;
-            }
+    if (!world->suppress_scene_cursor) {
+        struct inq_surface_view cursor;
+        int32_t x, y;
+        if (inq_world_resolve_cursor_sprite(world, vw, vh, cursor_x, cursor_y, ui_screen, paused,
+                                             &cursor, &x, &y)) {
+            push_full_sprite(scene, 4u, 0, cursor,
+                             (struct inq_rect_i32){ x, y, cursor.w, cursor.h });
+        } else {
+            (void)inq_scene_push_rect(scene, 4u, 0,
+                                      (struct inq_rect_i32){ cursor_x, cursor_y, 10u, 10u },
+                                      (struct inq_rgba8){ 240u, 240u, 250u, 255u });
         }
-        inq_ani_free(&ani);
-        free(raw);
-    }
-    if (!drew_cursor &&
-        load_sprite(world, "graphics/ui/cursor/default/default_pri.tga", false, &cursor)) {
-        push_full_sprite(scene, 4u, 0, cursor,
-                         (struct inq_rect_i32){ cursor_x, cursor_y, cursor.w, cursor.h });
-    } else if (!drew_cursor) {
-        (void)inq_scene_push_rect(scene, 4u, 0,
-                                  (struct inq_rect_i32){ cursor_x, cursor_y, 10u, 10u },
-                                  (struct inq_rgba8){ 240u, 240u, 250u, 255u });
     }
 
     if (overlay_fn && ui_screen != 7 && ui_screen != 8 && ui_screen != 9 &&

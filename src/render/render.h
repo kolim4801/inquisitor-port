@@ -41,6 +41,7 @@ struct inq_surface_view {
     uint32_t w;
     uint32_t h;
     uint32_t stride_bytes;
+    uint64_t cache_id; /* Zero for pixels without a cache identity. */
 };
 
 enum inq_draw_kind {
@@ -150,6 +151,14 @@ void inq_renderer_destroy(struct inq_renderer *ren);
 bool inq_renderer_resize(struct inq_renderer *ren, uint32_t logical_w, uint32_t logical_h);
 enum inq_renderer_backend inq_renderer_active_backend(const struct inq_renderer *ren);
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene);
+void inq_renderer_set_gpu_scene(struct inq_renderer *ren, bool enable);
+bool inq_renderer_is_gpu_scene_active(const struct inq_renderer *ren);
+/* Update the software framebuffer so its digest is available after a GPU-scene present. */
+bool inq_renderer_sync_sw(struct inq_renderer *ren, const struct inq_scene *scene);
+void inq_renderer_set_cursor_overlay(struct inq_renderer *ren, struct inq_surface_view sprite,
+                                     int32_t x, int32_t y, bool visible);
+bool inq_renderer_present_cursor_only(struct inq_renderer *ren);
+/* Returns 0 after a GPU-scene present until inq_renderer_sync_sw updates the framebuffer. */
 uint64_t inq_renderer_last_digest(const struct inq_renderer *ren);
 void inq_renderer_set_display_opts(struct inq_renderer *ren, const struct inq_display_opts *opts);
 void inq_renderer_get_display_opts(const struct inq_renderer *ren, struct inq_display_opts *out);
@@ -182,7 +191,7 @@ bool inq_scene_push_quad(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,
 /** Write RGBA8888 software framebuffer as binary P6 PPM RGB image. */
 bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path);
 
-/** Write renderer's last rendered framebuffer as binary P6 PPM RGB image. */
+/** Write current software framebuffer as P6 PPM; call inq_renderer_sync_sw after a GPU-scene present. */
 bool inq_renderer_dump_ppm(const struct inq_renderer *ren, const char *path);
 
 struct inq_bfi_font;

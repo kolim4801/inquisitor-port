@@ -267,6 +267,8 @@ void inq_settings_defaults(struct inq_settings *out)
     out->width = 800u;
     out->height = 600u;
     out->fullscreen = true;
+    out->vsync = true;
+    out->smooth_camera = true;
     out->display_filter = INQ_FILTER_LINEAR;
     out->crt_scanlines = false;
     out->curved_screen = false;
@@ -323,7 +325,7 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
     if (!inq_settings_validate(cfg, err_buf, err_cap)) return false;
     int n = snprintf(buf, cap,
                      "[video]\nwidth=%" PRIu32 "\nheight=%" PRIu32 "\n"
-                     "fullscreen=%s\nrenderer=%s\n"
+                     "fullscreen=%s\nvsync=%s\nsmooth_camera=%s\nrenderer=%s\n"
                      "display_filter=%s\ncrt_scanlines=%s\ncurved_screen=%s\n"
                      "stretch_fill=%s\nborders=%s\n"
                      "[locale]\nlanguage=%s\n"
@@ -332,6 +334,7 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
                      "ambient_ogg_volume=%" PRIu32 "\nplayer_volume=%" PRIu32 "\n"
                      "npc_volume=%" PRIu32 "\nother_volume=%" PRIu32 "\nui_volume=%" PRIu32 "\n",
                      cfg->width, cfg->height, cfg->fullscreen ? "true" : "false",
+                     cfg->vsync ? "true" : "false", cfg->smooth_camera ? "true" : "false",
                      renderer_names[cfg->renderer], display_filter_names[cfg->display_filter],
                      cfg->crt_scanlines ? "true" : "false", cfg->curved_screen ? "true" : "false",
                      cfg->stretch_fill ? "true" : "false", border_mode_names[cfg->borders],
@@ -356,6 +359,8 @@ void inq_settings_merge_fields(struct inq_settings *dst,
     if (field_mask & INQ_SETTINGS_FIELD_WIDTH) dst->width = src->width;
     if (field_mask & INQ_SETTINGS_FIELD_HEIGHT) dst->height = src->height;
     if (field_mask & INQ_SETTINGS_FIELD_FULLSCREEN) dst->fullscreen = src->fullscreen;
+    if (field_mask & INQ_SETTINGS_FIELD_VSYNC) dst->vsync = src->vsync;
+    if (field_mask & INQ_SETTINGS_FIELD_SMOOTH_CAMERA) dst->smooth_camera = src->smooth_camera;
     if (field_mask & INQ_SETTINGS_FIELD_DISPLAY_FILTER) dst->display_filter = src->display_filter;
     if (field_mask & INQ_SETTINGS_FIELD_CRT_SCANLINES) dst->crt_scanlines = src->crt_scanlines;
     if (field_mask & INQ_SETTINGS_FIELD_CURVED_SCREEN) dst->curved_screen = src->curved_screen;
@@ -389,7 +394,8 @@ enum {
     INQ_SETTINGS_VIDEO_MASK = INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT |
                               INQ_SETTINGS_FIELD_FULLSCREEN | INQ_SETTINGS_FIELD_DISPLAY_FILTER |
                               INQ_SETTINGS_FIELD_CRT_SCANLINES | INQ_SETTINGS_FIELD_CURVED_SCREEN |
-                              INQ_SETTINGS_FIELD_STRETCH_FILL | INQ_SETTINGS_FIELD_BORDERS,
+                              INQ_SETTINGS_FIELD_STRETCH_FILL | INQ_SETTINGS_FIELD_BORDERS |
+                              INQ_SETTINGS_FIELD_VSYNC | INQ_SETTINGS_FIELD_SMOOTH_CAMERA,
     INQ_SETTINGS_AUDIO_MASK = INQ_SETTINGS_FIELD_MASTER_VOL | INQ_SETTINGS_FIELD_MUSIC_VOL |
                               INQ_SETTINGS_FIELD_SFX_VOL | INQ_SETTINGS_FIELD_AMBIENT_VOL |
                               INQ_SETTINGS_FIELD_AMB_OGG_VOL | INQ_SETTINGS_FIELD_PLAYER_VOL |
@@ -405,6 +411,8 @@ static const struct settings_field {
     { INQ_SETTINGS_FIELD_WIDTH,       "width",              offsetof(struct inq_settings, width) },
     { INQ_SETTINGS_FIELD_HEIGHT,      "height",             offsetof(struct inq_settings, height) },
     { INQ_SETTINGS_FIELD_FULLSCREEN,  "fullscreen",         offsetof(struct inq_settings, fullscreen) },
+    { INQ_SETTINGS_FIELD_VSYNC,        "vsync",              offsetof(struct inq_settings, vsync) },
+    { INQ_SETTINGS_FIELD_SMOOTH_CAMERA, "smooth_camera",     offsetof(struct inq_settings, smooth_camera) },
     { INQ_SETTINGS_FIELD_DISPLAY_FILTER, "display_filter",   offsetof(struct inq_settings, display_filter) },
     { INQ_SETTINGS_FIELD_CRT_SCANLINES,   "crt_scanlines",    offsetof(struct inq_settings, crt_scanlines) },
     { INQ_SETTINGS_FIELD_CURVED_SCREEN,   "curved_screen",    offsetof(struct inq_settings, curved_screen) },
@@ -459,6 +467,8 @@ static const char *settings_field_value(const struct inq_settings *src,
 {
     switch (field->bit) {
     case INQ_SETTINGS_FIELD_FULLSCREEN:
+    case INQ_SETTINGS_FIELD_VSYNC:
+    case INQ_SETTINGS_FIELD_SMOOTH_CAMERA:
     case INQ_SETTINGS_FIELD_CRT_SCANLINES:
     case INQ_SETTINGS_FIELD_CURVED_SCREEN:
     case INQ_SETTINGS_FIELD_STRETCH_FILL: {
@@ -689,6 +699,14 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                     } else if (ascii_ieq(key, kl, "fullscreen")) {
                         if (!parse_bool_val(val, vl, &tmp.fullscreen)) {
                             set_err(err_buf, err_cap, "invalid fullscreen flag"); return false;
+                        }
+                    } else if (ascii_ieq(key, kl, "vsync")) {
+                        if (!parse_bool_val(val, vl, &tmp.vsync)) {
+                            set_err(err_buf, err_cap, "invalid vsync flag"); return false;
+                        }
+                    } else if (ascii_ieq(key, kl, "smooth_camera")) {
+                        if (!parse_bool_val(val, vl, &tmp.smooth_camera)) {
+                            set_err(err_buf, err_cap, "invalid smooth camera flag"); return false;
                         }
                     } else if (ascii_ieq(key, kl, "renderer")) {
                         if (ascii_ieq(val, vl, "auto")) tmp.renderer = INQ_RENDER_AUTO;

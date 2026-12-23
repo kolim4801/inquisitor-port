@@ -210,7 +210,7 @@ static int32_t fe_draw_fallback_text(struct inq_scene *scene, uint8_t layer, int
         atlas_ready = true;
     }
 
-    const struct inq_surface_view atlas = {rgba, atlas_w, glyph_h, atlas_w * 4u};
+    const struct inq_surface_view atlas = {rgba, atlas_w, glyph_h, atlas_w * 4u, 0u};
     uint32_t scale = rect.h >= 22u ? 2u : 1u;
     int64_t left = (int64_t)rect.x + 2;
     int64_t right = inq_fe_clamp_i32((int64_t)rect.x + rect.w, INT32_MIN, INT32_MAX);

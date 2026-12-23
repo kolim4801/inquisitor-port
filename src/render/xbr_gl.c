@@ -160,10 +160,11 @@ struct inq_xbr_gl *inq_xbr_gl_create(void)
     const bool es = strncmp(version, "OpenGL ES ", 10) == 0;
     int major = 0, minor = 0;
     if (sscanf(version + (es ? 10 : 0), "%d.%d", &major, &minor) != 2 ||
-        (es ? major < 3 : major < 2 || (major == 2 && minor < 1)))
+        (es ? major < 2 : major < 2 || (major == 2 && minor < 1)))
         goto fail;
 
-    gl->program = create_program(gl, es ? "#version 300 es\nprecision highp float;\n"
+    gl->program = create_program(gl, es ? (major >= 3 ? "#version 300 es\nprecision highp float;\n"
+                                                     : "#version 100\n")
                                         : "#version 120\n");
     if (!gl->program)
         goto fail;

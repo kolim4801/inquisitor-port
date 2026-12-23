@@ -1,0 +1,784 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "render/gl_scene.h"
+
+#if defined(__APPLE__) || defined(_WIN32)
+#include <SDL_opengl.h>
+#else
+#ifndef SDL_USE_BUILTIN_OPENGL_DEFINITIONS
+#define SDL_USE_BUILTIN_OPENGL_DEFINITIONS 1
+#endif
+#include <SDL_opengles2.h>
+#endif
+#include <SDL.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define GL_PROCS(X) \
+    X(void, ActiveTexture, (GLenum)) \
+    X(void, AttachShader, (GLuint, GLuint)) \
+    X(void, BindAttribLocation, (GLuint, GLuint, const GLchar *)) \
+    X(void, BindBuffer, (GLenum, GLuint)) \
+    X(void, BindTexture, (GLenum, GLuint)) \
+    X(void, BlendEquation, (GLenum)) \
+    X(void, BlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum)) \
+    X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum)) \
+    X(void, Clear, (GLbitfield)) \
+    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) \
+    X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) \
+    X(void, CompileShader, (GLuint)) \
+    X(GLuint, CreateProgram, (void)) \
+    X(GLuint, CreateShader, (GLenum)) \
+    X(void, DeleteBuffers, (GLsizei, const GLuint *)) \
+    X(void, DeleteProgram, (GLuint)) \
+    X(void, DeleteShader, (GLuint)) \
+    X(void, DeleteTextures, (GLsizei, const GLuint *)) \
+    X(void, Disable, (GLenum)) \
+    X(void, DisableVertexAttribArray, (GLuint)) \
+    X(void, DrawArrays, (GLenum, GLint, GLsizei)) \
+    X(void, Enable, (GLenum)) \
+    X(void, EnableVertexAttribArray, (GLuint)) \
+    X(void, GenBuffers, (GLsizei, GLuint *)) \
+    X(void, GenTextures, (GLsizei, GLuint *)) \
+    X(GLenum, GetError, (void)) \
+    X(void, GetProgramiv, (GLuint, GLenum, GLint *)) \
+    X(void, GetShaderiv, (GLuint, GLenum, GLint *)) \
+    X(GLint, GetUniformLocation, (GLuint, const GLchar *)) \
+    X(void, LinkProgram, (GLuint)) \
+    X(void, PixelStorei, (GLenum, GLint)) \
+    X(void, Scissor, (GLint, GLint, GLsizei, GLsizei)) \
+    X(void, ShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *)) \
+    X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
+    X(void, TexParameteri, (GLenum, GLenum, GLint)) \
+    X(void, TexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
+    X(void, Uniform1f, (GLint, GLfloat)) \
+    X(void, Uniform1i, (GLint, GLint)) \
+    X(void, Uniform2f, (GLint, GLfloat, GLfloat)) \
+    X(void, UseProgram, (GLuint)) \
+    X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
+    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))
+
+#define FBO_PROCS(X) \
+    X(void, GenFramebuffers, (GLsizei, GLuint *)) \
+    X(void, DeleteFramebuffers, (GLsizei, const GLuint *)) \
+    X(void, BindFramebuffer, (GLenum, GLuint)) \
+    X(GLenum, CheckFramebufferStatus, (GLenum)) \
+    X(void, FramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint))
+
+#define DECL(ret, name, args) ret (APIENTRY *name) args;
+struct gl_api {
+    GL_PROCS(DECL)
+    FBO_PROCS(DECL)
+};
+#undef DECL
+
+#define BATCH_VERTS (256u * 6u)
+#define CACHE_ENTRIES 512u
+#define CACHE_BYTES (48u * 1024u * 1024u)
+
+struct vertex {
+    float x, y, u, v;
+    uint8_t r, g, b, a;
+};
+_Static_assert(sizeof(struct vertex) == 20u, "scene vertex layout");
+
+struct target {
+    GLuint fbo, tex;
+    GLsizei w, h;
+};
+
+struct cache_entry {
+    uint64_t id, used;
+    GLuint tex;
+    uint32_t w, h;
+    size_t bytes;
+};
+
+struct inq_gl_scene {
+    struct gl_api gl;
+    SDL_GLContext ctx;
+    SDL_Window *window;
+    struct target scene_target, lightmap_target;
+    GLuint scene_prog, light_prog, vbo, white_tex, dynamic_tex;
+    GLint scene_size, scene_tex, scene_mode;
+    GLint light_size, light_center, light_radius, light_peak;
+    uint32_t dynamic_w, dynamic_h;
+
+    struct cache_entry cache[CACHE_ENTRIES];
+    size_t cache_count, cache_bytes;
+    uint64_t cache_clock;
+    uint8_t *scratch;
+    size_t scratch_cap;
+
+    struct vertex vertices[BATCH_VERTS];
+    size_t vertex_count;
+    GLuint batch_tex;
+    enum inq_blend_mode batch_blend;
+    struct inq_rect_i32 batch_clip;
+    bool batch_scissor;
+};
+
+struct blend_state {
+    GLint mode;
+    GLenum src_rgb, dst_rgb, src_a, dst_a;
+};
+
+static const struct blend_state blends[] = {
+    [INQ_BLEND_ALPHA]        = {0, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    [INQ_BLEND_SHADOW_MUL]   = {1, GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE},
+    [INQ_BLEND_PREMUL]       = {3, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    [INQ_BLEND_ADDITIVE]     = {0, GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE},
+    [INQ_BLEND_ADD_ONE]      = {0, GL_ONE, GL_ONE, GL_ZERO, GL_ONE},
+    [INQ_BLEND_LIGHT_MUL]    = {0, GL_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE},
+    [INQ_BLEND_ADD_SRCCOLOR] = {0, GL_SRC_COLOR, GL_ONE, GL_ZERO, GL_ONE},
+    [INQ_BLEND_COLORKEY]     = {2, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    [INQ_BLEND_MODULATE]     = {0, GL_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE},
+    [INQ_BLEND_SCREEN]       = {0, GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE},
+    [INQ_BLEND_LIGHTMAP_ADD] = {4, GL_ONE, GL_ONE, GL_ZERO, GL_ONE}
+};
+
+#define GLSL_VARYINGS \
+    "#ifdef GL_ES\n" \
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" \
+    "#define SCENE_PRECISION highp\n" \
+    "#else\n" \
+    "#define SCENE_PRECISION mediump\n" \
+    "#endif\n" \
+    "#else\n" \
+    "#define SCENE_PRECISION\n" \
+    "#endif\n" \
+    "varying SCENE_PRECISION vec2 v_uv;\n" \
+    "varying SCENE_PRECISION vec4 v_color;\n"
+
+#define GLSL_FRAGMENT_PRECISION \
+    "#ifdef GL_ES\n" \
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" \
+    "precision highp float;\n" \
+    "#else\n" \
+    "precision mediump float;\n" \
+    "#endif\n" \
+    "#endif\n"
+
+static const char scene_vs[] =
+    GLSL_VARYINGS
+    "attribute vec2 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "attribute vec4 a_color;\n"
+    "uniform vec2 u_size;\n"
+    "void main() {\n"
+    "    vec2 ndc = (a_pos / u_size) * 2.0 - 1.0;\n"
+    "    gl_Position = vec4(ndc, 0.0, 1.0);\n"
+    "    v_uv = a_uv;\n"
+    "    v_color = a_color;\n"
+    "}\n";
+
+static const char scene_fs[] =
+    GLSL_FRAGMENT_PRECISION
+    GLSL_VARYINGS
+    "uniform sampler2D u_tex;\n"
+    "uniform int u_mode;\n"
+    "void main() {\n"
+    "    vec4 t = texture2D(u_tex, v_uv);\n"
+    "    if (u_mode == 1) {\n"
+    "        gl_FragColor = vec4(t.rgb * v_color.rgb * t.a * v_color.a, 0.0);\n"
+    "    } else if (u_mode == 3) {\n"
+    "        gl_FragColor = vec4(t.rgb * v_color.rgb * v_color.a, t.a * v_color.a);\n"
+    "    } else if (u_mode == 4) {\n"
+    "        gl_FragColor = vec4(vec3((1.0 - t.a) * v_color.a), 1.0);\n"
+    "    } else {\n"
+    "        if (u_mode == 2 && t.r >= 247.5/255.0 && t.g <= 8.5/255.0 && t.b >= 247.5/255.0) discard;\n"
+    "        gl_FragColor = t * v_color;\n"
+    "    }\n"
+    "}\n";
+
+static const char light_fs[] =
+    GLSL_FRAGMENT_PRECISION
+    "uniform vec2 u_center;\n"
+    "uniform float u_radius;\n"
+    "uniform float u_peak;\n"
+    "void main() {\n"
+    "    vec2 d = gl_FragCoord.xy - u_center;\n"
+    /* Normalize before squaring when fragment highp is unavailable. */
+    "#if defined(GL_ES) && !defined(GL_FRAGMENT_PRECISION_HIGH)\n"
+    "    d /= u_radius;\n"
+    "    float r2 = 1.0;\n"
+    "#else\n"
+    "    float r2 = u_radius * u_radius;\n"
+    "#endif\n"
+    "    float d2 = dot(d, d);\n"
+    "    float add = 0.0;\n"
+    "    if (d2 < r2) {\n"
+    "        float t = 1.0 - d2 / r2;\n"
+    "        add = t * t * u_peak;\n"
+    "    }\n"
+    "    gl_FragColor = vec4(add, add, add, 0.0);\n"
+    "}\n";
+
+static bool load_proc(void *dst, size_t size, const char *name)
+{
+    void *proc = SDL_GL_GetProcAddress(name);
+    if (!proc || size != sizeof proc) return false;
+    memcpy(dst, &proc, sizeof proc);
+    return true;
+}
+
+static GLuint compile_shader(struct gl_api *gl, GLenum type, const char *source)
+{
+    GLuint shader = gl->CreateShader(type);
+    GLint ok = 0;
+    if (!shader) return 0;
+    gl->ShaderSource(shader, 1, &source, NULL);
+    gl->CompileShader(shader);
+    gl->GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok) return shader;
+    gl->DeleteShader(shader);
+    return 0;
+}
+
+static GLuint link_program(struct gl_api *gl, GLuint vs, const char *source)
+{
+    GLuint fs = compile_shader(gl, GL_FRAGMENT_SHADER, source);
+    if (!fs) return 0;
+    GLuint program = gl->CreateProgram();
+    GLint ok = 0;
+    if (program) {
+        gl->AttachShader(program, vs);
+        gl->AttachShader(program, fs);
+        gl->BindAttribLocation(program, 0, "a_pos");
+        gl->BindAttribLocation(program, 1, "a_uv");
+        gl->BindAttribLocation(program, 2, "a_color");
+        gl->LinkProgram(program);
+        gl->GetProgramiv(program, GL_LINK_STATUS, &ok);
+    }
+    gl->DeleteShader(fs);
+    if (ok) return program;
+    if (program) gl->DeleteProgram(program);
+    return 0;
+}
+
+static void texture_params(struct gl_api *gl)
+{
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+static bool resize_target(struct gl_api *gl, struct target *target, GLsizei w, GLsizei h)
+{
+    if (target->w == w && target->h == h) return true;
+    if (!target->fbo) gl->GenFramebuffers(1, &target->fbo);
+    if (!target->tex) gl->GenTextures(1, &target->tex);
+    if (!target->fbo || !target->tex) return false;
+
+    target->w = target->h = 0;
+    gl->BindTexture(GL_TEXTURE_2D, target->tex);
+    texture_params(gl);
+    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    gl->BindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+    gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target->tex, 0);
+    GLenum status = gl->CheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (gl->GetError() != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE) return false;
+    target->w = w;
+    target->h = h;
+    return true;
+}
+
+struct inq_gl_scene *inq_gl_scene_create(void)
+{
+    static const uint8_t white[] = {255, 255, 255, 255};
+    SDL_GLContext ctx = SDL_GL_GetCurrentContext();
+    if (!ctx || getenv("INQ_TEST_GL_SCENE_FAIL")) return NULL;
+
+    struct inq_gl_scene *gs = calloc(1, sizeof *gs);
+    if (!gs) return NULL;
+    gs->ctx = ctx;
+    gs->window = SDL_GL_GetCurrentWindow();
+    struct gl_api *gl = &gs->gl;
+
+#define LOAD(ret, name, args) \
+    if (!load_proc(&gl->name, sizeof gl->name, "gl" #name)) goto fail;
+    GL_PROCS(LOAD)
+#undef LOAD
+#define LOAD_FBO(ret, name, args) \
+    if (!load_proc(&gl->name, sizeof gl->name, "gl" #name) && \
+        !load_proc(&gl->name, sizeof gl->name, "gl" #name "EXT")) goto fail;
+    FBO_PROCS(LOAD_FBO)
+#undef LOAD_FBO
+
+    GLuint vs = compile_shader(gl, GL_VERTEX_SHADER, scene_vs);
+    if (!vs) goto fail;
+    gs->scene_prog = link_program(gl, vs, scene_fs);
+    gs->light_prog = link_program(gl, vs, light_fs);
+    gl->DeleteShader(vs);
+    if (!gs->scene_prog || !gs->light_prog) goto fail;
+
+    gs->scene_size = gl->GetUniformLocation(gs->scene_prog, "u_size");
+    gs->scene_tex = gl->GetUniformLocation(gs->scene_prog, "u_tex");
+    gs->scene_mode = gl->GetUniformLocation(gs->scene_prog, "u_mode");
+    gs->light_size = gl->GetUniformLocation(gs->light_prog, "u_size");
+    gs->light_center = gl->GetUniformLocation(gs->light_prog, "u_center");
+    gs->light_radius = gl->GetUniformLocation(gs->light_prog, "u_radius");
+    gs->light_peak = gl->GetUniformLocation(gs->light_prog, "u_peak");
+    if (gs->scene_size < 0 || gs->scene_tex < 0 || gs->scene_mode < 0 ||
+        gs->light_size < 0 || gs->light_center < 0 || gs->light_radius < 0 ||
+        gs->light_peak < 0) goto fail;
+
+    gl->GenBuffers(1, &gs->vbo);
+    gl->GenTextures(1, &gs->white_tex);
+    gl->GenTextures(1, &gs->dynamic_tex);
+    if (!gs->vbo || !gs->white_tex || !gs->dynamic_tex) goto fail;
+    gl->ActiveTexture(GL_TEXTURE0);
+    gl->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl->BindTexture(GL_TEXTURE_2D, gs->white_tex);
+    texture_params(gl);
+    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+
+    /* Probe framebuffer support before offering the scene renderer. */
+    bool ready = resize_target(gl, &gs->scene_target, 1, 1);
+    gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl->BindTexture(GL_TEXTURE_2D, 0);
+    if (gl->GetError() == GL_NO_ERROR && ready) return gs;
+fail:
+    inq_gl_scene_destroy(gs);
+    return NULL;
+}
+
+struct batch {
+    GLuint tex;
+    enum inq_blend_mode blend;
+    bool has_clip;
+    struct inq_rect_i32 clip;
+    uint32_t count;
+};
+
+static void draw_vertices(struct inq_gl_scene *gs, uint32_t count)
+{
+    struct gl_api *gl = &gs->gl;
+    gl->BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * sizeof gs->vertices[0]),
+                   gs->vertices, GL_STREAM_DRAW);
+    gl->DrawArrays(GL_TRIANGLES, 0, (GLsizei)count);
+}
+
+static void flush_batch(struct inq_gl_scene *gs, struct batch *batch)
+{
+    if (batch->count == 0u) return;
+
+    struct gl_api *gl = &gs->gl;
+    const struct blend_state *blend = &blends[batch->blend];
+    if (batch->has_clip) {
+        const struct inq_rect_i32 *clip = &batch->clip;
+        gl->Enable(GL_SCISSOR_TEST);
+        gl->Scissor(clip->x, clip->y, (GLsizei)clip->w, (GLsizei)clip->h);
+    } else {
+        gl->Disable(GL_SCISSOR_TEST);
+    }
+    gl->BindTexture(GL_TEXTURE_2D, batch->tex);
+    gl->Uniform1i(gs->scene_mode, blend->mode);
+    gl->BlendFuncSeparate(blend->src_rgb, blend->dst_rgb, blend->src_a, blend->dst_a);
+    draw_vertices(gs, batch->count * 6u);
+    batch->count = 0u;
+}
+
+static bool clip_to_target(int64_t x0, int64_t y0, int64_t x1, int64_t y1,
+                           int32_t gw, int32_t gh, struct inq_rect_i32 *clip)
+{
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > gw) x1 = gw;
+    if (y1 > gh) y1 = gh;
+    if (x0 >= x1 || y0 >= y1) return false;
+    *clip = (struct inq_rect_i32){(int32_t)x0, (int32_t)y0,
+                                 (uint32_t)(x1 - x0), (uint32_t)(y1 - y0)};
+    return true;
+}
+
+static void drop_cache_entry(struct inq_gl_scene *gs, struct batch *batch, size_t index)
+{
+    const struct cache_entry *entry = &gs->cache[index];
+    if (batch->tex == entry->tex) flush_batch(gs, batch);
+    gs->gl.DeleteTextures(1, &entry->tex);
+    gs->cache_bytes -= entry->bytes;
+    gs->cache[index] = gs->cache[--gs->cache_count];
+}
+
+static GLuint sprite_texture(struct inq_gl_scene *gs, struct batch *batch,
+                             const struct inq_surface_view *sprite)
+{
+    uint32_t w = sprite->w, h = sprite->h;
+    if (!sprite->rgba || w == 0u || h == 0u ||
+        w > INQ_RENDER_MAX_DIM || h > INQ_RENDER_MAX_DIM ||
+        sprite->stride_bytes < w * 4u) return 0;
+
+    size_t index = 0u;
+    if (sprite->cache_id != 0u) {
+        for (; index < gs->cache_count; ++index) {
+            struct cache_entry *entry = &gs->cache[index];
+            if (entry->id != sprite->cache_id) continue;
+            if (entry->w == w && entry->h == h) {
+                entry->used = ++gs->cache_clock;
+                return entry->tex;
+            }
+            break;
+        }
+    }
+
+    size_t row_bytes = (size_t)w * 4u;
+    size_t bytes = row_bytes * h;
+    const uint8_t *pixels = sprite->rgba;
+    if (sprite->stride_bytes != row_bytes) {
+        if (gs->scratch_cap < bytes) {
+            uint8_t *scratch = realloc(gs->scratch, bytes);
+            if (!scratch) return 0;
+            gs->scratch = scratch;
+            gs->scratch_cap = bytes;
+        }
+        for (uint32_t y = 0u; y < h; ++y) {
+            memcpy(gs->scratch + (size_t)y * row_bytes,
+                   pixels + (size_t)y * sprite->stride_bytes, row_bytes);
+        }
+        pixels = gs->scratch;
+    }
+
+    struct gl_api *gl = &gs->gl;
+    if (sprite->cache_id != 0u && index < gs->cache_count) {
+        drop_cache_entry(gs, batch, index);
+    }
+    /* A valid sprite can exceed the cache budget on its own. */
+    if (sprite->cache_id == 0u || bytes > CACHE_BYTES) {
+        if (batch->tex == gs->dynamic_tex) flush_batch(gs, batch);
+        gl->BindTexture(GL_TEXTURE_2D, gs->dynamic_tex);
+        if (gs->dynamic_w == w && gs->dynamic_h == h) {
+            gl->TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h,
+                              GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        } else {
+            gs->dynamic_w = gs->dynamic_h = 0u;
+            texture_params(gl);
+            gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
+                           GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            if (gl->GetError() != GL_NO_ERROR) return 0;
+            gs->dynamic_w = w;
+            gs->dynamic_h = h;
+        }
+        return gs->dynamic_tex;
+    }
+
+    while (gs->cache_bytes + bytes > CACHE_BYTES || gs->cache_count >= CACHE_ENTRIES) {
+        size_t oldest = 0u;
+        for (size_t i = 1u; i < gs->cache_count; ++i) {
+            if (gs->cache[i].used < gs->cache[oldest].used) oldest = i;
+        }
+        drop_cache_entry(gs, batch, oldest);
+    }
+    GLuint tex = 0;
+    gl->GenTextures(1, &tex);
+    if (!tex) return 0;
+    gl->BindTexture(GL_TEXTURE_2D, tex);
+    texture_params(gl);
+    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
+                   GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    if (gl->GetError() != GL_NO_ERROR) {
+        gl->DeleteTextures(1, &tex);
+        return 0;
+    }
+    gs->cache[gs->cache_count++] = (struct cache_entry){
+        .id = sprite->cache_id, .used = ++gs->cache_clock,
+        .tex = tex, .w = w, .h = h, .bytes = bytes
+    };
+    gs->cache_bytes += bytes;
+    return tex;
+}
+
+static struct vertex make_vertex(float x, float y, float u, float v, struct inq_rgba8 color)
+{
+    return (struct vertex){x, y, u, v, color.r, color.g, color.b, color.a};
+}
+
+static void rect_corners(struct vertex corners[4], struct inq_rect_i32 rect,
+                         float u0, float v0, float u1, float v1, struct inq_rgba8 color)
+{
+    float x0 = (float)rect.x, x1 = (float)((int64_t)rect.x + rect.w);
+    float y0 = (float)rect.y, y1 = (float)((int64_t)rect.y + rect.h);
+    corners[0] = make_vertex(x0, y0, u0, v0, color);
+    corners[1] = make_vertex(x1, y0, u1, v0, color);
+    corners[2] = make_vertex(x0, y1, u0, v1, color);
+    corners[3] = make_vertex(x1, y1, u1, v1, color);
+}
+
+static void write_quad(struct vertex *dst, const struct vertex corners[4])
+{
+    dst[0] = corners[0];
+    dst[1] = corners[1];
+    dst[2] = corners[2];
+    dst[3] = corners[1];
+    dst[4] = corners[2];
+    dst[5] = corners[3];
+}
+
+static void emit_quad(struct inq_gl_scene *gs, struct batch *batch, GLuint tex,
+                      enum inq_blend_mode blend, const struct inq_rect_i32 *clip,
+                      const struct vertex corners[4])
+{
+    if (batch->count == BATCH_VERTS / 6u || batch->tex != tex || batch->blend != blend ||
+        batch->has_clip != (clip != NULL) ||
+        (clip && (batch->clip.x != clip->x || batch->clip.y != clip->y ||
+                  batch->clip.w != clip->w || batch->clip.h != clip->h))) {
+        flush_batch(gs, batch);
+    }
+    batch->tex = tex;
+    batch->blend = blend;
+    batch->has_clip = clip != NULL;
+    if (clip) batch->clip = *clip;
+    write_quad(&gs->vertices[batch->count * 6u], corners);
+    ++batch->count;
+}
+
+static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
+                         const struct inq_draw_cmd *cmd, int32_t gw, int32_t gh)
+{
+    struct inq_rect_i32 clip;
+    if (cmd->has_clip &&
+        !clip_to_target(cmd->clip.x, cmd->clip.y, (int64_t)cmd->clip.x + cmd->clip.w,
+                        (int64_t)cmd->clip.y + cmd->clip.h, gw, gh, &clip)) return true;
+    if ((unsigned)cmd->blend >= sizeof blends / sizeof blends[0]) return false;
+
+    struct vertex corners[4];
+    GLuint tex = gs->white_tex;
+    switch (cmd->kind) {
+    case INQ_DRAW_RECT:
+        rect_corners(corners, cmd->dst, 0.0f, 0.0f, 1.0f, 1.0f, cmd->color);
+        break;
+    case INQ_DRAW_SPRITE: {
+        const struct inq_surface_view *sprite = &cmd->sprite;
+        struct inq_rect_i32 src = cmd->src;
+        if (src.x == 0 && src.y == 0 && src.w == 0u && src.h == 0u) {
+            src.w = sprite->w;
+            src.h = sprite->h;
+        }
+        if (src.x < 0 || src.y < 0 || src.w == 0u || src.h == 0u ||
+            (uint64_t)src.x + src.w > sprite->w || (uint64_t)src.y + src.h > sprite->h)
+            return false;
+        if (cmd->dst.w == 0u || cmd->dst.h == 0u) return false;
+        tex = sprite_texture(gs, batch, sprite);
+        if (!tex) return false;
+        double u_shift = (src.w != cmd->dst.w)
+            ? (0.5 - 0.5 * (double)src.w) / (double)cmd->dst.w : 0.0;
+        double v_shift = (src.h != cmd->dst.h)
+            ? (0.5 - 0.5 * (double)src.h) / (double)cmd->dst.h : 0.0;
+        float u_left = (float)((cmd->flip_x
+            ? ((double)((uint32_t)src.x + src.w) - u_shift)
+            : ((double)src.x + u_shift)) / (double)sprite->w);
+        float u_right = (float)((cmd->flip_x
+            ? ((double)src.x - u_shift)
+            : ((double)((uint32_t)src.x + src.w) + u_shift)) / (double)sprite->w);
+        float v0 = (float)(((double)src.y + v_shift) / (double)sprite->h);
+        float v1 = (float)(((double)((uint32_t)src.y + src.h) + v_shift) / (double)sprite->h);
+        rect_corners(corners, cmd->dst, u_left, v0, u_right, v1, cmd->color);
+        break;
+    }
+    case INQ_DRAW_QUAD:
+        tex = sprite_texture(gs, batch, &cmd->sprite);
+        if (!tex) return false;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            corners[i] = make_vertex((float)cmd->quad[2u * i], (float)cmd->quad[2u * i + 1u],
+                                     (float)(i % 2u), (float)(i / 2u), cmd->corner_color[i]);
+        }
+        break;
+    default:
+        return false;
+    }
+    emit_quad(gs, batch, tex, cmd->blend, cmd->has_clip ? &clip : NULL, corners);
+    return true;
+}
+
+static bool cmd_index_leq(const struct inq_scene *s, uint16_t ia, uint16_t ib)
+{
+    const struct inq_draw_cmd *a = &s->cmds[ia];
+    const struct inq_draw_cmd *b = &s->cmds[ib];
+    if (a->layer != b->layer) return a->layer < b->layer;
+    if (a->y_sort_key != b->y_sort_key) return a->y_sort_key < b->y_sort_key;
+    if (a->submit_order != b->submit_order) return a->submit_order < b->submit_order;
+    return ia <= ib;
+}
+
+static void build_sorted_order(const struct inq_scene *s, uint16_t *order)
+{
+    uint16_t tmp[INQ_SCENE_MAX_CMDS];
+    uint32_t n = s->count;
+    for (uint32_t i = 0u; i < n; ++i) order[i] = (uint16_t)i;
+    for (uint32_t width = 1u; width < n; width *= 2u) {
+        for (uint32_t i = 0u; i < n; i += 2u * width) {
+            uint32_t mid = (i + width < n) ? (i + width) : n;
+            uint32_t end = (i + 2u * width < n) ? (i + 2u * width) : n;
+            uint32_t l = i, r = mid, k = i;
+            while (l < mid && r < end) {
+                tmp[k++] = cmd_index_leq(s, order[l], order[r]) ? order[l++] : order[r++];
+            }
+            while (l < mid) tmp[k++] = order[l++];
+            while (r < end) tmp[k++] = order[r++];
+        }
+        memcpy(order, tmp, (size_t)n * sizeof order[0]);
+    }
+}
+
+static void use_scene_program(struct inq_gl_scene *gs, int32_t gw, int32_t gh)
+{
+    gs->gl.UseProgram(gs->scene_prog);
+    gs->gl.Uniform2f(gs->scene_size, (float)gw, (float)gh);
+    gs->gl.Uniform1i(gs->scene_tex, 0);
+}
+
+static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *scene,
+                              int32_t gw, int32_t gh)
+{
+    int64_t r = scene->player_light_radius;
+    if (!scene->has_player_light || r <= 0 || scene->player_light_peak == 0u) return;
+
+    int64_t px = scene->player_light_x, py = scene->player_light_y;
+    struct inq_rect_i32 bounds;
+    if (!clip_to_target(px - r, py - r, px + r, py + r, gw, gh, &bounds)) return;
+
+    struct gl_api *gl = &gs->gl;
+    gl->UseProgram(gs->light_prog);
+    gl->Uniform2f(gs->light_size, (float)gw, (float)gh);
+    gl->Uniform2f(gs->light_center, (float)px + 0.5f, (float)py + 0.5f);
+    gl->Uniform1f(gs->light_radius, (float)r);
+    gl->Uniform1f(gs->light_peak, scene->player_light_peak / 255.0f);
+    gl->BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+
+    struct vertex corners[4];
+    rect_corners(corners, bounds, 0.0f, 0.0f, 1.0f, 1.0f,
+                 (struct inq_rgba8){255, 255, 255, 255});
+    write_quad(gs->vertices, corners);
+    draw_vertices(gs, 6u);
+}
+
+static void apply_lightmap(struct inq_gl_scene *gs, struct batch *batch, int32_t gw, int32_t gh)
+{
+    flush_batch(gs, batch);
+    struct vertex corners[4];
+    rect_corners(corners, (struct inq_rect_i32){0, 0, (uint32_t)gw, (uint32_t)gh},
+                 0.0f, 0.0f, 1.0f, 1.0f, (struct inq_rgba8){255, 255, 255, 255});
+    emit_quad(gs, batch, gs->lightmap_target.tex, INQ_BLEND_MODULATE, NULL, corners);
+    flush_batch(gs, batch);
+}
+
+bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
+                         int32_t gw, int32_t gh, uint32_t *out_tex)
+{
+    if (!gs || !scene || !out_tex || gw <= 0 || gh <= 0 ||
+        gw > (int32_t)INQ_RENDER_MAX_DIM || gh > (int32_t)INQ_RENDER_MAX_DIM ||
+        scene->count > INQ_SCENE_MAX_CMDS) return false;
+
+    SDL_GLContext previous_ctx = SDL_GL_GetCurrentContext();
+    SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
+    bool switched = previous_ctx != gs->ctx || previous_window != gs->window;
+    if (switched && SDL_GL_MakeCurrent(gs->window, gs->ctx) != 0) return false;
+
+    struct gl_api *gl = &gs->gl;
+    bool ok = false;
+    /* resize_target also checks GL errors. */
+    while (gl->GetError() != GL_NO_ERROR) {}
+    gl->ActiveTexture(GL_TEXTURE0);
+    if (!resize_target(gl, &gs->scene_target, gw, gh)) goto restore;
+    while (gl->GetError() != GL_NO_ERROR) {}
+
+    uint16_t order[INQ_SCENE_MAX_CMDS];
+    build_sorted_order(scene, order);
+    struct batch batch = {0};
+    gl->BindBuffer(GL_ARRAY_BUFFER, gs->vbo);
+    gl->VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex),
+                            (const void *)offsetof(struct vertex, x));
+    gl->VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex),
+                            (const void *)offsetof(struct vertex, u));
+    gl->VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex),
+                            (const void *)offsetof(struct vertex, r));
+    gl->EnableVertexAttribArray(0);
+    gl->EnableVertexAttribArray(1);
+    gl->EnableVertexAttribArray(2);
+    gl->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl->Viewport(0, 0, gw, gh);
+    gl->ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl->BlendEquation(GL_FUNC_ADD);
+    gl->Enable(GL_BLEND);
+    gl->Disable(GL_SCISSOR_TEST);
+
+    if (scene->use_lightmap) {
+        if (!resize_target(gl, &gs->lightmap_target, gw, gh)) goto cleanup;
+        gl->BindFramebuffer(GL_FRAMEBUFFER, gs->lightmap_target.fbo);
+        float ambient = scene->lightmap_ambient / 255.0f;
+        gl->ClearColor(ambient, ambient, ambient, 1.0f);
+        gl->Clear(GL_COLOR_BUFFER_BIT);
+        draw_player_light(gs, scene, gw, gh);
+        use_scene_program(gs, gw, gh);
+        for (uint32_t i = 0u; i < scene->count; ++i) {
+            const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+            if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD &&
+                !emit_command(gs, &batch, cmd, gw, gh)) goto cleanup;
+        }
+        flush_batch(gs, &batch);
+    }
+
+    gl->BindFramebuffer(GL_FRAMEBUFFER, gs->scene_target.fbo);
+    gl->Disable(GL_SCISSOR_TEST);
+    struct inq_rgba8 clear = scene->clear_color;
+    gl->ClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, clear.a / 255.0f);
+    gl->Clear(GL_COLOR_BUFFER_BIT);
+    use_scene_program(gs, gw, gh);
+
+    bool lightmap_applied = false;
+    for (uint32_t i = 0u; i < scene->count; ++i) {
+        const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+        if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) continue;
+        if (scene->use_lightmap && !lightmap_applied && cmd->layer >= 2u) {
+            apply_lightmap(gs, &batch, gw, gh);
+            lightmap_applied = true;
+        }
+        if (!emit_command(gs, &batch, cmd, gw, gh)) goto cleanup;
+    }
+    if (scene->use_lightmap && !lightmap_applied) apply_lightmap(gs, &batch, gw, gh);
+    flush_batch(gs, &batch);
+    ok = true;
+
+cleanup:
+    gl->Disable(GL_SCISSOR_TEST);
+    gl->Disable(GL_BLEND);
+    gl->DisableVertexAttribArray(2);
+    gl->DisableVertexAttribArray(1);
+    gl->DisableVertexAttribArray(0);
+restore:
+    gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (gl->GetError() != GL_NO_ERROR) ok = false;
+    if (switched &&
+        SDL_GL_MakeCurrent(previous_ctx ? previous_window : gs->window, previous_ctx) != 0)
+        ok = false;
+    if (ok) *out_tex = gs->scene_target.tex;
+    return ok;
+}
+
+void inq_gl_scene_destroy(struct inq_gl_scene *gs)
+{
+    if (!gs) return;
+    SDL_GLContext previous_ctx = SDL_GL_GetCurrentContext();
+    SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
+    if (previous_ctx == gs->ctx || SDL_GL_MakeCurrent(gs->window, gs->ctx) == 0) {
+        struct gl_api *gl = &gs->gl;
+        if (gs->scene_target.fbo) gl->DeleteFramebuffers(1, &gs->scene_target.fbo);
+        if (gs->lightmap_target.fbo) gl->DeleteFramebuffers(1, &gs->lightmap_target.fbo);
+        if (gs->scene_target.tex) gl->DeleteTextures(1, &gs->scene_target.tex);
+        if (gs->lightmap_target.tex) gl->DeleteTextures(1, &gs->lightmap_target.tex);
+        if (gs->white_tex) gl->DeleteTextures(1, &gs->white_tex);
+        if (gs->dynamic_tex) gl->DeleteTextures(1, &gs->dynamic_tex);
+        for (size_t i = 0; i < gs->cache_count; ++i) {
+            gl->DeleteTextures(1, &gs->cache[i].tex);
+        }
+        if (gs->vbo) gl->DeleteBuffers(1, &gs->vbo);
+        if (gs->scene_prog) gl->DeleteProgram(gs->scene_prog);
+        if (gs->light_prog) gl->DeleteProgram(gs->light_prog);
+        if (previous_ctx != gs->ctx) {
+            SDL_GL_MakeCurrent(previous_ctx ? previous_window : gs->window, previous_ctx);
+        }
+    }
+    free(gs->scratch);
+    free(gs);
+}

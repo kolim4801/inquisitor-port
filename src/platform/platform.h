@@ -58,6 +58,7 @@ uint64_t inq_monotonic_ns(void);
 
 /** Sleep for at least ms milliseconds, retrying across EINTR. */
 void inq_sleep_ms(uint32_t ms);
+void inq_sleep_ns(uint64_t ns);
 
 /** Initialize platform state (skips SDL initialization when headless). */
 bool inq_platform_init(bool headless);
@@ -73,6 +74,7 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
 
 /** Destroy a window created by inq_window_create. */
 void inq_window_destroy(struct inq_window *win);
+uint32_t inq_window_refresh_hz(const struct inq_window *win);
 bool inq_window_set_mode(struct inq_window *win, uint32_t width, uint32_t height, bool fullscreen);
 bool inq_window_get_size(const struct inq_window *win, uint32_t *out_w, uint32_t *out_h);
 bool inq_window_has_gl(const struct inq_window *win);

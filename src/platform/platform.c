@@ -1355,6 +1355,20 @@ void inq_sleep_ms(uint32_t ms)
     while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
 }
 
+void inq_sleep_ns(uint64_t ns)
+{
+    while (ns > 0u) {
+        uint64_t chunk = ns > UINT64_C(1000000000000000000)
+                       ? UINT64_C(1000000000000000000) : ns;
+        struct timespec req = { (time_t)(chunk / UINT64_C(1000000000)),
+                                (long)(chunk % UINT64_C(1000000000)) };
+        while (nanosleep(&req, &req) != 0) {
+            if (errno != EINTR) return;
+        }
+        ns -= chunk;
+    }
+}
+
 static bool g_plat_init = false;
 static bool g_sdl_init = false;
 static bool g_app_quit = false;
@@ -1551,6 +1565,17 @@ void inq_window_destroy(struct inq_window *win)
 uint32_t inq_window_id(const struct inq_window *win)
 {
     return (win && !win->destroy_pending && win->sdl_win) ? (uint32_t)win->sdl_id : 0u;
+}
+
+uint32_t inq_window_refresh_hz(const struct inq_window *win)
+{
+    SDL_DisplayMode mode;
+    if (!win || win->destroy_pending || !win->sdl_win ||
+        SDL_GetWindowDisplayMode(win->sdl_win, &mode) != 0 || mode.refresh_rate <= 0)
+        return 60u;
+    if (mode.refresh_rate < 30) return 30u;
+    if (mode.refresh_rate > 120) return 120u;
+    return (uint32_t)mode.refresh_rate;
 }
 
 bool inq_window_set_mode(struct inq_window *win, uint32_t width, uint32_t height, bool fullscreen)

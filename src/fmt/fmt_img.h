@@ -289,6 +289,10 @@ enum inq_fmt_err inq_img_cache_put_bmp(struct inq_img_cache *cache, uint64_t key
 const uint8_t *inq_img_cache_get(struct inq_img_cache *cache, uint64_t key,
                                  struct inq_img_info *info);
 
+/** As inq_img_cache_get, also returning the entry ID or zero on a miss. */
+const uint8_t *inq_img_cache_get_id(struct inq_img_cache *cache, uint64_t key,
+                                    struct inq_img_info *info, uint64_t *out_id);
+
 /** Read cached image metadata without mutating LRU order or pin epoch. */
 bool inq_img_cache_peek_info(const struct inq_img_cache *cache, uint64_t key,
                              struct inq_img_info *info);

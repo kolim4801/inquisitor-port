@@ -10,12 +10,16 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define WORLD_Q16 INT64_C(65536)
+
+static _Atomic uint64_t g_player_sprite_cache_seq = 1u;
 
 enum world_asset { ASSET_GFX, ASSET_MAP, ASSET_MPS, ASSET_FONT, ASSET_CHR };
 
@@ -2515,6 +2519,7 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
     if (w->ground_item_count > 0u)
         load_desc(w, "local/itdesc.txt", "item", false, NULL, SIZE_MAX);
     inq_world_update_camera(w, vw, vh);
+    inq_world_reset_presentation_motion(w);
     return true;
 }
 
@@ -3106,6 +3111,7 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
     if (!world_init_vfs_and_dbs(w, gamedata_dir, opts->player_class, opts->portrait_index,
                                 opts->difficulty, opts->player_name, opts->lang))
         goto fail;
+    w->smooth_camera_enabled = false;
     w->cached_anim_src = UINT8_MAX;
     w->player_anim_mode = INQ_PANIM_IDLE;
     if (opts->has_custom_stats) {
@@ -3207,7 +3213,20 @@ void inq_world_destroy(struct inq_world *w)
         inq_notes_free(&w->note_db);
     free(w->quests);
     free(w->notes);
-    free(w->player_rgba);
+    w->player_rgba = NULL;
+    for (size_t i = 0u; i < INQ_PLAYER_SPRITE_LRU_CAP; ++i)
+        free(w->player_lru[i].rgba);
+    free(w->lp2_zbuf);
+    free(w->lp2_tmp_rgba);
+    free(w->lp2_tmp_z);
+    for (size_t i = 0u; i < sizeof(w->cursor_anis) / sizeof(w->cursor_anis[0]); ++i) {
+        if (w->cursor_ani_loaded[i])
+            inq_ani_free(&w->cursor_anis[i]);
+    }
+    if (w->fg_scratch && w->fg_scratch_free)
+        w->fg_scratch_free(w->fg_scratch);
+    w->fg_scratch = NULL;
+    w->fg_scratch_free = NULL;
     for (size_t i = 0; i < INQ_WORLD_MAX_LP2_LAYERS; ++i) {
         inq_lp2_free(&w->lp2_layers[i].lp2);
         free(w->lp2_layers[i].raw);
@@ -6203,13 +6222,164 @@ void inq_world_update_camera(struct inq_world *w, uint32_t vw, uint32_t vh)
     w->cam_y = clamp_coord(cy, w->world_min_y, max_y);
 }
 
-struct inq_composed_sprite {
-    uint8_t *rgba;
-    size_t rgba_cap;
-    uint32_t w, h;
-    int32_t off_x, off_y;
-    uint32_t slot, frame;
-    uint8_t anim_src;
+static void snapshot_presentation_motion(struct inq_world *w)
+{
+    w->prev_player_x = w->player_x;
+    w->prev_player_y = w->player_y;
+    w->prev_cam_x = w->cam_x;
+    w->prev_cam_y = w->cam_y;
+    size_t n = w->npc_count < INQ_WORLD_MAX_NPCS ? w->npc_count : INQ_WORLD_MAX_NPCS;
+    for (size_t i = 0u; i < n; ++i) {
+        w->prev_npc_x[i] = w->npcs[i].x;
+        w->prev_npc_y[i] = w->npcs[i].y;
+    }
+    for (size_t i = 0u; i < INQ_WORLD_MAX_PROJS; ++i) {
+        w->prev_proj_x[i] = w->projs[i].x;
+        w->prev_proj_y[i] = w->projs[i].y;
+        w->prev_proj_active[i] = w->projs[i].active;
+    }
+}
+
+void inq_world_reset_presentation_motion(struct inq_world *w)
+{
+    if (!w)
+        return;
+    snapshot_presentation_motion(w);
+    w->interp_valid = false;
+    w->render_alpha_q16 = 65536u;
+    w->smooth_cam_x = (double)w->cam_x;
+    w->smooth_cam_y = (double)w->cam_y;
+    w->smooth_cam_valid = false;
+}
+
+bool inq_world_has_interpolated_motion(const struct inq_world *w)
+{
+    if (!w)
+        return false;
+    if (w->smooth_camera_enabled && w->smooth_cam_valid &&
+        (fabs((double)w->cam_x - w->smooth_cam_x) >= 0.25 ||
+         fabs((double)w->cam_y - w->smooth_cam_y) >= 0.25))
+        return true;
+    if (!w->interp_valid)
+        return false;
+    if (w->player_x != w->prev_player_x || w->player_y != w->prev_player_y ||
+        w->cam_x != w->prev_cam_x || w->cam_y != w->prev_cam_y)
+        return true;
+    size_t n = w->npc_count < INQ_WORLD_MAX_NPCS ? w->npc_count : INQ_WORLD_MAX_NPCS;
+    for (size_t i = 0u; i < n; ++i) {
+        if (w->npcs[i].x != w->prev_npc_x[i] || w->npcs[i].y != w->prev_npc_y[i])
+            return true;
+    }
+    for (size_t i = 0u; i < INQ_WORLD_MAX_PROJS; ++i) {
+        if (w->projs[i].active && w->prev_proj_active[i] &&
+            (w->projs[i].x != w->prev_proj_x[i] || w->projs[i].y != w->prev_proj_y[i]))
+            return true;
+    }
+    return false;
+}
+
+static int32_t round_camera_coord(double v)
+{
+    if (v <= (double)INT32_MIN)
+        return INT32_MIN;
+    if (v >= (double)INT32_MAX)
+        return INT32_MAX;
+    return (int32_t)(int64_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
+}
+
+void inq_world_render_cam(const struct inq_world *w, int32_t *out_x, int32_t *out_y)
+{
+    int32_t cx = 0, cy = 0;
+    if (w) {
+        if (w->smooth_camera_enabled && w->smooth_cam_valid) {
+            cx = round_camera_coord(w->smooth_cam_x);
+            cy = round_camera_coord(w->smooth_cam_y);
+        } else if (!w->interp_valid || w->render_alpha_q16 >= 65536u) {
+            cx = w->cam_x;
+            cy = w->cam_y;
+        } else {
+            cx = (int32_t)((int64_t)w->prev_cam_x +
+                (((int64_t)w->cam_x - (int64_t)w->prev_cam_x) *
+                 (int64_t)w->render_alpha_q16) / 65536);
+            cy = (int32_t)((int64_t)w->prev_cam_y +
+                (((int64_t)w->cam_y - (int64_t)w->prev_cam_y) *
+                 (int64_t)w->render_alpha_q16) / 65536);
+        }
+    }
+    if (out_x)
+        *out_x = cx;
+    if (out_y)
+        *out_y = cy;
+}
+
+void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
+                                   double dt_sec, uint32_t vw, uint32_t vh)
+{
+    if (!w)
+        return;
+    if (w->interp_valid &&
+        (llabs((int64_t)w->player_x - w->prev_player_x) > 256 ||
+         llabs((int64_t)w->player_y - w->prev_player_y) > 256))
+        inq_world_reset_presentation_motion(w);
+
+    if (alpha_q16 > 65536u)
+        alpha_q16 = 65536u;
+    w->render_alpha_q16 = w->interp_valid ? alpha_q16 : 65536u;
+    if (!w->smooth_camera_enabled) {
+        w->smooth_cam_valid = false;
+        w->smooth_cam_x = (double)w->cam_x;
+        w->smooth_cam_y = (double)w->cam_y;
+        return;
+    }
+
+    double target_x = (double)w->cam_x;
+    double target_y = (double)w->cam_y;
+    if (w->render_alpha_q16 < 65536u) {
+        double alpha = (double)w->render_alpha_q16 / 65536.0;
+        target_x = (double)w->prev_cam_x + (target_x - (double)w->prev_cam_x) * alpha;
+        target_y = (double)w->prev_cam_y + (target_y - (double)w->prev_cam_y) * alpha;
+    }
+    if (!w->smooth_cam_valid || dt_sec >= 1.0 ||
+        fabs(target_x - w->smooth_cam_x) > 256.0 ||
+        fabs(target_y - w->smooth_cam_y) > 256.0) {
+        w->smooth_cam_x = target_x;
+        w->smooth_cam_y = target_y;
+        w->smooth_cam_valid = true;
+    } else if (dt_sec > 0.0 && dt_sec < 1.0) {
+        double k = 1.0 - exp(-14.0 * dt_sec);
+        w->smooth_cam_x += (target_x - w->smooth_cam_x) * k;
+        w->smooth_cam_y += (target_y - w->smooth_cam_y) * k;
+    }
+    if (fabs(target_x - w->smooth_cam_x) < 0.25 &&
+        fabs(target_y - w->smooth_cam_y) < 0.25) {
+        w->smooth_cam_x = target_x;
+        w->smooth_cam_y = target_y;
+    }
+
+    vw = vw ? vw : 800u;
+    vh = vh ? vh : 600u;
+    int32_t max_x = clamp_coord((int64_t)w->world_max_x - vw,
+                                w->world_min_x, w->world_max_x);
+    int32_t max_y = clamp_coord((int64_t)w->world_max_y - vh,
+                                w->world_min_y, w->world_max_y);
+    w->smooth_cam_x = fmax((double)w->world_min_x, fmin(w->smooth_cam_x, (double)max_x));
+    w->smooth_cam_y = fmax((double)w->world_min_y, fmin(w->smooth_cam_y, (double)max_y));
+}
+
+void inq_world_invalidate_player_sprite_cache(struct inq_world *w)
+{
+    for (size_t i = 0u; i < INQ_PLAYER_SPRITE_LRU_CAP; ++i)
+        w->player_lru[i].valid = false;
+    w->cached_valid = false;
+    w->player_rgba = NULL;
+    w->player_rgba_cap = 0u;
+    w->player_w = w->player_h = 0u;
+    w->player_cache_id = 0u;
+}
+
+struct inq_lp2_compose_scratch {
+    uint8_t *zbuf, *tmp_rgba, *tmp_z;
+    size_t zbuf_cap, tmp_rgba_cap, tmp_z_cap;
 };
 
 enum { TOTAL_LAYERS = INQ_WORLD_MAX_LP2_LAYERS + INQ_LP2_EXTRA_LAYERS };
@@ -6353,10 +6523,23 @@ static bool resolve_base_lp2_frame(const struct inq_lp2 *base, bool moving, uint
     return true;
 }
 
-static bool compose_player_sprite_frame(
+static bool reserve_lp2_buffer(uint8_t **buf, size_t *cap, size_t need)
+{
+    if (need <= *cap)
+        return true;
+    uint8_t *grown = realloc(*buf, need);
+    if (!grown)
+        return false;
+    *buf = grown;
+    *cap = need;
+    return true;
+}
+
+static bool compose_player_sprite_frame_into(
     const struct inq_world_lp2_layer *const layers[TOTAL_LAYERS],
     const struct inq_lp2_base_slot *bs,
-    uint32_t slot, uint32_t resolved_f, uint32_t fidx, struct inq_composed_sprite *out)
+    uint32_t slot, uint32_t resolved_f, uint32_t fidx,
+    struct inq_lp2_compose_scratch *scratch, struct inq_player_sprite_entry *out)
 {
     const struct inq_lp2 *base = &layers[0]->lp2;
     const struct inq_lp2_frame_desc *base_fd = &base->frames[fidx];
@@ -6390,13 +6573,11 @@ static bool compose_player_sprite_frame(
 
     if (pixels > SIZE_MAX / 4u)
         return false;
-    uint8_t *out_rgba = calloc(pixels, 4u);
-    uint8_t *zbuf = calloc(pixels, 1u);
-    if (!out_rgba || !zbuf) {
-        free(out_rgba);
-        free(zbuf);
+    if (!reserve_lp2_buffer(&out->rgba, &out->rgba_cap, pixels * 4u) ||
+        !reserve_lp2_buffer(&scratch->zbuf, &scratch->zbuf_cap, pixels))
         return false;
-    }
+    memset(out->rgba, 0, pixels * 4u);
+    memset(scratch->zbuf, 0, pixels);
 
     for (size_t i = 0; i < TOTAL_LAYERS; ++i) {
         const struct inq_lp2_frame_desc *fd = frames[i];
@@ -6406,40 +6587,35 @@ static bool compose_player_sprite_frame(
         size_t area = (size_t)fd->w * fd->h;
         size_t z_need = fd->z_pixel_count > area ? fd->z_pixel_count : area;
         bool has_z = fd->z_len > 0u && fd->z_pixel_count > 0u;
-        uint8_t *tmp_rgba = malloc(area * 4u);
-        uint8_t *tmp_z = has_z ? calloc(z_need, 1u) : NULL;
-        if (!tmp_rgba || (has_z && !tmp_z) ||
-            inq_lp2_decode_frame_rgba(layer->raw, layer->raw_len, &layer->lp2,
-                                      fidx, tmp_rgba, area * 4u, tmp_z,
-                                      has_z ? z_need : 0u) != INQ_FMT_OK) {
-            free(tmp_z);
-            free(tmp_rgba);
-            free(out_rgba);
-            free(zbuf);
+        if (!reserve_lp2_buffer(&scratch->tmp_rgba, &scratch->tmp_rgba_cap, area * 4u) ||
+            (has_z && !reserve_lp2_buffer(&scratch->tmp_z, &scratch->tmp_z_cap, z_need)))
             return false;
-        }
+        uint8_t *tmp_z = has_z ? scratch->tmp_z : NULL;
+        if (tmp_z)
+            memset(tmp_z, 0, z_need);
+        if (inq_lp2_decode_frame_rgba(layer->raw, layer->raw_len, &layer->lp2,
+                                     fidx, scratch->tmp_rgba, area * 4u, tmp_z,
+                                     has_z ? z_need : 0u) != INQ_FMT_OK)
+            return false;
 
         size_t x_offset = (size_t)((int64_t)fd->x1 - ux1);
         size_t y_offset = (size_t)((int64_t)fd->y1 - uy1);
         for (uint32_t y = 0; y < fd->h; ++y) {
             for (uint32_t x = 0; x < fd->w; ++x) {
                 size_t sidx = (size_t)y * fd->w + x;
-                const uint8_t *src = tmp_rgba + sidx * 4u;
+                const uint8_t *src = scratch->tmp_rgba + sidx * 4u;
                 if (src[3] == 0u)
                     continue;
                 size_t didx = (y_offset + y) * uw + x_offset + x;
-                uint8_t *dst = out_rgba + didx * 4u;
+                uint8_t *dst = out->rgba + didx * 4u;
                 uint8_t zv = (has_z && sidx < fd->z_pixel_count) ? tmp_z[sidx] : 255u;
-                if (i == 0u || dst[3] == 0u || zv >= zbuf[didx]) {
+                if (i == 0u || dst[3] == 0u || zv >= scratch->zbuf[didx]) {
                     memcpy(dst, src, 4u);
-                    zbuf[didx] = zv;
+                    scratch->zbuf[didx] = zv;
                 }
             }
         }
-        free(tmp_z);
-        free(tmp_rgba);
     }
-    free(zbuf);
     const struct inq_lp2_base_frame *bf = &bs->frames[resolved_f];
     int32_t off_x = (int32_t)((int64_t)ux1 - midpoint(base_fd->x1, base_fd->x2));
     int32_t off_y = (int32_t)((int64_t)uy1 - base_fd->y2 + 9);
@@ -6447,18 +6623,39 @@ static bool compose_player_sprite_frame(
         off_x = clamp_coord((int64_t)bs->box_x + bf->dx + ux1, INT32_MIN, INT32_MAX);
         off_y = clamp_coord((int64_t)bs->box_y + bf->dy + uy1, INT32_MIN, INT32_MAX);
     }
-    *out = (struct inq_composed_sprite){
-        .rgba = out_rgba, .rgba_cap = pixels * 4u,
-        .w = uw, .h = uh,
-        .off_x = off_x, .off_y = off_y,
-        .slot = slot, .frame = resolved_f
-    };
+    out->w = uw;
+    out->h = uh;
+    out->off_x = off_x;
+    out->off_y = off_y;
+    out->slot = slot;
+    out->frame = resolved_f;
     return true;
+}
+
+static bool compose_player_sprite_frame(
+    struct inq_world *w, const struct inq_world_lp2_layer *const layers[TOTAL_LAYERS],
+    const struct inq_lp2_base_slot *bs, uint32_t slot, uint32_t resolved_f, uint32_t fidx,
+    struct inq_player_sprite_entry *dst)
+{
+    struct inq_lp2_compose_scratch scratch = {
+        .zbuf = w->lp2_zbuf, .zbuf_cap = w->lp2_zbuf_cap,
+        .tmp_rgba = w->lp2_tmp_rgba, .tmp_rgba_cap = w->lp2_tmp_rgba_cap,
+        .tmp_z = w->lp2_tmp_z, .tmp_z_cap = w->lp2_tmp_z_cap
+    };
+    bool ok = compose_player_sprite_frame_into(layers, bs, slot, resolved_f, fidx,
+                                               &scratch, dst);
+    w->lp2_zbuf = scratch.zbuf;
+    w->lp2_zbuf_cap = scratch.zbuf_cap;
+    w->lp2_tmp_rgba = scratch.tmp_rgba;
+    w->lp2_tmp_rgba_cap = scratch.tmp_rgba_cap;
+    w->lp2_tmp_z = scratch.tmp_z;
+    w->lp2_tmp_z_cap = scratch.tmp_z_cap;
+    return ok;
 }
 
 static bool compose_walk_idle(
     const struct inq_world_lp2_layer *const layers[TOTAL_LAYERS],
-    bool moving, uint8_t dir, uint32_t anim_frame, struct inq_composed_sprite *out)
+    bool moving, uint8_t dir, uint32_t anim_frame)
 {
     const struct inq_lp2 *base = &layers[0]->lp2;
     uint32_t slot;
@@ -6467,30 +6664,39 @@ static bool compose_walk_idle(
 
     const struct inq_lp2_base_slot *bs = &base->base_slots[slot];
     uint32_t f = anim_frame % bs->frame_count;
+    struct inq_lp2_compose_scratch scratch = {0};
+    struct inq_player_sprite_entry probe = {0};
+    bool ok = false;
     for (uint32_t step = 0u; step < bs->frame_count; ++step) {
         uint32_t cand = (uint32_t)(((uint64_t)f + bs->frame_count - step) % bs->frame_count);
         uint32_t fidx = bs->frames[cand].frame_idx;
         if (fidx < base->frame_count && !base->frames[fidx].empty &&
-            compose_player_sprite_frame(layers, bs, slot, cand, fidx, out))
-            return true;
+            compose_player_sprite_frame_into(layers, bs, slot, cand, fidx, &scratch, &probe)) {
+            ok = true;
+            break;
+        }
     }
-    return false;
+    free(probe.rgba);
+    free(scratch.zbuf);
+    free(scratch.tmp_rgba);
+    free(scratch.tmp_z);
+    return ok;
 }
 
-static void commit_player_sprite(struct inq_world *w, struct inq_composed_sprite *sprite)
+static void select_cached_player_sprite(struct inq_world *w, struct inq_player_sprite_entry *entry)
 {
-    free(w->player_rgba);
-    w->player_rgba = sprite->rgba;
-    w->player_rgba_cap = sprite->rgba_cap;
-    w->player_w = sprite->w;
-    w->player_h = sprite->h;
-    w->player_off_x = sprite->off_x;
-    w->player_off_y = sprite->off_y;
-    w->cached_slot = sprite->slot;
-    w->cached_frame = sprite->frame;
-    w->cached_anim_src = sprite->anim_src;
+    entry->lru_stamp = ++w->player_lru_clock;
+    w->player_rgba = entry->rgba;
+    w->player_rgba_cap = entry->rgba_cap;
+    w->player_w = entry->w;
+    w->player_h = entry->h;
+    w->player_off_x = entry->off_x;
+    w->player_off_y = entry->off_y;
+    w->cached_slot = entry->slot;
+    w->cached_frame = entry->frame;
+    w->cached_anim_src = entry->anim_src;
+    w->player_cache_id = entry->cache_id;
     w->cached_valid = true;
-    *sprite = (struct inq_composed_sprite){0};
 }
 
 bool inq_world_ensure_player_sprite(struct inq_world *w)
@@ -6509,6 +6715,23 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
     uint32_t f = w->anim_frame % bs->frame_count;
     for (uint32_t step = 0u; step < bs->frame_count; ++step) {
         uint32_t cand = (uint32_t)(((uint64_t)f + bs->frame_count - step) % bs->frame_count);
+        struct inq_player_sprite_entry *unused = NULL;
+        struct inq_player_sprite_entry *oldest = NULL;
+        for (size_t i = 0u; i < INQ_PLAYER_SPRITE_LRU_CAP; ++i) {
+            struct inq_player_sprite_entry *entry = &w->player_lru[i];
+            if (!entry->valid) {
+                if (!unused)
+                    unused = entry;
+                continue;
+            }
+            if (entry->anim_src == slot_src_rk && entry->slot == slot && entry->frame == cand) {
+                select_cached_player_sprite(w, entry);
+                return true;
+            }
+            /* Keep the displayed frame available if composition fails. */
+            if (entry->rgba != w->player_rgba && (!oldest || entry->lru_stamp < oldest->lru_stamp))
+                oldest = entry;
+        }
         uint8_t frame_rk = bs->frames[cand].ref_kind;
         const struct inq_world_lp2_layer *frame_layers[TOTAL_LAYERS];
         player_frame_layers(w, slot_src_rk, frame_rk, frame_layers);
@@ -6516,13 +6739,17 @@ bool inq_world_ensure_player_sprite(struct inq_world *w)
         const struct inq_lp2 *frame_base = &frame_layers[0]->lp2;
         if (fidx >= frame_base->frame_count || frame_base->frames[fidx].empty)
             continue;
-        if (w->cached_valid && w->player_rgba && w->cached_anim_src == slot_src_rk &&
-            w->cached_slot == slot && w->cached_frame == cand)
-            return true;
-        struct inq_composed_sprite comp;
-        if (compose_player_sprite_frame(frame_layers, bs, slot, cand, fidx, &comp)) {
-            comp.anim_src = slot_src_rk;
-            commit_player_sprite(w, &comp);
+        struct inq_player_sprite_entry *entry = unused ? unused : oldest;
+        entry->valid = false;
+        if (compose_player_sprite_frame(w, frame_layers, bs, slot, cand, fidx, entry)) {
+            entry->anim_src = slot_src_rk;
+            uint64_t seq = atomic_fetch_add_explicit(&g_player_sprite_cache_seq, 1u,
+                                                     memory_order_relaxed);
+            seq &= (UINT64_C(1) << 62) - 1u;
+            if (seq == 0u) seq = 1u;
+            entry->cache_id = (UINT64_C(1) << 62) | seq;
+            entry->valid = true;
+            select_cached_player_sprite(w, entry);
             return true;
         }
     }
@@ -6573,7 +6800,7 @@ static void step_player_animation(struct inq_world *w)
         w->anim_frame = 0u;
         w->anim_elapsed_ms = 0u;
         w->player_idle_wait_ms = 0u;
-        w->cached_valid = false;
+        inq_world_invalidate_player_sprite_cache(w);
     }
 
     switch (w->player_anim_mode) {
@@ -6876,6 +7103,13 @@ static bool cast_selected_at(struct inq_world *w, int32_t wx, int32_t wy)
 bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
                          uint32_t vw, uint32_t vh)
 {
+    if (!w) return false;
+    return inq_world_apply_cmd_at_cam(w, cmd, vw, vh, w->cam_x, w->cam_y);
+}
+
+bool inq_world_apply_cmd_at_cam(struct inq_world *w, const struct inq_input_cmd *cmd,
+                                uint32_t vw, uint32_t vh, int32_t pick_cam_x, int32_t pick_cam_y)
+{
     if (!w || !cmd)
         return false;
     int64_t width = vw ? vw : 800u;
@@ -6976,8 +7210,8 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
             }
         }
 
-        int32_t wx = clamp_coord((int64_t)x + w->cam_x, INT32_MIN, INT32_MAX);
-        int32_t wy = clamp_coord((int64_t)y + w->cam_y, INT32_MIN, INT32_MAX);
+        int32_t wx = clamp_coord((int64_t)x + pick_cam_x, INT32_MIN, INT32_MAX);
+        int32_t wy = clamp_coord((int64_t)y + pick_cam_y, INT32_MIN, INT32_MAX);
         if (cmd->kind == INQ_CMD_PRIMARY_ACTION && (cmd->param & 2u) != 0u) {
             w->pending_kind = INQ_INTERACT_NONE;
             w->pending_index = -1;
@@ -7118,8 +7352,8 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
     case INQ_CMD_SECONDARY_ACTION: {
         if (w->dlg.active || w->hp <= 0)
             return false;
-        int32_t wx = clamp_coord((int64_t)cmd->x + w->cam_x, INT32_MIN, INT32_MAX);
-        int32_t wy = clamp_coord((int64_t)cmd->y + w->cam_y, INT32_MIN, INT32_MAX);
+        int32_t wx = clamp_coord((int64_t)cmd->x + pick_cam_x, INT32_MIN, INT32_MAX);
+        int32_t wy = clamp_coord((int64_t)cmd->y + pick_cam_y, INT32_MIN, INT32_MAX);
         if (cmd->source == INQ_INPUT_CONTROLLER &&
             within_radius((int64_t)wx - w->player_x, (int64_t)wy - w->player_y, 48)) {
             int32_t hx, hy;
@@ -7169,8 +7403,8 @@ bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
     case INQ_CMD_PARTY_HOLD: {
         if (w->dlg.active)
             return false;
-        int32_t wx = clamp_coord((int64_t)cmd->x + w->cam_x, INT32_MIN, INT32_MAX);
-        int32_t wy = clamp_coord((int64_t)cmd->y + w->cam_y, INT32_MIN, INT32_MAX);
+        int32_t wx = clamp_coord((int64_t)cmd->x + pick_cam_x, INT32_MIN, INT32_MAX);
+        int32_t wy = clamp_coord((int64_t)cmd->y + pick_cam_y, INT32_MIN, INT32_MAX);
         int32_t target = -1;
         int64_t best_d2 = INT64_MAX;
         for (size_t i = 0u; i < w->npc_count; ++i) {
@@ -9571,6 +9805,7 @@ static bool transfer_for_movie(struct inq_world *w, const char *level,
     w->player_y = y;
     w->player_x_q16 = (int64_t)x * WORLD_Q16;
     w->player_y_q16 = (int64_t)y * WORLD_Q16;
+    inq_world_reset_presentation_motion(w);
     return true;
 }
 
@@ -10920,25 +11155,17 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
             resolve_base_lp2_frame(&w->lp2_layers[0].lp2, snap.player_moving,
                                    snap.player_dir, snap.anim_frame, &c_slot, &c_rf, &c_fidx) &&
             w->cached_slot == c_slot && w->cached_frame == c_rf;
-        if (!on_cached) {
-            struct inq_composed_sprite probe = {0};
+        if (!on_cached && !compose_walk_idle(layers, snap.player_moving,
+                                             snap.player_dir, snap.anim_frame)) {
             bool cached_moving = w->cached_slot >= 8u && w->cached_slot < 40u;
-            if (compose_walk_idle(layers, snap.player_moving,
-                                  snap.player_dir, snap.anim_frame, &probe)) {
-                free(probe.rgba);
-            } else if (w->cached_valid && w->player_rgba && w->cached_anim_src == 0u &&
-                       (w->cached_slot < 40u ||
-                        (w->cached_slot >= 80u && w->cached_slot < 88u)) &&
-                       compose_walk_idle(layers, cached_moving,
-                                          (uint8_t)(w->cached_slot & 7u),
-                                          w->cached_frame, &probe)) {
-                free(probe.rgba);
-                snap.player_moving = cached_moving;
-                snap.player_dir = (uint8_t)(w->cached_slot & 7u);
-                snap.anim_frame = w->cached_frame;
-            } else {
+            if (!w->cached_valid || !w->player_rgba || w->cached_anim_src != 0u ||
+                (w->cached_slot >= 40u && (w->cached_slot < 80u || w->cached_slot >= 88u)) ||
+                !compose_walk_idle(layers, cached_moving, (uint8_t)(w->cached_slot & 7u),
+                                   w->cached_frame))
                 goto fail;
-            }
+            snap.player_moving = cached_moving;
+            snap.player_dir = (uint8_t)(w->cached_slot & 7u);
+            snap.anim_frame = w->cached_frame;
         }
     }
 
@@ -11044,7 +11271,6 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     struct inq_world_lp2_layer staged_lp2[3];
     struct inq_world_lp2_layer staged_base = {0};
     struct inq_lgfx staged_ui_gfx = {0};
-    struct inq_composed_sprite staged_sprite = {0};
     enum inq_player_class target_cls = (enum inq_player_class)save->player_class;
     bool switching = target_cls != w->player_class;
     bool portrait_changed = switching || save->portrait_index != w->portrait_index;
@@ -11102,7 +11328,7 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         };
         if (base->loaded &&
             !compose_walk_idle(trial, save->player_moving, save->player_dir,
-                               save->anim_frame, &staged_sprite))
+                               save->anim_frame))
             goto fail;
     }
 
@@ -11329,9 +11555,9 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     if (has_staged_lp2) {
         inq_world_combat_commit_player_lp2(w, staged_lp2);
         inq_world_combat_reload_extra_lp2(w);
-        commit_player_sprite(w, &staged_sprite);
     }
     inq_world_update_camera(w, vw, vh);
+    inq_world_reset_presentation_motion(w);
     free(npcs);
     w->audio_cue_head = w->audio_cue_count = 0u;
     ++w->audio_reset_seq;
@@ -11530,12 +11756,11 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     w->player_anim_next_atk = 0u;
     w->player_walk_leg = 0u;
     w->cached_anim_src = UINT8_MAX;
-    w->cached_valid = false;
+    inq_world_invalidate_player_sprite_cache(w);
     (void)inq_world_ensure_player_sprite(w);
     return true;
 
 fail:
-    free(staged_sprite.rgba);
     if (has_staged_lp2)
         inq_world_combat_free_staged_lp2(staged_lp2);
     inq_lp2_free(&staged_base.lp2);
@@ -13762,6 +13987,8 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
 {
     if (!w)
         return;
+    snapshot_presentation_motion(w);
+    w->interp_valid = true;
     ++w->tick;
     if (w->muc_anim_ticks > 0u && --w->muc_anim_ticks == 0u)
         w->muc_anim_kind = 0u;

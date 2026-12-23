@@ -31,6 +31,7 @@ struct inq_vfs;
 
 enum { INQ_WORLD_MAX_HUD_OFFSETS = 128 };
 enum { INQ_WORLD_PALADIN_SPELLS = 9u, INQ_WORLD_MAX_PROJS = 16u };
+enum { INQ_PLAYER_SPRITE_LRU_CAP = 64u };
 enum inq_player_class {
     INQ_CLASS_PALADIN = 0,
     INQ_CLASS_PRIEST  = 1,
@@ -478,6 +479,16 @@ enum {
     INQ_AUTOMAP_FOG_BYTES = (INQ_AUTOMAP_FOG_W * INQ_AUTOMAP_FOG_H) / 8u
 };
 
+struct inq_player_sprite_entry {
+    uint8_t anim_src;
+    uint32_t slot, frame, w, h;
+    int32_t off_x, off_y;
+    uint64_t cache_id, lru_stamp;
+    uint8_t *rgba;
+    size_t rgba_cap;
+    bool valid;
+};
+
 struct inq_world {
     struct inq_vfs *vfs;
     struct inq_img_cache *img_cache;
@@ -541,7 +552,7 @@ struct inq_world {
     int32_t cam_x;
     int32_t cam_y;
     struct inq_world_lp2_layer lp2_layers[INQ_WORLD_MAX_LP2_LAYERS];
-    uint8_t *player_rgba;
+    uint8_t *player_rgba; /* Borrowed from player_lru. */
     size_t player_rgba_cap;
     uint32_t player_w;
     uint32_t player_h;
@@ -618,6 +629,29 @@ struct inq_world {
     uint8_t pro_miss_evict;
 
     /* Runtime-only presentation state. */
+    struct inq_player_sprite_entry player_lru[INQ_PLAYER_SPRITE_LRU_CAP];
+    uint64_t player_cache_id, player_lru_clock;
+    uint8_t *lp2_zbuf, *lp2_tmp_rgba, *lp2_tmp_z;
+    size_t lp2_zbuf_cap, lp2_tmp_rgba_cap, lp2_tmp_z_cap;
+    struct inq_ani cursor_anis[7];
+    bool cursor_ani_loaded[7];
+    bool cursor_ani_failed[7];
+    void *fg_scratch;
+    void (*fg_scratch_free)(void *);
+    int32_t prewarm_cam_x, prewarm_cam_y;
+    bool prewarm_done;
+    uint32_t prewarm_level_gen;
+    int32_t prev_player_x, prev_player_y;
+    int32_t prev_cam_x, prev_cam_y;
+    int32_t prev_npc_x[INQ_WORLD_MAX_NPCS], prev_npc_y[INQ_WORLD_MAX_NPCS];
+    int32_t prev_proj_x[INQ_WORLD_MAX_PROJS], prev_proj_y[INQ_WORLD_MAX_PROJS];
+    bool prev_proj_active[INQ_WORLD_MAX_PROJS];
+    bool interp_valid;
+    uint32_t render_alpha_q16;
+    bool smooth_camera_enabled;
+    double smooth_cam_x, smooth_cam_y;
+    bool smooth_cam_valid;
+    bool suppress_scene_cursor;
     struct inq_world_audio_cue audio_cues[INQ_WORLD_AUDIO_QUEUE_MAX];
     size_t audio_cue_head, audio_cue_count;
     uint32_t audio_reset_seq;
@@ -804,8 +838,16 @@ void inq_world_compute_hud_offsets(const struct inq_lgfx_node *node, uint32_t vw
                                    struct inq_world_hud_offset offsets[INQ_WORLD_MAX_HUD_OFFSETS]);
 bool inq_world_apply_cmd(struct inq_world *w, const struct inq_input_cmd *cmd,
                          uint32_t vw, uint32_t vh);
+bool inq_world_apply_cmd_at_cam(struct inq_world *w, const struct inq_input_cmd *cmd,
+                                uint32_t vw, uint32_t vh, int32_t pick_cam_x, int32_t pick_cam_y);
 void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh);
 void inq_world_update_camera(struct inq_world *w, uint32_t vw, uint32_t vh);
+void inq_world_reset_presentation_motion(struct inq_world *w);
+bool inq_world_has_interpolated_motion(const struct inq_world *w);
+void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
+                                   double dt_sec, uint32_t vw, uint32_t vh);
+void inq_world_render_cam(const struct inq_world *w, int32_t *out_x, int32_t *out_y);
+void inq_world_invalidate_player_sprite_cache(struct inq_world *w);
 bool inq_world_ensure_player_sprite(struct inq_world *w);
 void inq_world_push_log(struct inq_world *w, const char *utf8_line);
 void inq_world_push_audio_cue(struct inq_world *w, enum inq_world_sfx_event kind,

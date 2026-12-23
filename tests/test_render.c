@@ -17,6 +17,7 @@
 #include "render/band_pool.h"
 #include "render/display_layout.h"
 #include "render/xbr_cpu.h"
+#include "render/xbr_shader_src.h"
 #include "sim/world.h"
 #include "ui/world_render.h"
 #include "ui/side_borders.h"
@@ -30,6 +31,15 @@
             return 1;                                           \
         }                                                       \
     } while (0)
+
+static void free_world_fg_scratch(struct inq_world *w)
+{
+    if (w && w->fg_scratch && w->fg_scratch_free) {
+        w->fg_scratch_free(w->fg_scratch);
+        w->fg_scratch = NULL;
+        w->fg_scratch_free = NULL;
+    }
+}
 
 static void put_u16_le(uint8_t *p, uint16_t v)
 {
@@ -177,11 +187,14 @@ static int test_vfs_image_pipeline(void)
     struct inq_lru_stats before, after;
     CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "TEX\\hero.tga", false, &hero)
                    == INQ_FMT_OK);
+    CHECK_PIPELINE(hero.cache_id != 0u);
+    uint64_t hero_cache_id = hero.cache_id;
     CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "tex/mask.bmp", true, &mask)
                    == INQ_FMT_OK);
     inq_img_cache_stats(cache, &before);
     CHECK_PIPELINE(inq_render_cache_load_vfs(cache, vfs, "tex/hero.tga", false, &hero)
                    == INQ_FMT_OK);
+    CHECK_PIPELINE(hero.cache_id == hero_cache_id);
     inq_img_cache_stats(cache, &after);
     CHECK_PIPELINE(after.hits > before.hits);
 
@@ -246,8 +259,8 @@ static int test_quad_rasterizer(void)
     struct inq_sw_fb fb = { 0 };
     uint8_t texels[4u * 4u * 4u];
     memset(texels, 255, sizeof texels);
-    const struct inq_surface_view sprite = { texels, 4u, 4u, 16u };
-    const struct inq_surface_view bad_stride = { texels, 4u, 4u, 15u };
+    const struct inq_surface_view sprite = { texels, 4u, 4u, 16u, 0u };
+    const struct inq_surface_view bad_stride = { texels, 4u, 4u, 15u, 0u };
     const struct inq_rgba8 black = { 0u, 0u, 0u, 255u };
     const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
     const struct inq_rgba8 translucent = { 255u, 255u, 255u, 128u };
@@ -406,7 +419,7 @@ static int test_ppm_and_bfi_text(void)
 
     uint8_t atlas_pixels[8u * 8u * 4u];
     memset(atlas_pixels, 255, sizeof atlas_pixels);
-    const struct inq_surface_view atlas = { atlas_pixels, 8u, 8u, 32u };
+    const struct inq_surface_view atlas = { atlas_pixels, 8u, 8u, 32u, 0u };
     CHECK_PIPELINE(inq_sw_fb_create(&fb, 32u, 32u));
     inq_scene_clear(scene, black);
     inq_render_draw_bfi_text(scene, 0u, 0, &font, atlas, 2, 2, 0, "A B\nA", gold);
@@ -486,7 +499,7 @@ static int test_clipped_glyph_and_degenerate_quad(void)
         255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 0u, 255u,
         255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 0u, 255u
     };
-    const struct inq_surface_view atlas = { atlas_pixels, 4u, 2u, 16u };
+    const struct inq_surface_view atlas = { atlas_pixels, 4u, 2u, 16u, 0u };
     struct inq_bfi_glyph glyph = {
         .codepoint = 'A', .u1 = 0.0f, .v1 = 0.0f, .u2 = 1.0f, .v2 = 1.0f,
         .width_a = -2, .width_b = 8, .width_c = 0,
@@ -595,7 +608,7 @@ static int test_blend_modes(void)
     CHECK_PIPELINE(scene != NULL);
     CHECK_PIPELINE(inq_sw_fb_create(&fb, 4u, 2u));
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; ++i) {
-        const struct inq_surface_view sprite = { cases[i].texel, 1u, 1u, 4u };
+        const struct inq_surface_view sprite = { cases[i].texel, 1u, 1u, 4u, 0u };
         const struct inq_rgba8 tint = { 255u, 255u, 255u, cases[i].tint_alpha };
         const struct inq_rgba8 corners[] = { tint, tint, tint, tint };
         inq_scene_clear(scene, cases[i].background);
@@ -2451,6 +2464,7 @@ cleanup:
         free(w->script_flags);
         if (w->img_cache) inq_img_cache_destroy(w->img_cache);
         if (w->vfs) inq_vfs_destroy(w->vfs);
+        free_world_fg_scratch(w);
         free(w);
     }
     if (archive_attempted && unlink(archive) != 0 && errno != ENOENT) {
@@ -2723,7 +2737,7 @@ static int test_l401_bfi_diacritics(void)
             memcpy(&atlas_pixels[(y * 8u + x) * 4u], quadrant_rgba[y / 4u][x / 4u], 4u);
         }
     }
-    const struct inq_surface_view atlas = { atlas_pixels, 8u, 8u, 32u };
+    const struct inq_surface_view atlas = { atlas_pixels, 8u, 8u, 32u, 0u };
 
 #define BFI_METRICS " WidthA=0 WidthB=4 WidthC=0" \
                     " ScreenRectLeft=0 ScreenRectTop=0 ScreenRectRight=4 ScreenRectBottom=4\n"
@@ -3127,6 +3141,7 @@ cleanup:
         free(w->script_flags);
     }
     free(scene);
+    free_world_fg_scratch(w);
     free(w);
     inq_sw_fb_destroy(&fb);
     return result;
@@ -3154,8 +3169,8 @@ static int test_l503_fast_paths_and_anim_hash(void)
     memcpy(spr_4x4 + 2u * 16u, spr_4x2 + 16u, 16u);
     memcpy(spr_4x4 + 3u * 16u, spr_4x2 + 16u, 16u);
 
-    const struct inq_surface_view sv_1x1 = { spr_4x2, 4u, 2u, 16u };
-    const struct inq_surface_view sv_ref = { spr_4x4, 4u, 4u, 16u };
+    const struct inq_surface_view sv_1x1 = { spr_4x2, 4u, 2u, 16u, 0u };
+    const struct inq_surface_view sv_ref = { spr_4x4, 4u, 4u, 16u, 0u };
     const struct inq_rgba8 bg = { 90u, 110u, 130u, 200u };
     const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
 
@@ -3207,7 +3222,7 @@ static int test_l503_fast_paths_and_anim_hash(void)
         200u, 100u, 50u, 255u,   40u, 200u, 80u, 255u,
         60u, 120u, 220u, 255u,   240u, 220u, 40u, 255u
     };
-    const struct inq_surface_view qsv = { tex_4px, 2u, 2u, 8u };
+    const struct inq_surface_view qsv = { tex_4px, 2u, 2u, 8u, 0u };
     const struct inq_rgba8 shadow_c[4] = {
         { 255u, 255u, 255u, 255u }, { 255u, 255u, 255u, 255u },
         { 255u, 255u, 255u, 255u }, { 255u, 255u, 255u, 255u }
@@ -3229,7 +3244,7 @@ static int test_l503_fast_paths_and_anim_hash(void)
         255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u,
         255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u
     };
-    const struct inq_surface_view wsv = { white_tex, 2u, 2u, 8u };
+    const struct inq_surface_view wsv = { white_tex, 2u, 2u, 8u, 0u };
     inq_scene_clear(scene, bg);
     CHECK_PIPELINE(inq_scene_push_quad(scene, 0u, 0, wsv, rect_quad, grad_c));
     CHECK_PIPELINE(inq_sw_fb_render_scene(&fb_fast, scene));
@@ -3325,6 +3340,7 @@ cleanup:
         w->level_gfx.anims = NULL;
         w->chrs[0].chr.slots = NULL;
     }
+    free_world_fg_scratch(w);
     free(w);
     inq_sw_fb_destroy(&fb_ref);
     inq_sw_fb_destroy(&fb_fast);
@@ -3472,6 +3488,7 @@ cleanup:
         w->has_ui_strings = false;
         w->img_cache = NULL;
         w->vfs = NULL;
+        free_world_fg_scratch(w);
         free(w);
     }
     inq_sw_fb_destroy(&fb_a);
@@ -3690,7 +3707,7 @@ static int test_v3_render_quad_blend_lightmap(void)
     struct inq_sw_fb fb = { 0 };
     uint8_t texels[4u * 4u * 4u];
     memset(texels, 255, sizeof texels);
-    struct inq_surface_view sprite = { texels, 4u, 4u, 16u };
+    struct inq_surface_view sprite = { texels, 4u, 4u, 16u, 0u };
 
     CHECK_V3(scene != NULL);
 
@@ -3740,7 +3757,7 @@ static int test_v3_render_quad_blend_lightmap(void)
 
     /* White 1x1 image, tint {100,100,100,255}, blend INQ_BLEND_SCREEN over (0,0,16,16) */
     uint8_t white_texel[4] = { 255u, 255u, 255u, 255u };
-    struct inq_surface_view white_img = { white_texel, 1u, 1u, 4u };
+    struct inq_surface_view white_img = { white_texel, 1u, 1u, 4u, 0u };
     struct inq_rect_i32 screen_src = { 0, 0, 0u, 0u };
     struct inq_rect_i32 screen_dst = { 0, 0, 16u, 16u };
     struct inq_rgba8 screen_tint = { 100u, 100u, 100u, 255u };
@@ -3767,7 +3784,7 @@ static int test_v3_render_quad_blend_lightmap(void)
 
     /* Layer 0: INQ_BLEND_LIGHTMAP_ADD sprite over (4,4,8,8) with (0,0,0,0) texels */
     uint8_t zero_texel[4] = { 0u, 0u, 0u, 0u };
-    struct inq_surface_view zero_img = { zero_texel, 1u, 1u, 4u };
+    struct inq_surface_view zero_img = { zero_texel, 1u, 1u, 4u, 0u };
     struct inq_rect_i32 lm_dst = { 4, 4, 8u, 8u };
     CHECK_V3(inq_scene_push_sprite(scene, 0u, 0, zero_img, (struct inq_rect_i32){0,0,0,0}, lm_dst, white_color, false));
     inq_scene_set_last_blend(scene, INQ_BLEND_LIGHTMAP_ADD);
@@ -3934,6 +3951,112 @@ static int test_render_digest_invariance_and_dump_presented(void)
     return 0;
 }
 
+static int test_smoothness_render_paths(void)
+{
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    const struct inq_rect_i32 full = { 0, 0, 0u, 0u };
+    CHECK(scene != NULL);
+    CHECK(inq_sw_fb_create(&fb, 160u, 160u));
+    inq_scene_init(scene, white);
+    CHECK(inq_scene_push_rect(scene, 0u, 0, (struct inq_rect_i32){ 0, 0, 160u, 160u }, white));
+    inq_scene_set_lightmap(scene, 26u, true, 80, 80, 195, 185u);
+    for (unsigned pass = 0u; pass < 3u; ++pass) {
+        if (pass == 2u) inq_scene_set_lightmap(scene, 124u, false, 80, 80, 195, 185u);
+        CHECK(inq_sw_fb_render_scene(&fb, scene));
+        for (int y = 0; y < 160; ++y) {
+            for (int x = 0; x < 160; ++x) {
+                uint64_t r2 = 195u * 195u, r4 = r2 * r2;
+                int dx = x - 80, dy = y - 80;
+                uint64_t d2 = (uint64_t)(dx * dx + dy * dy);
+                uint64_t t = r2 - d2;
+                uint32_t light = pass == 2u ? 124u :
+                    26u + (uint32_t)((t * t * 185u + r4 / 2u) / r4);
+                if (light > 255u) light = 255u;
+                uint8_t expected = (uint8_t)((255u * light + 127u) / 255u);
+                const uint8_t *p = fb.rgba + ((size_t)y * 160u + (size_t)x) * 4u;
+                CHECK(p[0] == expected && p[1] == expected && p[2] == expected && p[3] == 255u);
+            }
+        }
+    }
+    uint8_t texels[7u * 5u * 4u];
+    for (size_t i = 0; i < 35u; ++i) {
+        texels[i * 4u] = (uint8_t)(i * 7u);
+        texels[i * 4u + 1u] = (uint8_t)(i * 3u);
+        texels[i * 4u + 2u] = (uint8_t)(i * 5u);
+        texels[i * 4u + 3u] = 255u;
+    }
+    struct inq_surface_view sv = { texels, 7u, 5u, 28u, 0u };
+    for (unsigned flip = 0u; flip < 2u; ++flip) {
+        inq_scene_clear(scene, white);
+        CHECK(inq_scene_push_sprite(scene, 0u, 0, sv, full,
+                                    (struct inq_rect_i32){ 0, 0, 23u, 19u }, white, flip != 0u));
+        CHECK(inq_sw_fb_render_scene(&fb, scene));
+        for (size_t y = 0; y < 19u; ++y) {
+            for (size_t x = 0; x < 23u; ++x) {
+                size_t sx = x * 7u / 23u, sy = y * 5u / 19u;
+                if (flip) sx = 6u - sx;
+                CHECK(memcmp(fb.rgba + (y * 160u + x) * 4u,
+                             texels + (sy * 7u + sx) * 4u, 4u) == 0);
+            }
+        }
+    }
+    inq_sw_fb_destroy(&fb);
+    CHECK(inq_sw_fb_create(&fb, 160u, 120u));
+    struct inq_renderer *ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 160u, 120u);
+    CHECK(ren != NULL);
+    inq_renderer_set_gpu_scene(ren, true);
+    CHECK(!inq_renderer_is_gpu_scene_active(ren));
+    inq_renderer_set_cursor_overlay(ren, sv, 4, 4, true);
+    inq_renderer_set_cursor_overlay(ren, sv, 4, 4, false);
+    uint64_t previous_digest = 0u;
+    for (unsigned change = 0u; change < 2u; ++change) {
+        inq_scene_clear(scene, white);
+        CHECK(inq_scene_push_rect(scene, 0u, 0, (struct inq_rect_i32){ 0, 0, 160u, 120u },
+                                  (struct inq_rgba8){ (uint8_t)(20u + change), 40u, 60u, 255u }));
+        CHECK(inq_scene_push_sprite(scene, 1u, 0, sv, full,
+                                    (struct inq_rect_i32){ 10, 10, 23u, 19u }, white, false));
+        CHECK(inq_sw_fb_render_scene(&fb, scene));
+        uint64_t digest = inq_sw_fb_digest(&fb);
+        if (change != 0u) CHECK(digest != previous_digest);
+        previous_digest = digest;
+        for (unsigned pass = 0u; pass < 2u; ++pass) {
+            CHECK(inq_renderer_present(ren, scene));
+            CHECK(inq_renderer_last_digest(ren) == digest);
+        }
+        CHECK(inq_renderer_sync_sw(ren, scene));
+        CHECK(inq_renderer_last_digest(ren) == digest);
+    }
+    inq_renderer_set_gpu_scene(ren, false);
+    CHECK(!inq_renderer_is_gpu_scene_active(ren));
+    inq_renderer_destroy(ren);
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+
+    uint8_t pattern[8u * 8u * 4u], first[16u * 16u * 4u];
+    uint8_t second[sizeof first], repeat[sizeof first];
+    for (size_t i = 0; i < sizeof pattern; ++i) pattern[i] = (uint8_t)(i * 13u + 1u);
+    CHECK(inq_xbr_scale_rgba(pattern, 8, 8, first, 2));
+    for (size_t i = 0; i < sizeof pattern; ++i) pattern[i] ^= 0xffu;
+    CHECK(inq_xbr_scale_rgba(pattern, 8, 8, second, 2));
+    CHECK(memcmp(first, second, sizeof first) != 0);
+    for (size_t i = 0; i < sizeof pattern; ++i) pattern[i] ^= 0xffu;
+    CHECK(inq_xbr_scale_rgba(pattern, 8, 8, repeat, 2));
+    CHECK(memcmp(first, repeat, sizeof first) == 0);
+    size_t shader_len = 0u;
+    for (size_t i = 0; i < INQ_XBR_SHADER_CHUNK_COUNT; ++i)
+        shader_len += strlen(inq_xbr_shader_chunks[i]);
+    char *shader = malloc(shader_len + 1u);
+    CHECK(shader != NULL);
+    shader[0] = '\0';
+    for (size_t i = 0; i < INQ_XBR_SHADER_CHUNK_COUNT; ++i)
+        strcat(shader, inq_xbr_shader_chunks[i]);
+    CHECK(strstr(shader, "mat4x3") == NULL && strstr(shader, "mat2x3") == NULL);
+    free(shader);
+    return 0;
+}
+
 static int test_band_pool_and_parallel_determinism(uint64_t *render_digest)
 {
     for (uint32_t t = 0u; t <= 65535u; ++t) {
@@ -3950,7 +4073,7 @@ static int test_band_pool_and_parallel_determinism(uint64_t *render_digest)
         texels[i * 4u + 2u] = (uint8_t)(i * 3u);
         texels[i * 4u + 3u] = (uint8_t)(i * 11u);
     }
-    struct inq_surface_view sprite = { texels, 64u, 64u, 256u };
+    struct inq_surface_view sprite = { texels, 64u, 64u, 256u, 0u };
     uint8_t wide_texels[4u][69u * 40u * 4u];
     const enum inq_blend_mode wide_blends[] = { INQ_BLEND_ALPHA, INQ_BLEND_COLORKEY,
         INQ_BLEND_SHADOW_MUL, INQ_BLEND_PREMUL };
@@ -4001,7 +4124,7 @@ static int test_band_pool_and_parallel_determinism(uint64_t *render_digest)
                                     (struct inq_rect_i32){ 650, 120 + i * 150, 100u, 90u }, white, false));
     }
     for (size_t i = 0; i < 4u; ++i) {
-        struct inq_surface_view wide = { wide_texels[i], 69u, 40u, 69u * 4u };
+        struct inq_surface_view wide = { wide_texels[i], 69u, 40u, 69u * 4u, 0u };
         CHECK(inq_scene_push_sprite(scene, 3u, (int32_t)(10u + i), wide, full,
                                     (struct inq_rect_i32){ 40 + (int32_t)i * 100, 135, 69u, 40u }, white, false));
         inq_scene_set_last_blend(scene, wide_blends[i]);
@@ -4113,8 +4236,8 @@ int main(void)
         200u, 40u, 20u, 255u,   40u, 200u, 20u, 255u,
         20u, 40u, 200u, 128u,    0u,   0u,  0u,   0u
     };
-    struct inq_surface_view sp = { sprite_px, 2u, 2u, 8u };
-    struct inq_surface_view bad_stride = { sprite_px, 2u, 2u, 4u };
+    struct inq_surface_view sp = { sprite_px, 2u, 2u, 8u, 0u };
+    struct inq_surface_view bad_stride = { sprite_px, 2u, 2u, 4u, 0u };
     struct inq_rect_i32 full = { 0, 0, 0u, 0u };
     struct inq_rect_i32 bad_src = { -1, 0, 1u, 1u };
     struct inq_rect_i32 valid_dst = { 2, 2, 2u, 2u };
@@ -4225,6 +4348,7 @@ int main(void)
     CHECK(test_npc_combat_flyer_and_pill_layout() == 0);
     CHECK(test_v3_render_quad_blend_lightmap() == 0);
     uint64_t render_digest = 0u;
+    CHECK(test_smoothness_render_paths() == 0);
     CHECK(test_band_pool_and_parallel_determinism(&render_digest) == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)render_digest);
     return 0;

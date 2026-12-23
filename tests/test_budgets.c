@@ -130,7 +130,7 @@ static int run_frame_workload(struct inq_lru_cache *sc, struct inq_text_cache *t
             CHECK(sp != NULL && got_spr_len == spr_bytes);
             int32_t sx = (int32_t)(((sim.actors[a].pos_x / INT64_C(65536)) % 700 + 700) % 700);
             int32_t sy = (int32_t)(((sim.actors[a].pos_y / INT64_C(65536)) % 500 + 500) % 500);
-            struct inq_surface_view sv = { sp, spr_w, spr_h, spr_w * 4u };
+            struct inq_surface_view sv = { sp, spr_w, spr_h, spr_w * 4u, 0u };
             CHECK(inq_scene_push_sprite(scn, 1u, sy, sv,
                                         (struct inq_rect_i32){ 0, 0, spr_w, spr_h },
                                         (struct inq_rect_i32){ sx, sy, spr_w, spr_h },

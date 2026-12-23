@@ -123,6 +123,8 @@ struct inq_settings {
     uint32_t width;
     uint32_t height;
     bool fullscreen;
+    bool vsync;
+    bool smooth_camera;
     enum inq_display_filter display_filter;
     bool crt_scanlines;
     bool curved_screen;
@@ -165,7 +167,9 @@ enum {
     INQ_SETTINGS_FIELD_CRT_SCANLINES   = 1u << 13,
     INQ_SETTINGS_FIELD_CURVED_SCREEN   = 1u << 14,
     INQ_SETTINGS_FIELD_STRETCH_FILL    = 1u << 15,
-    INQ_SETTINGS_FIELD_BORDERS         = 1u << 16
+    INQ_SETTINGS_FIELD_BORDERS         = 1u << 16,
+    INQ_SETTINGS_FIELD_VSYNC           = 1u << 17,
+    INQ_SETTINGS_FIELD_SMOOTH_CAMERA   = 1u << 18
 };
 
 void inq_settings_merge_fields(struct inq_settings *dst,

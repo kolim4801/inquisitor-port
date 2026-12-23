@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "fmt/fmt_img_internal.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -95,8 +96,10 @@ void inq_img_apply_luma_alpha(uint8_t *rgba, uint32_t w, uint32_t h)
         rgba[3] = (uint8_t)((77u * rgba[0] + 150u * rgba[1] + 29u * rgba[2]) >> 8);
 }
 
-struct inq_img_slot { struct inq_img_info info; uint8_t pad[8]; };
+struct inq_img_slot { struct inq_img_info info; uint64_t cache_id; };
 struct inq_img_cache { struct inq_lru_cache *lru; };
+
+static _Atomic uint_least64_t g_next_img_cache_id = 1u;
 
 struct inq_img_cache *inq_img_cache_create(size_t max_bytes, size_t bucket_hint)
 {
@@ -169,6 +172,11 @@ static enum inq_fmt_err put_image(struct inq_img_cache *c, uint64_t key,
         bytes > INQ_FMT_IMG_MAX_BYTES || bytes > SIZE_MAX - sizeof ctx.slot)
         return INQ_FMT_ERR_OVERFLOW;
     if (luma_alpha) info->has_alpha = 1u;
+    do {
+        ctx.slot.cache_id =
+            (uint64_t)atomic_fetch_add_explicit(&g_next_img_cache_id, 1u, memory_order_relaxed)
+            & ((UINT64_C(1) << 62) - 1u);
+    } while (ctx.slot.cache_id == 0u);
     bool put_ok = inq_lru_put_fill(c->lru, key, sizeof ctx.slot + bytes, 0u, fill_image, &ctx);
     if (!put_ok) return INQ_FMT_ERR_OOM;
     if (ctx.err != INQ_FMT_OK) {
@@ -193,11 +201,19 @@ enum inq_fmt_err inq_img_cache_put_bmp(struct inq_img_cache *c, uint64_t key,
 const uint8_t *inq_img_cache_get(struct inq_img_cache *c, uint64_t key,
                                  struct inq_img_info *info)
 {
+    return inq_img_cache_get_id(c, key, info, NULL);
+}
+
+const uint8_t *inq_img_cache_get_id(struct inq_img_cache *c, uint64_t key,
+                                    struct inq_img_info *info, uint64_t *out_id)
+{
     size_t len;
+    if (out_id) *out_id = 0u;
     if (!c) return NULL;
     const uint8_t *ptr = inq_lru_get(c->lru, key, &len, NULL);
     if (!ptr || len < sizeof(struct inq_img_slot)) return NULL;
     if (info) memcpy(info, ptr, sizeof *info);
+    if (out_id) memcpy(out_id, ptr + offsetof(struct inq_img_slot, cache_id), sizeof *out_id);
     return ptr + sizeof(struct inq_img_slot);
 }
 

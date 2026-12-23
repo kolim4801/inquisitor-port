@@ -11,9 +11,12 @@
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__x86_64__) && defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 #include <SDL.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -629,6 +632,120 @@ static void blit_row_premul_neon(uint8_t *drow, const uint8_t *srow, size_t px_c
     for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
         blend_white_texel(drow, srow, INQ_BLEND_PREMUL);
 }
+#elif defined(__x86_64__) && defined(__SSE2__)
+static inline __m128i sse2_div255_epu16(__m128i t)
+{
+    __m128i u = _mm_add_epi16(t, _mm_set1_epi16(128));
+    return _mm_srli_epi16(_mm_add_epi16(u, _mm_srli_epi16(u, 8)), 8);
+}
+
+static inline __m128i sse2_splat_alpha_epu16(__m128i rgba)
+{
+    rgba = _mm_shufflelo_epi16(rgba, _MM_SHUFFLE(3, 3, 3, 3));
+    return _mm_shufflehi_epi16(rgba, _MM_SHUFFLE(3, 3, 3, 3));
+}
+
+static inline __m128i sse2_scale_rgba(__m128i rgba, __m128i factor_lo, __m128i factor_hi)
+{
+    const __m128i zero = _mm_setzero_si128();
+    __m128i lo = _mm_mullo_epi16(_mm_unpacklo_epi8(rgba, zero), factor_lo);
+    __m128i hi = _mm_mullo_epi16(_mm_unpackhi_epi8(rgba, zero), factor_hi);
+    return _mm_packus_epi16(sse2_div255_epu16(lo), sse2_div255_epu16(hi));
+}
+
+static inline __m128i sse2_alpha_pair(__m128i s, __m128i d, __m128i a)
+{
+    __m128i inv = _mm_sub_epi16(_mm_set1_epi16(255), a);
+    return sse2_div255_epu16(_mm_add_epi16(_mm_mullo_epi16(s, a), _mm_mullo_epi16(d, inv)));
+}
+
+static inline void blit_row_alpha_or_colorkey_sse2(uint8_t *drow, const uint8_t *srow,
+                                                   size_t px_count, bool colorkey)
+{
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i alpha_mask = _mm_slli_epi32(_mm_set1_epi32(255), 24);
+    for (; px_count >= 4u; px_count -= 4u, drow += 16u, srow += 16u) {
+        __m128i s = _mm_loadu_si128((const __m128i *)srow);
+        __m128i a = _mm_and_si128(s, alpha_mask);
+        if (colorkey) {
+            const __m128i rb_mask = _mm_set1_epi32(0x00f800f8);
+            __m128i rb = _mm_cmpeq_epi32(_mm_and_si128(s, rb_mask), rb_mask);
+            __m128i g = _mm_and_si128(s, _mm_set1_epi32(0x0000ff00));
+            __m128i key = _mm_and_si128(rb, _mm_cmpgt_epi32(_mm_set1_epi32(9 << 8), g));
+            a = _mm_andnot_si128(key, a);
+        }
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, zero)) == 0xffff) continue;
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, alpha_mask)) == 0xffff) {
+            _mm_storeu_si128((__m128i *)drow, s);
+            continue;
+        }
+        __m128i d = _mm_loadu_si128((const __m128i *)drow);
+        /* An input of 255 in the source alpha lane adds a exactly after rounding. */
+        s = _mm_or_si128(s, alpha_mask);
+        __m128i lo = sse2_alpha_pair(_mm_unpacklo_epi8(s, zero), _mm_unpacklo_epi8(d, zero),
+                                     sse2_splat_alpha_epu16(_mm_unpacklo_epi8(a, zero)));
+        __m128i hi = sse2_alpha_pair(_mm_unpackhi_epi8(s, zero), _mm_unpackhi_epi8(d, zero),
+                                     sse2_splat_alpha_epu16(_mm_unpackhi_epi8(a, zero)));
+        _mm_storeu_si128((__m128i *)drow, _mm_packus_epi16(lo, hi));
+    }
+    enum inq_blend_mode blend = colorkey ? INQ_BLEND_COLORKEY : INQ_BLEND_ALPHA;
+    for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
+        blend_white_texel(drow, srow, blend);
+}
+
+static void blit_row_alpha_sse2(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    blit_row_alpha_or_colorkey_sse2(drow, srow, px_count, false);
+}
+
+static void blit_row_colorkey_sse2(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    blit_row_alpha_or_colorkey_sse2(drow, srow, px_count, true);
+}
+
+static void blit_row_shadow_mul_sse2(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i full = _mm_set1_epi16(255);
+    const __m128i alpha_mask = _mm_slli_epi32(_mm_set1_epi32(255), 24);
+    for (; px_count >= 4u; px_count -= 4u, drow += 16u, srow += 16u) {
+        __m128i s = _mm_loadu_si128((const __m128i *)srow);
+        __m128i a = _mm_and_si128(s, alpha_mask);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, zero)) == 0xffff) continue;
+        __m128i eff = sse2_scale_rgba(s, sse2_splat_alpha_epu16(_mm_unpacklo_epi8(a, zero)),
+                                        sse2_splat_alpha_epu16(_mm_unpackhi_epi8(a, zero)));
+        eff = _mm_andnot_si128(alpha_mask, eff);
+        __m128i d = _mm_loadu_si128((const __m128i *)drow);
+        __m128i out = sse2_scale_rgba(d, _mm_sub_epi16(full, _mm_unpacklo_epi8(eff, zero)),
+                                        _mm_sub_epi16(full, _mm_unpackhi_epi8(eff, zero)));
+        _mm_storeu_si128((__m128i *)drow, out);
+    }
+    for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
+        blend_white_texel(drow, srow, INQ_BLEND_SHADOW_MUL);
+}
+
+static void blit_row_premul_sse2(uint8_t *drow, const uint8_t *srow, size_t px_count)
+{
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i full = _mm_set1_epi16(255);
+    const __m128i alpha_mask = _mm_slli_epi32(_mm_set1_epi32(255), 24);
+    for (; px_count >= 4u; px_count -= 4u, drow += 16u, srow += 16u) {
+        __m128i s = _mm_loadu_si128((const __m128i *)srow);
+        /* Zero-alpha texels can still have additive RGB. */
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(s, zero)) == 0xffff) continue;
+        __m128i a = _mm_and_si128(s, alpha_mask);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, alpha_mask)) == 0xffff) {
+            _mm_storeu_si128((__m128i *)drow, s);
+            continue;
+        }
+        __m128i d = _mm_loadu_si128((const __m128i *)drow);
+        __m128i lo = _mm_sub_epi16(full, sse2_splat_alpha_epu16(_mm_unpacklo_epi8(a, zero)));
+        __m128i hi = _mm_sub_epi16(full, sse2_splat_alpha_epu16(_mm_unpackhi_epi8(a, zero)));
+        _mm_storeu_si128((__m128i *)drow, _mm_adds_epu8(s, sse2_scale_rgba(d, lo, hi)));
+    }
+    for (; px_count > 0u; --px_count, drow += 4u, srow += 4u)
+        blend_white_texel(drow, srow, INQ_BLEND_PREMUL);
+}
 #endif
 
 struct quad_chan_step {
@@ -695,8 +812,35 @@ static inline void add_lightmap_texel(uint8_t *cell, uint8_t sp_a, uint32_t tint
     *cell = (uint8_t)(v > 255u ? 255u : v);
 }
 
+static pthread_mutex_t g_light_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_light_lut[65536];
+static int32_t g_light_lut_radius = 0;
+static uint8_t g_light_lut_peak = 0u;
+
+/* The caller holds g_light_lut_mutex while building and using the table. */
+static const uint8_t *scene_light_lut(const struct inq_scene *scene)
+{
+    int32_t radius = scene->player_light_radius;
+    uint8_t peak = scene->player_light_peak;
+    if (!scene->has_player_light || radius <= 0 || radius > 255 || peak == 0u)
+        return NULL;
+    if (radius != g_light_lut_radius || peak != g_light_lut_peak) {
+        uint64_t r2 = (uint64_t)radius * (uint64_t)radius;
+        uint64_t r4 = r2 * r2;
+        uint64_t half = r4 / 2u;
+        for (uint64_t d2 = 0u; d2 < r2; ++d2) {
+            uint64_t t = r2 - d2;
+            g_light_lut[d2] = (uint8_t)((t * t * (uint64_t)peak + half) / r4);
+        }
+        g_light_lut_radius = radius;
+        g_light_lut_peak = peak;
+    }
+    return g_light_lut;
+}
+
 static void init_scene_lightmap_band(uint8_t *lm, const struct inq_sw_fb *fb,
-                                     const struct inq_scene *scene, int32_t by0, int32_t by1)
+                                     const struct inq_scene *scene, const uint8_t *light_lut,
+                                     int32_t by0, int32_t by1)
 {
     memset(lm + (size_t)by0 * fb->w, scene->lightmap_ambient,
            (size_t)(by1 - by0) * fb->w);
@@ -720,7 +864,8 @@ static void init_scene_lightmap_band(uint8_t *lm, const struct inq_sw_fb *fb,
                 uint64_t d2 = (uint64_t)(dx * dx) + dy2;
                 if (d2 < r2) {
                     uint64_t t = r2 - d2;
-                    uint64_t add = (t * t * (uint64_t)scene->player_light_peak + half) / r4;
+                    uint64_t add = light_lut ? light_lut[d2] :
+                        (t * t * (uint64_t)scene->player_light_peak + half) / r4;
                     uint32_t v = (uint32_t)lm[row + (size_t)x] + (uint32_t)add;
                     lm[row + (size_t)x] = (uint8_t)(v > 255u ? 255u : v);
                 }
@@ -749,6 +894,22 @@ static void apply_scene_lightmap_band(struct inq_sw_fb *fb, const uint8_t *lm,
         }
         vst4_u8(dst + i * 4u, px);
     }
+#elif defined(__x86_64__) && defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i alpha_mask = _mm_slli_epi32(_mm_set1_epi32(255), 24);
+    for (; count - i >= 4u; i += 4u) {
+        int32_t lights;
+        memcpy(&lights, lptr + i, sizeof lights);
+        if (lights == -1) continue;
+        __m128i factors = _mm_cvtsi32_si128(lights);
+        factors = _mm_unpacklo_epi8(factors, factors);
+        factors = _mm_or_si128(_mm_unpacklo_epi16(factors, factors), alpha_mask);
+        uint8_t *px = dst + i * 4u;
+        __m128i d = _mm_loadu_si128((const __m128i *)px);
+        __m128i out = sse2_scale_rgba(d, _mm_unpacklo_epi8(factors, zero),
+                                        _mm_unpackhi_epi8(factors, zero));
+        _mm_storeu_si128((__m128i *)px, out);
+    }
 #endif
     for (; i < count; ++i) {
         uint32_t l = lptr[i];
@@ -773,6 +934,10 @@ struct scene_band_job {
     const uint16_t *order;
     const struct cmd_bounds *bounds;
     uint8_t *lightmap;
+    const uint8_t *light_lut;
+    uint32_t layer0_count;
+    const uint8_t *bg_cache_rgba;
+    uint8_t *bg_save_rgba;
 };
 
 static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
@@ -783,10 +948,14 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
     const uint16_t *order = job->order;
     uint8_t *lightmap = job->lightmap;
     size_t fb_stride = (size_t)fb->w * 4u;
-    uint8_t *start = fb->rgba + (size_t)by0 * fb_stride;
+    size_t band_offset = (size_t)by0 * fb_stride;
+    uint8_t *start = fb->rgba + band_offset;
     size_t bytes = (size_t)(by1 - by0) * fb_stride;
     const struct inq_rgba8 cc = scene->clear_color;
-    if (cc.r == cc.g && cc.g == cc.b && cc.b == cc.a) {
+    bool bg_hit = job->bg_cache_rgba != NULL;
+    if (bg_hit) {
+        memcpy(start, job->bg_cache_rgba + band_offset, bytes);
+    } else if (cc.r == cc.g && cc.g == cc.b && cc.b == cc.a) {
         memset(start, cc.r, bytes);
     } else {
         for (size_t i = 0u; i < bytes; i += 4u) {
@@ -794,10 +963,12 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
             start[i + 2u] = cc.b; start[i + 3u] = cc.a;
         }
     }
-    if (lightmap) init_scene_lightmap_band(lightmap, fb, scene, by0, by1);
+    if (lightmap) init_scene_lightmap_band(lightmap, fb, scene, job->light_lut, by0, by1);
     bool lightmap_applied = false;
 
-    for (uint32_t k = 0u; k < scene->count; ++k) {
+    for (uint32_t k = bg_hit ? job->layer0_count : 0u; k < scene->count; ++k) {
+        if (job->bg_save_rgba && k == job->layer0_count)
+            memcpy(job->bg_save_rgba + band_offset, start, bytes);
         const struct inq_draw_cmd *cmd = &scene->cmds[order[k]];
         if (lightmap && !lightmap_applied && cmd->layer >= 2u) {
             apply_scene_lightmap_band(fb, lightmap, by0, by1);
@@ -1060,6 +1231,14 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                         case INQ_BLEND_PREMUL: blit_row_premul_neon(d, sp, px_count); break;
                         default: break;
                         }
+#elif defined(__x86_64__) && defined(__SSE2__)
+                        switch (cmd->blend) {
+                        case INQ_BLEND_ALPHA: blit_row_alpha_sse2(d, sp, px_count); break;
+                        case INQ_BLEND_COLORKEY: blit_row_colorkey_sse2(d, sp, px_count); break;
+                        case INQ_BLEND_SHADOW_MUL: blit_row_shadow_mul_sse2(d, sp, px_count); break;
+                        case INQ_BLEND_PREMUL: blit_row_premul_sse2(d, sp, px_count); break;
+                        default: break;
+                        }
 #else
                         switch (cmd->blend) {
                         case INQ_BLEND_ALPHA:
@@ -1118,6 +1297,12 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                     }
                 }
             } else {
+                uint64_t dw = cmd->dst.w;
+                uint64_t step_q = (uint64_t)src.w / dw;
+                uint64_t step_r = (uint64_t)src.w % dw;
+                uint64_t start_num = (uint64_t)(cx0 - x0) * (uint64_t)src.w;
+                uint64_t start_q = start_num / dw;
+                uint64_t start_r = start_num % dw;
                 for (int64_t py = cy0; py < cy1; ++py) {
                     uint64_t ry = (uint64_t)(py - y0);
                     uint32_t ty = (uint32_t)src.y +
@@ -1125,10 +1310,10 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                     const uint8_t *srow = cmd->sprite.rgba +
                                           (size_t)ty * (size_t)cmd->sprite.stride_bytes;
                     uint8_t *drow = fb->rgba + (size_t)py * fb_stride + (size_t)cx0 * 4u;
+                    uint64_t cur_q = start_q;
+                    uint64_t cur_r = start_r;
                     for (int64_t px = cx0; px < cx1; ++px) {
-                        uint64_t rx = (uint64_t)(px - x0);
-                        uint64_t sx_off = (rx * (uint64_t)src.w) / (uint64_t)cmd->dst.w;
-                        if (cmd->flip_x) sx_off = (uint64_t)(src.w - 1u) - sx_off;
+                        uint64_t sx_off = cmd->flip_x ? (uint64_t)(src.w - 1u) - cur_q : cur_q;
                         const uint8_t *sp = srow + (size_t)((uint32_t)src.x + (uint32_t)sx_off) * 4u;
                         if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
                             add_lightmap_texel(&lightmap[(size_t)py * (size_t)fb->w + (size_t)px], sp[3], cmd->color.a);
@@ -1136,15 +1321,48 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                             modulate_and_blend(drow, sp, cmd->color.r, cmd->color.g, cmd->color.b, cmd->color.a, cmd->blend);
                         }
                         drow += 4u;
+                        cur_q += step_q;
+                        cur_r += step_r;
+                        if (cur_r >= dw) {
+                            cur_r -= dw;
+                            ++cur_q;
+                        }
                     }
                 }
             }
         }
     }
+    if (job->bg_save_rgba && job->layer0_count == scene->count)
+        memcpy(job->bg_save_rgba + band_offset, start, bytes);
     if (lightmap && !lightmap_applied) apply_scene_lightmap_band(fb, lightmap, by0, by1);
 }
 
-bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
+struct inq_bg_cache {
+    uint8_t *rgba;
+    size_t cap;
+    uint32_t w, h;
+    uint64_t sig;
+    bool valid;
+};
+
+static bool reserve_pixels(uint8_t **buf, size_t *cap, int32_t w, int32_t h);
+
+static void hash_rect(struct inq_hash64 *h, struct inq_rect_i32 r)
+{
+    inq_hash64_u32_le(h, (uint32_t)r.x);
+    inq_hash64_u32_le(h, (uint32_t)r.y);
+    inq_hash64_u32_le(h, r.w);
+    inq_hash64_u32_le(h, r.h);
+}
+
+static void hash_color(struct inq_hash64 *h, struct inq_rgba8 c)
+{
+    const uint8_t rgba[] = {c.r, c.g, c.b, c.a};
+    inq_hash64_bytes(h, rgba, sizeof rgba);
+}
+
+static bool sw_fb_render_scene_cached(struct inq_sw_fb *fb, const struct inq_scene *scene,
+                                      struct inq_bg_cache *cache)
 {
     if (!fb || !fb->rgba || fb->w == 0u || fb->h == 0u ||
         fb->w > INQ_RENDER_MAX_DIM || fb->h > INQ_RENDER_MAX_DIM || !scene ||
@@ -1189,12 +1407,82 @@ bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
     uint8_t *lightmap = scene->use_lightmap
         ? inq_band_pool_scratch((size_t)fb->w * fb->h) : NULL;
     if (scene->use_lightmap && !lightmap) return false;
-    struct scene_band_job job = {fb, scene, order, bounds, lightmap};
+    struct scene_band_job job = {0};
+    job.fb = fb;
+    job.scene = scene;
+    job.order = order;
+    job.bounds = bounds;
+    job.lightmap = lightmap;
+    uint64_t sig = 0u;
+    if (cache) {
+        bool eligible = true;
+        while (job.layer0_count < scene->count &&
+               scene->cmds[order[job.layer0_count]].layer == 0u)
+            ++job.layer0_count;
+        struct inq_hash64 hash;
+        inq_hash64_init(&hash);
+        inq_hash64_u32_le(&hash, fb->w);
+        inq_hash64_u32_le(&hash, fb->h);
+        hash_color(&hash, scene->clear_color);
+        inq_hash64_u32_le(&hash, job.layer0_count);
+        for (uint32_t k = 0u; k < job.layer0_count; ++k) {
+            const struct inq_draw_cmd *cmd = &scene->cmds[order[k]];
+            if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD ||
+                ((cmd->kind == INQ_DRAW_SPRITE || cmd->kind == INQ_DRAW_QUAD) &&
+                 cmd->sprite.cache_id == 0u)) eligible = false;
+            inq_hash64_u32_le(&hash, (uint32_t)cmd->kind);
+            inq_hash64_u32_le(&hash, (uint32_t)cmd->blend);
+            inq_hash64_u32_le(&hash, (uint32_t)cmd->flip_x);
+            hash_rect(&hash, cmd->dst);
+            hash_rect(&hash, cmd->src);
+            inq_hash64_u32_le(&hash, (uint32_t)cmd->has_clip);
+            hash_rect(&hash, cmd->clip);
+            hash_color(&hash, cmd->color);
+            inq_hash64_u64_le(&hash, cmd->sprite.cache_id);
+            inq_hash64_u32_le(&hash, cmd->sprite.w);
+            inq_hash64_u32_le(&hash, cmd->sprite.h);
+            inq_hash64_u32_le(&hash, cmd->sprite.stride_bytes);
+            for (unsigned i = 0u; i < 8u; ++i)
+                inq_hash64_u32_le(&hash, (uint32_t)cmd->quad[i]);
+            for (unsigned i = 0u; i < 4u; ++i)
+                hash_color(&hash, cmd->corner_color[i]);
+        }
+        sig = inq_hash64_finish(&hash);
+        if (eligible && cache->valid && cache->w == fb->w && cache->h == fb->h &&
+            cache->sig == sig) {
+            job.bg_cache_rgba = cache->rgba;
+        } else if (eligible && reserve_pixels(&cache->rgba, &cache->cap,
+                                               (int32_t)fb->w, (int32_t)fb->h)) {
+            cache->valid = false;
+            job.bg_save_rgba = cache->rgba;
+        } else {
+            cache->valid = false;
+        }
+    }
+    bool lut_locked = scene->use_lightmap && scene->has_player_light &&
+        scene->player_light_radius > 0 && scene->player_light_radius <= 255 &&
+        scene->player_light_peak > 0u;
+    if (lut_locked) {
+        pthread_mutex_lock(&g_light_lut_mutex);
+        job.light_lut = scene_light_lut(scene);
+    }
     if (fb->h >= 128u && (scene->count >= 8u || scene->use_lightmap))
         inq_band_pool_run((int32_t)fb->h, 64, render_scene_band, &job);
     else
         render_scene_band(0, (int32_t)fb->h, &job);
+    if (lut_locked) pthread_mutex_unlock(&g_light_lut_mutex);
+    if (job.bg_save_rgba) {
+        cache->w = fb->w;
+        cache->h = fb->h;
+        cache->sig = sig;
+        cache->valid = true;
+    }
     return true;
+}
+
+bool inq_sw_fb_render_scene(struct inq_sw_fb *fb, const struct inq_scene *scene)
+{
+    return sw_fb_render_scene_cached(fb, scene, NULL);
 }
 
 uint64_t inq_sw_fb_digest(const struct inq_sw_fb *fb)
@@ -1216,6 +1504,7 @@ uint64_t inq_sw_fb_digest(const struct inq_sw_fb *fb)
 struct inq_renderer {
     enum inq_renderer_backend active;
     struct inq_sw_fb fb;
+    struct inq_bg_cache bg_cache;
     SDL_Renderer *sdl_ren;
     SDL_Texture *sdl_tex;
     SDL_Window *sdl_win;
@@ -1235,9 +1524,15 @@ struct inq_renderer {
     uint8_t *cpu_xbr, *cpu_out;
     size_t cpu_xbr_cap, cpu_out_cap;
     bool has_presented;
+    bool sw_fb_current;
+    bool gpu_scene_enabled;
+    bool last_scene_gpu;
+    struct inq_surface_view cursor_sprite;
+    int32_t cursor_x, cursor_y;
+    bool cursor_visible;
 };
 
-static bool g_vsync_hint = false;
+static bool g_vsync_hint = true;
 
 static void set_scale_hint(enum inq_display_filter filter)
 {
@@ -1306,6 +1601,7 @@ struct inq_renderer *inq_renderer_create(void *native_sdl_window,
 
     struct inq_renderer *ren = calloc(1u, sizeof *ren);
     if (!ren) return NULL;
+    ren->gpu_scene_enabled = false;
     if (!inq_sw_fb_create(&ren->fb, lw, lh)) {
         free(ren);
         return NULL;
@@ -1366,6 +1662,7 @@ void inq_renderer_destroy(struct inq_renderer *ren)
     if (ren->sdl_out_tex) SDL_DestroyTexture(ren->sdl_out_tex);
     free(ren->cpu_xbr);
     free(ren->cpu_out);
+    free(ren->bg_cache.rgba);
     if (ren->sdl_tex) SDL_DestroyTexture(ren->sdl_tex);
     if (ren->sdl_ren) SDL_DestroyRenderer(ren->sdl_ren);
     inq_sw_fb_destroy(&ren->fb);
@@ -1393,12 +1690,14 @@ bool inq_renderer_resize(struct inq_renderer *ren, uint32_t logical_w, uint32_t 
     struct inq_sw_fb old_fb = ren->fb;
     SDL_Texture *old_tex = ren->sdl_tex;
     ren->fb = fb;
+    ren->bg_cache.valid = false;
     ren->sdl_tex = tex;
     if (old_tex) SDL_DestroyTexture(old_tex);
     if (ren->sdl_xbr_tex) SDL_DestroyTexture(ren->sdl_xbr_tex);
     ren->sdl_xbr_tex = NULL;
     inq_sw_fb_destroy(&old_fb);
     ren->has_presented = false;
+    ren->sw_fb_current = false;
     return true;
 }
 
@@ -1461,6 +1760,53 @@ bool inq_renderer_is_curve_active(const struct inq_renderer *ren)
 bool inq_renderer_is_xbr_gpu_active(const struct inq_renderer *ren)
 {
     return ren && ren->gl_pres && inq_gl_present_is_xbr_gpu(ren->gl_pres);
+}
+
+void inq_renderer_set_gpu_scene(struct inq_renderer *ren, bool enable)
+{
+    if (!ren) return;
+    ren->gpu_scene_enabled = enable;
+    if (enable && ren->gl_pres) (void)inq_gl_present_prepare_scene(ren->gl_pres);
+}
+
+bool inq_renderer_is_gpu_scene_active(const struct inq_renderer *ren)
+{
+    return ren && ren->gl_pres && ren->last_scene_gpu;
+}
+
+bool inq_renderer_sync_sw(struct inq_renderer *ren, const struct inq_scene *scene)
+{
+    if (!ren || !sw_fb_render_scene_cached(&ren->fb, scene, &ren->bg_cache)) return false;
+    ren->has_presented = true;
+    ren->sw_fb_current = true;
+    return true;
+}
+
+void inq_renderer_set_cursor_overlay(struct inq_renderer *ren, struct inq_surface_view sprite,
+                                     int32_t x, int32_t y, bool visible)
+{
+    if (!ren) return;
+    ren->cursor_sprite = sprite;
+    ren->cursor_x = x; ren->cursor_y = y; ren->cursor_visible = visible;
+    /* The GL presenter draws this overlay with alpha blending. */
+    if (ren->gl_pres) {
+        bool tight = sprite.w <= UINT32_MAX / 4u && sprite.w <= INT32_MAX &&
+                     sprite.h <= INT32_MAX && sprite.stride_bytes == sprite.w * 4u;
+        inq_gl_present_set_cursor(ren->gl_pres, tight ? sprite.rgba : NULL,
+                                  tight ? (int32_t)sprite.w : 0, tight ? (int32_t)sprite.h : 0,
+                                  sprite.cache_id, x, y, visible && tight);
+    }
+}
+
+bool inq_renderer_present_cursor_only(struct inq_renderer *ren)
+{
+    if (!ren || !ren->has_presented || !ren->gl_pres) return false;
+    struct inq_display_layout layout;
+    if (!inq_renderer_get_layout(ren, &layout)) return false;
+    inq_gl_present_set_borders(ren->gl_pres, ren->border_px[0], ren->border_w[0], ren->border_h[0],
+                               ren->border_px[1], ren->border_w[1], ren->border_h[1], ren->border_gen,
+                               layout.borders_visible && ren->borders_visible);
+    return inq_gl_present_redraw_cached(ren->gl_pres, &layout);
 }
 
 static bool reserve_pixels(uint8_t **buf, size_t *cap, int32_t w, int32_t h)
@@ -1581,15 +1927,27 @@ static SDL_Rect sdl_rect(struct inq_rect_i32 r)
 
 bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scene)
 {
-    if (!ren || !inq_sw_fb_render_scene(&ren->fb, scene))
-        return false;
-    ren->has_presented = true;
+    if (!ren) return false;
     struct inq_display_layout layout;
     if (!inq_renderer_get_layout(ren, &layout)) return false;
     if (ren->gl_pres) {
         inq_gl_present_set_borders(ren->gl_pres, ren->border_px[0], ren->border_w[0], ren->border_h[0],
                                    ren->border_px[1], ren->border_w[1], ren->border_h[1], ren->border_gen,
                                    layout.borders_visible && ren->borders_visible);
+        inq_renderer_set_cursor_overlay(ren, ren->cursor_sprite, ren->cursor_x, ren->cursor_y,
+                                        ren->cursor_visible);
+        if (ren->gpu_scene_enabled &&
+            inq_gl_present_draw_scene(ren->gl_pres, scene, (int32_t)ren->fb.w,
+                                      (int32_t)ren->fb.h, &layout)) {
+            ren->has_presented = true;
+            ren->last_scene_gpu = true;
+            ren->sw_fb_current = false;
+            return true;
+        }
+    }
+    ren->last_scene_gpu = false;
+    if (!inq_renderer_sync_sw(ren, scene)) return false;
+    if (ren->gl_pres) {
         return inq_gl_present_draw(ren->gl_pres, ren->fb.rgba, (int32_t)ren->fb.w, (int32_t)ren->fb.h, &layout);
     }
     if (ren->sdl_ren && ren->sdl_tex) {
@@ -1664,7 +2022,7 @@ bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scen
 
 uint64_t inq_renderer_last_digest(const struct inq_renderer *ren)
 {
-    return (ren && ren->has_presented) ? inq_sw_fb_digest(&ren->fb) : 0u;
+    return (ren && ren->has_presented && ren->sw_fb_current) ? inq_sw_fb_digest(&ren->fb) : 0u;
 }
 
 bool inq_render_cache_key(const char *vfs_path, bool luma_alpha,
@@ -1716,7 +2074,8 @@ enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
         return INQ_FMT_ERR_INVALID_ARG;
 
     struct inq_img_info info;
-    const uint8_t *px = inq_img_cache_get(cache, key, &info);
+    uint64_t cache_id = 0u;
+    const uint8_t *px = inq_img_cache_get_id(cache, key, &info, &cache_id);
     if (!px) {
         uint8_t *raw = NULL;
         size_t raw_len = 0;
@@ -1734,7 +2093,7 @@ enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
         if (err != INQ_FMT_OK)
             return err;
 
-        px = inq_img_cache_get(cache, key, &info);
+        px = inq_img_cache_get_id(cache, key, &info, &cache_id);
         if (!px)
             return INQ_FMT_ERR_OOM;
     }
@@ -1743,6 +2102,7 @@ enum inq_fmt_err inq_render_cache_load_vfs(struct inq_img_cache *cache,
     out_view->w = info.w;
     out_view->h = info.h;
     out_view->stride_bytes = info.w * 4u;
+    out_view->cache_id = cache_id;
     return INQ_FMT_OK;
 }
 
@@ -1809,7 +2169,8 @@ bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path)
 
 bool inq_renderer_dump_ppm(const struct inq_renderer *ren, const char *path)
 {
-    return ren && path ? inq_sw_fb_write_ppm(&ren->fb, path) : false;
+    return (ren && path && ren->has_presented && ren->sw_fb_current)
+        ? inq_sw_fb_write_ppm(&ren->fb, path) : false;
 }
 
 static struct inq_rect_i32 scale_layout_rect(struct inq_rect_i32 r, int32_t src_w,
@@ -1890,24 +2251,29 @@ bool inq_renderer_dump_presented_ppm(struct inq_renderer *ren, int32_t out_w,
             : inq_display_calc_layout(tw, th, tw, th,
                 (int32_t)ren->fb.w, (int32_t)ren->fb.h, &ren->display_opts);
     /* GL readback uses capped dl directly so drawables above INQ_RENDER_MAX_DIM still dump via GPU. */
-    if (ren->gl_pres && match_presented) {
+    if (ren->gl_pres && (match_presented || ren->last_scene_gpu)) {
         uint8_t *rgba = NULL;
         int32_t rw = 0, rh = 0;
         inq_gl_present_set_borders(ren->gl_pres, ren->border_px[0], ren->border_w[0],
                                    ren->border_h[0], ren->border_px[1], ren->border_w[1],
                                    ren->border_h[1], ren->border_gen,
                                    dl.borders_visible && ren->borders_visible);
-        if (inq_gl_present_readback_rgba(ren->gl_pres, ren->fb.rgba, (int32_t)ren->fb.w,
-                                         (int32_t)ren->fb.h, &dl, &rgba, &rw, &rh) &&
-            rw > 0 && rh > 0) {
+        if (!ren->last_scene_gpu && !ren->sw_fb_current) return false;
+        bool read_ok = ren->last_scene_gpu
+            ? inq_gl_present_readback_last_rgba(ren->gl_pres, &dl, &rgba, &rw, &rh)
+            : inq_gl_present_readback_rgba(ren->gl_pres, ren->fb.rgba, (int32_t)ren->fb.w,
+                                           (int32_t)ren->fb.h, &dl, &rgba, &rw, &rh);
+        if (read_ok && rw > 0 && rh > 0) {
             bool ok = write_rgba_ppm(rgba, (uint32_t)rw, (uint32_t)rh, path);
             free(rgba);
             return ok;
         }
         free(rgba);
+        if (ren->last_scene_gpu) return false;
     }
 
     const uint8_t *buf = NULL;
+    if (!ren->sw_fb_current) return false;
     if (!compose_presented_rgba(ren, tw, th, &dl, &buf)) return false;
     return write_rgba_ppm(buf, (uint32_t)tw, (uint32_t)th, path);
 }

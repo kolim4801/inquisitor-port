@@ -150,9 +150,10 @@ bool inq_xbr_scale_rgba(const uint8_t *src, int32_t w, int32_t h,
         width > SIZE_MAX - 4 || height > SIZE_MAX - 4 || height > (size_t)INT32_MAX - 4)
         return false;
     const size_t pitch = width + 4, rows = height + 4;
-    if (pitch > (size_t)PTRDIFF_MAX / sizeof(float) / rows)
+    if (pitch > SIZE_MAX / rows || pitch * rows > SIZE_MAX / sizeof(float) ||
+        pitch > (size_t)PTRDIFF_MAX / sizeof(float) / rows)
         return false;
-    float *luma = malloc(pitch * rows * sizeof *luma);
+    float *luma = (float *)inq_band_pool_scratch(pitch * rows * sizeof *luma);
     if (!luma)
         return false;
 
@@ -160,6 +161,5 @@ bool inq_xbr_scale_rgba(const uint8_t *src, int32_t w, int32_t h,
     inq_band_pool_run((int32_t)rows, 48, xbr_luma_band, &job);
     subpixel_masks(job.masks, factor);
     inq_band_pool_run(h, 48, xbr_scale_band, &job);
-    free(luma);
     return true;
 }
