@@ -1370,6 +1370,27 @@ void inq_sleep_ns(uint64_t ns)
     }
 }
 
+void inq_sleep_until_ns(uint64_t deadline_ns)
+{
+    if (deadline_ns == 0u) return;
+    uint64_t now = inq_monotonic_ns();
+    if (now >= deadline_ns) return;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    uint64_t secs = deadline_ns / UINT64_C(1000000000);
+    uint64_t rem = deadline_ns - now;
+    if (rem > UINT64_C(86400000000000) || secs > (uint64_t)INT32_MAX) {
+        inq_sleep_ns(rem);
+        return;
+    }
+    struct timespec ts = { .tv_sec = (time_t)secs,
+                           .tv_nsec = (long)(deadline_ns % UINT64_C(1000000000)) };
+    int rc;
+    while ((rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL)) == EINTR) {}
+#else
+    inq_sleep_ns(deadline_ns - now);
+#endif
+}
+
 static bool g_plat_init = false;
 static bool g_sdl_init = false;
 static bool g_app_quit = false;

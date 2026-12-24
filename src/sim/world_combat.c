@@ -423,6 +423,22 @@ static bool player_lp2_exists(struct inq_vfs *vfs, const char *class_dir,
            inq_vfs_exists(vfs, path);
 }
 
+static bool remdich_lp2_stem(const char *name, char stem[80])
+{
+    char alias[64];
+    size_t len = strlen(name);
+    if (len + 1u >= sizeof alias)
+        return false;
+    memcpy(alias, name, len + 1u);
+    lowercase(alias);
+    char *match = strstr(alias, "remdih");
+    if (!match)
+        return false;
+    memmove(match + 6u, match + 5u, strlen(match + 5u) + 1u);
+    match[5] = 'c';
+    return equip_lp2_stem(alias, stem);
+}
+
 static bool resolve_equip_lp2_stem(struct inq_vfs *vfs, const struct inq_itm_db *itm_db,
                                    const char *class_dir, const char id[64],
                                    const char *suffix, char out_stem[80])
@@ -434,8 +450,9 @@ static bool resolve_equip_lp2_stem(struct inq_vfs *vfs, const struct inq_itm_db 
         player_lp2_exists(vfs, class_dir, out_stem, suffix))
         return true;
     const struct inq_item_def *def = itm_db ? inq_itm_find(itm_db, id) : NULL;
+    const char *pic = NULL;
     if (def && def->picture1[0] && memchr(def->picture1, '\0', sizeof def->picture1)) {
-        const char *pic = def->picture1;
+        pic = def->picture1;
         if ((pic[0] == 'i' || pic[0] == 'I') && pic[1] == '_')
             pic += 2;
         if (safe_asset_segment(pic) && strlen(pic) < 64u) {
@@ -444,6 +461,11 @@ static bool resolve_equip_lp2_stem(struct inq_vfs *vfs, const struct inq_itm_db 
                 return true;
         }
     }
+    if ((remdich_lp2_stem(id, out_stem) &&
+         player_lp2_exists(vfs, class_dir, out_stem, suffix)) ||
+        (pic && remdich_lp2_stem(pic, out_stem) &&
+         player_lp2_exists(vfs, class_dir, out_stem, suffix)))
+        return true;
     out_stem[0] = '\0';
     return false;
 }
@@ -578,13 +600,24 @@ void inq_world_combat_reload_extra_lp2(struct inq_world *w)
         load_equipped_lp2(w->vfs, itm_db, class_dir, w->equip[INQ_EQUIP_HELM + i],
                           "noweap-walk", &w->lp2_extra[i]);
     if (w->player_class == INQ_CLASS_PRIEST) {
-        if (!w->equip[INQ_EQUIP_ARMOR][0])
+        char tmp_stem[80];
+        bool has_armor_lp2 = w->equip[INQ_EQUIP_ARMOR][0] &&
+            resolve_equip_lp2_stem(w->vfs, itm_db, class_dir, w->equip[INQ_EQUIP_ARMOR],
+                                   "noweap-walk", tmp_stem);
+        if (!has_armor_lp2)
             load_player_lp2(w->vfs, class_dir, "rukavynormalni", "noweap-walk", false,
                             &w->lp2_extra[3]);
-        if (!w->equip[INQ_EQUIP_HELM][0])
+        if (!w->lp2_extra[0].loaded)
             load_player_lp2(w->vfs, class_dir, "kapucenandana", "noweap-walk", false,
                             &w->lp2_extra[4]);
     }
+}
+
+static bool action_suffix_is_two_handed(const char *suffix)
+{
+    return strncmp(suffix, "weapon4-", 8u) == 0 ||
+           strncmp(suffix, "weapon6-", 8u) == 0 ||
+           strncmp(suffix, "weapon7-", 8u) == 0;
 }
 
 const struct inq_world_lp2_action *inq_world_combat_ensure_lp2_action(struct inq_world *w, uint8_t rk)
@@ -604,12 +637,17 @@ const struct inq_world_lp2_action *inq_world_combat_ensure_lp2_action(struct inq
     load_player_lp2(w->vfs, class_dir, "base_char", suffix, true, &action->layers[0]);
     if (!action->layers[0].loaded)
         return NULL;
+    const struct inq_item_def *wdef = (itm_db && w->equip[INQ_EQUIP_WEAPON][0])
+        ? inq_itm_find(itm_db, w->equip[INQ_EQUIP_WEAPON]) : NULL;
+    bool two_handed_action = (wdef && wdef->two_handed) || action_suffix_is_two_handed(suffix);
     for (size_t slot = INQ_EQUIP_ARMOR; slot <= INQ_EQUIP_GLOVES; ++slot) {
-        if (slot == INQ_EQUIP_SHIELD && w->player_ranged_weapon)
+        if (slot == INQ_EQUIP_SHIELD && two_handed_action)
             continue;
         load_equipped_lp2(w->vfs, itm_db, class_dir, w->equip[slot], suffix,
                           &action->layers[slot + 1u]);
     }
+    bool has_armor_lp2 = action->layers[INQ_EQUIP_ARMOR + 1u].loaded;
+    bool has_helm_lp2 = action->layers[INQ_EQUIP_HELM + 1u].loaded;
     if (w->equip[INQ_EQUIP_WEAPON][0] &&
         !action->layers[INQ_EQUIP_WEAPON + 1u].loaded) {
         static const char *const actions[INQ_LP2_REF_COUNT] = {
@@ -628,16 +666,15 @@ const struct inq_world_lp2_action *inq_world_combat_ensure_lp2_action(struct inq
                               weapon_suffix, weapon_layer);
         }
     }
-    if (!action->layers[1].loaded &&
-        (w->player_class == INQ_CLASS_PALADIN ||
-         (w->player_class == INQ_CLASS_PRIEST && !w->equip[INQ_EQUIP_ARMOR][0])))
+    if (!has_armor_lp2 &&
+        (w->player_class == INQ_CLASS_PALADIN || w->player_class == INQ_CLASS_PRIEST))
         load_player_lp2(w->vfs, class_dir,
                         w->player_class == INQ_CLASS_PALADIN ? "zasteranormal" : "suknenormal",
                         suffix, false, &action->layers[1]);
     if (w->player_class == INQ_CLASS_PRIEST) {
-        if (!w->equip[INQ_EQUIP_ARMOR][0])
+        if (!has_armor_lp2)
             load_player_lp2(w->vfs, class_dir, "rukavynormalni", suffix, false, &action->layers[7]);
-        if (!w->equip[INQ_EQUIP_HELM][0])
+        if (!has_helm_lp2)
             load_player_lp2(w->vfs, class_dir, "kapucenandana", suffix, false, &action->layers[8]);
     }
     action->loaded = true;

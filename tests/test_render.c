@@ -4236,6 +4236,119 @@ static int test_band_pool_and_parallel_determinism(uint64_t *render_digest)
     return 0;
 }
 
+static int test_wave3_subpixel_fx_and_present_paths(void)
+{
+    int result = 1;
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_sw_fb fb = { 0 };
+    struct inq_renderer *ren = NULL;
+    const uint8_t pixels[16] = {
+        255u, 255u, 255u, 255u, 200u, 30u, 40u, 255u,
+        20u, 220u, 60u, 255u, 30u, 40u, 200u, 255u
+    };
+    const uint8_t cursor_pixels[4u * 4u * 4u] = { 255u, 255u, 255u, 255u };
+    const struct inq_surface_view sv = { pixels, 2u, 2u, 8u, 0u };
+    const struct inq_surface_view cursor = { cursor_pixels, 4u, 4u, 16u, 0u };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    const struct inq_rgba8 colors[4] = { white, white, white, white };
+    const int32_t quad[8] = { 30, 30, 40, 30, 30, 40, 40, 40 };
+#define WAVE3_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
+    goto cleanup; } } while (0)
+    WAVE3_CHECK(scene != NULL && w != NULL);
+    WAVE3_CHECK(inq_sw_fb_create(&fb, 64u, 64u));
+    inq_scene_init(scene, (struct inq_rgba8){ 10u, 20u, 30u, 255u });
+    WAVE3_CHECK(inq_scene_push_rect(scene, 0u, 0, (struct inq_rect_i32){ 2, 2, 12u, 12u }, white));
+    WAVE3_CHECK(inq_scene_push_sprite(scene, 0u, 1, sv, (struct inq_rect_i32){ 0, 0, 2u, 2u },
+                                      (struct inq_rect_i32){ 16, 16, 8u, 8u }, white, false));
+    WAVE3_CHECK(inq_scene_push_quad(scene, 0u, 2, sv, quad, colors));
+    inq_scene_set_lightmap(scene, 40u, true, 32, 32, 24, 180u);
+    WAVE3_CHECK(inq_sw_fb_render_scene(&fb, scene));
+    uint64_t base_digest = inq_sw_fb_digest(&fb);
+    inq_scene_apply_subpixel_range(scene, 0u, 0.375f, -0.625f);
+    inq_scene_set_lightmap_subpixel(scene, 0.5f, -0.25f);
+    WAVE3_CHECK(scene->cmds[0].sub_x == 0.375f && scene->cmds[0].sub_y == -0.625f);
+    WAVE3_CHECK(scene->player_light_sub_x == 0.5f);
+    WAVE3_CHECK(inq_sw_fb_render_scene(&fb, scene));
+    WAVE3_CHECK(inq_sw_fb_digest(&fb) == base_digest);
+
+    ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 640u, 480u);
+    WAVE3_CHECK(ren != NULL && inq_renderer_present(ren, scene));
+    uint64_t present_digest = inq_renderer_last_digest(ren);
+    struct inq_display_opts opts;
+    inq_renderer_get_display_opts(ren, &opts);
+    opts.crt_scanlines = true; opts.curved_screen = false;
+    opts.borders = INQ_BORDERS_OFF; opts.stretch_fill = true;
+    inq_renderer_set_display_opts(ren, &opts);
+    inq_renderer_set_cursor_overlay(ren, cursor, 4, 4, true);
+    WAVE3_CHECK(inq_renderer_present(ren, scene));
+    WAVE3_CHECK(inq_renderer_last_digest(ren) == present_digest);
+    opts.curved_screen = true;
+    inq_renderer_set_display_opts(ren, &opts);
+    inq_renderer_set_cursor_overlay(ren, cursor, 4, 4, false);
+    WAVE3_CHECK(inq_renderer_present(ren, scene));
+    WAVE3_CHECK(inq_renderer_last_digest(ren) == present_digest);
+
+    w->img_cache = inq_img_cache_create(4096u, 8u);
+    w->vfs = inq_vfs_create();
+    WAVE3_CHECK(w->img_cache != NULL && w->vfs != NULL);
+    const struct inq_img_info info = { .w = 1u, .h = 1u, .bpp = 32u, .has_alpha = 1u };
+    const uint8_t pixel[4] = { 255u, 255u, 255u, 255u };
+    struct inq_ani_frame frame = { .cache_key = 1u, .path_len = 1u, .path = "x" };
+    WAVE3_CHECK(inq_img_cache_put_rgba(w->img_cache, frame.cache_key, &info, pixel, sizeof pixel) == INQ_FMT_OK);
+    struct inq_ani_fx_keyframe keys[2] = { { .delay_ms = 100u }, { .delay_ms = 100u } };
+    for (size_t i = 0u; i < 4u; ++i) {
+        keys[0].corner_rgba[i][3] = 255u;
+        keys[1].corner_rgba[i][0] = 200u; keys[1].corner_rgba[i][1] = 100u;
+        keys[1].corner_rgba[i][2] = 50u; keys[1].corner_rgba[i][3] = 255u;
+    }
+    struct inq_ani anim = { .enabled = true, .frame_count = 1u, .frames = &frame,
+                            .box = { 10, 10, 1, 1 }, .has_fx_color = true,
+                            .fx_keyframe_count = 2u, .fx_keyframes = keys };
+    w->level_gfx.anims = &anim; w->level_gfx.anim_count = 1u;
+    w->level_gfx.root_layout[17] = 1u;
+    w->suppress_scene_cursor = true;
+    struct inq_rgba8 endpoint = { 0 };
+    for (unsigned pass = 0u; pass < 4u; ++pass) {
+        w->tick = pass == 3u ? 2u : 1u;
+        w->fx_interp_enabled = pass != 0u;
+        w->interp_valid = true;
+        w->render_alpha_q16 = pass == 1u ? 32768u : (pass == 3u ? 0u : 65536u);
+        inq_world_render_scene(scene, w, 64u, 64u, 0, 0, 0, false, 0, NULL, NULL);
+        const struct inq_draw_cmd *sprite = NULL;
+        for (size_t i = 0u; i < scene->count; ++i)
+            if (scene->cmds[i].kind == INQ_DRAW_SPRITE && scene->cmds[i].sprite.rgba == inq_img_cache_get_id(w->img_cache, frame.cache_key, NULL, NULL))
+                sprite = &scene->cmds[i];
+        WAVE3_CHECK(sprite != NULL && sprite->color.a == 255u);
+        if (pass == 0u)
+            WAVE3_CHECK(sprite->color.r == 0u && sprite->color.g == 0u && sprite->color.b == 0u);
+        else if (pass == 1u)
+            WAVE3_CHECK(sprite->color.r >= 25u && sprite->color.r <= 40u &&
+                        sprite->color.g >= 15u && sprite->color.g <= 19u &&
+                        sprite->color.b >= 7u && sprite->color.b <= 10u);
+        else if (pass == 2u) {
+            endpoint = sprite->color;
+            WAVE3_CHECK(endpoint.r == 66u && endpoint.g == 33u && endpoint.b == 17u && endpoint.a == 255u);
+        } else
+            WAVE3_CHECK(sprite->color.r == endpoint.r && sprite->color.g == endpoint.g &&
+                        sprite->color.b == endpoint.b && sprite->color.a == endpoint.a);
+    }
+    result = 0;
+cleanup:
+    if (w) {
+        free_world_fg_scratch(w);
+        inq_img_cache_destroy(w->img_cache);
+        inq_vfs_destroy(w->vfs);
+    }
+    inq_renderer_destroy(ren);
+    inq_sw_fb_destroy(&fb);
+    free(w);
+    free(scene);
+#undef WAVE3_CHECK
+    return result;
+}
+
 int main(void)
 {
     CHECK(strcmp(inq_render_name(), "render") == 0);
@@ -4386,6 +4499,7 @@ int main(void)
     CHECK(test_v3_render_quad_blend_lightmap() == 0);
     uint64_t render_digest = 0u;
     CHECK(test_smoothness_render_paths() == 0);
+    CHECK(test_wave3_subpixel_fx_and_present_paths() == 0);
     CHECK(test_band_pool_and_parallel_determinism(&render_digest) == 0);
     printf("RENDER_DIGEST=0x%016llx\n", (unsigned long long)render_digest);
     return 0;

@@ -72,6 +72,7 @@ struct inq_draw_cmd {
     int32_t y_sort_key;
     uint32_t submit_order;
     struct inq_rect_i32 dst;
+    float sub_x, sub_y;
     struct inq_rect_i32 src;
     bool has_clip;
     struct inq_rect_i32 clip;
@@ -91,6 +92,7 @@ struct inq_scene {
     bool has_player_light;
     int32_t player_light_x;
     int32_t player_light_y;
+    float player_light_sub_x, player_light_sub_y;
     int32_t player_light_radius;
     uint8_t player_light_peak;
 };
@@ -117,6 +119,8 @@ void inq_scene_set_last_blend(struct inq_scene *s, enum inq_blend_mode blend);
 void inq_scene_set_lightmap(struct inq_scene *s, uint8_t ambient,
                             bool has_player_light, int32_t px, int32_t py,
                             int32_t radius, uint8_t peak);
+void inq_scene_apply_subpixel_range(struct inq_scene *s, uint32_t first, float dx, float dy);
+void inq_scene_set_lightmap_subpixel(struct inq_scene *s, float dx, float dy);
 
 /** Push a filled/alpha-blended rectangle command into the scene. */
 bool inq_scene_push_rect(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,

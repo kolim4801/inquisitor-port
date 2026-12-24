@@ -85,17 +85,25 @@ struct inq_chr_slot {
     size_t path_count;
 };
 
+struct inq_chr_slot_cache {
+    bool valid;
+    int16_t death[8], hit[8], attack[8], combat_idle[8], idle[8];
+    int16_t first_nonempty;
+};
+
 struct inq_chr {
     enum inq_chr_kind kind;
     uint16_t arch;
     uint32_t version_or_tag, slot_count, active_count;
     struct inq_chr_slot *slots;
+    struct inq_chr_slot_cache slot_cache;
     bool has_proj_trailer;
     int32_t proj_trailer[8];
     uint32_t t004_count;
 };
 
 enum inq_fmt_err inq_chr_parse(const uint8_t *buf, size_t len, struct inq_chr *out);
+void inq_chr_build_slot_cache(struct inq_chr *chr);
 void inq_chr_free(struct inq_chr *chr);
 
 struct inq_pro_entry {

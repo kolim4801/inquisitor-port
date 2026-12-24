@@ -76,6 +76,8 @@ void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color)
     s->has_player_light = false;
     s->player_light_x = 0;
     s->player_light_y = 0;
+    s->player_light_sub_x = 0.0f;
+    s->player_light_sub_y = 0.0f;
     s->player_light_radius = 0;
     s->player_light_peak = 0u;
 }
@@ -97,6 +99,22 @@ void inq_scene_set_lightmap(struct inq_scene *s, uint8_t ambient,
     s->player_light_y = py;
     s->player_light_radius = radius;
     s->player_light_peak = peak;
+}
+
+void inq_scene_apply_subpixel_range(struct inq_scene *s, uint32_t first, float dx, float dy)
+{
+    if (!s || (dx == 0.0f && dy == 0.0f)) return;
+    for (uint32_t i = first; i < s->count; ++i) {
+        s->cmds[i].sub_x += dx;
+        s->cmds[i].sub_y += dy;
+    }
+}
+
+void inq_scene_set_lightmap_subpixel(struct inq_scene *s, float dx, float dy)
+{
+    if (!s) return;
+    s->player_light_sub_x = dx;
+    s->player_light_sub_y = dy;
 }
 
 bool inq_scene_push_rect(struct inq_scene *s, uint8_t layer, int32_t y_sort_key,

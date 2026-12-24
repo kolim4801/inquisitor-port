@@ -2,8 +2,84 @@
 #include "fmt/fmt_anim2.h"
 #include "fmt/fmt_img_internal.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+
+static size_t chr_slot_len(const struct inq_chr_slot *slot)
+{
+    if (!slot->present || !((slot->ani.frames && slot->ani.frame_count > 0u) ||
+                            (slot->paths && slot->path_count > 0u)))
+        return 0u;
+    return slot->ani.frames && slot->ani.frame_count > 0u
+        ? slot->ani.frame_count : slot->path_count;
+}
+
+static const char *chr_slot_path(const struct inq_chr_slot *slot, size_t fidx)
+{
+    if (slot->ani.frames && fidx < slot->ani.frame_count &&
+        slot->ani.frames[fidx].path[0])
+        return slot->ani.frames[fidx].path;
+    if (slot->paths && slot->path_count > 0u) {
+        const char *path = slot->paths[fidx % slot->path_count];
+        if (path && path[0])
+            return path;
+    }
+    return NULL;
+}
+
+static int16_t find_slot_idx(const struct inq_chr *chr, size_t dir, bool all_dirs,
+                             const char *a, const char *b, const char *c,
+                             const char *exclude)
+{
+    for (size_t k = 0; k < (all_dirs ? 8u : 1u); ++k) {
+        for (size_t s = (dir + k) & 7u; s < chr->slot_count; s += 8u) {
+            const struct inq_chr_slot *slot = &chr->slots[s];
+            size_t len = chr_slot_len(slot);
+            for (size_t f = 0; f < len; ++f) {
+                const char *path = chr_slot_path(slot, f);
+                if (path && (!exclude || !strstr(path, exclude)) &&
+                    (strstr(path, a) || (b && strstr(path, b)) ||
+                     (c && strstr(path, c))))
+                    return (int16_t)s;
+            }
+        }
+    }
+    return -1;
+}
+
+void inq_chr_build_slot_cache(struct inq_chr *chr)
+{
+    if (!chr)
+        return;
+    struct inq_chr_slot_cache *cache = &chr->slot_cache;
+    cache->valid = false;
+    cache->first_nonempty = -1;
+    for (size_t dir = 0; dir < 8u; ++dir) {
+        cache->death[dir] = -1;
+        cache->hit[dir] = -1;
+        cache->attack[dir] = -1;
+        cache->combat_idle[dir] = -1;
+        cache->idle[dir] = -1;
+    }
+    if (!chr->slots || chr->slot_count > INQ_CHR_MAX_SLOTS ||
+        chr->slot_count > (uint32_t)INT16_MAX)
+        return;
+    for (size_t dir = 0; dir < 8u; ++dir) {
+        cache->death[dir] = find_slot_idx(chr, dir, true, "smrt", NULL, NULL, NULL);
+        cache->hit[dir] = find_slot_idx(chr, dir, false, "zasah", NULL, NULL, NULL);
+        cache->attack[dir] = find_slot_idx(chr, dir, false, "butok", "utok", "strelba", NULL);
+        cache->combat_idle[dir] = find_slot_idx(chr, dir, false, "loiterfp", NULL, NULL, NULL);
+        cache->idle[dir] = find_slot_idx(chr, dir, false, "loiter", NULL, NULL, "loiterfp");
+    }
+    for (size_t s = 0; s < chr->slot_count; ++s) {
+        if (chr_slot_len(&chr->slots[s]) > 0u) {
+            cache->first_nonempty = (int16_t)s;
+            break;
+        }
+    }
+    cache->valid = true;
+}
 
 void inq_chr_free(struct inq_chr *chr)
 {
@@ -253,5 +329,7 @@ enum inq_fmt_err inq_chr_parse(const uint8_t *buf, size_t len, struct inq_chr *o
         err = parse_indexed(buf, len, 22, out);
     if (err != INQ_FMT_OK)
         inq_chr_free(out);
+    else
+        inq_chr_build_slot_cache(out);
     return err;
 }

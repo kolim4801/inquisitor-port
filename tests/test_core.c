@@ -1021,6 +1021,12 @@ int main(void)
     inq_sleep_ms(2u);
     uint64_t t1 = inq_monotonic_ns();
     CHECK(t0 > 0u && t1 >= t0);
+    uint64_t past_start = inq_monotonic_ns();
+    inq_sleep_until_ns(past_start - 1u);
+    CHECK(inq_monotonic_ns() - past_start < UINT64_C(100000000));
+    uint64_t deadline = inq_monotonic_ns() + UINT64_C(1000000);
+    inq_sleep_until_ns(deadline);
+    CHECK(inq_monotonic_ns() >= deadline);
 
     struct inq_pacer pacer;
     inq_pacer_init(NULL, INQ_PACE_EVENT_ONLY, 0u);

@@ -190,6 +190,7 @@ void inq_world_prewarm_sprites_async(struct inq_world *world, uint32_t vw, uint3
 /* Returned views borrow pixels from the image cache. */
 size_t inq_world_pump_prewarm(struct inq_world *world, size_t max_commits,
                              struct inq_surface_view *out_views, size_t max_views);
+bool inq_world_has_prewarm_work(const struct inq_world *world);
 
 bool inq_world_resolve_cursor_sprite(struct inq_world *world,
                                       uint32_t vw, uint32_t vh,

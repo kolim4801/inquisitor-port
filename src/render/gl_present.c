@@ -356,12 +356,16 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
         }
         p->border_dirty = false;
     }
-    bool use_fbo = (p->opts.curved_screen || ((gpu || cursor) && p->opts.crt_scanlines)) &&
+    bool draw_borders = p->visible && layout->borders_visible;
+    bool direct_curve = p->opts.curved_screen && !gpu && !cursor && !draw_borders &&
+                        game->x == 0 && game->y == 0 &&
+                        game->w == (uint32_t)dw && game->h == (uint32_t)dh;
+    bool use_fbo = ((p->opts.curved_screen && !direct_curve) || (gpu && p->opts.crt_scanlines)) &&
                    framebuffer(p, dw, dh);
-    p->curve_active = p->opts.curved_screen && use_fbo;
+    p->curve_active = direct_curve || (p->opts.curved_screen && use_fbo);
     if (!use_fbo && p->fbo_available) g->BindFramebuffer(GL_FRAMEBUFFER, 0);
     g->Viewport(0, 0, dw, dh); g->Disable(GL_BLEND); g->ClearColor(0, 0, 0, 1); g->Clear(GL_COLOR_BUFFER_BIT); bind_quad(p);
-    if (p->visible && layout->borders_visible) {
+    if (draw_borders) {
         int i;
         for (i = 0; i < 2; ++i) {
             const struct inq_rect_i32 *r = i ? &layout->right : &layout->left;
@@ -376,7 +380,8 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
     } else {
         frame(p, src_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
               2.0f * game->w / dw, 2.0f * game->h / dh, true, false,
-              !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh, 0, 0, 0, 1, 1);
+              !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
+              direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1);
     }
     if (cursor) {
         float sx = (float)game->w / gw, sy = (float)game->h / gh;
@@ -388,7 +393,9 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
         g->Enable(GL_BLEND);
         g->BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         frame(p, p->cursor_tex, 2.0f * x / dw - 1.0f, 1.0f - 2.0f * (y + h) / dh,
-              2.0f * w / dw, 2.0f * h / dh, true, true, 0, 0, 0, 0, 0, 1, 1);
+              2.0f * w / dw, 2.0f * h / dh, true, true,
+              !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh, 0,
+              0, -(float)p->cursor_y / (float)p->cursor_h, 1, (float)gh / (float)p->cursor_h);
         g->Disable(GL_BLEND);
         g->Disable(GL_SCISSOR_TEST);
     }

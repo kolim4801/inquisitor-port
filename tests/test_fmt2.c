@@ -922,6 +922,41 @@ static int test_d3dparams_ini(void)
     return 0;
 }
 
+static int test_chr_slot_cache(void)
+{
+    static const struct { size_t slot; const char *path; } entries[] = {
+        { 0u, "x/loiter_0.tga" }, { 8u, "x/loiterfp_0.tga" },
+        { 16u, "x/utok_0.tga" }, { 24u, "x/zasah_0.tga" },
+        { 33u, "x/smrt_1.tga" },
+    };
+    inq_chr_build_slot_cache(NULL);
+    struct inq_chr chr = { .slot_count = 48u };
+    chr.slots = calloc(chr.slot_count, sizeof *chr.slots);
+    CHECK(chr.slots != NULL);
+    for (size_t i = 0u; i < sizeof entries / sizeof entries[0]; ++i) {
+        struct inq_chr_slot *slot = &chr.slots[entries[i].slot];
+        slot->present = true;
+        slot->ani.frame_count = 1u;
+        slot->ani.frames = calloc(1u, sizeof *slot->ani.frames);
+        if (!slot->ani.frames) {
+            inq_chr_free(&chr);
+            return 1;
+        }
+        strcpy(slot->ani.frames[0].path, entries[i].path);
+    }
+    inq_chr_build_slot_cache(&chr);
+    CHECK(chr.slot_cache.valid);
+    CHECK(chr.slot_cache.first_nonempty == 0);
+    CHECK(chr.slot_cache.idle[0] == 0 && chr.slot_cache.combat_idle[0] == 8);
+    CHECK(chr.slot_cache.attack[0] == 16 && chr.slot_cache.hit[0] == 24);
+    CHECK(chr.slot_cache.death[0] == 33 && chr.slot_cache.death[1] == 33 &&
+          chr.slot_cache.death[2] == 33);
+    CHECK(chr.slot_cache.idle[1] == -1 && chr.slot_cache.hit[1] == -1 &&
+          chr.slot_cache.attack[1] == -1 && chr.slot_cache.combat_idle[1] == -1);
+    inq_chr_free(&chr);
+    return 0;
+}
+
 int main(void)
 {
     struct inq_hash64 hash;
@@ -930,7 +965,7 @@ int main(void)
         return 1;
     uint64_t digest = inq_hash64_finish(&hash);
     CHECK(digest != 0);
-    if (test_d3dparams_ini()) return 1;
+    if (test_d3dparams_ini() || test_chr_slot_cache()) return 1;
     printf("FMT2_DIGEST=0x%016llx\n", (unsigned long long)digest);
     return 0;
 }

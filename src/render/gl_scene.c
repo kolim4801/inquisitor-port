@@ -42,6 +42,7 @@
     X(void, GenBuffers, (GLsizei, GLuint *)) \
     X(void, GenTextures, (GLsizei, GLuint *)) \
     X(GLenum, GetError, (void)) \
+    X(void, GetIntegerv, (GLenum, GLint *)) \
     X(void, GetProgramiv, (GLuint, GLenum, GLint *)) \
     X(void, GetShaderiv, (GLuint, GLenum, GLint *)) \
     X(GLint, GetUniformLocation, (GLuint, const GLchar *)) \
@@ -75,14 +76,14 @@ struct gl_api {
 
 #define FRAME_VERTS (INQ_SCENE_MAX_CMDS * 6u)
 #define FRAME_RUNS (INQ_SCENE_MAX_CMDS + 4u)
-#define CACHE_ENTRIES 1024u
-#define CACHE_BUCKETS 2048u
+#define CACHE_ENTRIES 2048u
+#define CACHE_BUCKETS 4096u
 #define HASH_EMPTY 0xFFFFu
 #define HASH_TOMB 0xFFFEu
 #define CACHE_BYTES (48u * 1024u * 1024u)
 #define ATLAS_PAGES 4u
-#define ATLAS_DIM 1024u
-#define ATLAS_MAX_SPRITE 256u
+#define SCENE_VBO_RING 3u
+#define SCENE_VBO_INIT_VERTS 4096u
 #define ATLAS_PAD 1u
 
 struct vertex {
@@ -135,8 +136,13 @@ struct inq_gl_scene {
     SDL_GLContext ctx;
     SDL_Window *window;
     struct target scene_target, lightmap_target;
-    GLuint scene_prog, light_prog, vbo, white_tex, dynamic_tex;
-    GLint scene_size, scene_tex, scene_mode;
+    GLuint scene_fast_prog, scene_special_prog, light_prog;
+    GLuint vbos[SCENE_VBO_RING], white_tex, dynamic_tex;
+    GLsizeiptr vbo_cap[SCENE_VBO_RING];
+    uint32_t vbo_idx;
+    GLuint active_prog;
+    GLint active_mode, cur_gw, cur_gh;
+    GLint fast_size, fast_tex, special_size, special_tex, special_mode;
     GLint light_size, light_center, light_radius, light_peak;
     uint32_t dynamic_w, dynamic_h;
 
@@ -146,6 +152,7 @@ struct inq_gl_scene {
     size_t cache_count, cache_bytes;
     uint64_t cache_clock;
     struct atlas_page atlas[ATLAS_PAGES];
+    uint32_t atlas_dim, atlas_max_sprite, atlas_page_limit;
     uint64_t frame_seq;
     uint8_t *scratch;
     size_t scratch_cap;
@@ -208,7 +215,15 @@ static const char scene_vs[] =
     "    v_color = a_color;\n"
     "}\n";
 
-static const char scene_fs[] =
+static const char scene_fast_fs[] =
+    GLSL_FRAGMENT_PRECISION
+    GLSL_VARYINGS
+    "uniform sampler2D u_tex;\n"
+    "void main() {\n"
+    "    gl_FragColor = texture2D(u_tex, v_uv) * v_color;\n"
+    "}\n";
+
+static const char scene_special_fs[] =
     GLSL_FRAGMENT_PRECISION
     GLSL_VARYINGS
     "uniform sampler2D u_tex;\n"
@@ -347,28 +362,45 @@ struct inq_gl_scene *inq_gl_scene_create(void)
     FBO_PROCS(LOAD_FBO)
 #undef LOAD_FBO
 
+    GLint max_tex = 0;
+    gl->GetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
+    gs->atlas_dim = max_tex >= 2048 ? 2048u : 1024u;
+    gs->atlas_max_sprite = max_tex >= 2048 ? 512u : 256u;
+    gs->atlas_page_limit = max_tex >= 2048 ? 3u : 4u;
+
     GLuint vs = compile_shader(gl, GL_VERTEX_SHADER, scene_vs);
     if (!vs) goto fail;
-    gs->scene_prog = link_program(gl, vs, scene_fs);
+    gs->scene_fast_prog = link_program(gl, vs, scene_fast_fs);
+    gs->scene_special_prog = link_program(gl, vs, scene_special_fs);
     gs->light_prog = link_program(gl, vs, light_fs);
     gl->DeleteShader(vs);
-    if (!gs->scene_prog || !gs->light_prog) goto fail;
+    if (!gs->scene_fast_prog || !gs->scene_special_prog || !gs->light_prog) goto fail;
 
-    gs->scene_size = gl->GetUniformLocation(gs->scene_prog, "u_size");
-    gs->scene_tex = gl->GetUniformLocation(gs->scene_prog, "u_tex");
-    gs->scene_mode = gl->GetUniformLocation(gs->scene_prog, "u_mode");
+    gs->fast_size = gl->GetUniformLocation(gs->scene_fast_prog, "u_size");
+    gs->fast_tex = gl->GetUniformLocation(gs->scene_fast_prog, "u_tex");
+    gs->special_size = gl->GetUniformLocation(gs->scene_special_prog, "u_size");
+    gs->special_tex = gl->GetUniformLocation(gs->scene_special_prog, "u_tex");
+    gs->special_mode = gl->GetUniformLocation(gs->scene_special_prog, "u_mode");
     gs->light_size = gl->GetUniformLocation(gs->light_prog, "u_size");
     gs->light_center = gl->GetUniformLocation(gs->light_prog, "u_center");
     gs->light_radius = gl->GetUniformLocation(gs->light_prog, "u_radius");
     gs->light_peak = gl->GetUniformLocation(gs->light_prog, "u_peak");
-    if (gs->scene_size < 0 || gs->scene_tex < 0 || gs->scene_mode < 0 ||
+    if (gs->fast_size < 0 || gs->fast_tex < 0 || gs->special_size < 0 ||
+        gs->special_tex < 0 || gs->special_mode < 0 ||
         gs->light_size < 0 || gs->light_center < 0 || gs->light_radius < 0 ||
         gs->light_peak < 0) goto fail;
 
-    gl->GenBuffers(1, &gs->vbo);
+    gl->GenBuffers(SCENE_VBO_RING, gs->vbos);
+    GLsizeiptr init_bytes = (GLsizeiptr)(SCENE_VBO_INIT_VERTS * sizeof(struct vertex));
+    for (size_t i = 0u; i < SCENE_VBO_RING; ++i) {
+        if (!gs->vbos[i]) goto fail;
+        gl->BindBuffer(GL_ARRAY_BUFFER, gs->vbos[i]);
+        gl->BufferData(GL_ARRAY_BUFFER, init_bytes, NULL, GL_STREAM_DRAW);
+        gs->vbo_cap[i] = init_bytes;
+    }
     gl->GenTextures(1, &gs->white_tex);
     gl->GenTextures(1, &gs->dynamic_tex);
-    if (!gs->vbo || !gs->white_tex || !gs->dynamic_tex) goto fail;
+    if (!gs->white_tex || !gs->dynamic_tex) goto fail;
     gl->ActiveTexture(GL_TEXTURE0);
     gl->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
     gl->BindTexture(GL_TEXTURE_2D, gs->white_tex);
@@ -390,11 +422,38 @@ static bool same_rect(const struct inq_rect_i32 *a, const struct inq_rect_i32 *b
     return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
 }
 
+static void bind_scene_attribs(struct gl_api *gl)
+{
+    gl->VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex),
+                            (const void *)offsetof(struct vertex, x));
+    gl->VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex),
+                            (const void *)offsetof(struct vertex, u));
+    gl->VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex),
+                            (const void *)offsetof(struct vertex, r));
+}
+
+static void use_scene_program(struct inq_gl_scene *gs, GLuint prog, int32_t gw, int32_t gh)
+{
+    struct gl_api *gl = &gs->gl;
+    gl->UseProgram(prog);
+    gl->Uniform2f(prog == gs->scene_fast_prog ? gs->fast_size : gs->special_size,
+                  (float)gw, (float)gh);
+    gl->Uniform1i(prog == gs->scene_fast_prog ? gs->fast_tex : gs->special_tex, 0);
+    gs->active_prog = prog;
+    if (prog == gs->scene_special_prog) gs->active_mode = -1;
+}
+
 static void upload_vertices(struct inq_gl_scene *gs, uint32_t count)
 {
     struct gl_api *gl = &gs->gl;
+    gs->vbo_idx = (gs->vbo_idx + 1u) % SCENE_VBO_RING;
+    gl->BindBuffer(GL_ARRAY_BUFFER, gs->vbos[gs->vbo_idx]);
+    bind_scene_attribs(gl);
     GLsizeiptr bytes = (GLsizeiptr)(count * sizeof gs->frame_verts[0]);
-    gl->BufferData(GL_ARRAY_BUFFER, bytes, NULL, GL_STREAM_DRAW);
+    if (bytes > gs->vbo_cap[gs->vbo_idx]) {
+        gl->BufferData(GL_ARRAY_BUFFER, bytes, NULL, GL_STREAM_DRAW);
+        gs->vbo_cap[gs->vbo_idx] = bytes;
+    }
     gl->BufferSubData(GL_ARRAY_BUFFER, 0, bytes, gs->frame_verts);
 }
 
@@ -407,11 +466,17 @@ static void flush_runs(struct inq_gl_scene *gs, struct batch *batch)
     upload_vertices(gs, batch->vert_count);
     for (uint32_t i = 0u; i < batch->run_count; ++i) {
         const struct draw_run *run = &gs->runs[i];
+        const struct blend_state *blend = &blends[run->blend];
+        GLuint target_prog = blend->mode == 0 ? gs->scene_fast_prog : gs->scene_special_prog;
+        if (target_prog != gs->active_prog)
+            use_scene_program(gs, target_prog, gs->cur_gw, gs->cur_gh);
+        if (blend->mode != 0 && blend->mode != gs->active_mode) {
+            gl->Uniform1i(gs->special_mode, blend->mode);
+            gs->active_mode = blend->mode;
+        }
         if (!last || run->tex != last->tex) gl->BindTexture(GL_TEXTURE_2D, run->tex);
         if (!last || run->blend != last->blend) {
-            const struct blend_state *blend = &blends[run->blend];
             const struct blend_state *prev = last ? &blends[last->blend] : NULL;
-            if (!prev || blend->mode != prev->mode) gl->Uniform1i(gs->scene_mode, blend->mode);
             if (!prev || blend->src_rgb != prev->src_rgb || blend->dst_rgb != prev->dst_rgb ||
                 blend->src_a != prev->src_a || blend->dst_a != prev->dst_a)
                 gl->BlendFuncSeparate(blend->src_rgb, blend->dst_rgb, blend->src_a, blend->dst_a);
@@ -454,7 +519,7 @@ static bool clip_to_target(int64_t x0, int64_t y0, int64_t x1, int64_t y1,
 
 static uint32_t cache_bucket(uint64_t id)
 {
-    return (uint32_t)((id * UINT64_C(11400714819323198485)) >> 53) & (CACHE_BUCKETS - 1u);
+    return (uint32_t)((id * UINT64_C(11400714819323198485)) >> 52) & (CACHE_BUCKETS - 1u);
 }
 
 static uint16_t *cache_hash_find(struct inq_gl_scene *gs, uint64_t id)
@@ -497,7 +562,7 @@ static void cache_hash_rebuild(struct inq_gl_scene *gs)
 
 static void cache_hash_insert(struct inq_gl_scene *gs, uint64_t id, uint16_t slot_idx)
 {
-    if (gs->cache_tombs > 512u) cache_hash_rebuild(gs);
+    if (gs->cache_tombs > 1024u) cache_hash_rebuild(gs);
     if (!cache_hash_place(gs, id, slot_idx)) {
         cache_hash_rebuild(gs);
         cache_hash_place(gs, id, slot_idx);
@@ -531,7 +596,7 @@ static void drop_cache_entry(struct inq_gl_scene *gs, struct batch *batch, size_
 
 static bool atlas_alloc_page(struct inq_gl_scene *gs, size_t page_idx)
 {
-    uint8_t *zero = calloc(ATLAS_DIM * ATLAS_DIM * 4u, 1);
+    uint8_t *zero = calloc((size_t)gs->atlas_dim * gs->atlas_dim * 4u, 1);
     if (!zero) return false;
 
     struct gl_api *gl = &gs->gl;
@@ -543,7 +608,7 @@ static bool atlas_alloc_page(struct inq_gl_scene *gs, size_t page_idx)
     }
     gl->BindTexture(GL_TEXTURE_2D, tex);
     texture_params(gl);
-    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ATLAS_DIM, ATLAS_DIM, 0,
+    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, gs->atlas_dim, gs->atlas_dim, 0,
                    GL_RGBA, GL_UNSIGNED_BYTE, zero);
     free(zero);
     if (gl->GetError() != GL_NO_ERROR) {
@@ -557,16 +622,16 @@ static bool atlas_alloc_page(struct inq_gl_scene *gs, size_t page_idx)
     return true;
 }
 
-static bool atlas_try_place(struct atlas_page *page, uint32_t w, uint32_t h,
+static bool atlas_try_place(struct atlas_page *page, uint32_t dim, uint32_t w, uint32_t h,
                             uint16_t *ox, uint16_t *oy)
 {
     uint32_t x = page->shelf_x, y = page->shelf_y, shelf_h = page->shelf_h;
-    if (x + w + ATLAS_PAD > ATLAS_DIM) {
+    if (x + w + ATLAS_PAD > dim) {
         y += shelf_h + ATLAS_PAD;
         x = ATLAS_PAD;
         shelf_h = 0u;
     }
-    if (y + h + ATLAS_PAD > ATLAS_DIM) return false;
+    if (y + h + ATLAS_PAD > dim) return false;
     *ox = (uint16_t)x;
     *oy = (uint16_t)y;
     page->shelf_x = (uint16_t)(x + w + ATLAS_PAD);
@@ -579,12 +644,12 @@ static int8_t atlas_place(struct inq_gl_scene *gs, struct batch *batch, uint32_t
                           uint32_t h, uint16_t *ox, uint16_t *oy)
 {
     size_t unused = ATLAS_PAGES, oldest = ATLAS_PAGES;
-    for (size_t i = 0u; i < ATLAS_PAGES; ++i) {
+    for (size_t i = 0u; i < gs->atlas_page_limit; ++i) {
         struct atlas_page *page = &gs->atlas[i];
         if (!page->allocated) {
             if (unused == ATLAS_PAGES) unused = i;
         } else {
-            if (atlas_try_place(page, w, h, ox, oy)) return (int8_t)i;
+            if (atlas_try_place(page, gs->atlas_dim, w, h, ox, oy)) return (int8_t)i;
             if (page->last_used_frame != gs->frame_seq &&
                 (oldest == ATLAS_PAGES || page->last_used < gs->atlas[oldest].last_used))
                 oldest = i;
@@ -592,7 +657,7 @@ static int8_t atlas_place(struct inq_gl_scene *gs, struct batch *batch, uint32_t
     }
     if (unused != ATLAS_PAGES) {
         if (!atlas_alloc_page(gs, unused)) return -2;
-        if (atlas_try_place(&gs->atlas[unused], w, h, ox, oy)) return (int8_t)unused;
+        if (atlas_try_place(&gs->atlas[unused], gs->atlas_dim, w, h, ox, oy)) return (int8_t)unused;
     }
     if (oldest == ATLAS_PAGES) return -1;
 
@@ -608,7 +673,7 @@ static int8_t atlas_place(struct inq_gl_scene *gs, struct batch *batch, uint32_t
     cache_hash_rebuild(gs);
     page->shelf_x = page->shelf_y = ATLAS_PAD;
     page->shelf_h = 0u;
-    return atlas_try_place(page, w, h, ox, oy) ? (int8_t)oldest : -1;
+    return atlas_try_place(page, gs->atlas_dim, w, h, ox, oy) ? (int8_t)oldest : -1;
 }
 
 static struct tex_ref cache_touch(struct inq_gl_scene *gs, struct cache_entry *entry)
@@ -620,7 +685,7 @@ static struct tex_ref cache_touch(struct inq_gl_scene *gs, struct cache_entry *e
     struct atlas_page *page = &gs->atlas[entry->atlas_page];
     page->last_used = entry->used;
     page->last_used_frame = gs->frame_seq;
-    return (struct tex_ref){entry->tex, ATLAS_DIM, ATLAS_DIM, entry->atlas_x, entry->atlas_y};
+    return (struct tex_ref){entry->tex, gs->atlas_dim, gs->atlas_dim, entry->atlas_x, entry->atlas_y};
 }
 
 static struct tex_ref sprite_texture(struct inq_gl_scene *gs, struct batch *batch,
@@ -680,7 +745,7 @@ static struct tex_ref sprite_texture(struct inq_gl_scene *gs, struct batch *batc
 
     uint16_t ox = 0u, oy = 0u;
     int8_t page_idx = -1;
-    if (w <= ATLAS_MAX_SPRITE && h <= ATLAS_MAX_SPRITE)
+    if (w <= gs->atlas_max_sprite && h <= gs->atlas_max_sprite)
         page_idx = atlas_place(gs, batch, w, h, &ox, &oy);
     if (page_idx == -2) return invalid;
 
@@ -804,6 +869,7 @@ static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
     switch (cmd->kind) {
     case INQ_DRAW_RECT:
         rect_corners(corners, cmd->dst, 0.0f, 0.0f, 1.0f, 1.0f, cmd->color);
+        for (size_t i = 0u; i < 4u; ++i) { corners[i].x += cmd->sub_x; corners[i].y += cmd->sub_y; }
         break;
     case INQ_DRAW_SPRITE: {
         const struct inq_surface_view *sprite = &cmd->sprite;
@@ -833,6 +899,7 @@ static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
         float v0 = (float)(((double)sy + v_shift) / (double)ref.tex_h);
         float v1 = (float)(((double)(sy + src.h) + v_shift) / (double)ref.tex_h);
         rect_corners(corners, cmd->dst, u_left, v0, u_right, v1, cmd->color);
+        for (size_t i = 0u; i < 4u; ++i) { corners[i].x += cmd->sub_x; corners[i].y += cmd->sub_y; }
         break;
     }
     case INQ_DRAW_QUAD: {
@@ -843,7 +910,7 @@ static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
         for (uint32_t i = 0u; i < 4u; ++i) {
             float u = (float)(ref.off_x + (i % 2u) * sprite->w) / (float)ref.tex_w;
             float v = (float)(ref.off_y + (i / 2u) * sprite->h) / (float)ref.tex_h;
-            corners[i] = make_vertex((float)cmd->quad[2u * i], (float)cmd->quad[2u * i + 1u],
+            corners[i] = make_vertex((float)cmd->quad[2u * i] + cmd->sub_x, (float)cmd->quad[2u * i + 1u] + cmd->sub_y,
                                      u, v, cmd->corner_color[i]);
         }
         break;
@@ -885,13 +952,6 @@ static void build_sorted_order(const struct inq_scene *s, uint16_t *order)
     }
 }
 
-static void use_scene_program(struct inq_gl_scene *gs, int32_t gw, int32_t gh)
-{
-    gs->gl.UseProgram(gs->scene_prog);
-    gs->gl.Uniform2f(gs->scene_size, (float)gw, (float)gh);
-    gs->gl.Uniform1i(gs->scene_tex, 0);
-}
-
 static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *scene,
                               int32_t gw, int32_t gh)
 {
@@ -900,12 +960,15 @@ static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *s
 
     int64_t px = scene->player_light_x, py = scene->player_light_y;
     struct inq_rect_i32 bounds;
-    if (!clip_to_target(px - r, py - r, px + r, py + r, gw, gh, &bounds)) return;
+    int64_t pad = (scene->player_light_sub_x != 0.0f || scene->player_light_sub_y != 0.0f) ? 1 : 0;
+    if (!clip_to_target(px - r - pad, py - r - pad, px + r + pad, py + r + pad,
+                        gw, gh, &bounds)) return;
 
     struct gl_api *gl = &gs->gl;
     gl->UseProgram(gs->light_prog);
     gl->Uniform2f(gs->light_size, (float)gw, (float)gh);
-    gl->Uniform2f(gs->light_center, (float)px + 0.5f, (float)py + 0.5f);
+    gl->Uniform2f(gs->light_center, (float)px + scene->player_light_sub_x + 0.5f,
+                  (float)py + scene->player_light_sub_y + 0.5f);
     gl->Uniform1f(gs->light_radius, (float)r);
     gl->Uniform1f(gs->light_peak, scene->player_light_peak / 255.0f);
     gl->BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
@@ -947,13 +1010,10 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
     uint16_t order[INQ_SCENE_MAX_CMDS];
     build_sorted_order(scene, order);
     struct batch batch = {0};
-    gl->BindBuffer(GL_ARRAY_BUFFER, gs->vbo);
-    gl->VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex),
-                            (const void *)offsetof(struct vertex, x));
-    gl->VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex),
-                            (const void *)offsetof(struct vertex, u));
-    gl->VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex),
-                            (const void *)offsetof(struct vertex, r));
+    gs->cur_gw = gw;
+    gs->cur_gh = gh;
+    gs->active_prog = 0;
+    gs->active_mode = -1;
     gl->EnableVertexAttribArray(0);
     gl->EnableVertexAttribArray(1);
     gl->EnableVertexAttribArray(2);
@@ -971,7 +1031,8 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
         gl->ClearColor(ambient, ambient, ambient, 1.0f);
         gl->Clear(GL_COLOR_BUFFER_BIT);
         draw_player_light(gs, scene, gw, gh);
-        use_scene_program(gs, gw, gh);
+        gs->active_prog = 0;
+        gs->active_mode = -1;
         for (uint32_t i = 0u; i < scene->count; ++i) {
             const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
             if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD &&
@@ -985,7 +1046,8 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
     struct inq_rgba8 clear = scene->clear_color;
     gl->ClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, clear.a / 255.0f);
     gl->Clear(GL_COLOR_BUFFER_BIT);
-    use_scene_program(gs, gw, gh);
+    gs->active_prog = 0;
+    gs->active_mode = -1;
 
     bool lightmap_applied = false;
     for (uint32_t i = 0u; i < scene->count; ++i) {
@@ -1036,8 +1098,9 @@ void inq_gl_scene_destroy(struct inq_gl_scene *gs)
         for (size_t i = 0; i < ATLAS_PAGES; ++i) {
             if (gs->atlas[i].allocated) gl->DeleteTextures(1, &gs->atlas[i].tex);
         }
-        if (gs->vbo) gl->DeleteBuffers(1, &gs->vbo);
-        if (gs->scene_prog) gl->DeleteProgram(gs->scene_prog);
+        if (gl->DeleteBuffers) gl->DeleteBuffers(SCENE_VBO_RING, gs->vbos);
+        if (gs->scene_fast_prog) gl->DeleteProgram(gs->scene_fast_prog);
+        if (gs->scene_special_prog) gl->DeleteProgram(gs->scene_special_prog);
         if (gs->light_prog) gl->DeleteProgram(gs->light_prog);
         if (previous_ctx != gs->ctx) {
             SDL_GL_MakeCurrent(previous_ctx ? previous_window : gs->window, previous_ctx);

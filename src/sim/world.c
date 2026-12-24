@@ -6263,9 +6263,9 @@ bool inq_world_has_interpolated_motion(const struct inq_world *w)
     if (!w)
         return false;
     if (w->smooth_camera_enabled && w->smooth_cam_valid &&
-        (fabs((double)w->cam_x - w->smooth_cam_x) >= 0.25 ||
-         fabs((double)w->cam_y - w->smooth_cam_y) >= 0.25 ||
-         fabs(w->smooth_cam_vx) >= 2.0 || fabs(w->smooth_cam_vy) >= 2.0))
+        (fabs((double)w->cam_x - w->smooth_cam_x) >= 0.05 ||
+         fabs((double)w->cam_y - w->smooth_cam_y) >= 0.05 ||
+         fabs(w->smooth_cam_vx) >= 0.5 || fabs(w->smooth_cam_vy) >= 0.5))
         return true;
     if (!w->interp_valid)
         return false;
@@ -6319,6 +6319,26 @@ void inq_world_render_cam(const struct inq_world *w, int32_t *out_x, int32_t *ou
         *out_y = cy;
 }
 
+void inq_world_render_cam_f(const struct inq_world *w, double *out_x, double *out_y)
+{
+    double cx = 0.0, cy = 0.0;
+    if (w) {
+        if (w->smooth_camera_enabled && w->smooth_cam_valid) {
+            cx = w->smooth_cam_x;
+            cy = w->smooth_cam_y;
+        } else if (!w->interp_valid || w->render_alpha_q16 >= 65536u) {
+            cx = (double)w->cam_x;
+            cy = (double)w->cam_y;
+        } else {
+            double a = (double)w->render_alpha_q16 / 65536.0;
+            cx = (double)w->prev_cam_x + ((double)w->cam_x - (double)w->prev_cam_x) * a;
+            cy = (double)w->prev_cam_y + ((double)w->cam_y - (double)w->prev_cam_y) * a;
+        }
+    }
+    if (out_x) *out_x = cx;
+    if (out_y) *out_y = cy;
+}
+
 void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
                                    double dt_sec, uint32_t vw, uint32_t vh)
 {
@@ -6367,13 +6387,13 @@ void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
         w->smooth_cam_vx = (c2x - 16.0 * (dx + c2x * dt_sec)) * e;
         w->smooth_cam_vy = (c2y - 16.0 * (dy + c2y * dt_sec)) * e;
     }
-    if (fabs(target_x - w->smooth_cam_x) < 0.25 &&
-        fabs(w->smooth_cam_vx) < 2.0) {
+    if (fabs(target_x - w->smooth_cam_x) < 0.05 &&
+        fabs(w->smooth_cam_vx) < 0.5) {
         w->smooth_cam_x = target_x;
         w->smooth_cam_vx = 0.0;
     }
-    if (fabs(target_y - w->smooth_cam_y) < 0.25 &&
-        fabs(w->smooth_cam_vy) < 2.0) {
+    if (fabs(target_y - w->smooth_cam_y) < 0.05 &&
+        fabs(w->smooth_cam_vy) < 0.5) {
         w->smooth_cam_y = target_y;
         w->smooth_cam_vy = 0.0;
     }
@@ -6418,7 +6438,7 @@ static enum inq_player_anim_mode effective_player_anim_mode(const struct inq_wor
     if (w->hp > 0 && mode == INQ_PANIM_DEATH) return w->player_moving ? INQ_PANIM_WALK_A : (w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE);
     if (w->player_moving && (mode == INQ_PANIM_IDLE || mode == INQ_PANIM_FIGHT_IDLE ||
                              mode == INQ_PANIM_FIGHT_DRAW))
-        return INQ_PANIM_WALK_A;
+        return INQ_PANIM_WALK_START;
     if (!w->player_moving && (mode == INQ_PANIM_WALK_START || mode == INQ_PANIM_WALK_A ||
                               mode == INQ_PANIM_WALK_B))
         return w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE;
@@ -6646,7 +6666,9 @@ static bool compose_player_sprite_frame_into(
     }
     const struct inq_lp2_base_frame *bf = &bs->frames[resolved_f];
     int32_t off_x = (int32_t)((int64_t)ux1 - midpoint(base_fd->x1, base_fd->x2));
-    int32_t off_y = (int32_t)((int64_t)uy1 - base_fd->y2 + 9);
+    int64_t foot_y = (slot < 40u && bs->box_h > 0) ?
+        (int64_t)bs->box_y + bs->box_h : 9;
+    int32_t off_y = clamp_coord((int64_t)uy1 - base_fd->y2 + foot_y, INT32_MIN, INT32_MAX);
     if (slot >= 40u && (bs->box_w != 0 || bs->box_h != 0)) {
         off_x = clamp_coord((int64_t)bs->box_x + bf->dx + ux1, INT32_MIN, INT32_MAX);
         off_y = clamp_coord((int64_t)bs->box_y + bf->dy + uy1, INT32_MIN, INT32_MAX);
@@ -6795,7 +6817,7 @@ static uint32_t player_anim_timing(struct inq_world *w, uint32_t *delay_ms)
         return 1u;
     uint32_t delay = bs->frames[w->anim_frame % bs->frame_count].delay_ms;
     if (delay != 0u)
-        *delay_ms = delay < 50u ? 50u : (delay > 120u ? 120u : delay);
+        *delay_ms = delay < 33u ? 33u : (delay > 250u ? 250u : delay);
     return bs->frame_count;
 }
 
@@ -6817,7 +6839,7 @@ static void step_player_animation(struct inq_world *w)
         if (w->player_anim_mode != INQ_PANIM_DEATH)
             inq_world_trigger_player_anim(w, INQ_PANIM_DEATH);
         uint32_t fc = player_anim_timing(w, &delay_ms);
-        (void)advance_player_anim(w, 80u, fc);
+        (void)advance_player_anim(w, delay_ms, fc);
         if (w->anim_frame >= fc)
             w->anim_frame = fc - 1u;
         return;
@@ -6886,7 +6908,7 @@ static void step_player_animation(struct inq_world *w)
     if (w->player_anim_mode == INQ_PANIM_WALK_STOP_A ||
         w->player_anim_mode == INQ_PANIM_WALK_STOP_B) {
         uint32_t fc = player_anim_timing(w, &delay_ms);
-        if (advance_player_anim(w, 80u, fc)) {
+        if (advance_player_anim(w, delay_ms, fc)) {
             w->player_anim_mode = w->attack_mode ? INQ_PANIM_FIGHT_IDLE : INQ_PANIM_IDLE;
             w->anim_frame = 0u;
             w->anim_elapsed_ms = 0u;
@@ -6906,7 +6928,7 @@ static void step_player_animation(struct inq_world *w)
         w->anim_frame = 0u;
     } else {
         uint32_t fc = player_anim_timing(w, &delay_ms);
-        if (advance_player_anim(w, 80u, fc)) {
+        if (advance_player_anim(w, delay_ms, fc)) {
             w->anim_frame = 0u;
             w->anim_elapsed_ms = 0u;
             w->player_idle_wait_ms = 0u;

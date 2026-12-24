@@ -59,6 +59,7 @@ uint64_t inq_monotonic_ns(void);
 /** Sleep for at least ms milliseconds, retrying across EINTR. */
 void inq_sleep_ms(uint32_t ms);
 void inq_sleep_ns(uint64_t ns);
+void inq_sleep_until_ns(uint64_t deadline_ns);
 
 /** Initialize platform state (skips SDL initialization when headless). */
 bool inq_platform_init(bool headless);

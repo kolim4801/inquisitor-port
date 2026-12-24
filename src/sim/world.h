@@ -651,6 +651,7 @@ struct inq_world {
     bool interp_valid;
     uint32_t render_alpha_q16;
     bool smooth_camera_enabled;
+    bool fx_interp_enabled;
     double smooth_cam_x, smooth_cam_y;
     double smooth_cam_vx, smooth_cam_vy;
     bool smooth_cam_valid;
@@ -850,6 +851,7 @@ bool inq_world_has_interpolated_motion(const struct inq_world *w);
 void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
                                    double dt_sec, uint32_t vw, uint32_t vh);
 void inq_world_render_cam(const struct inq_world *w, int32_t *out_x, int32_t *out_y);
+void inq_world_render_cam_f(const struct inq_world *w, double *out_x, double *out_y);
 void inq_world_invalidate_player_sprite_cache(struct inq_world *w);
 bool inq_world_ensure_player_sprite(struct inq_world *w);
 void inq_world_push_log(struct inq_world *w, const char *utf8_line);

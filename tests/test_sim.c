@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -392,6 +393,7 @@ static int test_l309_books_maps_ini(void);
 static int test_l310_controller_touch_gameplay(void);
 static int test_player_compass_and_shift_attack(void);
 static int test_player_gamedata_animations(void);
+static int test_player_anim_timing_and_walk_start(void);
 
 static int test_player_anim_triggers(void)
 {
@@ -532,8 +534,39 @@ static int test_presentation_motion_and_lru(void)
     return 0;
 }
 
+static int test_wave3_cam_f_and_sleep_until(void)
+{
+    double fx = -1.0, fy = -1.0;
+    inq_world_render_cam_f(NULL, &fx, &fy);
+    CHECK(fx == 0.0 && fy == 0.0);
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->prev_cam_x = 10; w->cam_x = 13;
+    w->prev_cam_y = 20; w->cam_y = 21;
+    w->interp_valid = true;
+    w->smooth_camera_enabled = false;
+    w->render_alpha_q16 = 32768u;
+    inq_world_render_cam_f(w, &fx, &fy);
+    CHECK(fabs(fx - 11.5) < 1e-6 && fabs(fy - 20.5) < 1e-6);
+    w->render_alpha_q16 = 65536u;
+    inq_world_render_cam_f(w, &fx, &fy);
+    CHECK(fx == 13.0 && fy == 21.0);
+    w->interp_valid = false;
+    w->smooth_camera_enabled = true;
+    w->smooth_cam_valid = true;
+    w->cam_x = 10; w->cam_y = 20;
+    w->smooth_cam_x = 10.10; w->smooth_cam_y = 20.0;
+    w->smooth_cam_vx = 0.0; w->smooth_cam_vy = 0.0;
+    CHECK(inq_world_has_interpolated_motion(w));
+    w->smooth_cam_x = 10.02;
+    CHECK(!inq_world_has_interpolated_motion(w));
+    free(w);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_wave3_cam_f_and_sleep_until() == 0);
     CHECK(test_presentation_motion_and_lru() == 0);
     struct inq_tick_clock clk;
     inq_tick_clock_init(&clk);
@@ -1023,6 +1056,7 @@ int main(void)
     CHECK(test_l309_books_maps_ini() == 0);
     CHECK(test_l310_controller_touch_gameplay() == 0);
     CHECK(test_player_compass_and_shift_attack() == 0);
+    CHECK(test_player_anim_timing_and_walk_start() == 0);
     CHECK(test_player_gamedata_animations() == 0);
     return 0;
 }
@@ -3923,6 +3957,7 @@ static int test_world_gamedata_combat_and_lp2(void)
         const uint32_t cached_frame = w->cached_frame;
         const uint64_t cached_digest = combat_player_rgba_digest(w);
         w->player_moving = true;
+        w->player_anim_mode = INQ_PANIM_WALK_A;
         w->player_dir = 4u;
         const uint32_t moving_slot = 8u + w->player_dir;
         CHECK(moving_slot < base->base_slot_count && moving_slot != cached_slot);
@@ -11114,9 +11149,6 @@ static bool player_layer_matches(const struct inq_world *w,
     const bool matches = layer->loaded &&
         inq_vfs_read_alloc(w->vfs, path, &raw, &len) == INQ_VFS_OK &&
         len == layer->raw_len && memcmp(raw, layer->raw, len) == 0;
-    if (!matches)
-        fprintf(stderr, "Player layer does not match %s (weapon %s)\n",
-                path, w->equip[INQ_EQUIP_WEAPON]);
     free(raw);
     return matches;
 }
@@ -11134,6 +11166,79 @@ static bool player_anim_wait(struct inq_world *w, enum inq_player_anim_mode mode
     for (unsigned tick = 0u; tick < 512u && w->player_anim_mode != mode; ++tick)
         inq_world_step(w, 800u, 600u);
     return w->player_anim_mode == mode;
+}
+
+static int test_player_anim_timing_and_walk_start(void)
+{
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    CHECK(w != NULL);
+    w->hp = w->max_hp = 100;
+    w->active_npc_index = w->pending_index = -1;
+
+    /* One opaque RGB555 pixel and two transparent runs fill a 16x16 frame. */
+    static const uint8_t color[] = { 0x00, 0x00, 0x80, 0xff, 0xfe };
+    struct inq_world_lp2_layer *base = &w->lp2_layers[0];
+    base->raw = malloc(sizeof color);
+    base->lp2.frames = calloc(1u, sizeof *base->lp2.frames);
+    base->lp2.base_slots = calloc(96u, sizeof *base->lp2.base_slots);
+    CHECK(base->raw && base->lp2.frames && base->lp2.base_slots);
+    memcpy(base->raw, color, sizeof color);
+    base->raw_len = sizeof color;
+    base->lp2.frame_count = 1u;
+    base->lp2.base_slot_count = 96u;
+    base->lp2.frames[0] = (struct inq_lp2_frame_desc){
+        .x2 = 16, .y2 = 16, .w = 16u, .h = 16u, .color_len = sizeof color,
+    };
+    base->loaded = true;
+
+    const unsigned slots[] = { 0u, 8u, 24u };
+    for (size_t i = 0u; i < sizeof slots / sizeof slots[0]; ++i) {
+        struct inq_lp2_base_slot *slot = &base->lp2.base_slots[slots[i]];
+        slot->frames = calloc(2u, sizeof *slot->frames);
+        CHECK(slot->frames != NULL);
+        slot->present = true;
+        slot->frame_count = 2u;
+    }
+
+    static const struct { uint32_t delay_ms; unsigned ticks; } timing[] = {
+        { 39u, 2u }, { 161u, 5u }, { 0u, 3u }, { 666u, 8u },
+    };
+    for (size_t i = 0u; i < sizeof timing / sizeof timing[0]; ++i) {
+        base->lp2.base_slots[24].frames[0].delay_ms = timing[i].delay_ms;
+        w->player_anim_mode = INQ_PANIM_WALK_STOP_A;
+        w->anim_frame = w->anim_elapsed_ms = 0u;
+        for (unsigned tick = 1u; tick <= timing[i].ticks; ++tick) {
+            inq_world_step(w, 800u, 600u);
+            CHECK(w->player_anim_mode == INQ_PANIM_WALK_STOP_A);
+            CHECK(w->anim_frame == (tick == timing[i].ticks ? 1u : 0u));
+        }
+    }
+
+    base->lp2.base_slots[0].box_y = -81;
+    base->lp2.base_slots[0].box_h = 91;
+    base->lp2.base_slots[8].box_y = -75;
+    base->lp2.base_slots[8].box_h = 83;
+    static const enum inq_player_anim_mode start_modes[] = {
+        INQ_PANIM_IDLE, INQ_PANIM_FIGHT_IDLE, INQ_PANIM_FIGHT_DRAW,
+    };
+    w->player_moving = true;
+    w->anim_frame = 0u;
+    for (size_t i = 0u; i < sizeof start_modes / sizeof start_modes[0]; ++i) {
+        w->player_anim_mode = start_modes[i];
+        inq_world_invalidate_player_sprite_cache(w);
+        CHECK(player_anim_sprite(w, start_modes[i], 0u, 0u));
+        CHECK(w->player_h == 16u && w->player_off_y + (int32_t)w->player_h == 10);
+    }
+    w->player_anim_mode = INQ_PANIM_WALK_A;
+    CHECK(player_anim_sprite(w, INQ_PANIM_WALK_A, 0u, 1u));
+    CHECK(w->player_h == 16u && w->player_off_y + (int32_t)w->player_h == 8);
+
+    result = 0;
+cleanup:
+    inq_world_destroy(w);
+    free(w);
+    return result;
 }
 
 static int test_player_gamedata_animations(void)
@@ -11227,79 +11332,125 @@ static int test_player_gamedata_animations(void)
         CHECK(player_anim_sprite(w, INQ_PANIM_HIT, 1u, 8u));
         CHECK(player_anim_wait(w, INQ_PANIM_IDLE));
 
-        if (cls == INQ_CLASS_PALADIN) {
-            static const struct {
-                const char *id, *stem, *fight, *attack;
-                bool ranged;
-            } weapons[] = {
-                {"", "", "noweap-fight", "noweap-sattack1", false},
-                {"Tesak", "tesak_v1_k1", "noweap-fight", "weapon1-sattack1", false},
-                {"BojovaHul", "bojovahul_v1_k1", "weapon4-fight", "weapon4-sattack1", false},
-                {"ObourucniMec", "obourucnimec_v1_k1", "weapon7-fight", "weapon7-sattack1", false},
-                {"DlouhyLuk", "dlouhyluk_v1_k1", "weapon4-fight", "weapon6-lattack", true},
-                {"VrhaciDyka", "vrhacidyka_v1_k1", "noweap-fight", "weapon8-lattack", true}
-            };
-            w->level = 100;
-            w->str = w->dex = w->con = w->intel = 1000;
-            for (size_t i = 0u; i < sizeof weapons / sizeof weapons[0]; ++i) {
-                if (w->equip[INQ_EQUIP_WEAPON][0])
-                    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
-                if (weapons[i].id[0]) {
-                    CHECK(inq_world_add_inventory(w, weapons[i].id, weapons[i].id, 1u));
-                    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, weapons[i].id)));
-                }
-                CHECK(w->player_ranged_weapon == weapons[i].ranged);
-                const uint8_t refs[] = { 1u, weapons[i].ranged ? 4u : 2u };
-                const char *suffixes[] = { weapons[i].fight, weapons[i].attack };
-                for (unsigned j = 0u; j < 2u; ++j) {
-                    const struct inq_world_lp2_action *action =
-                        inq_world_combat_ensure_lp2_action(w, refs[j]);
-                    CHECK(action != NULL && action->layers[0].loaded);
-                    CHECK(player_layer_matches(w, &action->layers[0], "base_char", suffixes[j]));
-                    if (weapons[i].id[0]) {
-                        CHECK(action->layers[2].loaded);
-                        CHECK(player_layer_matches(w, &action->layers[2], weapons[i].stem, suffixes[j]));
-                    }
-                }
-                w->attack_cd = 0;
-                w->player_anim_next_atk = 0u;
-                CHECK(inq_world_combat_attack_in_place(w, w->player_x + 40, w->player_y));
-                CHECK(player_anim_sprite(w, weapons[i].ranged ? INQ_PANIM_LATTACK : INQ_PANIM_ATTACK1,
-                                         refs[1], 6u));
-                CHECK(player_anim_wait(w, INQ_PANIM_IDLE));
+        static const struct {
+            const char *id, *stem, *fight, *attack;
+            bool ranged;
+            const char *priest_stem;
+        } weapons[] = {
+            {"", "", "noweap-fight", "noweap-sattack1", false, NULL},
+            {"Tesak", "tesak_v1_k1", "noweap-fight", "weapon1-sattack1", false, NULL},
+            {"Palcat", "palcat_v1_k1", "noweap-fight", "weapon3-sattack1", false, NULL},
+            {"Remdih", "remdih_v1_k1", "noweap-fight", "weapon3-sattack1", false,
+             "remdich_v1_k1"},
+            {"BojovaHul", "bojovahul_v1_k1", "weapon4-fight", "weapon4-sattack1", false, NULL},
+            {"ObourucniMec", "obourucnimec_v1_k1", "weapon7-fight", "weapon7-sattack1", false, NULL},
+            {"ObourucniRemdih", "obourucniremdih_v1_k1", "weapon7-fight", "weapon7-sattack1",
+             false, "obourucniremdich_v1_k1"},
+            {"DlouhyLuk", "dlouhyluk_v1_k1", "weapon4-fight", "weapon6-lattack", true, NULL},
+            {"VrhaciDyka", "vrhacidyka_v1_k1", "noweap-fight", "weapon8-lattack", true, NULL}
+        };
+        w->level = 100;
+        w->str = w->dex = w->con = w->intel = 1000;
+        for (size_t i = 0u; i < sizeof weapons / sizeof weapons[0]; ++i) {
+            if (w->equip[INQ_EQUIP_WEAPON][0])
+                CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
+            if (weapons[i].id[0]) {
+                CHECK(inq_world_add_inventory(w, weapons[i].id, weapons[i].id, 1u));
+                CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, weapons[i].id)));
             }
-            CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
-            CHECK(inq_world_add_inventory(w, "PestniStit", "PestniStit", 1u));
-            CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PestniStit")));
-            CHECK(!w->player_ranged_weapon && !w->equip[INQ_EQUIP_WEAPON][0]);
-            CHECK(inq_world_unequip_slot(w, INQ_EQUIP_SHIELD));
-            static const char *const extras[] = { "Prilba", "Boty", "Rukavice" };
-            for (unsigned i = 0u; i < 3u; ++i) {
-                CHECK(!w->lp2_extra[i].loaded && inq_world_ensure_player_sprite(w));
-                const uint64_t digest = combat_player_rgba_digest(w);
-                CHECK(inq_world_add_inventory(w, extras[i], extras[i], 1u));
-                CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, extras[i])));
-                CHECK(w->lp2_extra[i].loaded && inq_world_ensure_player_sprite(w));
-                CHECK(combat_player_rgba_digest(w) != digest);
-                CHECK(inq_world_unequip_slot(w, (enum inq_equip_slot)(INQ_EQUIP_HELM + i)));
-                CHECK(!w->lp2_extra[i].loaded && inq_world_ensure_player_sprite(w));
-                CHECK(combat_player_rgba_digest(w) == digest);
+            CHECK(w->player_ranged_weapon == weapons[i].ranged);
+            const uint8_t refs[] = { 1u, weapons[i].ranged ? 4u : 2u };
+            const char *suffixes[] = { weapons[i].fight, weapons[i].attack };
+            for (unsigned j = 0u; j < 2u; ++j) {
+                const struct inq_world_lp2_action *action =
+                    inq_world_combat_ensure_lp2_action(w, refs[j]);
+                CHECK(action != NULL && action->layers[0].loaded);
+                CHECK(player_layer_matches(w, &action->layers[0], "base_char", suffixes[j]));
+                if (weapons[i].id[0] &&
+                    !player_layer_matches(w, &action->layers[2], weapons[i].stem, suffixes[j])) {
+                    if (cls == INQ_CLASS_PRIEST && weapons[i].priest_stem &&
+                        player_layer_matches(w, &action->layers[2], weapons[i].priest_stem,
+                                             suffixes[j]))
+                        continue;
+                    fprintf(stderr, "Class %u: weapon layer mismatch for %s-%s\n",
+                            cls, weapons[i].stem, suffixes[j]);
+                    goto cleanup;
+                }
             }
-            CHECK(inq_world_add_inventory(w, "relikvie_AhalaarovaVule", "relikvie_AhalaarovaVule", 1u));
-            CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "relikvie_AhalaarovaVule")));
-            CHECK(w->player_ranged_weapon);
-            const struct inq_world_lp2_action *relic_action =
-                inq_world_combat_ensure_lp2_action(w, 1u);
-            CHECK(relic_action != NULL && relic_action->layers[2].loaded);
-            CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
+            w->attack_cd = 0;
+            w->player_anim_next_atk = 0u;
+            CHECK(inq_world_combat_attack_in_place(w, w->player_x + 40, w->player_y));
+            CHECK(player_anim_sprite(w, weapons[i].ranged ? INQ_PANIM_LATTACK : INQ_PANIM_ATTACK1,
+                                     refs[1], 6u));
+            CHECK(player_anim_wait(w, INQ_PANIM_IDLE));
         }
+        CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "VrhaciDyka") == 0);
+        CHECK(inq_world_add_inventory(w, "PestniStit", "PestniStit", 1u));
+        CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PestniStit")));
+        const uint8_t shield_refs[] = { 1u, 4u };
+        for (size_t i = 0u; i < sizeof shield_refs / sizeof shield_refs[0]; ++i) {
+            const struct inq_world_lp2_action *action =
+                inq_world_combat_ensure_lp2_action(w, shield_refs[i]);
+            CHECK(action != NULL && action->layers[INQ_EQUIP_SHIELD + 1u].loaded);
+        }
+        CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "DlouhyLuk")));
+        CHECK(strcmp(w->equip[INQ_EQUIP_WEAPON], "DlouhyLuk") == 0);
+        const bool shield_stowed = !w->equip[INQ_EQUIP_SHIELD][0];
+        /* Restore the shield ID if equipping the bow stowed it. */
+        if (shield_stowed)
+            strcpy(w->equip[INQ_EQUIP_SHIELD], "PestniStit");
+        inq_world_combat_reload_extra_lp2(w);
+        for (size_t i = 0u; i < sizeof shield_refs / sizeof shield_refs[0]; ++i) {
+            const struct inq_world_lp2_action *action =
+                inq_world_combat_ensure_lp2_action(w, shield_refs[i]);
+            CHECK(action != NULL && !action->layers[INQ_EQUIP_SHIELD + 1u].loaded);
+        }
+        if (shield_stowed)
+            w->equip[INQ_EQUIP_SHIELD][0] = '\0';
+        CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
+        if (shield_stowed)
+            CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "PestniStit")));
+        CHECK(!w->player_ranged_weapon && !w->equip[INQ_EQUIP_WEAPON][0]);
+        CHECK(inq_world_unequip_slot(w, INQ_EQUIP_SHIELD));
+        if (cls == INQ_CLASS_PRIEST) {
+            CHECK(inq_world_add_inventory(w, "KozenaZbroj", "KozenaZbroj", 1u));
+            CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "KozenaZbroj")));
+            CHECK(player_layer_matches(w, &w->lp2_layers[1], "kozenazbroj_v1_k1", "noweap-walk"));
+            CHECK(!w->lp2_extra[3].loaded);
+            CHECK(inq_world_unequip_slot(w, INQ_EQUIP_ARMOR));
+            CHECK(player_layer_matches(w, &w->lp2_layers[1], "suknenormal", "noweap-walk"));
+            CHECK(player_layer_matches(w, &w->lp2_extra[3], "rukavynormalni", "noweap-walk"));
+        }
+        static const char *const extras[] = { "Prilba", "Boty", "Rukavice" };
+        for (unsigned i = 0u; i < 3u; ++i) {
+            CHECK(!w->lp2_extra[i].loaded && inq_world_ensure_player_sprite(w));
+            const uint64_t digest = combat_player_rgba_digest(w);
+            CHECK(inq_world_add_inventory(w, extras[i], extras[i], 1u));
+            CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, extras[i])));
+            CHECK(w->lp2_extra[i].loaded && inq_world_ensure_player_sprite(w));
+            if (cls == INQ_CLASS_PRIEST && i == 0u)
+                CHECK(!w->lp2_extra[4].loaded);
+            CHECK(combat_player_rgba_digest(w) != digest);
+            CHECK(inq_world_unequip_slot(w, (enum inq_equip_slot)(INQ_EQUIP_HELM + i)));
+            CHECK(!w->lp2_extra[i].loaded && inq_world_ensure_player_sprite(w));
+            if (cls == INQ_CLASS_PRIEST && i == 0u)
+                CHECK(player_layer_matches(w, &w->lp2_extra[4], "kapucenandana", "noweap-walk"));
+            CHECK(combat_player_rgba_digest(w) == digest);
+        }
+        CHECK(inq_world_add_inventory(w, "relikvie_AhalaarovaVule", "relikvie_AhalaarovaVule", 1u));
+        CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "relikvie_AhalaarovaVule")));
+        CHECK(w->player_ranged_weapon);
+        const struct inq_world_lp2_action *relic_action =
+            inq_world_combat_ensure_lp2_action(w, 1u);
+        CHECK(relic_action != NULL && relic_action->layers[2].loaded);
+        CHECK(inq_world_unequip_slot(w, INQ_EQUIP_WEAPON));
         w->hp = 0;
         inq_world_step(w, 800u, 600u);
         CHECK(player_anim_sprite(w, INQ_PANIM_DEATH, 1u, 9u));
         const struct inq_lp2 *fight = &w->lp2_actions[1].layers[0].lp2;
         const uint32_t frames = fight->base_slots[72u + w->player_dir].frame_count;
         CHECK(frames > 0u);
-        for (uint32_t tick = 0u; tick < frames * 4u + 16u; ++tick)
+        for (uint32_t tick = 0u; tick < frames * 8u + 16u; ++tick)
             inq_world_step(w, 800u, 600u);
         CHECK(player_anim_sprite(w, INQ_PANIM_DEATH, 1u, 9u));
         CHECK(w->anim_frame == frames - 1u && w->cached_frame == frames - 1u);
