@@ -13,7 +13,9 @@ enum inq_border_action {
     INQ_BORDER_ACT_QUICK_CAST, INQ_BORDER_ACT_OPEN_SAVE, INQ_BORDER_ACT_OPEN_MENU,
     INQ_BORDER_ACT_CYCLE_STYLE, INQ_BORDER_ACT_TOGGLE_CRT_CURVE, INQ_BORDER_ACT_CYCLE_BORDERS,
     INQ_BORDER_ACT_CLOSE_MODAL, INQ_BORDER_ACT_NEXT_TAB, INQ_BORDER_ACT_SCROLL_UP,
-    INQ_BORDER_ACT_SCROLL_DOWN, INQ_BORDER_ACT_SKIP_CUTSCENE, INQ_BORDER_ACT_BACK
+    INQ_BORDER_ACT_SCROLL_DOWN, INQ_BORDER_ACT_SKIP_CUTSCENE, INQ_BORDER_ACT_BACK,
+    INQ_BORDER_ACT_LOOT_NEARBY, INQ_BORDER_ACT_TOGGLE_MINIMAP,
+    INQ_BORDER_ACT_TOGGLE_RADIAL, INQ_BORDER_ACT_OPEN_ETERNAL_HUB
 };
 enum inq_border_touch_phase { INQ_BORDER_TOUCH_DOWN = 0, INQ_BORDER_TOUCH_MOVE, INQ_BORDER_TOUCH_UP };
 struct inq_border_state {
@@ -21,6 +23,7 @@ struct inq_border_state {
     enum inq_border_mode mode;
     struct inq_display_opts display_opts;
     bool paused, running, stealth, tap_rmb, video_paused, fe_can_back;
+    bool eternal_mode;
     uint8_t player_class, combat_stance, party_stance, active_source;
     int32_t hp, hp_max, mp, mp_max, ui_screen, fe_screen;
     int32_t game_w, game_h, border_px_w, border_px_h;

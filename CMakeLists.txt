@@ -175,7 +175,7 @@ target_sources(inq_render PRIVATE src/render/display_layout.c src/render/xbr_cpu
 target_link_libraries(inq_ui PUBLIC inq_sim inq_endgame inq_text inq_render inq_video inq_core m
                               PRIVATE Threads::Threads)
 target_sources(inq_sim PRIVATE src/sim/world.c src/sim/world_combat.c src/sim/world_magic.c src/sim/world_save_io.c src/sim/classic_save.c)
-target_sources(inq_ui PRIVATE src/ui/world_render.c src/ui/frontend.c src/ui/frontend_render.c src/ui/side_borders.c)
+target_sources(inq_ui PRIVATE src/ui/world_render.c src/ui/hud_qol.c src/ui/eternal_hub.c src/ui/frontend.c src/ui/frontend_render.c src/ui/side_borders.c)
 target_sources(inq_audio PRIVATE src/audio/audio_decode.c src/audio/audio_ambient.c)
 target_link_libraries(inq_audio PUBLIC inq_vfs inq_fmt inq_core m PRIVATE inq_sdl2)
 if(TARGET inq_vorbisfile)

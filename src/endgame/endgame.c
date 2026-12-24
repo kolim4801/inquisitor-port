@@ -456,9 +456,96 @@ bool inq_eternal_warrant_claim(struct inq_eternal_state *st)
     if (st->active_warrant.uber_key_index < INQ_UBER_TRIAL_COUNT &&
         st->uber_keys[st->active_warrant.uber_key_index] < UINT8_MAX)
         ++st->uber_keys[st->active_warrant.uber_key_index];
+    unsigned seal = st->active_warrant.serial % INQ_SEAL_COUNT;
+    unsigned sum = st->seal_counts[seal] + 1u + (st->active_warrant.serial & 1u);
+    st->seal_counts[seal] = (uint16_t)(sum > UINT16_MAX ? UINT16_MAX : sum);
     ++st->warrants_completed;
     st->has_active_warrant = false;
     return true;
+}
+
+bool inq_eternal_grant_seal(struct inq_eternal_state *st, enum inq_seal_id seal, uint16_t count)
+{
+    if (!st || (unsigned)seal >= INQ_SEAL_COUNT || count == 0u ||
+        count > UINT16_MAX - st->seal_counts[seal]) return false;
+    st->seal_counts[seal] += count;
+    return true;
+}
+
+void inq_eternal_record_bestiary_kill(struct inq_eternal_state *st, const char *name, bool is_boss)
+{
+    if (!st || !name || !*name || strlen(name) >= sizeof st->bestiary[0].name ||
+        st->bestiary_count > 64u) return;
+    for (uint32_t i = 0; i < st->bestiary_count; ++i) {
+        if (strcmp(st->bestiary[i].name, name) == 0) {
+            if (st->bestiary[i].kills < UINT32_MAX) ++st->bestiary[i].kills;
+            st->bestiary[i].is_boss |= is_boss;
+            return;
+        }
+    }
+    if (st->bestiary_count == 64u) return;
+    struct inq_bestiary_entry *entry = &st->bestiary[st->bestiary_count++];
+    memset(entry, 0, sizeof *entry);
+    memcpy(entry->name, name, strlen(name) + 1u);
+    entry->kills = 1u;
+    entry->is_boss = is_boss;
+}
+
+bool inq_eternal_equip_from_stash(struct inq_eternal_state *st, struct inq_eternal_vault *vault, size_t stash_slot)
+{
+    if (!st || !vault || st->fallen) return false;
+    if (stash_slot >= INQ_ETERNAL_STASH_CAP || !vault->stash_occupied[stash_slot]) return false;
+    struct inq_eternal_item item = vault->stash[stash_slot];
+    unsigned slot = item.item_slot;
+    if (slot >= INQ_ESLOT_COUNT || st->char_level < item.req_level) return false;
+    if (st->equipped_valid[slot]) vault->stash[stash_slot] = st->equipped[slot];
+    else { memset(&vault->stash[stash_slot], 0, sizeof item); vault->stash_occupied[stash_slot] = false; }
+    st->equipped[slot] = item;
+    st->equipped_valid[slot] = true;
+    return true;
+}
+
+bool inq_eternal_unequip_to_stash(struct inq_eternal_state *st, struct inq_eternal_vault *vault, enum inq_eternal_slot slot)
+{
+    if (!st || !vault || st->fallen) return false;
+    if ((unsigned)slot >= INQ_ESLOT_COUNT || !st->equipped_valid[slot]) return false;
+    size_t i = 0;
+    while (i < INQ_ETERNAL_STASH_CAP && vault->stash_occupied[i]) ++i;
+    if (i == INQ_ETERNAL_STASH_CAP) return false;
+    vault->stash[i] = st->equipped[slot];
+    vault->stash_occupied[i] = true;
+    memset(&st->equipped[slot], 0, sizeof st->equipped[slot]);
+    st->equipped_valid[slot] = false;
+    return true;
+}
+
+static int32_t clamp_gear_bonus(int64_t value, int32_t min)
+{
+    return value < min ? min : value > INT32_MAX ? INT32_MAX : (int32_t)value;
+}
+
+void inq_eternal_calc_gear_bonuses(const struct inq_eternal_state *st, int32_t *out_power, int32_t *out_mf, int32_t *out_hp_bonus, int32_t out_resists[INQ_SCHOOL_COUNT], struct inq_set_bonus_summary *out_sets)
+{
+    int64_t power = 0, mf = 0, hp_bonus = 0, resists[INQ_SCHOOL_COUNT] = {0};
+    struct inq_eternal_item items[INQ_ESLOT_COUNT];
+    size_t count = 0;
+    struct inq_set_bonus_summary sets;
+    if (st) for (unsigned i = 0; i < INQ_ESLOT_COUNT; ++i) if (st->equipped_valid[i]) {
+        const struct inq_eternal_item *it = &st->equipped[i];
+        items[count++] = *it;
+        power += it->power;
+        mf += it->mf_bonus;
+        for (unsigned s = 0; s < INQ_SCHOOL_COUNT; ++s) resists[s] += it->resist_bonus[s];
+    }
+    inq_eternal_eval_set_bonuses(items, count, &sets);
+    power += sets.bonus_power;
+    mf += sets.bonus_mf_pct;
+    for (unsigned s = 0; s < INQ_SCHOOL_COUNT; ++s) resists[s] += sets.bonus_all_resist;
+    if (out_power) *out_power = clamp_gear_bonus(power, 0);
+    if (out_mf) *out_mf = clamp_gear_bonus(mf, 0);
+    if (out_hp_bonus) *out_hp_bonus = clamp_gear_bonus(hp_bonus, 0);
+    if (out_resists) for (unsigned s = 0; s < INQ_SCHOOL_COUNT; ++s) out_resists[s] = clamp_gear_bonus(resists[s], INT32_MIN);
+    if (out_sets) *out_sets = sets;
 }
 
 bool inq_eternal_generate_catacomb_floor(uint64_t seed, uint32_t depth,
@@ -566,7 +653,12 @@ bool inq_eternal_roll_loot(struct inq_eternal_state *st, int32_t mlvl, bool is_b
     struct inq_rng rng;
     inq_rng_seed_stream(&rng, lseed, INQ_RNG_LOOT);
 
-    uint32_t eff_mf = inq_eternal_effective_mf(st->magic_find_pct);
+    int32_t gear_mf;
+    inq_eternal_calc_gear_bonuses(st, NULL, &gear_mf, NULL, NULL, NULL);
+    int64_t raw_mf = (int64_t)st->magic_find_pct + gear_mf +
+                     5 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_FORTUNE];
+    uint32_t eff_mf = inq_eternal_effective_mf(raw_mf < 0 ? 0u :
+                                                raw_mf > UINT32_MAX ? UINT32_MAX : (uint32_t)raw_mf);
     uint32_t roll = inq_rng_range_u32(&rng, 1000u);
     uint32_t relic_chance = (is_boss ? 110u : 25u) + eff_mf / 2u;
     uint32_t set_chance = (is_boss ? 140u : 45u) + eff_mf / 2u;
@@ -875,6 +967,7 @@ void inq_eternal_state_init(struct inq_eternal_state *st, uint64_t seed,
     if (!st)
         return;
     memset(st, 0, sizeof *st);
+    for (unsigned i = 0; i < 3u; ++i) st->uber_boss_idx[i] = -1;
     st->seed = seed;
     st->tier = (unsigned)tier < INQ_ETERNAL_TIER_COUNT ? tier : INQ_ETERNAL_PENITENT;
     st->players = (players >= 1u && players <= 8u) ? players : 1u;
@@ -1244,6 +1337,8 @@ uint64_t inq_eternal_digest(const struct inq_eternal_state *st)
     inq_hash64_u64_le(&h, st->rotation_epoch);
     inq_hash64_u32_le(&h, st->deepest_catacomb);
     inq_hash64_u32_le(&h, st->warrants_completed);
+    inq_hash64_u32_le(&h, st->ng_plus_last_warrants);
+    inq_hash64_u32_le(&h, st->ng_plus_last_catacomb);
     for (unsigned i = 0u; i < INQ_UBER_TRIAL_COUNT; ++i)
         inq_hash64_u32_le(&h, st->uber_keys[i]);
     inq_hash64_u32_le(&h, st->uber_trials_unlocked);
@@ -1270,6 +1365,38 @@ uint64_t inq_eternal_digest(const struct inq_eternal_state *st)
         inq_hash64_u32_le(&h, w->reward_prestige_xp);
         inq_hash64_u32_le(&h, w->uber_key_index);
     }
+    for (unsigned i = 0; i < INQ_ESLOT_COUNT; ++i) {
+        inq_hash64_u32_le(&h, st->equipped_valid[i]);
+        if (st->equipped_valid[i]) hash_item(&h, &st->equipped[i]);
+    }
+    for (unsigned i = 0; i < INQ_SEAL_COUNT; ++i) inq_hash64_u32_le(&h, st->seal_counts[i]);
+    inq_hash64_u32_le(&h, st->catacomb_active);
+    inq_hash64_u32_le(&h, st->catacomb_depth);
+    inq_hash64_u32_le(&h, st->catacomb_kills_req);
+    inq_hash64_u32_le(&h, st->catacomb_kills_done);
+    inq_hash64_bytes(&h, st->return_level, sizeof st->return_level);
+    inq_hash64_u32_le(&h, (uint32_t)st->return_x);
+    inq_hash64_u32_le(&h, (uint32_t)st->return_y);
+    inq_hash64_u32_le(&h, st->uber_active);
+    inq_hash64_bytes(&h, st->uber_level, sizeof st->uber_level);
+    inq_hash64_u32_le(&h, (uint32_t)st->uber_trial_active);
+    inq_hash64_u32_le(&h, st->uber_bosses_left);
+    for (unsigned i = 0; i < 3u; ++i) inq_hash64_u32_le(&h, (uint32_t)(int32_t)st->uber_boss_idx[i]);
+    inq_hash64_u32_le(&h, st->crucible_active);
+    inq_hash64_u32_le(&h, st->crucible_wave);
+    for (unsigned i = 0; i < INQ_ETERNAL_CLASS_COUNT; ++i) inq_hash64_u32_le(&h, st->crucible_best_wave[i]);
+    inq_hash64_u32_le(&h, st->crucible_wave_kills_left);
+    inq_hash64_u32_le(&h, st->crucible_buff_mask);
+    inq_hash64_u32_le(&h, st->ng_plus_cycle);
+    inq_hash64_u32_le(&h, st->respec_count);
+    inq_hash64_u32_le(&h, st->bestiary_count);
+    for (uint32_t i = 0; i < st->bestiary_count && i < 64u; ++i) {
+        inq_hash64_bytes(&h, st->bestiary[i].name, sizeof st->bestiary[i].name);
+        inq_hash64_u32_le(&h, st->bestiary[i].kills);
+        inq_hash64_u32_le(&h, st->bestiary[i].is_boss);
+    }
+    if (st->saved_bonus_hp) inq_hash64_u32_le(&h, (uint32_t)st->saved_bonus_hp);
+    if (st->catacomb_level[0]) inq_hash64_bytes(&h, st->catacomb_level, sizeof st->catacomb_level);
     return inq_hash64_finish(&h);
 }
 
@@ -1520,12 +1647,13 @@ bool inq_eternal_state_encode(const struct inq_eternal_state *st,
                               uint8_t **out_buf, size_t *out_len)
 {
     if (!st || !out_buf || !out_len || (unsigned)st->tier >= INQ_ETERNAL_TIER_COUNT ||
-        st->players < 1u || st->players > 8u || st->hero_id == 0u)
+        st->players < 1u || st->players > 8u || st->hero_id == 0u ||
+        st->bestiary_count > 64u || (unsigned)st->uber_trial_active >= INQ_UBER_TRIAL_COUNT)
         return false;
 
     struct bin_writer bw = { 0 };
     bw_u32(&bw, INQ_ENDGAME_STATE_MAGIC);
-    bw_u16(&bw, INQ_ENDGAME_CODEC_VER);
+    bw_u16(&bw, 2u);
     bw_u64(&bw, st->seed);
     bw_u64(&bw, st->hero_id);
     bw_u8(&bw, (uint8_t)st->tier);
@@ -1568,6 +1696,41 @@ bool inq_eternal_state_encode(const struct inq_eternal_state *st,
     bw_u32(&bw, st->active_warrant.reward_prestige_xp);
     bw_u8(&bw, st->active_warrant.uber_key_index);
 
+    for (unsigned i = 0; i < INQ_ESLOT_COUNT; ++i) {
+        bw_u8(&bw, st->equipped_valid[i]);
+        bw_item(&bw, &st->equipped[i]);
+    }
+    for (unsigned i = 0; i < INQ_SEAL_COUNT; ++i) bw_u16(&bw, st->seal_counts[i]);
+    bw_u8(&bw, st->catacomb_active);
+    bw_u32(&bw, st->catacomb_depth);
+    bw_u16(&bw, st->catacomb_kills_req);
+    bw_u16(&bw, st->catacomb_kills_done);
+    bw_cstr(&bw, st->return_level, sizeof st->return_level);
+    bw_u32(&bw, (uint32_t)st->return_x);
+    bw_u32(&bw, (uint32_t)st->return_y);
+    bw_u8(&bw, st->uber_active);
+    bw_cstr(&bw, st->uber_level, sizeof st->uber_level);
+    bw_u8(&bw, (uint8_t)st->uber_trial_active);
+    bw_u16(&bw, st->uber_bosses_left);
+    for (unsigned i = 0; i < 3u; ++i) bw_u16(&bw, (uint16_t)st->uber_boss_idx[i]);
+    bw_u8(&bw, st->crucible_active);
+    bw_u32(&bw, st->crucible_wave);
+    for (unsigned i = 0; i < INQ_ETERNAL_CLASS_COUNT; ++i) bw_u32(&bw, st->crucible_best_wave[i]);
+    bw_u16(&bw, st->crucible_wave_kills_left);
+    bw_u8(&bw, st->crucible_buff_mask);
+    bw_u32(&bw, st->ng_plus_cycle);
+    bw_u32(&bw, st->respec_count);
+    bw_u32(&bw, st->bestiary_count);
+    for (unsigned i = 0; i < 64u; ++i) {
+        bw_cstr(&bw, st->bestiary[i].name, sizeof st->bestiary[i].name);
+        bw_u32(&bw, st->bestiary[i].kills);
+        bw_u8(&bw, st->bestiary[i].is_boss);
+    }
+
+    bw_u32(&bw, (uint32_t)st->saved_bonus_hp);
+    bw_cstr(&bw, st->catacomb_level, sizeof st->catacomb_level);
+    bw_u32(&bw, st->ng_plus_last_warrants);
+    bw_u32(&bw, st->ng_plus_last_catacomb);
     return bw_finish_checksum(&bw, out_buf, out_len);
 }
 
@@ -1577,11 +1740,15 @@ bool inq_eternal_state_decode(const uint8_t *buf, size_t len,
     if (!buf || !out_st || len < 16u)
         return false;
     struct bin_reader br = { buf, len, 0u, false };
-    if (br_u32(&br) != INQ_ENDGAME_STATE_MAGIC || br_u16(&br) != INQ_ENDGAME_CODEC_VER)
+    if (br_u32(&br) != INQ_ENDGAME_STATE_MAGIC)
+        return false;
+    uint16_t version = br_u16(&br);
+    if (version != 1u && version != 2u)
         return false;
 
     struct inq_eternal_state tmp;
     memset(&tmp, 0, sizeof tmp);
+    for (unsigned i = 0; i < 3u; ++i) tmp.uber_boss_idx[i] = -1;
     tmp.seed = br_u64(&br);
     tmp.hero_id = br_u64(&br);
     tmp.tier = (enum inq_eternal_tier)br_u8(&br);
@@ -1624,6 +1791,58 @@ bool inq_eternal_state_decode(const uint8_t *buf, size_t len,
     tmp.active_warrant.reward_prestige_xp = br_u32(&br);
     tmp.active_warrant.uber_key_index = br_u8(&br);
 
+    if (version == 2u) {
+        for (unsigned i = 0; i < INQ_ESLOT_COUNT; ++i) {
+            uint8_t valid = br_u8(&br);
+            if (valid > 1u || !br_item(&br, &tmp.equipped[i]) ||
+                (valid && tmp.equipped[i].item_slot != i)) return false;
+            tmp.equipped_valid[i] = valid != 0u;
+        }
+        for (unsigned i = 0; i < INQ_SEAL_COUNT; ++i) tmp.seal_counts[i] = br_u16(&br);
+        uint8_t cat = br_u8(&br);
+        tmp.catacomb_depth = br_u32(&br);
+        tmp.catacomb_kills_req = br_u16(&br);
+        tmp.catacomb_kills_done = br_u16(&br);
+        br_cstr(&br, tmp.return_level, sizeof tmp.return_level);
+        tmp.return_x = (int32_t)br_u32(&br);
+        tmp.return_y = (int32_t)br_u32(&br);
+        uint8_t uber = br_u8(&br);
+        br_cstr(&br, tmp.uber_level, sizeof tmp.uber_level);
+        tmp.uber_trial_active = (enum inq_uber_trial_id)br_u8(&br);
+        tmp.uber_bosses_left = br_u16(&br);
+        for (unsigned i = 0; i < 3u; ++i) tmp.uber_boss_idx[i] = (int16_t)br_u16(&br);
+        uint8_t crucible = br_u8(&br);
+        tmp.crucible_wave = br_u32(&br);
+        for (unsigned i = 0; i < INQ_ETERNAL_CLASS_COUNT; ++i) tmp.crucible_best_wave[i] = br_u32(&br);
+        tmp.crucible_wave_kills_left = br_u16(&br);
+        tmp.crucible_buff_mask = br_u8(&br);
+        tmp.ng_plus_cycle = br_u32(&br);
+        tmp.respec_count = br_u32(&br);
+        tmp.bestiary_count = br_u32(&br);
+        if (cat > 1u || uber > 1u || crucible > 1u ||
+            (unsigned)tmp.uber_trial_active >= INQ_UBER_TRIAL_COUNT || tmp.bestiary_count > 64u)
+            return false;
+        tmp.catacomb_active = cat != 0u;
+        tmp.uber_active = uber != 0u;
+        tmp.crucible_active = crucible != 0u;
+        for (unsigned i = 0; i < 64u; ++i) {
+            br_cstr(&br, tmp.bestiary[i].name, sizeof tmp.bestiary[i].name);
+            tmp.bestiary[i].kills = br_u32(&br);
+            uint8_t boss = br_u8(&br);
+            if (boss > 1u) return false;
+            tmp.bestiary[i].is_boss = boss != 0u;
+        }
+        if (!br.err && br.len - br.pos != 8u) {
+            tmp.saved_bonus_hp = (int32_t)br_u32(&br);
+            br_cstr(&br, tmp.catacomb_level, sizeof tmp.catacomb_level);
+            if (tmp.saved_bonus_hp < 0) return false;
+            if (!br.err && br.len - br.pos != 8u) {
+                tmp.ng_plus_last_warrants = br_u32(&br);
+                tmp.ng_plus_last_catacomb = br_u32(&br);
+            }
+        }
+    }
+
     if (!verify_trailing_checksum(&br))
         return false;
     if ((unsigned)tmp.tier >= INQ_ETERNAL_TIER_COUNT ||
@@ -1635,8 +1854,8 @@ bool inq_eternal_state_decode(const uint8_t *buf, size_t len,
     return true;
 }
 
-/* Three decimal digits bound the bridge to 1000 little-endian words. */
-enum { INQ_ETERNAL_WORLD_BYTES = 4000u, INQ_ETERNAL_WORLD_WORDS = 1000u };
+/* Word names use at least three decimal digits; larger indices use four. */
+enum { INQ_ETERNAL_WORLD_BYTES = 8192u, INQ_ETERNAL_WORLD_WORDS = INQ_ETERNAL_WORLD_BYTES / 4u };
 
 _Static_assert(INQ_WORLD_MAX_NPCS == 256u, "Eternal runtime must cover every world NPC");
 
@@ -1670,7 +1889,7 @@ bool inq_eternal_world_store(struct inq_world *w, const struct inq_eternal_state
         kept += !ascii_ci_eq(w->script_flags[i].scope, "$eternal");
     size_t words = (len + 3u) / 4u;
     size_t needed = words + 1u;
-    if (kept > INQ_WORLD_SAVE_MAX_RECORDS - needed) {
+    if (needed > INQ_WORLD_SAVE_MAX_RECORDS || kept > INQ_WORLD_SAVE_MAX_RECORDS - needed) {
         free(buf);
         return false;
     }
@@ -1706,14 +1925,30 @@ bool inq_eternal_world_store(struct inq_world *w, const struct inq_eternal_state
     return true;
 }
 
-bool inq_eternal_world_begin_save(struct inq_world *w, const struct inq_eternal_state *st,
+bool inq_eternal_world_begin_save(struct inq_world *w, struct inq_eternal_state *st,
                                    const struct inq_eternal_runtime *rt,
                                    struct inq_eternal_save_guard *out_guard)
 {
     if (out_guard)
         memset(out_guard, 0, sizeof *out_guard);
-    if (!w || !st || !out_guard || !inq_eternal_world_store(w, st))
+    if (!w || !st || !out_guard)
         return false;
+    int64_t base_hp = (int64_t)w->max_hp - w->eternal_applied_hp;
+    int32_t unbonused_max = base_hp < 1 ? 1 : (base_hp > INT32_MAX ? INT32_MAX : (int32_t)base_hp);
+    st->saved_bonus_hp = w->hp > unbonused_max ? w->hp - unbonused_max : 0;
+    if (!inq_eternal_world_store(w, st)) return false;
+    if (w->eternal_applied_hp != 0) {
+        out_guard->player_hp = w->hp;
+        out_guard->player_max_hp = w->max_hp;
+        out_guard->has_player_hp = true;
+        w->max_hp = unbonused_max;
+        if (w->hp > w->max_hp) w->hp = w->max_hp;
+    }
+    for (size_t i = 0u; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
+        out_guard->affix_mask[i] = w->npcs[i].eternal_affix_mask;
+        w->npcs[i].eternal_affix_mask = 0u;
+    }
+    out_guard->active = true;
     if (rt && rt->active && rt->scaled_level_gen == w->level_gen) {
         for (size_t i = 0u; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
             struct inq_world_npc *npc = &w->npcs[i];
@@ -1746,7 +1981,12 @@ void inq_eternal_world_end_save(struct inq_world *w,
 {
     if (!w || !guard || !guard->active)
         return;
+    if (guard->has_player_hp) {
+        w->max_hp = guard->player_max_hp;
+        w->hp = guard->player_hp;
+    }
     for (size_t i = 0u; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
+        w->npcs[i].eternal_affix_mask = guard->affix_mask[i];
         if (!guard->saved[i])
             continue;
         struct inq_world_npc *npc = &w->npcs[i];
@@ -1794,13 +2034,16 @@ bool inq_eternal_world_load(const struct inq_world *w, struct inq_eternal_state 
             continue;
         }
         const char *name = flag->name;
-        if (strlen(name) != 4u || (name[0] != 'w' && name[0] != 'W') ||
-            name[1] < '0' || name[1] > '9' || name[2] < '0' || name[2] > '9' ||
-            name[3] < '0' || name[3] > '9')
+        size_t name_len = strlen(name);
+        if ((name_len != 4u && name_len != 5u) || (name[0] != 'w' && name[0] != 'W'))
             return false;
-        unsigned idx = (unsigned)(name[1] - '0') * 100u +
-                       (unsigned)(name[2] - '0') * 10u + (unsigned)(name[3] - '0');
-        if (seen[idx])
+        unsigned idx = 0u;
+        for (size_t j = 1u; j < name_len; ++j) {
+            if (name[j] < '0' || name[j] > '9')
+                return false;
+            idx = idx * 10u + (unsigned)(name[j] - '0');
+        }
+        if (idx >= INQ_ETERNAL_WORLD_WORDS || seen[idx])
             return false;
         seen[idx] = true;
         ++words;
@@ -1840,20 +2083,107 @@ static bool eternal_world_is_heresy(const struct inq_world *w,
            ascii_ci_eq(zone.level_name, w->level_name);
 }
 
-bool inq_eternal_world_apply_scaling(struct inq_world *w, const struct inq_eternal_state *st,
+static void sync_world_eternal_bonuses(struct inq_world *w, struct inq_eternal_state *st)
+{
+    int32_t power, mf, hp, resists[INQ_SCHOOL_COUNT];
+    struct inq_set_bonus_summary sets;
+    struct inq_heresy_zone zone;
+    inq_eternal_calc_gear_bonuses(st, &power, &mf, &hp, resists, &sets);
+    int64_t p = (int64_t)power + 3 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_MIGHT];
+    int64_t armor = 4 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_WARDING];
+    int64_t health = (int64_t)hp + 12 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_VITALITY];
+    int64_t find = (int64_t)mf + 5 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_FORTUNE];
+    for (unsigned i = 0; i < INQ_SCHOOL_COUNT; ++i)
+        w->eternal_bonus_resists[i] = resists[i];
+    w->eternal_crucible_buff_mask = st->crucible_active ? st->crucible_buff_mask : 0u;
+    w->eternal_bonus_power = mul_pct_clamp_i32(p, (w->eternal_crucible_buff_mask & 1u) ? 125u : 100u);
+    w->eternal_bonus_armor = mul_pct_clamp_i32(armor, (w->eternal_crucible_buff_mask & 2u) ? 125u : 100u);
+    w->eternal_bonus_hp = mul_pct_clamp_i32(health, 100u);
+    if (w->eternal_applied_hp != 0) st->saved_bonus_hp = 0;
+    if (w->eternal_bonus_hp != 0 || w->eternal_applied_hp != 0) {
+        int64_t max_hp = (int64_t)w->max_hp + w->eternal_bonus_hp - w->eternal_applied_hp;
+        int32_t clamped_max = max_hp < 1 ? 1 : max_hp > INT32_MAX ? INT32_MAX : (int32_t)max_hp;
+        int64_t applied = (int64_t)clamped_max - ((int64_t)w->max_hp - w->eternal_applied_hp);
+        w->max_hp = clamped_max;
+        if (w->eternal_applied_hp == 0 && st->saved_bonus_hp > 0) {
+            int64_t restored_hp = (int64_t)w->hp + st->saved_bonus_hp;
+            w->hp = restored_hp > w->max_hp ? w->max_hp : (int32_t)restored_hp;
+            st->saved_bonus_hp = 0;
+        }
+        if (w->hp > w->max_hp) w->hp = w->max_hp;
+        w->eternal_applied_hp = applied < 0 ? 0 : applied > INT32_MAX ? INT32_MAX : (int32_t)applied;
+    }
+    w->eternal_bonus_mf_pct = find <= 0 ? 0u : (find > UINT32_MAX ? UINT32_MAX : (uint32_t)find);
+    w->eternal_heresy_active = eternal_world_is_heresy(w, st);
+    w->eternal_heresy_mutators = inq_eternal_active_heresy_zone(st->seed, st->rotation_epoch, st->tier, &zone)
+        ? zone.mutator_mask : 0u;
+}
+
+static bool eternal_is_uber_boss(const struct inq_eternal_state *st, size_t index)
+{
+    for (unsigned k = 0; k < 3u; ++k)
+        if (st->uber_boss_idx[k] >= 0 && (size_t)st->uber_boss_idx[k] == index) return true;
+    return false;
+}
+
+static bool eternal_cancel_departed(struct inq_world *w, struct inq_eternal_state *st,
+                                    const struct inq_eternal_runtime *rt)
+{
+    bool changed = false;
+    if (st->catacomb_active && st->catacomb_level[0] &&
+        !ascii_ci_eq(w->level_name, st->catacomb_level)) {
+        st->catacomb_active = false;
+        st->catacomb_kills_req = st->catacomb_kills_done = 0;
+        st->catacomb_level[0] = '\0';
+        changed = true;
+    }
+    if (st->uber_active && st->uber_level[0] && !ascii_ci_eq(w->level_name, st->uber_level)) {
+        st->uber_active = false;
+        st->uber_bosses_left = 0;
+        for (unsigned i = 0; i < 3u; ++i) st->uber_boss_idx[i] = -1;
+        st->uber_level[0] = '\0';
+        changed = true;
+    }
+    if (st->crucible_active && rt && rt->scaled_level_gen != 0 &&
+        w->level_gen != rt->scaled_level_gen) {
+        st->crucible_active = false;
+        st->crucible_buff_mask = 0u;
+        st->crucible_wave_kills_left = 0u;
+        changed = true;
+    }
+    return !changed || inq_eternal_world_store(w, st);
+}
+
+bool inq_eternal_world_apply_scaling(struct inq_world *w, struct inq_eternal_state *st,
                                      struct inq_eternal_runtime *rt)
 {
     if (!eternal_world_params_valid(w, st, rt))
         return false;
+    if (!eternal_cancel_departed(w, st, rt)) return false;
+    sync_world_eternal_bonuses(w, st);
     if (!rt->active || rt->scaled_level_gen != w->level_gen) {
         memset(rt->base_valid, 0, sizeof rt->base_valid);
         memset(rt->was_dead, 0, sizeof rt->was_dead);
     }
     bool heresy = eternal_world_is_heresy(w, st);
+    uint32_t effective_depth = st->catacomb_active ? st->catacomb_depth :
+        (st->crucible_active ? st->crucible_wave : 0u);
     for (size_t i = 0u; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
         struct inq_world_npc *npc = &w->npcs[i];
-        if (!npc->hostile || inq_world_is_party_member(w, i))
+        if (!npc->hostile || inq_world_is_party_member(w, i)) {
+            npc->eternal_affix_mask = 0u;
             continue;
+        }
+        bool boss = st->has_active_warrant && st->active_warrant.boss_name[0] &&
+            (ascii_ci_eq(npc->vis_name, st->active_warrant.boss_name) ||
+             ascii_ci_eq(npc->id, st->active_warrant.boss_name));
+        uint8_t uber_mark = st->uber_active && !npc->dead && eternal_is_uber_boss(st, i) ? 0x80u : 0u;
+        if (!npc->dead)
+            npc->eternal_affix_mask = (heresy || st->catacomb_active || st->crucible_active) &&
+                (i % 4u == 0u || boss) ? w->eternal_heresy_mutators : 0u;
+        if (st->uber_active)
+            npc->eternal_affix_mask = uber_mark ?
+                (uint8_t)(uber_mark | INQ_MUT_CURSED_GROUND | INQ_MUT_UNHOLY_AURA | INQ_MUT_BLOOD_MOON) : 0u;
         if (!rt->base_valid[i]) {
             rt->base_valid[i] = true;
             rt->base_hp[i] = npc->hp;
@@ -1867,10 +2197,17 @@ bool inq_eternal_world_apply_scaling(struct inq_world *w, const struct inq_etern
             continue;
         int32_t max_hp, attack_min, attack_max, xp;
         inq_eternal_scale_monster(rt->base_max_hp[i], rt->base_attack_min[i],
-                                  rt->base_exp_gain[i], st->tier, st->players, 0u, heresy,
+                                  rt->base_exp_gain[i], st->tier, st->players,
+                                  effective_depth, heresy,
                                   &max_hp, &attack_min, &xp);
         inq_eternal_scale_monster(0, rt->base_attack_max[i], 0, st->tier, st->players,
-                                  0u, heresy, NULL, &attack_max, NULL);
+                                  effective_depth, heresy, NULL, &attack_max, NULL);
+        if (npc->eternal_affix_mask & INQ_MUT_UNHOLY_AURA)
+            max_hp = mul_pct_clamp_i32(max_hp, 130u);
+        if (npc->eternal_affix_mask & INQ_MUT_BLOOD_MOON) {
+            attack_min = mul_pct_clamp_i32(attack_min, 125u);
+            attack_max = mul_pct_clamp_i32(attack_max, 125u);
+        }
         if (max_hp < 1)
             max_hp = 1;
         int64_t hp = npc->max_hp > 0
@@ -1883,6 +2220,7 @@ bool inq_eternal_world_apply_scaling(struct inq_world *w, const struct inq_etern
     }
     rt->active = true;
     rt->scaled_level_gen = w->level_gen;
+    rt->scaled_depth = effective_depth;
     rt->scaled_tier = (int8_t)st->tier;
     rt->scaled_players = st->players;
     rt->scaled_heresy = heresy;
@@ -1902,12 +2240,29 @@ bool inq_eternal_world_sync_tick(struct inq_world *w, struct inq_eternal_state *
                    vault->fallen_hero_count > INQ_ETERNAL_FALLEN_CAP ||
                    vault->watermark_count > INQ_ETERNAL_WATERMARK_CAP)))
         return false;
+    if (!eternal_cancel_departed(w, st, rt)) return false;
+    uint8_t old_mutators = w->eternal_heresy_mutators;
+    sync_world_eternal_bonuses(w, st);
+    uint32_t current_effective_depth = st->catacomb_active ? st->catacomb_depth :
+        (st->crucible_active ? st->crucible_wave : 0u);
     bool rescale = !rt->active || rt->scaled_level_gen != w->level_gen ||
+                   rt->scaled_depth != current_effective_depth ||
                    rt->scaled_tier != (int8_t)st->tier || rt->scaled_players != st->players ||
-                   rt->scaled_heresy != eternal_world_is_heresy(w, st);
+                   rt->scaled_heresy != w->eternal_heresy_active || old_mutators != w->eternal_heresy_mutators;
     for (size_t i = 0u; !rescale && i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
-        if (w->npcs[i].hostile && !inq_world_is_party_member(w, i) && !rt->base_valid[i])
-            rescale = true;
+        const struct inq_world_npc *npc = &w->npcs[i];
+        if (npc->hostile && !inq_world_is_party_member(w, i)) {
+            bool boss = st->has_active_warrant && st->active_warrant.boss_name[0] &&
+                (ascii_ci_eq(npc->vis_name, st->active_warrant.boss_name) ||
+                 ascii_ci_eq(npc->id, st->active_warrant.boss_name));
+            uint8_t mask = (w->eternal_heresy_active || st->catacomb_active || st->crucible_active) &&
+                (i % 4u == 0u || boss) ? w->eternal_heresy_mutators : 0u;
+            if (st->uber_active)
+                mask = eternal_is_uber_boss(st, i) ?
+                    (uint8_t)(0x80u | INQ_MUT_CURSED_GROUND | INQ_MUT_UNHOLY_AURA | INQ_MUT_BLOOD_MOON) : 0u;
+            if (!rt->base_valid[i] || (!npc->dead && npc->eternal_affix_mask != mask))
+                rescale = true;
+        }
     }
     if (rescale && !inq_eternal_world_apply_scaling(w, st, rt))
         return false;
@@ -1938,6 +2293,7 @@ bool inq_eternal_world_sync_tick(struct inq_world *w, struct inq_eternal_state *
     }
     if (st->fallen)
         return true;
+    bool killed = false;
     for (size_t i = 0u; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
         const struct inq_world_npc *npc = &w->npcs[i];
         if (!npc->hostile || inq_world_is_party_member(w, i))
@@ -1949,6 +2305,21 @@ bool inq_eternal_world_sync_tick(struct inq_world *w, struct inq_eternal_state *
         if (rt->was_dead[i])
             continue;
         rt->was_dead[i] = true;
+        killed = true;
+        bool boss = st->has_active_warrant && st->active_warrant.boss_name[0] &&
+                    (ascii_ci_eq(npc->vis_name, st->active_warrant.boss_name) ||
+                     ascii_ci_eq(npc->id, st->active_warrant.boss_name));
+        bool champion = npc->eternal_affix_mask != 0u;
+        inq_eternal_record_bestiary_kill(st, npc->vis_name[0] ? npc->vis_name : npc->id, boss || champion);
+        if (st->catacomb_active && st->catacomb_kills_done < st->catacomb_kills_req)
+            ++st->catacomb_kills_done;
+        if (st->crucible_active && st->crucible_wave_kills_left) {
+            --st->crucible_wave_kills_left;
+            unsigned cls = st->player_class % INQ_ETERNAL_CLASS_COUNT;
+            if (!st->crucible_wave_kills_left && st->crucible_wave > st->crucible_best_wave[cls])
+                st->crucible_best_wave[cls] = st->crucible_wave;
+        }
+        if (boss || champion) (void)inq_eternal_grant_seal(st, (enum inq_seal_id)(st->total_kills % INQ_SEAL_COUNT), 1u);
         /* record_kill also counts total kills; never count a transition twice. */
         if (!st->has_active_warrant)
             (void)inq_eternal_generate_warrant(st);
@@ -1980,6 +2351,9 @@ bool inq_eternal_world_sync_tick(struct inq_world *w, struct inq_eternal_state *
                     inq_eternal_stash_deposit(vault,
                         (uint8_t)(free_slot / INQ_ETERNAL_STASH_PAGE_SLOTS),
                         free_slot % INQ_ETERNAL_STASH_PAGE_SLOTS, &item)) {
+                    uint8_t chime = item.rarity >= INQ_RARITY_SET ? 3u :
+                        item.rarity == INQ_RARITY_RARE ? 2u : 1u;
+                    if (w->drop_chime_kind < chime) w->drop_chime_kind = chime;
                     (void)inq_eternal_grail_record(vault, &item);
                     inq_eternal_vault_record_loot_seq(vault, st->hero_id, st->loot_seq);
                     if (out_vault_dirty)
@@ -1988,6 +2362,303 @@ bool inq_eternal_world_sync_tick(struct inq_world *w, struct inq_eternal_state *
             }
         }
     }
+    if (st->catacomb_active && st->catacomb_kills_req > 0u &&
+        st->catacomb_kills_done >= st->catacomb_kills_req &&
+        st->catacomb_depth > st->deepest_catacomb &&
+        inq_eternal_complete_catacomb_floor(st, st->catacomb_depth))
+        killed = true;
+    if (st->uber_active) {
+        for (unsigned k = 0; k < 3u; ++k) {
+            int16_t index = st->uber_boss_idx[k];
+            if (index >= 0 && (size_t)index < w->npc_count &&
+                (size_t)index < INQ_WORLD_MAX_NPCS && w->npcs[index].dead) {
+                st->uber_boss_idx[k] = -1;
+                if (st->uber_bosses_left) --st->uber_bosses_left;
+                killed = true;
+            }
+        }
+        if (st->uber_bosses_left == 0u) {
+            (void)inq_eternal_complete_uber_trial(st, st->uber_trial_active, NULL);
+            st->uber_active = false;
+            if (!inq_eternal_world_apply_scaling(w, st, rt)) return false;
+            killed = true;
+        }
+    }
+    return !killed || inq_eternal_world_store(w, st);
+}
+
+static bool eternal_finish_transition(struct inq_world *w, struct inq_eternal_state *st,
+                                      struct inq_eternal_runtime *rt)
+{
+    bool stored = inq_eternal_world_store(w, st);
+    bool scaled = inq_eternal_world_apply_scaling(w, st, rt);
+    return stored && scaled;
+}
+
+static size_t eternal_count_living_hostiles(const struct inq_world *w)
+{
+    size_t hostiles = 0u;
+    for (size_t i = 0; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i)
+        if (w->npcs[i].hostile && !w->npcs[i].dead && !inq_world_is_party_member(w, i)) ++hostiles;
+    return hostiles;
+}
+
+static size_t eternal_revive_hostiles(struct inq_world *w, struct inq_eternal_runtime *rt,
+                                      bool dead_only);
+
+bool inq_eternal_enter_catacomb(struct inq_world *w, struct inq_eternal_state *st,
+                                 struct inq_eternal_runtime *rt, uint32_t depth)
+{
+    static const char *const maps[] = { "kes1a", "rcat1", "im1", "muc1", "blut1" };
+    struct inq_catacomb_floor fl;
+    if (!eternal_world_params_valid(w, st, rt) || st->fallen || !depth ||
+        (st->catacomb_active && depth > st->catacomb_depth &&
+         st->catacomb_kills_req > 0 && st->catacomb_kills_done < st->catacomb_kills_req) ||
+        (st->deepest_catacomb < UINT32_MAX && depth > st->deepest_catacomb + 1u) ||
+        !inq_eternal_generate_catacomb_floor(st->seed, depth, st->tier, &fl)) return false;
+    char return_level[sizeof st->return_level];
+    copy_cstr(return_level, sizeof return_level, w->level_name);
+    int32_t return_x = w->player_x, return_y = w->player_y;
+    struct inq_eternal_state prev_state = *st;
+    if (w->vfs && !inq_world_change_level(w, maps[(depth - 1u) % 5u], false, 0, 0, 0, 0)) return false;
+    if (w->vfs) {
+        (void)eternal_revive_hostiles(w, rt, true);
+        rt->scaled_level_gen = 0;
+    }
+    size_t hostiles = eternal_count_living_hostiles(w);
+    if (w->vfs && hostiles == 0u) {
+        (void)inq_world_change_level(w, return_level, true, return_x, return_y, 0, 0);
+        *st = prev_state;
+        (void)inq_eternal_world_store(w, st);
+        (void)inq_eternal_world_apply_scaling(w, st, rt);
+        return false;
+    }
+    if (!st->catacomb_active) {
+        copy_cstr(st->return_level, sizeof st->return_level, return_level);
+        st->return_x = return_x; st->return_y = return_y;
+    }
+    st->catacomb_active = true; st->catacomb_depth = depth;
+    copy_cstr(st->catacomb_level, sizeof st->catacomb_level, w->level_name);
+    st->uber_active = false; st->crucible_active = false;
+    st->crucible_buff_mask = 0u; st->crucible_wave_kills_left = 0u;
+    st->catacomb_kills_req = (uint16_t)(hostiles ?
+        (fl.monster_count <= hostiles ? fl.monster_count : hostiles) :
+        (fl.monster_count > 0u ? fl.monster_count : 1u));
+    st->catacomb_kills_done = 0;
+    return eternal_finish_transition(w, st, rt);
+}
+
+bool inq_eternal_exit_catacomb(struct inq_world *w, struct inq_eternal_state *st,
+                                struct inq_eternal_runtime *rt)
+{
+    if (!w || !st || !rt || !st->catacomb_active) return false;
+    if (!eternal_world_params_valid(w, st, rt)) return false;
+    struct inq_eternal_state prev_state = *st;
+    char prev_level[sizeof st->return_level];
+    copy_cstr(prev_level, sizeof prev_level, w->level_name);
+    int32_t prev_x = w->player_x, prev_y = w->player_y;
+    if (w->vfs && (!st->return_level[0] ||
+        !inq_world_change_level(w, st->return_level, true, st->return_x, st->return_y, 0, 0))) return false;
+    st->catacomb_active = false; st->catacomb_kills_req = st->catacomb_kills_done = 0;
+    st->return_level[0] = '\0'; st->return_x = 0; st->return_y = 0;
+    st->catacomb_level[0] = '\0';
+    if (eternal_finish_transition(w, st, rt)) return true;
+    if (w->vfs) (void)inq_world_change_level(w, prev_level, true, prev_x, prev_y, 0, 0);
+    *st = prev_state;
+    (void)inq_eternal_world_store(w, st);
+    (void)inq_eternal_world_apply_scaling(w, st, rt);
+    return false;
+}
+
+bool inq_eternal_enter_uber_trial(struct inq_world *w, struct inq_eternal_state *st,
+                                   struct inq_eternal_runtime *rt, enum inq_uber_trial_id trial)
+{
+    static const char *const maps[] = { "rcat1", "im1", "blut1" };
+    if (!eternal_world_params_valid(w, st, rt) || st->fallen ||
+        (unsigned)trial >= INQ_UBER_TRIAL_COUNT || !(st->uber_trials_unlocked & (1u << (unsigned)trial))) return false;
+    char prev_level[sizeof st->return_level];
+    copy_cstr(prev_level, sizeof prev_level, w->level_name);
+    int32_t prev_x = w->player_x, prev_y = w->player_y;
+    struct inq_eternal_state prev_state = *st;
+    if (w->vfs && !inq_world_change_level(w, maps[trial], false, 0, 0, 0, 0)) return false;
+    if (w->vfs) {
+        (void)eternal_revive_hostiles(w, rt, true);
+        rt->scaled_level_gen = 0;
+    }
+    size_t hostiles = eternal_count_living_hostiles(w);
+    if (hostiles == 0u) {
+        if (w->vfs) (void)inq_world_change_level(w, prev_level, true, prev_x, prev_y, 0, 0);
+        *st = prev_state;
+        (void)inq_eternal_world_store(w, st);
+        (void)inq_eternal_world_apply_scaling(w, st, rt);
+        return false;
+    }
+    uint16_t bosses = 0u;
+    for (unsigned k = 0; k < 3u; ++k) st->uber_boss_idx[k] = -1;
+    for (size_t i = 0; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
+        struct inq_world_npc *npc = &w->npcs[i];
+        npc->eternal_affix_mask = 0u;
+        if (bosses < 3u && npc->hostile && !npc->dead && !inq_world_is_party_member(w, i)) {
+            npc->eternal_affix_mask = 0x80u;
+            st->uber_boss_idx[bosses] = (int16_t)i;
+            ++bosses;
+        }
+    }
+    st->uber_active = true; st->uber_trial_active = trial; st->uber_bosses_left = bosses;
+    copy_cstr(st->uber_level, sizeof st->uber_level, w->level_name);
+    st->catacomb_active = false; st->crucible_active = false;
+    st->crucible_buff_mask = 0u; st->crucible_wave_kills_left = 0u;
+    return eternal_finish_transition(w, st, rt);
+}
+
+static size_t eternal_revive_hostiles(struct inq_world *w, struct inq_eternal_runtime *rt,
+                                      bool dead_only)
+{
+    size_t hostiles = 0;
+    for (size_t i = 0; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i) {
+        struct inq_world_npc *npc = &w->npcs[i];
+        if (!npc->hostile || inq_world_is_party_member(w, i)) continue;
+        if (dead_only && !npc->dead) continue;
+        if (npc->dead) npc->combat_state = INQ_NPC_IDLE;
+        npc->dead = false; npc->hp = npc->max_hp > 0 ? npc->max_hp : 1;
+        rt->was_dead[i] = false;
+        ++hostiles;
+    }
+    return hostiles;
+}
+
+static size_t eternal_count_hostiles(const struct inq_world *w)
+{
+    size_t count = 0u;
+    for (size_t i = 0; i < w->npc_count && i < INQ_WORLD_MAX_NPCS; ++i)
+        if (w->npcs[i].hostile && !inq_world_is_party_member(w, i)) ++count;
+    return count;
+}
+
+bool inq_eternal_start_crucible(struct inq_world *w, struct inq_eternal_state *st,
+                                 struct inq_eternal_runtime *rt)
+{
+    if (!eternal_world_params_valid(w, st, rt) || st->fallen || st->crucible_active) return false;
+    if (eternal_count_hostiles(w) == 0u) return false;
+    st->crucible_active = true; st->crucible_wave = 1;
+    if (rt->scaled_level_gen != w->level_gen) rt->active = false;
+    rt->scaled_level_gen = w->level_gen;
+    st->crucible_buff_mask = 0; st->catacomb_active = false; st->uber_active = false;
+    size_t hostiles = eternal_revive_hostiles(w, rt, false);
+    st->crucible_wave_kills_left = (uint16_t)(5u <= hostiles ? 5u : hostiles);
+    return eternal_finish_transition(w, st, rt);
+}
+
+bool inq_eternal_crucible_next_wave(struct inq_world *w, struct inq_eternal_state *st,
+                                     struct inq_eternal_runtime *rt, uint8_t shrine_choice)
+{
+    if (!eternal_world_params_valid(w, st, rt) || st->fallen || !st->crucible_active ||
+        st->crucible_wave_kills_left != 0 || shrine_choice > 3u) return false;
+    if (eternal_count_hostiles(w) == 0u) return false;
+    if (shrine_choice == 0) { w->hp = w->max_hp; w->mana = w->max_mana; }
+    else if (shrine_choice < 3) st->crucible_buff_mask |= (uint8_t)(1u << (shrine_choice - 1u));
+    else (void)inq_eternal_grant_seal(st, (enum inq_seal_id)(st->crucible_wave % INQ_SEAL_COUNT), 1);
+    unsigned cls = st->player_class % INQ_ETERNAL_CLASS_COUNT;
+    if (st->crucible_best_wave[cls] < st->crucible_wave) st->crucible_best_wave[cls] = st->crucible_wave;
+    if (st->crucible_wave < UINT32_MAX) ++st->crucible_wave;
+    uint64_t kills = 4u + (uint64_t)st->crucible_wave * 2u;
+    if (kills > UINT16_MAX) kills = UINT16_MAX;
+    size_t hostiles = eternal_revive_hostiles(w, rt, false);
+    st->crucible_wave_kills_left = (uint16_t)(kills <= hostiles ? kills : hostiles);
+    return eternal_finish_transition(w, st, rt);
+}
+
+bool inq_eternal_start_ng_plus(struct inq_world *w, struct inq_eternal_state *st,
+                                struct inq_eternal_runtime *rt)
+{
+    if (!eternal_world_params_valid(w, st, rt) || st->fallen) return false;
+    bool cycle_done = (st->warrants_completed > st->ng_plus_last_warrants) ||
+                      (st->deepest_catacomb > st->ng_plus_last_catacomb) ||
+                      (st->ng_plus_cycle == 0u && st->uber_trials_cleared != 0u);
+    if (!cycle_done) return false;
+    if (!eternal_world_flags_valid(w)) return false;
+    struct inq_eternal_state prev_state = *st;
+    struct inq_eternal_runtime prev_rt = *rt;
+    char prev_level[sizeof st->return_level];
+    copy_cstr(prev_level, sizeof prev_level, w->level_name);
+    int32_t prev_x = w->player_x, prev_y = w->player_y;
+    bool finish_failed = false;
+    struct inq_world_script_var *old_flags = w->script_flags;
+    size_t old_count = w->script_flag_count, old_cap = w->script_flag_cap;
+    struct inq_world_script_var *flags = old_count ? calloc(old_count, sizeof *flags) : NULL;
+    if (old_count && !flags) return false;
+    size_t kept = 0u;
+    for (size_t i = 0u; i < old_count; ++i) {
+        const char *scope = old_flags[i].scope;
+        if (strlen(scope) >= 8u && tolower((unsigned char)scope[0]) == '$' &&
+            tolower((unsigned char)scope[1]) == 'e' && tolower((unsigned char)scope[2]) == 't' &&
+            tolower((unsigned char)scope[3]) == 'e' && tolower((unsigned char)scope[4]) == 'r' &&
+            tolower((unsigned char)scope[5]) == 'n' && tolower((unsigned char)scope[6]) == 'a' &&
+            tolower((unsigned char)scope[7]) == 'l')
+            flags[kept++] = old_flags[i];
+    }
+    struct inq_world_level_delta *old_deltas = w->level_deltas;
+    size_t old_delta_count = w->level_delta_count, old_delta_cap = w->level_delta_cap;
+    struct inq_world_quest *old_quests = w->quests;
+    struct inq_world_note *old_notes = w->notes;
+    size_t prev_quest_count = w->quest_count, prev_quest_cap = w->quest_cap;
+    size_t prev_note_count = w->note_count, prev_note_cap = w->note_cap;
+    w->script_flags = flags; w->script_flag_count = kept; w->script_flag_cap = old_count;
+    w->level_deltas = NULL; w->level_delta_count = w->level_delta_cap = 0u;
+    w->quests = NULL; w->quest_cap = 0u;
+    w->notes = NULL; w->note_cap = 0u;
+    w->quest_count = w->note_count = 0u;
+    if (w->vfs && !inq_world_change_level(w, "hlb_mesto", false, 0, 0, 0, 0))
+        goto restore;
+    w->level_delta_count = 0u;
+    w->journal_tab = 0u; w->journal_detail_scroll = 0;
+    st->ng_plus_last_warrants = st->warrants_completed;
+    st->ng_plus_last_catacomb = st->deepest_catacomb;
+    if ((unsigned)st->tier + 1u < INQ_ETERNAL_TIER_COUNT) st->tier++;
+    if (st->ng_plus_cycle < UINT32_MAX) ++st->ng_plus_cycle;
+    st->catacomb_active = st->uber_active = st->crucible_active = st->has_active_warrant = false;
+    st->crucible_buff_mask = 0u; st->crucible_wave_kills_left = 0u;
+    if (!eternal_finish_transition(w, st, rt)) { finish_failed = true; goto restore; }
+    free(old_flags);
+    free(old_deltas);
+    free(old_quests);
+    free(old_notes);
+    return true;
+
+restore:
+    free(w->script_flags);
+    free(w->level_deltas);
+    free(w->quests);
+    free(w->notes);
+    w->script_flags = old_flags; w->script_flag_count = old_count; w->script_flag_cap = old_cap;
+    w->level_deltas = old_deltas; w->level_delta_count = old_delta_count; w->level_delta_cap = old_delta_cap;
+    w->quests = old_quests; w->quest_count = prev_quest_count; w->quest_cap = prev_quest_cap;
+    w->notes = old_notes; w->note_count = prev_note_count; w->note_cap = prev_note_cap;
+    *st = prev_state; *rt = prev_rt;
+    if (finish_failed && w->vfs != NULL && prev_level[0] != '\0' &&
+        !inq_world_change_level(w, prev_level, true, prev_x, prev_y, 0, 0))
+        fprintf(stderr, "inquisitorport: failed to restore level %s after NG+ transition\n", prev_level);
+    return false;
+}
+
+bool inq_world_respec_player(struct inq_world *w, struct inq_eternal_state *st)
+{
+    if (!w) return false;
+    int32_t base[5];
+    int32_t *stats[] = { &w->str, &w->dex, &w->con, &w->intel, &w->cha };
+    inq_world_combat_default_stats(w->player_class, &base[0], &base[1], &base[2], &base[3], &base[4]);
+    int64_t points = w->stat_points;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (*stats[i] > base[i]) { points += (int64_t)*stats[i] - base[i]; *stats[i] = base[i]; }
+    }
+    w->stat_points = points > INT32_MAX ? INT32_MAX : (int32_t)points;
+    inq_world_combat_calc_max_vitals(w->player_class, w->level, w->str, w->dex, w->con, w->intel,
+                                     &w->max_hp, NULL, &w->max_mana);
+    int64_t max_hp = (int64_t)w->max_hp + w->eternal_applied_hp;
+    w->max_hp = max_hp < 1 ? 1 : (max_hp > INT32_MAX ? INT32_MAX : (int32_t)max_hp);
+    if (w->hp > w->max_hp) w->hp = w->max_hp;
+    if (w->mana > w->max_mana) w->mana = w->max_mana;
+    if (st && st->respec_count < UINT32_MAX) ++st->respec_count;
     return true;
 }
 

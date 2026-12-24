@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -8,6 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
+#include <SDL.h>
 
 #include "audio/audio.h"
 #include "core/core.h"
@@ -23,6 +34,8 @@
 #include "ui/world_render.h"
 #include "ui/side_borders.h"
 #include "ui/frontend.h"
+#include "ui/eternal_hub.h"
+#include "ui/hud_qol.h"
 #include "video/video.h"
 
 static bool parse_tick_count(const char *s, uint64_t *out)
@@ -231,8 +244,15 @@ struct interactive_ctx {
     bool has_quicksave_eternal_vault;
     char active_save_path[800];
     struct inq_eternal_runtime eternal_rt;
+    struct inq_eternal_hub_ui eternal_hub_ui;
+    struct inq_world *qol_world;
+    struct inq_world *gpu_preupload_world;
+    uint32_t gpu_preupload_level_gen;
+    bool gpu_scene_preuploaded;
     char eternal_vault_path[800];
     bool eternal_vault_dirty;
+    bool eternal_tx_blocked;
+    bool in_hub_tx;
     bool eternal_enabled;
     uint64_t eternal_boot_seed;
     enum inq_eternal_tier cli_eternal_tier;
@@ -266,6 +286,8 @@ struct interactive_ctx {
     uint64_t last_audio_ns;
     uint32_t audio_step_seq;
     uint32_t audio_swing_seq;
+    uint64_t last_footstep_ns;
+    int32_t prev_walk_anim;
     const char *dump_frame_path;
     const char *save_file_path;
     char save_dir[512];
@@ -329,6 +351,33 @@ struct interactive_ctx {
     struct visual_snapshot pending_visual;
     bool has_pending_visual;
 };
+
+static void sync_world_presentation(struct interactive_ctx *ctx)
+{
+    if (!ctx->world) return;
+    ctx->world->camera_lookahead_enabled = ctx->cfg->camera_lookahead;
+    bool visual_qol = !ctx->dump_frame_path && !ctx->dump_presented_path;
+    ctx->world->floating_combat_text_enabled = visual_qol && ctx->cfg->floating_combat_text;
+    ctx->world->combat_feedback_enabled = visual_qol && ctx->cfg->combat_feedback_fx;
+    if (ctx->qol_world != ctx->world) {
+        ctx->qol_world = ctx->world;
+        ctx->world->loot_labels_toggle = visual_qol && ctx->cfg->loot_labels;
+        ctx->world->corner_minimap_open = visual_qol && ctx->cfg->corner_minimap;
+    }
+    ctx->world->world_subpan_enabled = inq_renderer_is_gpu_scene_active(ctx->ren) &&
+        ctx->cfg->display_filter == INQ_FILTER_LINEAR &&
+        !ctx->dump_frame_path && !ctx->dump_presented_path;
+}
+
+static void preupload_world_sprites(struct interactive_ctx *ctx)
+{
+    if (!ctx->world || !inq_renderer_is_gpu_scene_active(ctx->ren) ||
+        ctx->dump_frame_path || ctx->dump_presented_path) return;
+    inq_world_prewarm_sprites_async(ctx->world, ctx->cfg->width, ctx->cfg->height, 64u);
+    struct inq_surface_view views[2];
+    size_t count = inq_world_pump_prewarm(ctx->world, 2u, views, 2u);
+    if (count) (void)inq_renderer_preupload_sprites(ctx->ren, views, count);
+}
 
 static int32_t clamp_i32_local(int32_t v, int32_t lo, int32_t hi)
 {
@@ -749,11 +798,171 @@ static bool resolve_eternal_vault_path(struct interactive_ctx *ctx)
     return true;
 }
 
+static bool tx_path(char *out, size_t cap, const char *path, const char *suffix)
+{
+    int n = snprintf(out, cap, "%s%s", path, suffix);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static bool tx_sync_dir(const char *path)
+{
+#ifndef _WIN32
+    char dir[1024];
+    const char *slash = strrchr(path, '/');
+    size_t n = slash ? (size_t)(slash - path) : 1u;
+    if (slash == path) n = 1u;
+    if (n >= sizeof dir) return false;
+    if (slash) memcpy(dir, path, n); else dir[0] = '.';
+    dir[n] = '\0';
+    int fd = open(dir, O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    return ok;
+#else
+    (void)path;
+    return true;
+#endif
+}
+
+static bool tx_remove(const char *path)
+{
+    return remove(path) == 0 || errno == ENOENT;
+}
+
+static bool tx_replace_file(const char *src, const char *dst)
+{
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return rename(src, dst) == 0;
+#endif
+}
+
+static bool tx_parent_dir(const char *path, char *out, size_t cap)
+{
+    char dir[800];
+    const char *slash = strrchr(path, '/');
+    size_t n = slash ? (size_t)(slash - path) : 1u;
+    if (slash == path) n = 1u;
+    if (n >= sizeof dir) return false;
+    if (slash) memcpy(dir, path, n); else dir[0] = '.';
+    dir[n] = '\0';
+    return inq_platform_canonicalize_existing_dir(dir, out, cap);
+}
+
+static bool tx_valid_save_path(const struct interactive_ctx *ctx, const char *vault_path,
+                               const char *path)
+{
+    if (!path || !path[0]) return false;
+    const char *segment = path;
+    for (const unsigned char *p = (const unsigned char *)path; ; ++p) {
+        if (*p != '\0' && (*p < 32u || *p == 127u || *p == '\\')) return false;
+        if (*p == '/' || *p == '\0') {
+            if ((size_t)((const char *)p - segment) == 2u &&
+                segment[0] == '.' && segment[1] == '.') return false;
+            if (*p == '\0') {
+                if ((const char *)p == segment) return false;
+                break;
+            }
+            segment = (const char *)p + 1;
+        }
+    }
+    size_t basename_len = strlen(segment);
+    if (basename_len < 5u || strcmp(segment, ".") == 0) return false;
+    const char *ext = segment + basename_len - 5u;
+    const char *suffix = ".inqs";
+    for (size_t i = 0u; i < 5u; ++i) {
+        char c = ext[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        if (c != suffix[i]) return false;
+    }
+    char save_dir[800], allowed_dir[800];
+    if (!tx_parent_dir(path, save_dir, sizeof save_dir)) return false;
+    if (tx_parent_dir(vault_path, allowed_dir, sizeof allowed_dir) &&
+        strcmp(save_dir, allowed_dir) == 0) return true;
+    return ctx->save_file_path &&
+           tx_parent_dir(ctx->save_file_path, allowed_dir, sizeof allowed_dir) &&
+           strcmp(save_dir, allowed_dir) == 0;
+}
+
+static bool recover_eternal_tx(const struct interactive_ctx *ctx, const char *vault_path)
+{
+    char pending[832], tmp[832], bak[832], none[832], save[800];
+    if (!tx_path(pending, sizeof pending, vault_path, ".tx_pending") ||
+        !tx_path(tmp, sizeof tmp, vault_path, ".tx_tmp") ||
+        !tx_path(bak, sizeof bak, vault_path, ".tx_save_bak") ||
+        !tx_path(none, sizeof none, vault_path, ".tx_save_none")) return false;
+    FILE *f = fopen(pending, "rb");
+    if (!f) return errno == ENOENT;
+    size_t n = fread(save, 1u, sizeof save, f);
+    bool ok = n > 1u && save[n - 1u] == '\0' &&
+              memchr(save, '\0', n - 1u) == NULL && fgetc(f) == EOF && !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        fputs("inquisitorport: security error: invalid Eternal transaction record\n", stderr);
+        return false;
+    }
+    if (!tx_valid_save_path(ctx, vault_path, save)) {
+        fputs("inquisitorport: security error: invalid Eternal transaction save path\n", stderr);
+        return false;
+    }
+#ifndef _WIN32
+    const char *paths[] = {bak, none, save};
+    struct stat st;
+    for (size_t i = 0u; i < sizeof paths / sizeof paths[0]; ++i) {
+        if (lstat(paths[i], &st) == 0) {
+            if (S_ISLNK(st.st_mode) || (i == 0u && (!S_ISREG(st.st_mode) || st.st_size <= 0)))
+                return false;
+        } else if (errno != ENOENT) return false;
+    }
+#endif
+    f = fopen(tmp, "rb");
+    if (f) {
+        if (fclose(f) != 0) return false;
+        f = fopen(bak, "rb");
+        if (f) {
+            if (fseek(f, 0, SEEK_END) != 0 || ftell(f) <= 0) { fclose(f); return false; }
+            if (fclose(f) != 0) return false;
+            if (!tx_replace_file(bak, save)) {
+                char restore[832], err[160];
+                if (!tx_path(restore, sizeof restore, save, ".tx_restore")) return false;
+                f = fopen(bak, "rb");
+                if (!f) return false;
+                if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+                long size = ftell(f);
+                if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+                uint8_t *buf = malloc((size_t)size + 1u);
+                if (!buf) { fclose(f); return false; }
+                ok = fread(buf, 1u, (size_t)size, f) == (size_t)size && !ferror(f);
+                if (fclose(f) != 0) ok = false;
+                if (ok) ok = inq_platform_write_private_file_atomic(restore, buf, (size_t)size,
+                                                                     false, err, sizeof err) == INQ_FILE_WRITE_OK;
+                free(buf);
+                if (!ok || !tx_replace_file(restore, save)) return false;
+            }
+            if (!tx_sync_dir(save)) return false;
+        } else if (errno != ENOENT) return false;
+        else {
+            f = fopen(none, "rb");
+            if (f) {
+                if (fclose(f) != 0 || !tx_remove(save) || !tx_sync_dir(save)) return false;
+            } else if (errno != ENOENT) return false;
+        }
+        if (!tx_remove(tmp) || !tx_sync_dir(tmp)) return false;
+    } else if (errno != ENOENT) return false;
+    return tx_remove(bak) && tx_remove(none) && tx_remove(pending) && tx_sync_dir(pending);
+}
+
 static bool read_eternal_vault(struct interactive_ctx *ctx, struct inq_eternal_vault *vault)
 {
     if (!resolve_eternal_vault_path(ctx)) return false;
     inq_eternal_vault_init(vault);
     if (ctx->eternal_vault_path[0]) {
+        if (!recover_eternal_tx(ctx, ctx->eternal_vault_path)) {
+            fputs("inquisitorport: Eternal transaction recovery failed\n", stderr);
+            return false;
+        }
         size_t cap = sizeof *vault * 4u + 4096u, len = 0u;
         uint8_t *buf = malloc(cap);
         bool found = false;
@@ -789,21 +998,33 @@ static bool load_eternal_vault(struct interactive_ctx *ctx)
     return ctx->eternal_vault != NULL || reload_eternal_vault_from_disk(ctx);
 }
 
-static void save_eternal_vault(struct interactive_ctx *ctx)
+static bool retry_eternal_tx(struct interactive_ctx *ctx)
 {
-    if (!ctx->eternal_vault || !ctx->eternal_vault_path[0]) return;
+    if (ctx->eternal_tx_blocked) {
+        if (!ctx->eternal_vault_path[0] || !recover_eternal_tx(ctx, ctx->eternal_vault_path))
+            return false;
+        ctx->eternal_tx_blocked = false;
+    }
+    return true;
+}
+
+static bool save_eternal_vault(struct interactive_ctx *ctx)
+{
+    if (!retry_eternal_tx(ctx)) return false;
+    if (!ctx->eternal_vault || !ctx->eternal_vault_path[0]) return false;
     uint8_t *buf = NULL;
     size_t len = 0u;
     char err[160] = {0};
     if (!inq_eternal_vault_encode(ctx->eternal_vault, &buf, &len)) {
         fputs("inquisitorport: Eternal vault encode failed\n", stderr);
-        return;
+        return false;
     }
     enum inq_file_write_status status = inq_platform_write_private_file_atomic(
         ctx->eternal_vault_path, buf, len, true, err, sizeof err);
     free(buf);
     if (status == INQ_FILE_WRITE_OK) ctx->eternal_vault_dirty = false;
     else fprintf(stderr, "inquisitorport: Eternal vault write uncertain or failed: %s\n", err);
+    return status == INQ_FILE_WRITE_OK;
 }
 
 static bool init_eternal_for_world(struct interactive_ctx *ctx, struct inq_world *w)
@@ -896,6 +1117,7 @@ static bool sync_eternal_from_disk(struct interactive_ctx *ctx, struct inq_world
 static void persist_fallen_world_to_disk(struct interactive_ctx *ctx)
 {
     if (!ctx->active_save_path[0] || !ctx->world || !ctx->eternal) return;
+    if (!retry_eternal_tx(ctx)) return;
     struct inq_world_save snap = {0};
     struct inq_eternal_save_guard guard = {0};
     if (!inq_eternal_world_begin_save(ctx->world, ctx->eternal, &ctx->eternal_rt, &guard))
@@ -919,15 +1141,17 @@ static void persist_fallen_world_to_disk(struct interactive_ctx *ctx)
     inq_world_save_free(&snap);
 }
 
-static void commit_eternal_character_save(struct interactive_ctx *ctx, const char *path)
+static bool commit_eternal_character_save(struct interactive_ctx *ctx, const char *path)
 {
+    if (!retry_eternal_tx(ctx)) return false;
     (void)snprintf(ctx->active_save_path, sizeof ctx->active_save_path, "%s", path);
-    if (!resolve_eternal_vault_path(ctx)) return;
+    if (!resolve_eternal_vault_path(ctx)) return false;
     if (ctx->eternal && ctx->eternal_vault) {
         inq_eternal_vault_record_loot_seq(ctx->eternal_vault,
             ctx->eternal->hero_id, ctx->eternal->loot_seq);
-        save_eternal_vault(ctx);
+        if (!ctx->in_hub_tx) return save_eternal_vault(ctx);
     }
+    return true;
 }
 
 static bool eternal_permadeath_locked(const struct interactive_ctx *ctx)
@@ -970,6 +1194,11 @@ static void fe_options_from_settings(const struct inq_settings *s, struct inq_fe
         .display_filter = s->display_filter,
         .crt_scanlines = s->crt_scanlines,
         .curved_screen = s->curved_screen,
+        .camera_lookahead = s->camera_lookahead,
+        .floating_combat_text = s->floating_combat_text,
+        .combat_feedback_fx = s->combat_feedback_fx,
+        .loot_labels = s->loot_labels,
+        .corner_minimap = s->corner_minimap,
         .stretch_fill = s->stretch_fill,
         .borders = s->borders,
         .master_volume = s->master_volume,
@@ -1053,6 +1282,7 @@ static void update_side_borders(struct interactive_ctx *ctx)
     }
     struct inq_border_state st = {0};
     st.mode = ctx->cfg->borders;
+    st.eternal_mode = ctx->eternal != NULL;
     st.display_opts = (struct inq_display_opts){
         ctx->cfg->display_filter, ctx->cfg->crt_scanlines, ctx->cfg->curved_screen,
         ctx->cfg->stretch_fill, ctx->cfg->borders };
@@ -1513,6 +1743,32 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
     }
 
     struct inq_world_audio_cue cue;
+    int32_t cam_x = 0, cam_y = 0;
+    inq_world_render_cam(ctx->world, &cam_x, &cam_y);
+    int8_t combat_pan = 0;
+    if (ctx->world->last_combat_sfx_has_wx && ctx->cfg->width) {
+        int64_t p = ((int64_t)ctx->world->last_combat_sfx_wx - cam_x) * 200 /
+                    ctx->cfg->width - 100;
+        combat_pan = (int8_t)(p < -100 ? -100 : p > 100 ? 100 : p);
+    }
+    int32_t anim = ctx->world->player_anim_mode;
+    if (!paused && (anim == INQ_PANIM_WALK_A || anim == INQ_PANIM_WALK_B) &&
+        anim != ctx->prev_walk_anim && now_ns >= ctx->last_footstep_ns &&
+        now_ns - ctx->last_footstep_ns >= UINT64_C(280000000)) {
+        (void)inq_audio_play_sfx_path_cat(ctx->audio, steps[ctx->audio_step_seq++ % 4u],
+                                         50u, INQ_AUDIO_CAT_PLAYER);
+        ctx->last_footstep_ns = now_ns;
+    }
+    ctx->prev_walk_anim = anim;
+    if (ctx->world->drop_chime_kind) {
+        if (!paused) {
+            uint8_t kind = ctx->world->drop_chime_kind;
+            uint8_t volume = kind >= 3u ? 95u : kind == 2u ? 78u : 60u;
+            if (kind < 3u || !inq_audio_play_sfx_path_cat(ctx->audio, "audio/ui/levelup.wav", volume, INQ_AUDIO_CAT_UI))
+                (void)inq_audio_play_sfx_path_cat(ctx->audio, "audio/ui/getitem.wav", volume, INQ_AUDIO_CAT_UI);
+        }
+        ctx->world->drop_chime_kind = 0;
+    }
     while (inq_world_pop_audio_cue(ctx->world, &cue)) {
         if (paused)
             continue;
@@ -1522,10 +1778,7 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
         enum inq_audio_category cat = INQ_AUDIO_CAT_OTHER;
         switch (cue.kind) {
         case INQ_SFX_STEP:
-            cat = INQ_AUDIO_CAT_PLAYER;
-            path = steps[ctx->audio_step_seq++ % 4u];
-            volume_pct = 75u;
-            break;
+            continue;
         case INQ_SFX_MELEE_SWING:
             cat = INQ_AUDIO_CAT_PLAYER;
             path = swings[ctx->audio_swing_seq++ % 3u];
@@ -1547,7 +1800,8 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
                 path = spells[cue.param];
             break;
         case INQ_SFX_SCRIPT_SOUND:
-            inq_audio_play_named_sfx_cat(ctx->audio, cue.name, 100u, INQ_AUDIO_CAT_OTHER);
+            inq_audio_play_named_sfx_cat_pan(ctx->audio, cue.name, 100u, INQ_AUDIO_CAT_OTHER,
+                                             combat_pan);
             break;
         case INQ_SFX_PLAYER_HURT:
         case INQ_SFX_PLAYER_DEATH:
@@ -1563,7 +1817,8 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
             break;
         }
         if (path)
-            inq_audio_play_sfx_path_cat(ctx->audio, path, volume_pct, cat);
+            inq_audio_play_sfx_path_cat_pan(ctx->audio, path, volume_pct, cat,
+                cat == INQ_AUDIO_CAT_NPC ? combat_pan : 0);
     }
 
     const char *zones[64];
@@ -1766,6 +2021,8 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
 
 static void toggle_screen(struct interactive_ctx *ctx, int32_t screen_id)
 {
+    if ((screen_id == 12 || screen_id == 13) && ctx->ui_screen != screen_id &&
+        ((ctx->world && ctx->world->dlg.active) || (ctx->ui_screen != 0 && ctx->ui_screen != 12 && ctx->ui_screen != 13))) return;
     reset_ui_focus(ctx);
     int32_t next = (ctx->ui_screen == screen_id) ? 0 : screen_id;
     if (ctx->ui_screen >= 6 && ctx->ui_screen <= 11) {
@@ -1895,6 +2152,10 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
         *out_existing = (struct inq_save_file_id){0};
     if (out_status && out_status_cap > 0u)
         out_status[0] = '\0';
+    if (ctx->eternal && !retry_eternal_tx(ctx)) {
+        copy_quicksave_status(out_status, out_status_cap, "Quicksave failed");
+        return false;
+    }
 
     if (!tick_limit_reached(ctx)) {
         if (ctx->world && (ctx->world->dlg.active || ctx->ui_screen == 6 ||
@@ -1962,15 +2223,24 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
                                    err[0] ? err : "disk save failed");
                     status = log_msg;
                 }
-                inq_world_push_log(ctx->world, status);
-                copy_quicksave_status(out_status, out_status_cap, status);
                 resync_clock_after_io(ctx, io_start_ns);
                 inq_world_save_free(&snap);
-                if (write_st == INQ_SAVE_WRITE_OK || write_st == INQ_SAVE_WRITE_UNSYNCED) {
-                    commit_eternal_character_save(ctx, ctx->save_file_path);
+                if (write_st == INQ_SAVE_WRITE_OK ||
+                    (write_st == INQ_SAVE_WRITE_UNSYNCED && !ctx->in_hub_tx)) {
+                    if (!commit_eternal_character_save(ctx, ctx->save_file_path)) {
+                        status = "Quicksave failed (Eternal character commit failed)";
+                        inq_world_push_log(ctx->world, status);
+                        copy_quicksave_status(out_status, out_status_cap, status);
+                        fputs("inquisitorport: Eternal character save commit failed\n", stderr);
+                        return false;
+                    }
+                    inq_world_push_log(ctx->world, status);
+                    copy_quicksave_status(out_status, out_status_cap, status);
                     ctx->quicksave_flash++;
                     return true;
                 }
+                inq_world_push_log(ctx->world, status);
+                copy_quicksave_status(out_status, out_status_cap, status);
                 return false;
             }
             if (ctx->eternal && ctx->eternal_vault) {
@@ -2000,6 +2270,134 @@ static bool perform_quicksave(struct interactive_ctx *ctx, bool allow_overwrite,
     }
     copy_quicksave_status(out_status, out_status_cap, "Quicksave failed");
     return false;
+}
+
+static bool save_hub_transfer(struct interactive_ctx *ctx)
+{
+    if (!retry_eternal_tx(ctx)) return false;
+    ctx->eternal_vault_dirty = true;
+    if (!inq_eternal_world_store(ctx->world, ctx->eternal)) return false;
+    const char *path = ctx->active_save_path[0] ? ctx->active_save_path : ctx->save_file_path;
+    if (!path || !path[0]) {
+        inq_world_push_log(ctx->world, "Vault transfer not saved: no character save path");
+        return false;
+    }
+    char save_path[sizeof ctx->active_save_path], tmp[832], bak[832], none[832], pending[832];
+    int n = snprintf(save_path, sizeof save_path, "%s", path);
+    if (n < 0 || (size_t)n >= sizeof save_path || !resolve_eternal_vault_path(ctx) ||
+        !ctx->eternal_vault_path[0] || !recover_eternal_tx(ctx, ctx->eternal_vault_path) ||
+        !tx_valid_save_path(ctx, ctx->eternal_vault_path, save_path) ||
+        !tx_path(tmp, sizeof tmp, ctx->eternal_vault_path, ".tx_tmp") ||
+        !tx_path(bak, sizeof bak, ctx->eternal_vault_path, ".tx_save_bak") ||
+        !tx_path(none, sizeof none, ctx->eternal_vault_path, ".tx_save_none") ||
+        !tx_path(pending, sizeof pending, ctx->eternal_vault_path, ".tx_pending")) return false;
+    char err[160] = {0};
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    inq_eternal_vault_record_loot_seq(ctx->eternal_vault,
+                                      ctx->eternal->hero_id, ctx->eternal->loot_seq);
+    bool ok = inq_eternal_vault_encode(ctx->eternal_vault, &buf, &len);
+    if (ok) ok = inq_platform_write_private_file_atomic(tmp, buf, len, true, err, sizeof err)
+                 == INQ_FILE_WRITE_OK;
+    free(buf);
+    if (!ok || !tx_remove(bak) || !tx_remove(none)) goto fail;
+    FILE *f = fopen(save_path, "rb");
+    if (f) {
+        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); goto fail; }
+        long size = ftell(f);
+        if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); goto fail; }
+        buf = malloc((size_t)size + 1u);
+        if (!buf) { fclose(f); goto fail; }
+        ok = fread(buf, 1u, (size_t)size, f) == (size_t)size && !ferror(f);
+        if (fclose(f) != 0) ok = false;
+        if (ok) ok = inq_platform_write_private_file_atomic(bak, buf, (size_t)size, true,
+                                                            err, sizeof err) == INQ_FILE_WRITE_OK;
+        free(buf);
+    } else if (errno == ENOENT) {
+        ok = inq_platform_write_private_file_atomic(none, "", 0u, true, err, sizeof err)
+             == INQ_FILE_WRITE_OK;
+    } else ok = false;
+    if (!ok) goto fail;
+    if (inq_platform_write_private_file_atomic(pending, save_path, strlen(save_path) + 1u,
+                                               true, err, sizeof err) != INQ_FILE_WRITE_OK) {
+        if (!recover_eternal_tx(ctx, ctx->eternal_vault_path)) {
+            ctx->eternal_tx_blocked = true;
+            fputs("inquisitorport: Eternal transaction rollback recovery failed\n", stderr);
+        }
+        goto fail;
+    }
+    const char *previous_path = ctx->save_file_path;
+    ctx->save_file_path = save_path;
+    ctx->in_hub_tx = true;
+    ok = perform_quicksave(ctx, true, NULL, NULL, 0u, NULL, NULL);
+    ctx->in_hub_tx = false;
+    ctx->save_file_path = previous_path;
+    if (!ok || !tx_replace_file(tmp, ctx->eternal_vault_path)) {
+        if (!recover_eternal_tx(ctx, ctx->eternal_vault_path)) {
+            ctx->eternal_tx_blocked = true;
+            fputs("inquisitorport: Eternal transaction rollback recovery failed\n", stderr);
+        }
+        goto fail;
+    }
+    if (!tx_sync_dir(ctx->eternal_vault_path)) {
+        ctx->eternal_tx_blocked = true;
+        fprintf(stderr, "inquisitorport: Eternal hub transaction committed, but directory fsync failed; crash durability unconfirmed\n");
+        return true;
+    }
+    if (!tx_remove(bak) || !tx_remove(none) || !tx_remove(pending) || !tx_sync_dir(pending))
+        fprintf(stderr, "inquisitorport: Eternal hub transaction cleanup warning: I/O error\n");
+    ctx->eternal_vault_dirty = false;
+    return true;
+fail:
+    fprintf(stderr, "inquisitorport: Eternal hub transaction failed: %s\n",
+            err[0] ? err : "I/O error");
+    return false;
+}
+
+struct hub_snapshot {
+    struct inq_eternal_state eternal;
+    struct inq_eternal_vault vault;
+    int32_t gold;
+    bool vault_dirty;
+};
+
+static struct hub_snapshot *hub_snapshot_create(struct interactive_ctx *ctx)
+{
+    struct hub_snapshot *snapshot = malloc(sizeof *snapshot);
+    if (!snapshot) {
+        snprintf(ctx->eternal_hub_ui.status, sizeof ctx->eternal_hub_ui.status,
+                 "TRANSFER FAILED - OUT OF MEMORY");
+        return NULL;
+    }
+    snapshot->eternal = *ctx->eternal;
+    snapshot->vault = *ctx->eternal_vault;
+    snapshot->gold = ctx->world->gold;
+    snapshot->vault_dirty = ctx->eternal_vault_dirty;
+    return snapshot;
+}
+
+static void hub_snapshot_finish(struct interactive_ctx *ctx, struct hub_snapshot *snapshot,
+                                bool dirty)
+{
+    const char *path = ctx->active_save_path[0] ? ctx->active_save_path : ctx->save_file_path;
+    if (dirty && !save_hub_transfer(ctx)) {
+        *ctx->eternal = snapshot->eternal;
+        *ctx->eternal_vault = snapshot->vault;
+        ctx->world->gold = snapshot->gold;
+        ctx->eternal_vault_dirty = snapshot->vault_dirty;
+        ctx->has_quicksave = false;
+        inq_frontend_set_has_quicksave(ctx->frontend, false);
+        (void)inq_eternal_world_store(ctx->world, ctx->eternal);
+        (void)inq_eternal_world_apply_scaling(ctx->world, ctx->eternal, &ctx->eternal_rt);
+        snprintf(ctx->eternal_hub_ui.status, sizeof ctx->eternal_hub_ui.status,
+                 "%s", (!path || !path[0]) ? "SAVE CHARACTER FIRST" : "SAVE FAILED - REVERTED");
+    }
+    if (ctx->eternal_tx_blocked) {
+        ctx->eternal_vault_dirty = true;
+        snprintf(ctx->eternal_hub_ui.status, sizeof ctx->eternal_hub_ui.status,
+                 "RECOVERY REQUIRED");
+    }
+    free(snapshot);
 }
 
 static int32_t menu_scroll_row(int32_t scroll_offset)
@@ -2214,6 +2612,8 @@ static enum quickload_result restore_world_from_save_file(
         return QL_NONE;
     if (!restored)
         return QL_FAILED;
+    sync_world_presentation(ctx);
+    preupload_world_sprites(ctx);
     if (!had_world && ctx->audio) {
         inq_audio_reset_session(ctx->audio);
         ctx->prev_audio_reset_seq = ctx->world->audio_reset_seq;
@@ -2311,6 +2711,8 @@ static enum quickload_result perform_quickload(struct interactive_ctx *ctx)
             ctx->sim = ctx->quicksave_sim;
         }
         ctx->ui_menu_index = ctx->quicksave_menu_index;
+        sync_world_presentation(ctx);
+        preupload_world_sprites(ctx);
         ctx->ui_menu_index = clamp_i32_local(ctx->ui_menu_index, 0,
                                             (ctx->world && ctx->ui_screen == 4) ? 4 : 3);
         ctx->stop_on_resume = false;
@@ -3182,6 +3584,29 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         break;
     }
     case INQ_CMD_PRIMARY_ACTION:
+        if (ctx->world && (cmd->param & 1u) && (ctx->ui_screen == 12 || ctx->ui_screen == 13)) {
+            bool close = false, dirty = false;
+            if (ctx->ui_screen == 12 && ctx->eternal && ctx->eternal_vault) {
+                struct hub_snapshot *snapshot = hub_snapshot_create(ctx);
+                if (!snapshot) break;
+                (void)inq_eternal_hub_click(&ctx->eternal_hub_ui, ctx->world, ctx->eternal,
+                    ctx->eternal_vault, &ctx->eternal_rt, ctx->cfg->width, ctx->cfg->height,
+                    cmd->x, cmd->y, &close, &dirty);
+                hub_snapshot_finish(ctx, snapshot, dirty);
+            } else if (ctx->ui_screen == 13)
+                (void)inq_bestiary_respec_click(&ctx->eternal_hub_ui, ctx->world, ctx->eternal,
+                    ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y, &close);
+            if (close) ctx->ui_screen = 0;
+            break;
+        }
+        if (ctx->world && ctx->ui_screen == 1 && (cmd->param & 1u) &&
+            (ctx->world->floating_combat_text_enabled || ctx->world->combat_feedback_enabled ||
+             ctx->world->loot_labels_toggle || ctx->world->corner_minimap_open ||
+             ctx->world->radial_wheel_open) &&
+            inq_hud_qol_hit_inv_sort(ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y)) {
+            (void)inq_world_sort_inventory(ctx->world);
+            break;
+        }
         if (is_ui_overlay_open(ctx) && (cmd->param & 1u) != 0u) {
             if (ctx->world && ctx->ui_screen == 8) {
                 dismiss_world_overlay(ctx);
@@ -3946,6 +4371,10 @@ static const char *frontend_save_block_reason(const struct interactive_ctx *ctx)
 static void handle_frontend_save_slot(struct interactive_ctx *ctx,
                                       const struct inq_fe_slot_action *slot)
 {
+    if (ctx->eternal && !retry_eternal_tx(ctx)) {
+        set_frontend_action_status(ctx, "Failed to save game");
+        return;
+    }
     const char *blocked = frontend_save_block_reason(ctx);
     if (blocked || !ctx->has_save_dir) {
         set_frontend_action_status(ctx, blocked ? blocked : "Save directory unavailable");
@@ -4134,6 +4563,7 @@ static void apply_display_opts_and_save(struct interactive_ctx *ctx, uint32_t ma
     inq_renderer_set_display_opts(ctx->ren, &(struct inq_display_opts){
         cfg->display_filter, cfg->crt_scanlines, cfg->curved_screen,
         cfg->stretch_fill, cfg->borders });
+    sync_world_presentation(ctx);
     sync_frontend_options(ctx);
     sync_input_viewport(ctx);
     update_side_borders(ctx);
@@ -4155,6 +4585,12 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
     uint32_t mode_mask = 0u;
     uint32_t display_mask = 0u;
     uint32_t audio_mask = 0u;
+    uint32_t qol_mask = 0u;
+    if (opts->camera_lookahead != cfg->camera_lookahead) qol_mask |= INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD;
+    if (opts->floating_combat_text != cfg->floating_combat_text) qol_mask |= INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT;
+    if (opts->combat_feedback_fx != cfg->combat_feedback_fx) qol_mask |= INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX;
+    if (opts->loot_labels != cfg->loot_labels) qol_mask |= INQ_SETTINGS_FIELD_LOOT_LABELS;
+    if (opts->corner_minimap != cfg->corner_minimap) qol_mask |= INQ_SETTINGS_FIELD_CORNER_MINIMAP;
     if (dims_changed)
         mode_mask |= INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT;
     if (opts->fullscreen != old_fs)
@@ -4182,7 +4618,7 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
         audio_mask |= INQ_SETTINGS_FIELD_OTHER_VOL;
     if (opts->ui_volume != cfg->ui_volume)
         audio_mask |= INQ_SETTINGS_FIELD_UI_VOL;
-    if (mode_mask == 0u && display_mask == 0u && audio_mask == 0u && ctx->settings_dirty_mask == 0u)
+    if (mode_mask == 0u && display_mask == 0u && audio_mask == 0u && qol_mask == 0u && ctx->settings_dirty_mask == 0u)
         return;
 
     if (audio_mask != 0u) {
@@ -4247,6 +4683,18 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
         if (ctx->can_save_settings) ctx->settings_dirty_mask |= display_mask;
     }
 
+    cfg->camera_lookahead = opts->camera_lookahead;
+    cfg->floating_combat_text = opts->floating_combat_text;
+    cfg->combat_feedback_fx = opts->combat_feedback_fx;
+    cfg->loot_labels = opts->loot_labels;
+    cfg->corner_minimap = opts->corner_minimap;
+    if (ctx->can_save_settings) ctx->settings_dirty_mask |= qol_mask;
+    sync_world_presentation(ctx);
+    if (ctx->world) {
+        bool visual_qol = !ctx->dump_frame_path && !ctx->dump_presented_path;
+        ctx->world->loot_labels_toggle = visual_qol && cfg->loot_labels;
+        ctx->world->corner_minimap_open = visual_qol && cfg->corner_minimap;
+    }
     persist_interactive_settings(ctx);
 }
 
@@ -4349,6 +4797,12 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
             resync_clock_after_io(ctx, io_start_ns);
             break;
         }
+        ctx->eternal_enabled = act.new_game.eternal_enabled;
+        ctx->cli_eternal_tier = (enum inq_eternal_tier)act.new_game.eternal_tier;
+        ctx->cli_eternal_players = act.new_game.eternal_players;
+        ctx->cli_eternal_iron = act.new_game.eternal_iron;
+        ctx->eternal_boot_seed = act.new_game.eternal_seed ? act.new_game.eternal_seed :
+            ((uint64_t)time(NULL) ^ UINT64_C(0x494e5155));
         if (((ctx->eternal_enabled || ctx->save_mode == INQ_SAVE_MODE_ETERNAL) &&
              !reload_eternal_vault_from_disk(ctx)) ||
             !init_eternal_for_world(ctx, next_world)) {
@@ -4363,6 +4817,8 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
             free(ctx->world);
         }
         ctx->world = next_world;
+        sync_world_presentation(ctx);
+        preupload_world_sprites(ctx);
         inq_world_save_free(&ctx->quicksave_world);
         ctx->has_quicksave = false;
         ctx->has_world_quicksave = false;
@@ -4473,6 +4929,60 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
 static void dispatch_game_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd,
                               uint64_t at_time_ns)
 {
+    if (ctx->world && ctx->ui_screen == 0 && cmd->kind == INQ_CMD_PRIMARY_ACTION) {
+        struct inq_world *w = ctx->world;
+        if (w->radial_wheel_open) {
+            if (ctx->manual_paused || ctx->ui_screen != 0 || w->dlg.active ||
+                (ctx->frontend && inq_frontend_is_open(ctx->frontend))) return;
+            int32_t slot = inq_hud_qol_hit_radial(ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+            w->radial_wheel_open = false;
+            if (slot >= 0 && slot < 4) {
+                int32_t tx = w->player_x, ty = w->player_y;
+                int64_t best = INT64_C(420) * 420 + 1;
+                for (size_t i = 0u; i < w->npc_count; ++i) {
+                    const struct inq_world_npc *npc = &w->npcs[i];
+                    if (npc->dead || !npc->hostile || inq_world_is_party_member(w, i)) continue;
+                    int64_t dx = (int64_t)npc->x - w->player_x;
+                    int64_t dy = (int64_t)npc->y - w->player_y;
+                    if (dx < -420 || dx > 420 || dy < -420 || dy > 420) continue;
+                    int64_t d2 = dx * dx + dy * dy;
+                    if (d2 < best || ((int32_t)i == w->hover_npc_idx && d2 <= INT64_C(420) * 420)) {
+                        best = d2; tx = npc->x; ty = npc->y;
+                        if ((int32_t)i == w->hover_npc_idx) break;
+                    }
+                }
+                (void)inq_world_cast_spell(w, (uint8_t)slot, tx, ty);
+            }
+            else if (slot >= 4 && slot <= 6) {
+                for (size_t i = 0; i < w->inventory_count; ++i) {
+                    const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, w->inventory[i].item_id) : NULL;
+                    struct inq_alchemy_potion_info info;
+                    bool match = slot == 6 ? inq_world_alchemy_parse_potion(w, w->inventory[i].item_id, &info) && strcmp(info.key, "DexHea") == 0 :
+                        def && def->type == 3u && (slot == 4 ? (def->potion_type == 0 || def->potion_type == 3) : def->potion_type == 1);
+                    if (match && inq_world_use_or_equip_inv(w, i)) break;
+                }
+            } else if (slot == 7) (void)inq_world_pickup_nearby(w, 140);
+            return;
+        }
+        if (!ctx->manual_paused && ctx->ui_screen == 0 && !w->dlg.active &&
+            !inq_frontend_is_open(ctx->frontend)) {
+            bool labels = w->loot_labels_toggle || (SDL_GetModState() & KMOD_ALT) != 0;
+            int32_t item = inq_hud_qol_hit_loot_label(w, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y, labels);
+            if (item >= 0) {
+                int32_t cx, cy;
+                inq_world_render_cam(w, &cx, &cy);
+                struct inq_input_cmd move = *cmd;
+                move.kind = INQ_CMD_MOVE_TO;
+                move.x = w->ground_items[item].x - cx;
+                move.y = w->ground_items[item].y - cy;
+                if (apply_live_world_cmd(ctx, &move)) {
+                    w->pending_kind = INQ_INTERACT_ITEM;
+                    w->pending_index = item;
+                }
+                return;
+            }
+        }
+    }
     bool consumed;
     if (ctx->world) {
         consumed = apply_live_world_cmd(ctx, cmd);
@@ -4515,6 +5025,20 @@ static void handle_border_action(struct interactive_ctx *ctx, enum inq_border_ac
     struct inq_input_cmd cmd = { .source = INQ_INPUT_TOUCH };
     switch (act) {
     case INQ_BORDER_ACT_NONE: return;
+    case INQ_BORDER_ACT_LOOT_NEARBY:
+        if (w && !ctx->manual_paused && ctx->ui_screen == 0 && !w->dlg.active &&
+            !(ctx->frontend && inq_frontend_is_open(ctx->frontend)))
+            (void)inq_world_pickup_nearby(w, 140);
+        break;
+    case INQ_BORDER_ACT_TOGGLE_MINIMAP:
+        if (w) w->corner_minimap_open = !w->corner_minimap_open;
+        break;
+    case INQ_BORDER_ACT_TOGGLE_RADIAL:
+        if (w) w->radial_wheel_open = !w->radial_wheel_open;
+        break;
+    case INQ_BORDER_ACT_OPEN_ETERNAL_HUB:
+        if (w) toggle_screen(ctx, ctx->eternal ? 12 : 13);
+        break;
     case INQ_BORDER_ACT_TOGGLE_PAUSE:
         if (ctx->ui_screen == 8 && ctx->video_player) toggle_cutscene_pause(ctx, at_time_ns);
         else if (!ctx->static_menu_mode) ctx->manual_paused = !ctx->manual_paused;
@@ -4889,23 +5413,65 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     if (tick_limit_reached(ctx)) return;
     flush_due_input_timers(ctx, pre_ev_ns);
     if (tick_limit_reached(ctx)) return;
-    if (ctx->eternal && ctx->world && !ctx->static_menu_mode &&
-        !ctx->world->dlg.active && ctx->ui_screen == 0 &&
-        !(ctx->frontend && inq_frontend_is_open(ctx->frontend))) {
-        int fkey = inq_platform_keydown_fkey(ev_ptr);
-        if (fkey == 7 || fkey == 8) {
-            char command[24];
-            if (fkey == 7) (void)snprintf(command, sizeof command, "/seed");
-            else (void)snprintf(command, sizeof command, "/players %u",
-                               (unsigned)(ctx->eternal->players % 8u) + 1u);
-            (void)inq_eternal_world_exec_command(ctx->world, ctx->eternal,
-                                                &ctx->eternal_rt, command);
-            mark_dirty_if_visual_changed(ctx);
-        }
-    }
     if (ev_ns < ctx->last_clock_ns) ev_ns = ctx->last_clock_ns;
     if (ev_ns < ctx->last_event_ns) ev_ns = ctx->last_event_ns;
     uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
+    const SDL_Event *sdl_ev = ev_ptr;
+    if (ctx->world && !(ctx->frontend && inq_frontend_is_open(ctx->frontend)) &&
+        sdl_ev->type == SDL_KEYDOWN && !sdl_ev->key.repeat) {
+        SDL_Keycode key = sdl_ev->key.keysym.sym;
+        if (ctx->ui_screen == 12 && ctx->eternal && ctx->eternal_vault &&
+            (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN ||
+             key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE || key == SDLK_ESCAPE)) {
+            enum inq_hub_key hub_key = key == SDLK_LEFT ? INQ_HUB_KEY_LEFT :
+                key == SDLK_RIGHT ? INQ_HUB_KEY_RIGHT : key == SDLK_UP ? INQ_HUB_KEY_UP :
+                key == SDLK_DOWN ? INQ_HUB_KEY_DOWN : key == SDLK_ESCAPE ? INQ_HUB_KEY_CLOSE :
+                INQ_HUB_KEY_CONFIRM;
+            bool close = false, dirty = false;
+            struct hub_snapshot *snapshot = hub_snapshot_create(ctx);
+            if (!snapshot) {
+                inq_pacer_mark_dirty(&ctx->pacer);
+                return;
+            }
+            (void)inq_eternal_hub_key(&ctx->eternal_hub_ui, ctx->world, ctx->eternal,
+                ctx->eternal_vault, &ctx->eternal_rt, hub_key, &close, &dirty);
+            hub_snapshot_finish(ctx, snapshot, dirty);
+            if (close) ctx->ui_screen = 0;
+            inq_pacer_mark_dirty(&ctx->pacer);
+            return;
+        }
+        if (ctx->ui_screen == 13 && (key == SDLK_ESCAPE || key == SDLK_UP || key == SDLK_DOWN)) {
+            if (key == SDLK_ESCAPE) ctx->ui_screen = 0;
+            else ctx->eternal_hub_ui.bestiary_scroll = clamp_i32_local(
+                ctx->eternal_hub_ui.bestiary_scroll + (key == SDLK_UP ? -1 : 1), 0, 63);
+            inq_pacer_mark_dirty(&ctx->pacer);
+            return;
+        }
+        if (key == SDLK_F7 || key == SDLK_F8) {
+            toggle_screen(ctx, key == SDLK_F8 ? 13 : (ctx->eternal ? 12 : 13));
+            mark_dirty_if_visual_changed(ctx);
+            return;
+        }
+        if (key == SDLK_m && (sdl_ev->key.keysym.mod & KMOD_SHIFT) && ctx->ui_screen == 0) {
+            ctx->world->corner_minimap_open = !ctx->world->corner_minimap_open;
+            mark_dirty_if_visual_changed(ctx);
+            return;
+        }
+        if ((sdl_ev->key.keysym.mod & KMOD_SHIFT) && ctx->ui_screen == 0 &&
+            (key == SDLK_v || key == SDLK_r)) {
+            if (key == SDLK_v) {
+                if (!ctx->manual_paused && !ctx->world->dlg.active &&
+                    !(ctx->frontend && inq_frontend_is_open(ctx->frontend)))
+                    (void)inq_world_pickup_nearby(ctx->world, 140);
+            }
+            else ctx->world->radial_wheel_open = !ctx->world->radial_wheel_open;
+            inq_pacer_mark_dirty(&ctx->pacer);
+            return;
+        }
+    }
+    if (sdl_ev->type == SDL_KEYDOWN || sdl_ev->type == SDL_KEYUP)
+        if (sdl_ev->key.keysym.sym == SDLK_LALT || sdl_ev->key.keysym.sym == SDLK_RALT)
+            inq_pacer_mark_dirty(&ctx->pacer);
     enum inq_display_hotkey hk = inq_platform_display_hotkey(ev_ptr);
     if (hk == INQ_HOTKEY_CYCLE_STYLE) {
         handle_border_action(ctx, INQ_BORDER_ACT_CYCLE_STYLE, ev_ns);
@@ -5257,7 +5823,7 @@ static void fill_ui_focus(const struct visual_snapshot *vis, struct inq_world_ui
 }
 
 static void render_interactive_scene(struct inq_scene *scene, const struct inq_settings *cfg,
-                                     const struct interactive_ctx *ctx,
+                                     struct interactive_ctx *ctx,
                                      const struct visual_snapshot *vis)
 {
     if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
@@ -5288,11 +5854,38 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                 return;
             }
         }
+        sync_world_presentation(ctx);
+        if (ctx->gpu_preupload_world != ctx->world ||
+            ctx->gpu_preupload_level_gen != ctx->world->level_gen) {
+            ctx->gpu_preupload_world = ctx->world;
+            ctx->gpu_preupload_level_gen = ctx->world->level_gen;
+            ctx->gpu_scene_preuploaded = false;
+        }
+        if (!ctx->gpu_scene_preuploaded && inq_renderer_is_gpu_scene_active(ctx->ren) &&
+            !ctx->dump_frame_path && !ctx->dump_presented_path) {
+            struct inq_surface_view views[32];
+            inq_world_prewarm_sprites_async(ctx->world, cfg->width, cfg->height, 64u);
+            size_t count = inq_world_pump_prewarm(ctx->world, 32u, views, 32u);
+            if (count) {
+                (void)inq_renderer_preupload_sprites(ctx->ren, views, count);
+                ctx->gpu_scene_preuploaded = true;
+            }
+        }
         struct world_overlay_ctx ov = { (int32_t)cfg->width, (int32_t)cfg->height, vis };
+        bool saved_loot = ctx->world->loot_labels_toggle;
+        ctx->world->loot_labels_toggle |= !ctx->dump_frame_path && !ctx->dump_presented_path &&
+                                          (SDL_GetModState() & KMOD_ALT) != 0;
         inq_world_render_scene(scene, ctx->world, cfg->width, cfg->height,
                                vis->cursor_x, vis->cursor_y,
                                vis->ui_screen, vis->paused, vis->scroll_offset,
                                render_world_overlay_cb, &ov);
+        ctx->world->loot_labels_toggle = saved_loot;
+        if (vis->ui_screen == 12 && ctx->eternal && ctx->eternal_vault)
+            inq_eternal_hub_render(scene, ctx->world, cfg->width, cfg->height,
+                                   &ctx->eternal_hub_ui, ctx->eternal, ctx->eternal_vault);
+        if (vis->ui_screen == 13)
+            inq_bestiary_respec_render(scene, ctx->world, cfg->width, cfg->height,
+                                       &ctx->eternal_hub_ui, ctx->eternal);
         if (ctx->eternal && vis->ui_screen == 0)
             inq_world_render_eternal_badge(scene, ctx->world, cfg->width, cfg->height,
                                            ctx->eternal);
@@ -5539,6 +6132,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     }
 
     int rc = 1;
+    inq_eternal_hub_init(&ctx->eternal_hub_ui);
     uint64_t frames = 0u;
     bool cursor_overlay_active = false;
     uint64_t last_present_ns = 0u;
@@ -5698,6 +6292,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                     iopts->gfx_ini_path);
             goto cleanup;
         }
+        sync_world_presentation(ctx);
+        preupload_world_sprites(ctx);
         if (!deterministic_dump && pace_mode != INQ_PACE_EVENT_ONLY) {
             inq_world_prewarm_sprites(ctx->world, active_cfg.width, active_cfg.height,
                                       32u, UINT64_C(10000000));
@@ -5774,6 +6370,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     }
 
     for (;;) {
+        sync_world_presentation(ctx);
         if (inq_pacer_should_render(&ctx->pacer)) {
             bool skip_hashes = ctx_skip_vis_hashes(ctx);
             struct visual_snapshot vis = (ctx->has_pending_visual &&
@@ -5788,6 +6385,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                     inq_world_prewarm_sprites(world, active_cfg.width, active_cfg.height,
                                               32u, UINT64_C(10000000));
                     inq_world_prewarm_sprites_async(world, active_cfg.width, active_cfg.height, 64u);
+                    preupload_world_sprites(ctx);
                 } else if (ctx->ui_screen == 0 &&
                            (llabs((int64_t)world->cam_x - world->prewarm_cam_x) >=
                                 (int64_t)(active_cfg.width / 3u) ||
@@ -5837,6 +6435,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 double dt_sec = (last_present_ns && pnow > last_present_ns)
                     ? (double)(pnow - last_present_ns) * 1e-9 : 1.0 / (double)display_hz;
                 if (dt_sec > 0.1) dt_sec = 0.1;
+                if (!deterministic_dump && !is_ui_overlay_open(ctx) && !ctx->manual_paused)
+                    inq_world_step_visual_fx(ctx->world, dt_sec);
                 inq_world_update_presentation(ctx->world, alpha_q16, dt_sec,
                                               active_cfg.width, active_cfg.height);
             }
@@ -6140,6 +6740,9 @@ static bool load_d3dparams_file(const char *path, struct inq_d3dparams_ini *out)
 
 int main(int argc, char *argv[])
 {
+    const char *kmsdrm = getenv("INQ_KMSDRM");
+    if (kmsdrm && strcmp(kmsdrm, "1") == 0 && !getenv("SDL_VIDEODRIVER"))
+        SDL_SetHint(SDL_HINT_VIDEODRIVER, "kmsdrm");
     if (argc == 1) {
         (void)inq_core_name();
         (void)inq_core_api_version();

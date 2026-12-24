@@ -10,6 +10,8 @@
 #endif
 
 #include "input/input.h"
+#include "endgame/endgame.h"
+#include "ui/eternal_hub.h"
 #include "ui/frontend_priv.h"
 
 #include <SDL.h>
@@ -271,6 +273,8 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     struct inq_fe_options opts, committed;
     inq_fe_options_defaults(&opts);
     CHECK(opts.fullscreen);
+    CHECK(!opts.camera_lookahead && opts.floating_combat_text && opts.combat_feedback_fx);
+    CHECK(!opts.loot_labels && !opts.corner_minimap);
     CHECK(opts.master_volume == 80u && opts.music_volume == 70u && opts.sfx_volume == 80u);
     CHECK(opts.ambient_volume == 100u && opts.ambient_ogg_volume == 100u &&
           opts.player_volume == 100u && opts.npc_volume == 100u &&
@@ -291,7 +295,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
         const struct inq_rect_i32 preset = inq_fe_opt_video_row_rect(fe, 1, fit);
         const struct inq_rect_i32 fullscreen = inq_fe_opt_video_row_rect(fe, 6, fit);
         uint64_t digests[4];
-        CHECK(inq_fe_opt_video_row_count(fe) == 12);
+        CHECK(inq_fe_opt_video_row_count(fe) == 17);
         CHECK(frame(fe, fb, 1u, digests, 0u));
         CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, preset).kind == INQ_FE_ACT_NONE);
         CHECK(fe->opt_draft.width == 1024u && fe->opt_draft.height == 768u);
@@ -315,7 +319,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     inq_frontend_set_options(fe, &opts);
     CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
     CHECK(fe->screen == INQ_FE_OPTIONS_VIDEO && fe->opt_selected == 6);
-    CHECK(inq_fe_opt_video_row_count(fe) == 13);
+    CHECK(inq_fe_opt_video_row_count(fe) == 18);
     uint32_t width, height;
     bool fullscreen;
     CHECK(inq_fe_opt_video_row_value(fe, 6, &width, &height, &fullscreen));
@@ -360,15 +364,19 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
           fe->opt_draft.borders == INQ_BORDERS_TOUCH);
     CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
     CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.stretch_fill);
+    CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.camera_lookahead);
     opts.display_filter = INQ_FILTER_SHARP;
     opts.crt_scanlines = true;
     opts.curved_screen = true;
     opts.stretch_fill = true;
+    opts.camera_lookahead = true;
     opts.borders = INQ_BORDERS_ART;
     struct inq_fe_action action = options_click(fe, 1);
     CHECK(action.kind == INQ_FE_ACT_OPTIONS_APPLY && options_equal(&action.options, &opts));
+    CHECK(action.options.camera_lookahead);
     inq_frontend_get_options(fe, &committed);
     CHECK(options_equal(&committed, &opts));
+    CHECK(committed.camera_lookahead);
     CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
     CHECK(options_click(fe, 2).kind == INQ_FE_ACT_NONE);
     inq_frontend_get_options(fe, &committed);
@@ -2039,6 +2047,32 @@ cleanup:
     return result;
 }
 
+static int test_hub_primary_keys(void)
+{
+    int result = EXIT_FAILURE;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct inq_eternal_state st;
+    struct inq_eternal_vault vault;
+    struct inq_eternal_runtime rt = { 0 };
+    struct inq_eternal_hub_ui ui;
+    bool close = true, dirty = true;
+    CHECK(w != NULL);
+    inq_eternal_state_init(&st, 42u, INQ_ETERNAL_PENITENT, 1u, false, 0u, "Tester");
+    inq_eternal_vault_init(&vault);
+    inq_eternal_hub_init(&ui);
+    CHECK(inq_eternal_hub_key(&ui, w, &st, &vault, &rt, INQ_HUB_KEY_CONFIRM, &close, &dirty));
+    CHECK(st.has_active_warrant && !close && !dirty);
+    CHECK(inq_eternal_warrant_record_kill(&st, st.active_warrant.kills_required));
+    CHECK(inq_eternal_hub_key(&ui, w, &st, &vault, &rt, INQ_HUB_KEY_CONFIRM, &close, &dirty));
+    CHECK(!st.has_active_warrant && st.warrants_completed == 1u);
+    ui.tab = 4;
+    CHECK(!inq_eternal_hub_key(&ui, w, &st, &vault, &rt, INQ_HUB_KEY_CONFIRM, &close, &dirty));
+    result = EXIT_SUCCESS;
+cleanup:
+    free(w);
+    return result;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--mounted-only") == 0)
@@ -2047,7 +2081,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: %s [--unit-only | --mounted-only]\n", argv[0]);
         return EXIT_FAILURE;
     }
-    int result = test_unit_frontend();
+    int result = test_hub_primary_keys();
+    if (result == EXIT_SUCCESS)
+        result = test_unit_frontend();
     if (result == EXIT_SUCCESS)
         result = test_unit_slots();
     if (result == EXIT_SUCCESS)

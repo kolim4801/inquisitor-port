@@ -82,13 +82,15 @@ static GLuint compile_shader(const struct inq_xbr_gl *gl, GLenum type,
                              const char *version)
 {
     const bool vertex = type == GL_VERTEX_SHADER;
-    const GLchar *sources[INQ_XBR_SHADER_CHUNK_COUNT + 3];
+    const GLchar *sources[INQ_XBR_SHADER_CHUNK_COUNT + 4];
     sources[0] = version;
-    sources[1] = vertex ? "#define VERTEX\n" : "#define FRAGMENT\n#define main xbr_main\n";
+    sources[1] = strcmp(version, "#version 300 es\n") == 0 ?
+        (vertex ? "precision highp float;\n" : "precision mediump float;\n") : "";
+    sources[2] = vertex ? "#define VERTEX\n" : "#define FRAGMENT\n#define main xbr_main\n";
     for (size_t i = 0; i < INQ_XBR_SHADER_CHUNK_COUNT; ++i)
-        sources[i + 2] = inq_xbr_shader_chunks[i];
+        sources[i + 3] = inq_xbr_shader_chunks[i];
     /* The upstream fragment shader writes RGB only. */
-    sources[INQ_XBR_SHADER_CHUNK_COUNT + 2] = vertex ? "" :
+    sources[INQ_XBR_SHADER_CHUNK_COUNT + 3] = vertex ? "" :
         "\n#undef main\nvoid main(void) { xbr_main(); FragColor.a = 1.0; }\n";
 
     GLuint shader = gl->glCreateShader(type);
@@ -163,7 +165,7 @@ struct inq_xbr_gl *inq_xbr_gl_create(void)
         (es ? major < 2 : major < 2 || (major == 2 && minor < 1)))
         goto fail;
 
-    gl->program = create_program(gl, es ? (major >= 3 ? "#version 300 es\nprecision highp float;\n"
+    gl->program = create_program(gl, es ? (major >= 3 ? "#version 300 es\n"
                                                      : "#version 100\n")
                                         : "#version 120\n");
     if (!gl->program)

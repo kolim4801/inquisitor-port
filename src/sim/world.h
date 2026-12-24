@@ -292,6 +292,7 @@ struct inq_world_npc {
     uint16_t state_ticks, attack_cd;
     uint8_t combat_state;
     bool hostile, dead;
+    uint8_t eternal_affix_mask; /* Runtime only. */
     /* Runtime-only presentation state. */
     char sfx_hit[64];
     char sfx_death[64];
@@ -489,6 +490,18 @@ struct inq_player_sprite_entry {
     bool valid;
 };
 
+enum { INQ_FLOAT_TEXT_MAX = 48u };
+enum inq_float_text_kind { INQ_FTXT_DMG = 0, INQ_FTXT_CRIT, INQ_FTXT_PLAYER_HIT,
+    INQ_FTXT_MISS, INQ_FTXT_HEAL, INQ_FTXT_XP, INQ_FTXT_GOLD, INQ_FTXT_LOOT };
+struct inq_float_text {
+    double wx, wy, vy;
+    float age_s, max_s;
+    int32_t value;
+    enum inq_float_text_kind kind;
+    char label[48];
+    bool active;
+};
+
 struct inq_world {
     struct inq_vfs *vfs;
     struct inq_img_cache *img_cache;
@@ -572,6 +585,24 @@ struct inq_world {
     struct inq_world_dim_entry dim_cache[INQ_WORLD_DIM_CACHE_SIZE];
     struct inq_world_chr_entry chrs[INQ_WORLD_MAX_CHRS];
     size_t chr_count;
+    /* Runtime feedback; excluded from saves and deterministic digests. */
+    struct inq_float_text float_texts[INQ_FLOAT_TEXT_MAX];
+    uint32_t float_text_cursor;
+    float player_hit_flash_s, npc_hit_flash_s[INQ_WORLD_MAX_NPCS];
+    float cam_shake_s, cam_shake_mag;
+    uint32_t cam_shake_seq;
+    uint8_t drop_chime_kind;
+    bool combat_feedback_enabled, floating_combat_text_enabled;
+    /* Eternal runtime bonuses; excluded from saves and digests. */
+    int32_t eternal_bonus_power, eternal_bonus_armor, eternal_bonus_hp;
+    int32_t eternal_bonus_resist_avg, eternal_bonus_resists[7], eternal_applied_hp;
+    uint32_t eternal_bonus_mf_pct;
+    uint8_t eternal_crucible_buff_mask;
+    bool eternal_heresy_active;
+    uint8_t eternal_heresy_mutators;
+    bool loot_labels_toggle, corner_minimap_open, radial_wheel_open;
+    int32_t radial_selected, last_combat_sfx_wx, hover_npc_idx;
+    bool last_combat_sfx_has_wx;
     struct inq_world_npc npcs[INQ_WORLD_MAX_NPCS];
     size_t npc_count;
     struct inq_world_object *objects;
@@ -651,6 +682,9 @@ struct inq_world {
     bool interp_valid;
     uint32_t render_alpha_q16;
     bool smooth_camera_enabled;
+    bool camera_lookahead_enabled;
+    double lookahead_x, lookahead_y;
+    bool world_subpan_enabled;
     bool fx_interp_enabled;
     double smooth_cam_x, smooth_cam_y;
     double smooth_cam_vx, smooth_cam_vy;
@@ -829,6 +863,11 @@ bool inq_world_init_from_save_lang(struct inq_world *w, const char *gamedata_dir
 bool inq_world_change_level(struct inq_world *w, const char *level_name,
                             bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
                             uint32_t vw, uint32_t vh);
+void inq_world_push_float_text(struct inq_world *w, double wx, double wy,
+                               enum inq_float_text_kind kind, int32_t value, const char *label);
+void inq_world_step_visual_fx(struct inq_world *w, double dt_s);
+uint32_t inq_world_pickup_nearby(struct inq_world *w, int32_t radius_px);
+bool inq_world_sort_inventory(struct inq_world *w);
 void inq_world_destroy(struct inq_world *w);
 /* out must be zero-initialized or hold an owned snapshot. */
 bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *out);

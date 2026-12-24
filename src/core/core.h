@@ -125,6 +125,11 @@ struct inq_settings {
     bool fullscreen;
     bool vsync;
     bool smooth_camera;
+    bool camera_lookahead;
+    bool floating_combat_text;
+    bool combat_feedback_fx;
+    bool loot_labels;
+    bool corner_minimap;
     enum inq_display_filter display_filter;
     bool crt_scanlines;
     bool curved_screen;
@@ -169,7 +174,12 @@ enum {
     INQ_SETTINGS_FIELD_STRETCH_FILL    = 1u << 15,
     INQ_SETTINGS_FIELD_BORDERS         = 1u << 16,
     INQ_SETTINGS_FIELD_VSYNC           = 1u << 17,
-    INQ_SETTINGS_FIELD_SMOOTH_CAMERA   = 1u << 18
+    INQ_SETTINGS_FIELD_SMOOTH_CAMERA   = 1u << 18,
+    INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD = 1u << 19,
+    INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT = 1u << 20,
+    INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX = 1u << 21,
+    INQ_SETTINGS_FIELD_LOOT_LABELS = 1u << 22,
+    INQ_SETTINGS_FIELD_CORNER_MINIMAP = 1u << 23
 };
 
 void inq_settings_merge_fields(struct inq_settings *dst,

@@ -735,6 +735,20 @@ static int test_category_mix(void)
                                       100u, INQ_AUDIO_CAT_UI));
 
     inq_audio_set_volumes(audio, 100u, 100u, 100u);
+    for (int pan = -100; pan <= 100; pan += 100) {
+        uint64_t left_energy = 0u, right_energy = 0u;
+        CHECK(inq_audio_play_sfx_path_cat_pan(audio, "audio/environment/simple_mix.wav",
+                                             100u, INQ_AUDIO_CAT_OTHER, (int8_t)pan));
+        inq_audio_mix_frames(audio, output, FRAMES);
+        for (size_t i = 0u; i < FRAMES; ++i) {
+            int32_t l = output[2u * i], r = output[2u * i + 1u];
+            left_energy += (uint64_t)(l * l);
+            right_energy += (uint64_t)(r * r);
+        }
+        CHECK(left_energy > 0u && right_energy > 0u);
+        CHECK(pan < 0 ? left_energy > right_energy :
+              pan > 0 ? right_energy > left_energy : left_energy == right_energy);
+    }
     for (size_t i = 0u; i < INQ_AUDIO_MAX_VOICES; ++i)
         CHECK(inq_audio_play_named_sfx_cat(audio, "ogg_mix", 10u, INQ_AUDIO_CAT_OTHER));
     CHECK(inq_audio_active_voice_count(audio) == INQ_AUDIO_MAX_VOICES);

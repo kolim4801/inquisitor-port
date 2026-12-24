@@ -84,6 +84,9 @@ struct inq_draw_cmd {
 
 struct inq_scene {
     struct inq_rgba8 clear_color;
+    bool world_subpan_active;
+    float world_subpan_x;
+    float world_subpan_y;
     struct inq_draw_cmd cmds[INQ_SCENE_MAX_CMDS];
     uint32_t count;
     uint32_t overflow_count;

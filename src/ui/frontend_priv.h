@@ -43,7 +43,12 @@ enum {
     FE_OPT_VIDEO_CURVE,
     FE_OPT_VIDEO_BORDERS,
     FE_OPT_VIDEO_ASPECT,
-    FE_OPT_VIDEO_DISPLAY_ROWS = 5
+    FE_OPT_VIDEO_LOOKAHEAD,
+    FE_OPT_VIDEO_COMBAT_TEXT,
+    FE_OPT_VIDEO_COMBAT_FX,
+    FE_OPT_VIDEO_LOOT_LABELS,
+    FE_OPT_VIDEO_MINIMAP,
+    FE_OPT_VIDEO_DISPLAY_ROWS = 10
 };
 
 struct inq_frontend {
@@ -164,6 +169,8 @@ struct inq_rect_i32 inq_fe_main_btn_rect(const struct inq_frontend *fe,
 struct inq_rect_i32 inq_fe_diff_btn_rect(const struct inq_frontend *fe,
                                         int32_t idx,
                                         struct inq_rect_i32 fit);
+struct inq_rect_i32 inq_fe_diff_eternal_rect(const struct inq_frontend *fe,
+                                             int32_t ctrl, struct inq_rect_i32 fit);
 
 struct inq_rect_i32 inq_fe_credits_arrow_rect(const struct inq_frontend *fe,
                                              int32_t idx,

@@ -88,7 +88,7 @@ bool inq_side_borders_update(struct inq_side_borders *s,const struct inq_border_
     inq_hash64_init(&hash);
 #define H(v) inq_hash64_i64_le(&hash,(int64_t)(v))
     H(st->context);H(st->mode);H(st->display_opts.filter);H(st->display_opts.crt_scanlines);H(st->display_opts.curved_screen);H(st->display_opts.stretch_fill);H(st->display_opts.borders);
-    H(st->paused);H(st->running);H(st->stealth);H(st->tap_rmb);H(st->video_paused);H(st->fe_can_back);H(st->player_class);H(st->combat_stance);H(st->party_stance);H(st->active_source);
+    H(st->paused);H(st->running);H(st->stealth);H(st->tap_rmb);H(st->video_paused);H(st->fe_can_back);H(st->eternal_mode);H(st->player_class);H(st->combat_stance);H(st->party_stance);H(st->active_source);
     H(st->hp);H(st->hp_max);H(st->mp);H(st->mp_max);H(st->ui_screen);H(st->fe_screen);H(st->game_w);H(st->game_h);H(st->border_px_w);H(st->border_px_h);H(w);H(s->pressed_side);H(s->pressed_idx);H((int)(s->stick_nx*64));H((int)(s->stick_ny*64));
 #undef H
     hv=inq_hash64_finish(&hash);if(s->panel_w==w&&s->panel_h==600&&s->left_rgba&&s->right_rgba&&s->state_hash==hv)return true;
@@ -109,6 +109,8 @@ bool inq_side_borders_update(struct inq_side_borders *s,const struct inq_border_
         PAIR(1,0,166,INQ_BORDER_ACT_DEFEND,"DEF","",false);PAIR(1,1,166,INQ_BORDER_ACT_STRIKE_OR_STEAL,st->player_class==2?"STEAL":"STRK","",false);
         PAIR(1,0,208,INQ_BORDER_ACT_QUICKSAVE,"QSAVE","",false);PAIR(1,1,208,INQ_BORDER_ACT_TOGGLE_TAP_RMB,st->tap_rmb?"TAP:R":"TAP:L","",st->tap_rmb);
         FULL(1,270,80,INQ_BORDER_ACT_QUICK_CAST,"CAST","",false);PAIR(1,0,548,INQ_BORDER_ACT_OPEN_SAVE,"SAVE","",false);PAIR(1,1,548,INQ_BORDER_ACT_OPEN_MENU,"MENU","",false);
+        PAIR(1,0,370,INQ_BORDER_ACT_LOOT_NEARBY,"LOOT","",false);PAIR(1,1,370,INQ_BORDER_ACT_TOGGLE_MINIMAP,"MMAP","",false);
+        PAIR(1,0,412,INQ_BORDER_ACT_TOGGLE_RADIAL,"RADL","",false);PAIR(1,1,412,INQ_BORDER_ACT_OPEN_ETERNAL_HUB,st->eternal_mode?"ETRN":"CODX","",false);
     }else if(st->context==INQ_BORDER_CTX_MODAL){FULL(0,100,34,INQ_BORDER_ACT_CYCLE_STYLE,"STYLE","",false);FULL(0,148,34,INQ_BORDER_ACT_CLOSE_MODAL,"CLOSE","",false);FULL(1,100,34,INQ_BORDER_ACT_NEXT_TAB,"NEXT TAB","",false);PAIR(1,0,148,INQ_BORDER_ACT_SCROLL_UP,"UP","",false);PAIR(1,1,148,INQ_BORDER_ACT_SCROLL_DOWN,"DOWN","",false);}
     else if(st->context==INQ_BORDER_CTX_CUTSCENE){FULL(0,100,34,INQ_BORDER_ACT_CYCLE_STYLE,"STYLE","",false);FULL(1,100,34,INQ_BORDER_ACT_TOGGLE_PAUSE,st->video_paused?"PLAY":"PAUSE","",st->video_paused);FULL(1,148,34,INQ_BORDER_ACT_SKIP_CUTSCENE,"SKIP","",false);}
     else {FULL(0,130,34,INQ_BORDER_ACT_CYCLE_STYLE,"STYLE","",false);FULL(0,172,34,INQ_BORDER_ACT_TOGGLE_CRT_CURVE,"CRT+CRV","",st->display_opts.crt_scanlines||st->display_opts.curved_screen);FULL(0,214,34,INQ_BORDER_ACT_CYCLE_BORDERS,"BORDERS","",false);if(st->fe_can_back)FULL(1,548,34,INQ_BORDER_ACT_BACK,"BACK","",false);}

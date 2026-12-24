@@ -59,10 +59,20 @@ struct inq_gl_presenter {
     GLuint prog, vbo, game_tex[2], border_tex[2], fbo, fbo_tex;
     GLint u_tex, u_dst, u_src, u_crt, u_scan_rect, u_alpha;
     int32_t fbo_w, fbo_h;
+    GLuint xbr_fbo, xbr_tex;
+    int32_t xbr_w, xbr_h;
+    GLuint xbr_src_tex;
+    int32_t xbr_src_gw, xbr_src_gh;
+    uint64_t scene_rev, xbr_rev;
+    bool xbr_fbo_failed;
     int tex_idx;
     int32_t tex_w[2], tex_h[2];
     GLint tex_filter[2];
     GLuint last_src_tex;
+    GLuint last_hud_tex;
+    int32_t last_world_w, last_world_h;
+    bool last_subpan;
+    float last_subpan_x, last_subpan_y;
     int32_t last_gw, last_gh;
     GLint last_src_filter;
     GLuint last_filtered_tex;
@@ -186,8 +196,10 @@ void inq_gl_present_destroy(struct inq_gl_presenter *p)
     if (p->ctx && SDL_GL_MakeCurrent(p->win, p->ctx) == 0) {
         if (p->xbr) inq_xbr_gl_destroy(p->xbr);
         if (p->fbo && p->gl.DeleteFramebuffers) p->gl.DeleteFramebuffers(1, &p->fbo);
+        if (p->xbr_fbo && p->gl.DeleteFramebuffers) p->gl.DeleteFramebuffers(1, &p->xbr_fbo);
         if (p->gl.DeleteTextures) {
             if (p->fbo_tex) p->gl.DeleteTextures(1, &p->fbo_tex);
+            if (p->xbr_tex) p->gl.DeleteTextures(1, &p->xbr_tex);
             if (p->cursor_tex) p->gl.DeleteTextures(1, &p->cursor_tex);
             p->gl.DeleteTextures(2, p->game_tex);
             p->gl.DeleteTextures(2, p->border_tex);
@@ -274,8 +286,40 @@ static void bind_quad(struct inq_gl_presenter *p)
     p->gl.EnableVertexAttribArray(0);
     p->gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
 }
-static void frame(struct inq_gl_presenter *p, GLuint tex, float x, float y, float w, float h,
-                  bool flip, bool alpha, float scan, float lines, float curve,
+static bool render_xbr_cached(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, int32_t gh,
+                              int32_t out_w, int32_t out_h, GLuint target_fbo)
+{
+    struct gl_api *g = &p->gl;
+    bool resized = p->xbr_w != out_w || p->xbr_h != out_h;
+    if (!resized && p->xbr_rev == p->scene_rev && p->xbr_src_tex == src_tex &&
+        p->xbr_src_gw == gw && p->xbr_src_gh == gh) return true;
+    if (!p->xbr_fbo) { g->GenFramebuffers(1, &p->xbr_fbo); g->GenTextures(1, &p->xbr_tex); }
+    if (!p->xbr_fbo || !p->xbr_tex) goto fail;
+    g->BindFramebuffer(GL_FRAMEBUFFER, p->xbr_fbo);
+    if (resized) {
+        g->BindTexture(GL_TEXTURE_2D, p->xbr_tex); texture_params(g, GL_NEAREST);
+        g->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w, out_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        g->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p->xbr_tex, 0);
+        if (g->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || g->GetError() != GL_NO_ERROR)
+            goto fail;
+    }
+    g->Viewport(0, 0, out_w, out_h);
+    g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, src_tex);
+    inq_xbr_gl_draw(p->xbr, gw, gh, NULL);
+    if (g->GetError() != GL_NO_ERROR) goto fail;
+    p->xbr_w = out_w; p->xbr_h = out_h;
+    p->xbr_src_tex = src_tex; p->xbr_src_gw = gw; p->xbr_src_gh = gh;
+    p->xbr_rev = p->scene_rev;
+    g->BindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+    return true;
+fail:
+    p->xbr_fbo_failed = true;
+    p->xbr_w = p->xbr_h = 0;
+    g->BindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+    return false;
+}
+static void frame_uv(struct inq_gl_presenter *p, GLuint tex, float x, float y, float w, float h,
+                  float ux, float uy, float uw, float uh, bool alpha, float scan, float lines, float curve,
                   float sx, float sy, float sw, float sh)
 {
     struct gl_api *g = &p->gl; GLuint prog = p->prog;
@@ -283,10 +327,17 @@ static void frame(struct inq_gl_presenter *p, GLuint tex, float x, float y, floa
     g->Uniform1i(p->u_tex, 0);
     g->Uniform1i(p->u_alpha, alpha);
     g->Uniform4f(p->u_dst, x, y, w, h);
-    g->Uniform4f(p->u_src, 0, flip ? 1.0f : 0.0f, 1, flip ? -1.0f : 1.0f);
+    g->Uniform4f(p->u_src, ux, uy, uw, uh);
     g->Uniform4f(p->u_crt, scan, lines, curve, 0.0040f);
     g->Uniform4f(p->u_scan_rect, sx, sy, sw, sh);
     g->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+static void frame(struct inq_gl_presenter *p, GLuint tex, float x, float y, float w, float h,
+                  bool flip, bool alpha, float scan, float lines, float curve,
+                  float sx, float sy, float sw, float sh)
+{
+    frame_uv(p, tex, x, y, w, h, 0, flip ? 1.0f : 0.0f, 1, flip ? -1.0f : 1.0f,
+             alpha, scan, lines, curve, sx, sy, sw, sh);
 }
 static bool prepare_frame(struct inq_gl_presenter *p, int32_t gw, int32_t gh,
                           const struct inq_display_layout *layout)
@@ -357,10 +408,11 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
         p->border_dirty = false;
     }
     bool draw_borders = p->visible && layout->borders_visible;
-    bool direct_curve = p->opts.curved_screen && !gpu && !cursor && !draw_borders &&
+    bool direct_curve = p->opts.curved_screen && !gpu && !p->last_subpan && !cursor && !draw_borders &&
                         game->x == 0 && game->y == 0 &&
                         game->w == (uint32_t)dw && game->h == (uint32_t)dh;
-    bool use_fbo = ((p->opts.curved_screen && !direct_curve) || (gpu && p->opts.crt_scanlines)) &&
+    bool use_fbo = ((p->opts.curved_screen && !direct_curve) ||
+                    (gpu && p->opts.crt_scanlines && (!p->fbo_available || p->xbr_fbo_failed))) &&
                    framebuffer(p, dw, dh);
     p->curve_active = direct_curve || (p->opts.curved_screen && use_fbo);
     if (!use_fbo && p->fbo_available) g->BindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -374,9 +426,37 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
         }
     }
     if (gpu) {
-        g->Viewport(game->x, vy, game->w, game->h);
-        g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, src_tex);
-        inq_xbr_gl_draw(p->xbr, gw, gh, NULL); bind_quad(p); g->Viewport(0, 0, dw, dh);
+        bool cached = p->fbo_available && !p->xbr_fbo_failed &&
+                      render_xbr_cached(p, src_tex, gw, gh, game->w, game->h, use_fbo ? p->fbo : 0);
+        g->Viewport(0, 0, dw, dh); bind_quad(p);
+        if (cached) {
+            frame(p, p->xbr_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
+                  2.0f * game->w / dw, 2.0f * game->h / dh, false, false,
+                  !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
+                  direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1);
+        } else {
+            g->Viewport(game->x, vy, game->w, game->h);
+            g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, src_tex);
+            inq_xbr_gl_draw(p->xbr, gw, gh, NULL); bind_quad(p); g->Viewport(0, 0, dw, dh);
+        }
+    } else if (p->last_subpan && p->last_world_w > gw && p->last_world_h > gh) {
+        float u0 = (2.0f + p->last_subpan_x) / (float)p->last_world_w;
+        float v0 = (2.0f + p->last_subpan_y + (float)gh) / (float)p->last_world_h;
+        float uw = (float)gw / (float)p->last_world_w;
+        float vh = -(float)gh / (float)p->last_world_h;
+        frame_uv(p, src_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
+                 2.0f * game->w / dw, 2.0f * game->h / dh, u0, v0, uw, vh, false,
+                 !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
+                 direct_curve ? (float)INQ_MONITOR_CURVE : 0, u0, v0 + vh, uw, -vh);
+        if (p->last_hud_tex) {
+            g->BindTexture(GL_TEXTURE_2D, p->last_hud_tex); texture_params(g, filter);
+            g->Enable(GL_BLEND); g->BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            frame(p, p->last_hud_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
+                  2.0f * game->w / dw, 2.0f * game->h / dh, true, true,
+                  !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
+                  direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1);
+            g->Disable(GL_BLEND);
+        }
     } else {
         frame(p, src_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
               2.0f * game->w / dw, 2.0f * game->h / dh, true, false,
@@ -440,6 +520,7 @@ static bool render(struct inq_gl_presenter *p, const uint8_t *rgba, int32_t gw, 
         g->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         p->tex_w[i] = tw; p->tex_h[i] = th;
     }
+    p->scene_rev++;
     p->last_src_tex = p->game_tex[i];
     p->last_gw = gw;
     p->last_gh = gh;
@@ -447,6 +528,7 @@ static bool render(struct inq_gl_presenter *p, const uint8_t *rgba, int32_t gw, 
     p->last_filtered_tex = p->game_tex[i];
     p->last_filtered_w = gw; p->last_filtered_h = gh;
     p->last_scene_gpu = false;
+    p->last_subpan = false; p->last_hud_tex = 0;
     present_tex(p, p->last_src_tex, gw, gh, layout, swap);
     return true;
 }
@@ -457,13 +539,20 @@ bool inq_gl_present_draw(struct inq_gl_presenter *p, const uint8_t *rgba, int32_
 bool inq_gl_present_draw_scene(struct inq_gl_presenter *p, const struct inq_scene *scene,
                                int32_t gw, int32_t gh, const struct inq_display_layout *layout)
 {
-    uint32_t scene_tex = 0;
+    uint32_t scene_tex = 0, hud_tex = 0;
+    int32_t ww = gw, wh = gh;
+    bool has_hud = false;
     if (!scene || !prepare_frame(p, gw, gh, layout)) return false;
     if (p->opts.filter == INQ_FILTER_XBR && !inq_gl_present_prepare_xbr(p))
         return false;
     if (!inq_gl_present_prepare_scene(p))
         return false;
-    if (!inq_gl_scene_render(p->gl_scene, scene, gw, gh, &scene_tex)) {
+    bool subpan = scene->world_subpan_active && p->opts.filter == INQ_FILTER_LINEAR;
+    bool rendered = subpan
+        ? inq_gl_scene_render_world_and_hud(p->gl_scene, scene, gw, gh, &scene_tex,
+                                            &ww, &wh, &hud_tex, &has_hud)
+        : inq_gl_scene_render(p->gl_scene, scene, gw, gh, &scene_tex);
+    if (!rendered) {
         /* A failed render may have overwritten the cached scene texture. */
         if (p->last_scene_gpu) {
             p->last_src_tex = 0;
@@ -472,12 +561,17 @@ bool inq_gl_present_draw_scene(struct inq_gl_presenter *p, const struct inq_scen
         }
         return false;
     }
+    p->scene_rev++;
     /* The scene renderer restores nearest filtering when it resizes its texture. */
     if (p->last_src_tex != scene_tex || p->last_gw != gw || p->last_gh != gh) {
         p->last_src_filter = GL_NEAREST;
         p->last_filtered_tex = 0;
     }
     p->last_src_tex = scene_tex;
+    p->last_world_w = ww; p->last_world_h = wh;
+    p->last_hud_tex = has_hud ? hud_tex : 0;
+    p->last_subpan = subpan;
+    p->last_subpan_x = scene->world_subpan_x; p->last_subpan_y = scene->world_subpan_y;
     p->last_gw = gw;
     p->last_gh = gh;
     p->last_scene_gpu = true;

@@ -70,6 +70,9 @@ void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color)
     if (!s) return;
     s->clear_color = clear_color;
     s->count = 0u;
+    s->world_subpan_active = false;
+    s->world_subpan_x = 0.0f;
+    s->world_subpan_y = 0.0f;
     s->overflow_count = 0u;
     s->use_lightmap = false;
     s->lightmap_ambient = 0u;

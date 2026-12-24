@@ -4381,6 +4381,25 @@ int main(void)
     CHECK(s1 != NULL && s2 != NULL);
     struct inq_rgba8 bg = { 10u, 20u, 30u, 255u };
     inq_scene_init(s1, bg);
+    CHECK(!s1->world_subpan_active);
+    s1->world_subpan_active = true;
+    inq_scene_clear(s1, bg);
+    CHECK(!s1->world_subpan_active);
+    /* Exercise every layer, unsorted keys, and equal-key submission order. */
+    const uint8_t layers[] = { 3u, 1u, 0u, 2u, 3u, 3u, 3u };
+    const int32_t keys[] = { 2, 0, 0, 0, 1, 2, 0 };
+    for (size_t i = 0u; i < sizeof layers; ++i)
+        CHECK(inq_scene_push_rect(s1, layers[i], keys[i],
+              (struct inq_rect_i32){ 0, 0, 1u, 1u },
+              (struct inq_rgba8){ (uint8_t)(i + 1u), 0u, 0u, 255u }));
+    *s2 = *s1;
+    inq_scene_sort(s2);
+    const uint32_t expected_order[] = { 2u, 1u, 3u, 6u, 4u, 0u, 5u };
+    for (size_t i = 0u; i < sizeof expected_order / sizeof expected_order[0]; ++i)
+        CHECK(s2->cmds[i].submit_order == expected_order[i]);
+    CHECK(inq_sw_fb_render_scene(&fb, s1));
+    CHECK(fb.rgba[0] == 6u);
+    inq_scene_clear(s1, bg);
 
     static const uint8_t sprite_px[16] = {
         200u, 40u, 20u, 255u,   40u, 200u, 20u, 255u,

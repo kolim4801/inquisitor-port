@@ -891,6 +891,26 @@ static void fe_render_options_video(struct inq_scene *scene, const struct inq_fr
                 active = draft->stretch_fill;
                 label = active ? "Aspect: Stretch" : "Aspect: Fit";
                 break;
+            case FE_OPT_VIDEO_LOOKAHEAD:
+                active = draft->camera_lookahead;
+                label = active ? "Camera Lookahead: On" : "Camera Lookahead: Off";
+                break;
+            case FE_OPT_VIDEO_COMBAT_TEXT:
+                active = draft->floating_combat_text;
+                label = active ? "Combat Numbers: On" : "Combat Numbers: Off";
+                break;
+            case FE_OPT_VIDEO_COMBAT_FX:
+                active = draft->combat_feedback_fx;
+                label = active ? "Hit Flash & Shake: On" : "Hit Flash & Shake: Off";
+                break;
+            case FE_OPT_VIDEO_LOOT_LABELS:
+                active = draft->loot_labels;
+                label = active ? "Loot Labels: On" : "Loot Labels: Off";
+                break;
+            case FE_OPT_VIDEO_MINIMAP:
+                active = draft->corner_minimap;
+                label = active ? "Corner Minimap: On" : "Corner Minimap: Off";
+                break;
             default:
                 continue;
             }
@@ -1076,6 +1096,33 @@ static void fe_render_difficulty(struct inq_scene *scene, const struct inq_front
         fe_draw_lgfx_frames(scene, fe, &fe->gfx_diff, 1, 0, fit, 0, 0, buttons, 3);
     fe_draw_options_title(scene, fe, fe->has_gfx_diff ? &fe->gfx_diff : NULL, fit,
                           "menu-newgame-difficulty-title_dw", "Difficulty");
+    static const char *const tiers[] = {"Penitent", "Heretic", "Apocalyptic"};
+    const struct inq_rgba8 gold = {177, 139, 75, 255};
+    char labels_eternal[5][96];
+    snprintf(labels_eternal[0], sizeof labels_eternal[0], "Mode: %s  (E)",
+             fe->draft.eternal_enabled ? "Eternal" : "Classic");
+    snprintf(labels_eternal[1], sizeof labels_eternal[1], "Tier: %s",
+             tiers[fe->draft.eternal_tier % 3u]);
+    snprintf(labels_eternal[2], sizeof labels_eternal[2], "/players: %u",
+             (unsigned)fe->draft.eternal_players);
+    snprintf(labels_eternal[3], sizeof labels_eternal[3], "Iron Inquisitor: %s",
+             fe->draft.eternal_iron ? "On" : "Off");
+    if (fe->draft.eternal_seed)
+        snprintf(labels_eternal[4], sizeof labels_eternal[4], "Seed: %llu (randomize)",
+                 (unsigned long long)fe->draft.eternal_seed);
+    else
+        snprintf(labels_eternal[4], sizeof labels_eternal[4], "Seed: Auto (randomize)");
+    inq_scene_push_rect(scene, 1, 1, inq_fe_scale_rect(fit,
+        (const int32_t[4]){474, 446, 452, 238}), gold);
+    inq_scene_push_rect(scene, 1, 2, inq_fe_scale_rect(fit,
+        (const int32_t[4]){476, 448, 448, 234}), dark);
+    fe_draw_centered_text(scene, fe, 1, 3, inq_fe_scale_rect(fit,
+        (const int32_t[4]){480, 450, 440, 26}), "Eternal Inquisition", cream, false);
+    for (int32_t i = 0; i < 5; ++i) {
+        struct inq_rect_i32 rect = inq_fe_diff_eternal_rect(fe, i, fit);
+        inq_scene_push_rect(scene, 1, 3, rect, dim_tint);
+        fe_draw_centered_text(scene, fe, 1, 4, rect, labels_eternal[i], cream, false);
+    }
 }
 
 static struct inq_rect_i32 fe_credits_body_rect(struct inq_rect_i32 fit)

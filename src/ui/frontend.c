@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const char FE_NAME_TOO_LONG_MSG[] = "Name is too long (max 31 bytes; Del clears)";
 static const char FE_IME_START_MSG[] = "Finish text composition before starting";
@@ -396,6 +397,14 @@ struct inq_rect_i32 inq_fe_diff_btn_rect(const struct inq_frontend *fe, int32_t 
                                    buttons[idx].box, 0, 0, fit);
 }
 
+struct inq_rect_i32 inq_fe_diff_eternal_rect(const struct inq_frontend *fe, int32_t ctrl,
+                                             struct inq_rect_i32 fit)
+{
+    (void)fe;
+    if (ctrl < 0 || ctrl >= 5) return (struct inq_rect_i32){0};
+    return inq_fe_scale_rect(fit, (const int32_t[4]){480, 480 + ctrl * 40, 440, 36});
+}
+
 struct inq_rect_i32 inq_fe_credits_arrow_rect(const struct inq_frontend *fe, int32_t idx,
                                              struct inq_rect_i32 fit)
 {
@@ -773,6 +782,13 @@ void inq_frontend_open(struct inq_frontend *fe, enum inq_fe_screen screen,
         fe->has_in_memory_quicksave = false;
     fe->ime_preedit[0] = '\0';
     fe->draft_ready = false;
+    if (screen == INQ_FE_DIFFICULTY) {
+        fe->draft.eternal_enabled = false;
+        fe->draft.eternal_tier = 0;
+        fe->draft.eternal_players = 1;
+        fe->draft.eternal_iron = false;
+        fe->draft.eternal_seed = 0;
+    }
     fe->status_msg[0] = '\0';
     if (screen == INQ_FE_ATTRIB)
         fe_sync_name_state(fe);
@@ -820,7 +836,8 @@ bool inq_frontend_is_open(const struct inq_frontend *fe)
 
 bool inq_frontend_wants_text_input(const struct inq_frontend *fe)
 {
-    return fe && fe->screen == INQ_FE_ATTRIB && fe->confirm_kind == FE_CONFIRM_NONE;
+    return fe && (fe->screen == INQ_FE_ATTRIB || fe->screen == INQ_FE_DIFFICULTY) &&
+           fe->confirm_kind == FE_CONFIRM_NONE;
 }
 
 void inq_frontend_set_status(struct inq_frontend *fe, const char *msg)
@@ -861,6 +878,8 @@ void inq_fe_options_defaults(struct inq_fe_options *out)
             .width = 800, .height = 600, .fullscreen = true,
             .display_filter = INQ_FILTER_LINEAR, .crt_scanlines = false,
             .curved_screen = false, .stretch_fill = false, .borders = INQ_BORDERS_TOUCH,
+            .camera_lookahead = false, .floating_combat_text = true,
+            .combat_feedback_fx = true, .loot_labels = false, .corner_minimap = false,
             .master_volume = 80, .music_volume = 70, .sfx_volume = 80,
             .ambient_volume = 100u, .ambient_ogg_volume = 100u, .player_volume = 100u,
             .npc_volume = 100u, .other_volume = 100u, .ui_volume = 100u
@@ -1178,6 +1197,11 @@ static void hash_options(struct inq_hash64 *hash, const struct inq_fe_options *o
     inq_hash64_u32_le(hash, opts->curved_screen);
     inq_hash64_u32_le(hash, opts->stretch_fill);
     inq_hash64_u32_le(hash, opts->borders);
+    inq_hash64_u32_le(hash, opts->camera_lookahead);
+    inq_hash64_u32_le(hash, opts->floating_combat_text);
+    inq_hash64_u32_le(hash, opts->combat_feedback_fx);
+    inq_hash64_u32_le(hash, opts->loot_labels);
+    inq_hash64_u32_le(hash, opts->corner_minimap);
     for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row)
         inq_hash64_u32_le(hash, inq_fe_opt_audio_row_volume(opts, row));
 }
@@ -1205,6 +1229,11 @@ uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
     for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i)
         inq_hash64_u32_le(&h, values[i]);
     hash_options(&h, &fe->options);
+    inq_hash64_u32_le(&h, d->eternal_enabled);
+    inq_hash64_u32_le(&h, d->eternal_tier);
+    inq_hash64_u32_le(&h, d->eternal_players);
+    inq_hash64_u32_le(&h, d->eternal_iron);
+    inq_hash64_u64_le(&h, d->eternal_seed);
     hash_options(&h, &fe->opt_draft);
     if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME) {
         inq_hash64_u32_le(&h, (uint32_t)fe->slot_count);
@@ -1661,6 +1690,21 @@ static void activate_video_row(struct inq_frontend *fe, int32_t direction)
             break;
         case FE_OPT_VIDEO_ASPECT:
             draft->stretch_fill = !draft->stretch_fill;
+            break;
+        case FE_OPT_VIDEO_LOOKAHEAD:
+            draft->camera_lookahead = !draft->camera_lookahead;
+            break;
+        case FE_OPT_VIDEO_COMBAT_TEXT:
+            draft->floating_combat_text = !draft->floating_combat_text;
+            break;
+        case FE_OPT_VIDEO_COMBAT_FX:
+            draft->combat_feedback_fx = !draft->combat_feedback_fx;
+            break;
+        case FE_OPT_VIDEO_LOOT_LABELS:
+            draft->loot_labels = !draft->loot_labels;
+            break;
+        case FE_OPT_VIDEO_MINIMAP:
+            draft->corner_minimap = !draft->corner_minimap;
             break;
         default:
             return;
@@ -2143,6 +2187,36 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
         return false;
     if (fe->confirm_kind != FE_CONFIRM_NONE)
         return apply_confirm_cmd(fe, cmd, fit, out_action);
+
+    if (fe->screen == INQ_FE_DIFFICULTY) {
+        if (cmd->kind == INQ_CMD_TEXT_CHAR && (cmd->param == 'e' || cmd->param == 'E')) {
+            fe->draft.eternal_enabled = !fe->draft.eternal_enabled;
+            return true;
+        }
+        if (cmd->kind == INQ_CMD_PRIMARY_ACTION) {
+            int32_t ctrl = hit_test(fe, cmd, fit, 5, inq_fe_diff_eternal_rect);
+            if (ctrl >= 0) {
+                switch (ctrl) {
+                case 0: fe->draft.eternal_enabled = !fe->draft.eternal_enabled; break;
+                case 1: fe->draft.eternal_tier = (fe->draft.eternal_tier + 1u) % 3u; break;
+                case 2: fe->draft.eternal_players = fe->draft.eternal_players % 8u + 1u; break;
+                case 3: fe->draft.eternal_iron = !fe->draft.eternal_iron; break;
+                case 4: {
+                    struct timespec ts = {0};
+                    (void)timespec_get(&ts, TIME_UTC);
+                    uint64_t seed = (uint64_t)ts.tv_sec ^ ((uint64_t)ts.tv_nsec << 32) ^ fe->draft.eternal_seed;
+                    seed += UINT64_C(0x9e3779b97f4a7c15);
+                    seed = (seed ^ (seed >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+                    seed = (seed ^ (seed >> 27)) * UINT64_C(0x94d049bb133111eb);
+                    fe->draft.eternal_seed = (seed ^ (seed >> 31)) | 1u;
+                    break;
+                }
+                }
+                fe_push_sfx(fe, INQ_FE_SFX_CLICK);
+                return true;
+            }
+        }
+    }
 
     int32_t step = cmd->dy ? cmd->dy : cmd->dx;
     if (options_subscreen(fe->screen))

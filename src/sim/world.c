@@ -2758,6 +2758,16 @@ static bool change_level_ex(struct inq_world *w, const char *level_name,
     free(companions);
     inq_world_dialogue_close(w);
     inq_world_close_book(w);
+    w->hover_npc_idx = -1;
+    memset(w->npc_hit_flash_s, 0, sizeof(w->npc_hit_flash_s));
+    memset(w->float_texts, 0, sizeof w->float_texts);
+    w->float_text_cursor = 0u;
+    w->player_hit_flash_s = 0.0f;
+    w->cam_shake_s = 0.0f;
+    w->cam_shake_mag = 0.0f;
+    w->drop_chime_kind = 0u;
+    w->last_combat_sfx_has_wx = false;
+    w->radial_wheel_open = false;
     w->map_mode = 0u;
     memset(w->projs, 0, sizeof(w->projs));
     ++w->level_gen;
@@ -2971,6 +2981,7 @@ static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir
 {
     memset(w, 0, sizeof(*w));
     reset_runtime_ui_extras(w);
+    w->hover_npc_idx = -1;
     w->player_class = ((unsigned)cls < INQ_CLASS_COUNT) ? cls : INQ_CLASS_PALADIN;
     w->lang = ((unsigned int)lang <= INQ_LANG_ES) ? lang : INQ_LANG_EN;
     w->portrait_index = portrait_idx & 3u;
@@ -3112,6 +3123,8 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
                                 opts->difficulty, opts->player_name, opts->lang))
         goto fail;
     w->smooth_camera_enabled = false;
+    w->camera_lookahead_enabled = false;
+    w->world_subpan_enabled = false;
     w->cached_anim_src = UINT8_MAX;
     w->player_anim_mode = INQ_PANIM_IDLE;
     if (opts->has_custom_stats) {
@@ -6256,6 +6269,7 @@ void inq_world_reset_presentation_motion(struct inq_world *w)
     w->smooth_cam_vx = 0.0;
     w->smooth_cam_vy = 0.0;
     w->smooth_cam_valid = false;
+    w->lookahead_x = w->lookahead_y = 0.0;
 }
 
 bool inq_world_has_interpolated_motion(const struct inq_world *w)
@@ -6352,6 +6366,8 @@ void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
     if (alpha_q16 > 65536u)
         alpha_q16 = 65536u;
     w->render_alpha_q16 = w->interp_valid ? alpha_q16 : 65536u;
+    if (!w->camera_lookahead_enabled || !w->smooth_camera_enabled)
+        w->lookahead_x = w->lookahead_y = 0.0;
     if (!w->smooth_camera_enabled) {
         w->smooth_cam_valid = false;
         w->smooth_cam_x = (double)w->cam_x;
@@ -6367,6 +6383,27 @@ void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
         double alpha = (double)w->render_alpha_q16 / 65536.0;
         target_x = (double)w->prev_cam_x + (target_x - (double)w->prev_cam_x) * alpha;
         target_y = (double)w->prev_cam_y + (target_y - (double)w->prev_cam_y) * alpha;
+    }
+    vw = vw ? vw : 800u;
+    vh = vh ? vh : 600u;
+    int32_t max_x = clamp_coord((int64_t)w->world_max_x - vw,
+                                w->world_min_x, w->world_max_x);
+    int32_t max_y = clamp_coord((int64_t)w->world_max_y - vh,
+                                w->world_min_y, w->world_max_y);
+    if (w->camera_lookahead_enabled) {
+        static const double dir_x[8] = { -1.0, -0.7071067811865476, 0.0, 0.7071067811865476,
+                                          1.0,  0.7071067811865476, 0.0, -0.7071067811865476 };
+        static const double dir_y[8] = { 0.0, -0.7071067811865476, -1.0, -0.7071067811865476,
+                                         0.0,  0.7071067811865476,  1.0,  0.7071067811865476 };
+        bool moving = w->player_moving || w->path_count > w->path_index ||
+            w->player_anim_mode == INQ_PANIM_WALK_START ||
+            w->player_anim_mode == INQ_PANIM_WALK_A || w->player_anim_mode == INQ_PANIM_WALK_B;
+        double alpha = dt_sec > 0.0 ? 1.0 - exp(-dt_sec * (moving ? 4.5 : 3.0)) : 0.0;
+        unsigned dir = w->player_dir & 7u;
+        w->lookahead_x += ((moving ? 28.0 * dir_x[dir] : 0.0) - w->lookahead_x) * alpha;
+        w->lookahead_y += ((moving ? 28.0 * dir_y[dir] : 0.0) - w->lookahead_y) * alpha;
+        target_x = fmax((double)w->world_min_x, fmin(target_x + w->lookahead_x, (double)max_x));
+        target_y = fmax((double)w->world_min_y, fmin(target_y + w->lookahead_y, (double)max_y));
     }
     if (!w->smooth_cam_valid || dt_sec >= 1.0 ||
         fabs(target_x - w->smooth_cam_x) > 256.0 ||
@@ -6398,12 +6435,6 @@ void inq_world_update_presentation(struct inq_world *w, uint32_t alpha_q16,
         w->smooth_cam_vy = 0.0;
     }
 
-    vw = vw ? vw : 800u;
-    vh = vh ? vh : 600u;
-    int32_t max_x = clamp_coord((int64_t)w->world_max_x - vw,
-                                w->world_min_x, w->world_max_x);
-    int32_t max_y = clamp_coord((int64_t)w->world_max_y - vh,
-                                w->world_min_y, w->world_max_y);
     double clamped_x = fmax((double)w->world_min_x, fmin(w->smooth_cam_x, (double)max_x));
     double clamped_y = fmax((double)w->world_min_y, fmin(w->smooth_cam_y, (double)max_y));
     if (clamped_x != w->smooth_cam_x)
@@ -12664,6 +12695,8 @@ bool inq_world_drop_npc_loot(struct inq_world *w, const struct inq_world_npc *np
                 copy_slice(item->vis_name, sizeof(item->vis_name),
                            def->vis_name, strlen(def->vis_name));
         }
+        inq_world_push_float_text(w, item->x, item->y, INQ_FTXT_LOOT, 1,
+                                  item->vis_name[0] ? item->vis_name : item->item_id);
         ++dropped;
     }
     return true;
@@ -14733,4 +14766,118 @@ uint64_t inq_world_digest(const struct inq_world *w)
         }
     }
     return inq_hash64_finish(&h);
+}
+
+void inq_world_push_float_text(struct inq_world *w, double wx, double wy,
+                               enum inq_float_text_kind kind, int32_t value, const char *label)
+{
+    if (!w || (!w->floating_combat_text_enabled && kind != INQ_FTXT_LOOT))
+        return;
+    struct inq_float_text *t = &w->float_texts[w->float_text_cursor++ % INQ_FLOAT_TEXT_MAX];
+    *t = (struct inq_float_text){.wx = wx, .wy = wy, .vy = -34.0,
+        .max_s = kind == INQ_FTXT_CRIT ? 1.1f : 0.85f,
+        .value = value, .kind = kind, .active = true};
+    if (label)
+        copy_slice(t->label, sizeof(t->label), label, strlen(label));
+}
+
+void inq_world_step_visual_fx(struct inq_world *w, double dt_s)
+{
+    if (!w) return;
+    if (!(dt_s >= 0.0)) dt_s = 0.0;
+    if (dt_s > 0.1) dt_s = 0.1;
+    float dt = (float)dt_s;
+    for (size_t i = 0; i < INQ_FLOAT_TEXT_MAX; ++i) {
+        struct inq_float_text *t = &w->float_texts[i];
+        if (!t->active) continue;
+        t->wy += t->vy * dt_s;
+        t->age_s += dt;
+        if (t->age_s >= t->max_s) t->active = false;
+    }
+    w->player_hit_flash_s = w->player_hit_flash_s > dt ? w->player_hit_flash_s - dt : 0.0f;
+    for (size_t i = 0; i < INQ_WORLD_MAX_NPCS; ++i)
+        w->npc_hit_flash_s[i] = w->npc_hit_flash_s[i] > dt ? w->npc_hit_flash_s[i] - dt : 0.0f;
+    w->cam_shake_s = w->cam_shake_s > dt ? w->cam_shake_s - dt : 0.0f;
+    if (w->cam_shake_s == 0.0f) w->cam_shake_mag = 0.0f;
+}
+
+uint32_t inq_world_pickup_nearby(struct inq_world *w, int32_t radius_px)
+{
+    if (!w) return 0u;
+    if (radius_px <= 0) radius_px = 140;
+    uint32_t picked = 0u;
+    for (size_t i = 0; i < w->ground_item_count; ++i) {
+        struct inq_world_item *item = &w->ground_items[i];
+        if (item->collected || item->kind != 0u ||
+            !within_radius((int64_t)item->x - w->player_x, (int64_t)item->y - w->player_y, radius_px))
+            continue;
+        if (!inq_world_segment_walkable(w, w->player_x, w->player_y, item->x, item->y))
+            continue;
+        int result = award_ground_item(w, item, NULL);
+        if (result <= 0) continue;
+        ++picked;
+        if (w->drop_chime_kind < 1u) w->drop_chime_kind = 1u;
+        inq_world_push_float_text(w, item->x, item->y,
+            result == 2 ? INQ_FTXT_GOLD : INQ_FTXT_LOOT,
+            result == 2 ? (item->count ? item->count * 10 : 25) : item->count,
+            result == 2 ? NULL : (item->vis_name[0] ? item->vis_name : item->item_id));
+    }
+    return picked;
+}
+
+static int feedback_item_category(const struct inq_world *w, const struct inq_world_inv_item *item)
+{
+    const struct inq_item_def *def = inv_item_def(w, item);
+    if (!item->count || !item->item_id[0]) return 4;
+    if (!def) return 3;
+    /* Equipment types follow slot_for_type in src/sim/world_combat.c. */
+    switch (def->type) {
+    case 0: case 7: case 8: case 9: case 10: case 11: case 12: return 0;
+    case 1: case 2: return 1;
+    case 3: return 2;
+    default: return 3;
+    }
+}
+
+static int feedback_item_compare(const struct inq_world *w, const struct inq_world_inv_item *a,
+                                 const struct inq_world_inv_item *b)
+{
+    int ca = feedback_item_category(w, a), cb = feedback_item_category(w, b);
+    if (ca != cb) return ca - cb;
+    const char *x = a->vis_name[0] ? a->vis_name : a->item_id;
+    const char *y = b->vis_name[0] ? b->vis_name : b->item_id;
+    while (*x && *y && ascii_lower(*x) == ascii_lower(*y)) { ++x; ++y; }
+    return (unsigned char)ascii_lower(*x) - (unsigned char)ascii_lower(*y);
+}
+
+bool inq_world_sort_inventory(struct inq_world *w)
+{
+    if (!w) return false;
+    bool changed = false;
+    for (size_t i = 0; i < w->inventory_count; ++i) {
+        struct inq_world_inv_item *a = &w->inventory[i];
+        if (feedback_item_category(w, a) != 2 || a->max_durability > 0 ||
+            a->unidentified || a->unidentified_count || a->worn_count) continue;
+        for (size_t j = i + 1; j < w->inventory_count;) {
+            struct inq_world_inv_item *b = &w->inventory[j];
+            if (eq_ascii_ci(a->item_id, b->item_id) && b->count && b->max_durability <= 0 &&
+                !b->unidentified && !b->unidentified_count && !b->worn_count &&
+                UINT32_MAX - a->count >= b->count) {
+                a->count += b->count;
+                --w->inventory_count;
+                memmove(b, b + 1, (w->inventory_count - j) * sizeof(*b));
+                w->inventory[w->inventory_count] = (struct inq_world_inv_item){0};
+                changed = true;
+            } else ++j;
+        }
+    }
+    for (size_t i = 1; i < w->inventory_count; ++i) {
+        struct inq_world_inv_item item = w->inventory[i];
+        size_t j = i;
+        while (j && feedback_item_compare(w, &item, &w->inventory[j - 1]) < 0) {
+            w->inventory[j] = w->inventory[j - 1]; --j; changed = true;
+        }
+        w->inventory[j] = item;
+    }
+    return changed;
 }

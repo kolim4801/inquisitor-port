@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "ui/world_render.h"
+#include "ui/hud_qol.h"
 
 #include "core/core.h"
 #include "endgame/endgame.h"
@@ -52,18 +53,36 @@ static double render_lerp_f(int32_t prev, int32_t cur, uint32_t alpha_q16)
         (double)prev + ((double)cur - (double)prev) * ((double)alpha_q16 / 65536.0);
 }
 
+static int32_t shake_offset(const struct inq_world *w, unsigned shift)
+{
+    if (!w->combat_feedback_enabled || w->cam_shake_s <= 0.0f) return 0;
+    float magnitude = fminf(fmaxf(w->cam_shake_mag, 0.0f), 8.0f);
+    return (int32_t)(((int)((w->cam_shake_seq >> shift) & 7u) - 3) * magnitude / 4.0f);
+}
+
+static void world_render_cam_f(const struct inq_world *w, double *x, double *y)
+{
+    inq_world_render_cam_f(w, x, y);
+    *x += shake_offset(w, 0);
+    *y += shake_offset(w, 3);
+}
+
 static inline int32_t world_render_cam_x(const struct inq_world *w)
 {
+    if (w->world_subpan_enabled && w->smooth_camera_enabled && w->smooth_cam_valid)
+        return (int32_t)floor(w->smooth_cam_x) + shake_offset(w, 0);
     int32_t cx, cy;
     inq_world_render_cam(w, &cx, &cy);
-    return cx;
+    return cx + shake_offset(w, 0);
 }
 
 static inline int32_t world_render_cam_y(const struct inq_world *w)
 {
+    if (w->world_subpan_enabled && w->smooth_camera_enabled && w->smooth_cam_valid)
+        return (int32_t)floor(w->smooth_cam_y) + shake_offset(w, 3);
     int32_t cx, cy;
     inq_world_render_cam(w, &cx, &cy);
-    return cy;
+    return cy + shake_offset(w, 3);
 }
 
 static inline int32_t world_render_player_x(const struct inq_world *w)
@@ -973,10 +992,15 @@ static void push_actor_tinted(struct inq_scene *scene, int32_t y_sort, struct in
                           tint, flip_x);
 }
 
-static void push_actor(struct inq_scene *scene, int32_t y_sort, struct inq_surface_view sv,
-                       int64_t sx, int64_t sy, bool flip_x, uint32_t vw, uint32_t vh)
+static struct inq_rgba8 hit_tint(struct inq_rgba8 base, bool enabled, float flash)
 {
-    push_actor_tinted(scene, y_sort, sv, sx, sy, flip_x, vw, vh, white);
+    if (enabled && flash > 0.0f) {
+        float t = fminf(flash * 4.0f, 0.5f);
+        base.r = (uint8_t)(base.r + (255 - base.r) * t);
+        base.g = (uint8_t)(base.g * (1.0f - t * 0.35f));
+        base.b = (uint8_t)(base.b * (1.0f - t * 0.35f));
+    }
+    return base;
 }
 
 static bool probe_sprite_dims(struct inq_world *world, const char *path,
@@ -1047,9 +1071,10 @@ static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
     int32_t cam_x = world_render_cam_x(world);
     int32_t cam_y = world_render_cam_y(world);
     double cam_xf = 0.0, cam_yf = 0.0;
-    inq_world_render_cam_f(world, &cam_xf, &cam_yf);
+    world_render_cam_f(world, &cam_xf, &cam_yf);
     float cam_sub_x = (float)((double)cam_x - cam_xf);
     float cam_sub_y = (float)((double)cam_y - cam_yf);
+    if (scene->world_subpan_active) cam_sub_x = cam_sub_y = 0.0f;
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
         const struct inq_world_projectile *proj = &world->projs[i];
         if (!proj->active)
@@ -1519,6 +1544,7 @@ struct fg_item {
     int64_t world_x, world_y, fallback_y;
     uint32_t node_id;
     size_t anim_idx;
+    size_t npc_idx;
     struct world_zgrid_ref zgrid;
     const struct inq_ani *ani;
     size_t fidx, fx_idx;
@@ -1816,6 +1842,7 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
             memset(item, 0, sizeof(*item));
             item->sv = sv;
             item->kind = FG_NPC;
+            item->npc_idx = n;
             item->x0 = draw_x; item->y0 = draw_y;
             item->x1 = draw_x + (int64_t)sv.w; item->y1 = draw_y + (int64_t)sv.h;
             item->world_x = nx; item->world_y = ny;
@@ -1824,7 +1851,7 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
             item->draw_x = draw_x; item->draw_y = draw_y;
             item->sub_x = sub_x; item->sub_y = sub_y;
         } else {
-            push_actor(scene, clamp_i32(INT64_C(500000) + ny), sv, draw_x, draw_y, flip_x, vw, vh);
+            push_actor_tinted(scene, clamp_i32(INT64_C(500000) + ny), sv, draw_x, draw_y, flip_x, vw, vh, hit_tint(white, world->combat_feedback_enabled, world->npc_hit_flash_s[n]));
         }
         inq_scene_apply_subpixel_range(scene, cmd0, sub_x, sub_y);
     }
@@ -1888,7 +1915,7 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
                 };
                 uint32_t cmd0 = scene->count;
                 push_actor_tinted(scene, clamp_i32(INT64_C(500000) + py), sv, sx, sy, false, vw, vh,
-                                  world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
+                                  hit_tint(world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white, world->combat_feedback_enabled, world->player_hit_flash_s));
                 inq_scene_apply_subpixel_range(scene, cmd0, sub_x, sub_y);
             }
         }
@@ -2098,9 +2125,9 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
         } else if (item->kind == FG_NPC) {
             struct inq_surface_view sv;
             if (item->sv.rgba != NULL) {
-                push_actor(scene, ys, item->sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh);
+                push_actor_tinted(scene, ys, item->sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh, hit_tint(white, world->combat_feedback_enabled, world->npc_hit_flash_s[item->npc_idx]));
             } else if (load_sprite(world, item->path, false, &sv)) {
-                push_actor(scene, ys, sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh);
+                push_actor_tinted(scene, ys, sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh, hit_tint(white, world->combat_feedback_enabled, world->npc_hit_flash_s[item->npc_idx]));
             }
         } else if (item->kind == FG_ITEM) {
             (void)inq_scene_push_rect(scene, 1u, ys,
@@ -2115,7 +2142,7 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
                 world->player_w * 4u, world->player_cache_id
             };
             push_actor_tinted(scene, ys, sv, item->draw_x, item->draw_y, false, ctx->vw, ctx->vh,
-                              world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white);
+                              hit_tint(world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white, world->combat_feedback_enabled, world->player_hit_flash_s));
         }
 
         inq_scene_apply_subpixel_range(scene, cmd0,
@@ -2146,9 +2173,11 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
     ctx.world = world;
     int32_t cam_xi = world_render_cam_x(world), cam_yi = world_render_cam_y(world);
     double cam_xf = 0.0, cam_yf = 0.0;
-    inq_world_render_cam_f(world, &cam_xf, &cam_yf);
+    world_render_cam_f(world, &cam_xf, &cam_yf);
     ctx.cam_sub_x = (float)((double)cam_xi - cam_xf);
     ctx.cam_sub_y = (float)((double)cam_yi - cam_yf);
+    if (scene->world_subpan_active)
+        ctx.cam_sub_x = ctx.cam_sub_y = 0.0f;
     ctx.off_x = -(int64_t)cam_xi;
     ctx.off_y = -(int64_t)cam_yi;
     ctx.vw = vw;
@@ -7421,6 +7450,13 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
     inq_scene_init(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
     if (!world)
         return;
+    if (world->world_subpan_enabled && world->smooth_camera_enabled && world->smooth_cam_valid) {
+        scene->world_subpan_active = true;
+        scene->world_subpan_x = fminf((float)(world->smooth_cam_x - floor(world->smooth_cam_x)),
+                                      nextafterf(1.0f, 0.0f));
+        scene->world_subpan_y = fminf((float)(world->smooth_cam_y - floor(world->smooth_cam_y)),
+                                      nextafterf(1.0f, 0.0f));
+    }
     inq_img_cache_begin_frame(world->img_cache);
 
     if (!world->suppress_scene_cursor) {
@@ -7467,7 +7503,22 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
             push_hud(scene, world, main, vw, vh);
     }
 
-    push_world_layer0_and_layer1(scene, world, vw, vh);
+    uint32_t world_vw = vw, world_vh = vh;
+    if (scene->world_subpan_active) {
+        if (vw <= UINT32_MAX - 2u) world_vw = vw + 2u;
+        if (vh <= UINT32_MAX - 2u) world_vh = vh + 2u;
+    }
+    push_world_layer0_and_layer1(scene, world, world_vw, world_vh);
+    if (ui_screen == 0 && world->eternal_heresy_active && world->combat_feedback_enabled)
+        (void)inq_scene_push_rect(scene, 1u, INT32_MAX,
+                                  (struct inq_rect_i32){ 0, 0, world_vw, world_vh },
+                                  (struct inq_rgba8){ 140u, 20u, 25u, 28u });
+    if (world->floating_combat_text_enabled || world->combat_feedback_enabled ||
+        world->loot_labels_toggle || world->corner_minimap_open || world->radial_wheel_open) {
+        const struct inq_hud_qol_opts opts = { world->floating_combat_text_enabled,
+            world->combat_feedback_enabled, world->loot_labels_toggle, world->corner_minimap_open, world->eternal_heresy_active };
+        inq_hud_qol_render(scene, world, vw, vh, ui_screen, cursor_x, cursor_y, &opts, NULL);
+    }
 }
 
 static struct inq_rect_i32 touch_btn_rect(uint32_t vw, uint32_t vh, int btn)

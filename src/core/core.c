@@ -269,6 +269,11 @@ void inq_settings_defaults(struct inq_settings *out)
     out->fullscreen = true;
     out->vsync = true;
     out->smooth_camera = true;
+    out->camera_lookahead = false;
+    out->floating_combat_text = true;
+    out->combat_feedback_fx = true;
+    out->loot_labels = false;
+    out->corner_minimap = false;
     out->display_filter = INQ_FILTER_LINEAR;
     out->crt_scanlines = false;
     out->curved_screen = false;
@@ -328,6 +333,8 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
                      "fullscreen=%s\nvsync=%s\nsmooth_camera=%s\nrenderer=%s\n"
                      "display_filter=%s\ncrt_scanlines=%s\ncurved_screen=%s\n"
                      "stretch_fill=%s\nborders=%s\n"
+                     "[qol]\ncamera_lookahead=%s\nfloating_combat_text=%s\n"
+                     "combat_feedback_fx=%s\nloot_labels=%s\ncorner_minimap=%s\n"
                      "[locale]\nlanguage=%s\n"
                      "[audio]\nmaster_volume=%" PRIu32 "\nmusic_volume=%" PRIu32 "\n"
                      "sfx_volume=%" PRIu32 "\nambient_volume=%" PRIu32 "\n"
@@ -338,6 +345,10 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
                      renderer_names[cfg->renderer], display_filter_names[cfg->display_filter],
                      cfg->crt_scanlines ? "true" : "false", cfg->curved_screen ? "true" : "false",
                      cfg->stretch_fill ? "true" : "false", border_mode_names[cfg->borders],
+                     cfg->camera_lookahead ? "true" : "false",
+                     cfg->floating_combat_text ? "true" : "false",
+                     cfg->combat_feedback_fx ? "true" : "false",
+                     cfg->loot_labels ? "true" : "false", cfg->corner_minimap ? "true" : "false",
                      inq_lang_code(cfg->lang),
                      cfg->master_volume, cfg->music_volume, cfg->sfx_volume,
                      cfg->ambient_volume, cfg->ambient_ogg_volume, cfg->player_volume,
@@ -361,6 +372,11 @@ void inq_settings_merge_fields(struct inq_settings *dst,
     if (field_mask & INQ_SETTINGS_FIELD_FULLSCREEN) dst->fullscreen = src->fullscreen;
     if (field_mask & INQ_SETTINGS_FIELD_VSYNC) dst->vsync = src->vsync;
     if (field_mask & INQ_SETTINGS_FIELD_SMOOTH_CAMERA) dst->smooth_camera = src->smooth_camera;
+    if (field_mask & INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD) dst->camera_lookahead = src->camera_lookahead;
+    if (field_mask & INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT) dst->floating_combat_text = src->floating_combat_text;
+    if (field_mask & INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX) dst->combat_feedback_fx = src->combat_feedback_fx;
+    if (field_mask & INQ_SETTINGS_FIELD_LOOT_LABELS) dst->loot_labels = src->loot_labels;
+    if (field_mask & INQ_SETTINGS_FIELD_CORNER_MINIMAP) dst->corner_minimap = src->corner_minimap;
     if (field_mask & INQ_SETTINGS_FIELD_DISPLAY_FILTER) dst->display_filter = src->display_filter;
     if (field_mask & INQ_SETTINGS_FIELD_CRT_SCANLINES) dst->crt_scanlines = src->crt_scanlines;
     if (field_mask & INQ_SETTINGS_FIELD_CURVED_SCREEN) dst->curved_screen = src->curved_screen;
@@ -377,7 +393,7 @@ void inq_settings_merge_fields(struct inq_settings *dst,
     if (field_mask & INQ_SETTINGS_FIELD_UI_VOL) dst->ui_volume = src->ui_volume;
 }
 
-enum ini_sec { SEC_NONE = 0, SEC_VIDEO, SEC_LOCALE, SEC_AUDIO };
+enum ini_sec { SEC_NONE = 0, SEC_VIDEO, SEC_LOCALE, SEC_AUDIO, SEC_QOL };
 
 static enum ini_sec settings_section(const char *buf, size_t start, size_t end)
 {
@@ -387,6 +403,7 @@ static enum ini_sec settings_section(const char *buf, size_t start, size_t end)
     if (ascii_ieq(buf + start, end - start, "video")) return SEC_VIDEO;
     if (ascii_ieq(buf + start, end - start, "locale")) return SEC_LOCALE;
     if (ascii_ieq(buf + start, end - start, "audio")) return SEC_AUDIO;
+    if (ascii_ieq(buf + start, end - start, "qol")) return SEC_QOL;
     return SEC_NONE;
 }
 
@@ -396,6 +413,9 @@ enum {
                               INQ_SETTINGS_FIELD_CRT_SCANLINES | INQ_SETTINGS_FIELD_CURVED_SCREEN |
                               INQ_SETTINGS_FIELD_STRETCH_FILL | INQ_SETTINGS_FIELD_BORDERS |
                               INQ_SETTINGS_FIELD_VSYNC | INQ_SETTINGS_FIELD_SMOOTH_CAMERA,
+    INQ_SETTINGS_QOL_MASK = INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD | INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT |
+                            INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX | INQ_SETTINGS_FIELD_LOOT_LABELS |
+                            INQ_SETTINGS_FIELD_CORNER_MINIMAP,
     INQ_SETTINGS_AUDIO_MASK = INQ_SETTINGS_FIELD_MASTER_VOL | INQ_SETTINGS_FIELD_MUSIC_VOL |
                               INQ_SETTINGS_FIELD_SFX_VOL | INQ_SETTINGS_FIELD_AMBIENT_VOL |
                               INQ_SETTINGS_FIELD_AMB_OGG_VOL | INQ_SETTINGS_FIELD_PLAYER_VOL |
@@ -413,6 +433,11 @@ static const struct settings_field {
     { INQ_SETTINGS_FIELD_FULLSCREEN,  "fullscreen",         offsetof(struct inq_settings, fullscreen) },
     { INQ_SETTINGS_FIELD_VSYNC,        "vsync",              offsetof(struct inq_settings, vsync) },
     { INQ_SETTINGS_FIELD_SMOOTH_CAMERA, "smooth_camera",     offsetof(struct inq_settings, smooth_camera) },
+    { INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD, "camera_lookahead", offsetof(struct inq_settings, camera_lookahead) },
+    { INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT, "floating_combat_text", offsetof(struct inq_settings, floating_combat_text) },
+    { INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX, "combat_feedback_fx", offsetof(struct inq_settings, combat_feedback_fx) },
+    { INQ_SETTINGS_FIELD_LOOT_LABELS, "loot_labels", offsetof(struct inq_settings, loot_labels) },
+    { INQ_SETTINGS_FIELD_CORNER_MINIMAP, "corner_minimap", offsetof(struct inq_settings, corner_minimap) },
     { INQ_SETTINGS_FIELD_DISPLAY_FILTER, "display_filter",   offsetof(struct inq_settings, display_filter) },
     { INQ_SETTINGS_FIELD_CRT_SCANLINES,   "crt_scanlines",    offsetof(struct inq_settings, crt_scanlines) },
     { INQ_SETTINGS_FIELD_CURVED_SCREEN,   "curved_screen",    offsetof(struct inq_settings, curved_screen) },
@@ -469,6 +494,11 @@ static const char *settings_field_value(const struct inq_settings *src,
     case INQ_SETTINGS_FIELD_FULLSCREEN:
     case INQ_SETTINGS_FIELD_VSYNC:
     case INQ_SETTINGS_FIELD_SMOOTH_CAMERA:
+    case INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD:
+    case INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT:
+    case INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX:
+    case INQ_SETTINGS_FIELD_LOOT_LABELS:
+    case INQ_SETTINGS_FIELD_CORNER_MINIMAP:
     case INQ_SETTINGS_FIELD_CRT_SCANLINES:
     case INQ_SETTINGS_FIELD_CURVED_SCREEN:
     case INQ_SETTINGS_FIELD_STRETCH_FILL: {
@@ -536,7 +566,7 @@ bool inq_settings_patch_buf(const char *existing, size_t existing_len,
         !inq_settings_parse_buf(existing, existing_len, &parsed, err_buf, err_cap))
         return false;
 
-    size_t last_video_line = SIZE_MAX, last_audio_line = SIZE_MAX;
+    size_t last_video_line = SIZE_MAX, last_audio_line = SIZE_MAX, last_qol_line = SIZE_MAX;
     bool use_crlf = false;
     for (size_t pos = 0u, line_idx = 0u; pos < existing_len; ++line_idx) {
         const char *nl = memchr(existing + pos, '\n', existing_len - pos);
@@ -552,16 +582,18 @@ bool inq_settings_patch_buf(const char *existing, size_t existing_len,
             enum ini_sec sec = settings_section(existing, start, end);
             if (sec == SEC_VIDEO) last_video_line = line_idx;
             if (sec == SEC_AUDIO) last_audio_line = line_idx;
+            if (sec == SEC_QOL) last_qol_line = line_idx;
         }
     }
 
     const char *eol = use_crlf ? "\r\n" : "\n";
     const uint32_t video_mask = field_mask & INQ_SETTINGS_VIDEO_MASK;
     const uint32_t audio_mask = field_mask & INQ_SETTINGS_AUDIO_MASK;
+    const uint32_t qol_mask = field_mask & INQ_SETTINGS_QOL_MASK;
     struct settings_output output = { out, out_cap, 0u, err_buf, err_cap };
     enum ini_sec sec = SEC_NONE;
     uint32_t written_mask = 0u;
-    bool in_last_video = false, in_last_audio = false;
+    bool in_last_video = false, in_last_audio = false, in_last_qol = false;
     for (size_t pos = 0u, line_idx = 0u; pos < existing_len; ++line_idx) {
         const size_t line_start = pos;
         const char *nl = memchr(existing + pos, '\n', existing_len - pos);
@@ -574,14 +606,15 @@ bool inq_settings_patch_buf(const char *existing, size_t existing_len,
         trim_span(existing, &start, &end);
 
         const uint32_t section_mask = sec == SEC_VIDEO ? video_mask :
-                                      sec == SEC_AUDIO ? audio_mask : 0u;
+                                      sec == SEC_AUDIO ? audio_mask : sec == SEC_QOL ? qol_mask : 0u;
         if (start < end && existing[start] == '[') {
-            const uint32_t last_mask = in_last_video ? video_mask : in_last_audio ? audio_mask : 0u;
+            const uint32_t last_mask = in_last_video ? video_mask : in_last_audio ? audio_mask : in_last_qol ? qol_mask : 0u;
             if (!append_pending_section(src, last_mask, eol, NULL, &output, &written_mask))
                 goto overflow;
             sec = settings_section(existing, start, end);
             in_last_video = sec == SEC_VIDEO && line_idx == last_video_line;
             in_last_audio = sec == SEC_AUDIO && line_idx == last_audio_line;
+            in_last_qol = sec == SEC_QOL && line_idx == last_qol_line;
         } else if (section_mask != 0u && start < end && existing[start] != '#' && existing[start] != ';') {
             /* Validation guarantees an equals sign on each setting line. */
             const char *eq = memchr(existing + start, '=', end - start);
@@ -618,9 +651,10 @@ bool inq_settings_patch_buf(const char *existing, size_t existing_len,
         if (!append_bytes(&output, existing + line_start, eol_end - line_start)) goto overflow;
     }
 
-    const uint32_t last_mask = in_last_video ? video_mask : in_last_audio ? audio_mask : 0u;
+    const uint32_t last_mask = in_last_video ? video_mask : in_last_audio ? audio_mask : in_last_qol ? qol_mask : 0u;
     if (!append_pending_section(src, last_mask, eol, NULL, &output, &written_mask) ||
         !append_pending_section(src, video_mask, eol, "[video]", &output, &written_mask) ||
+        !append_pending_section(src, qol_mask, eol, "[qol]", &output, &written_mask) ||
         !append_pending_section(src, audio_mask, eol, "[audio]", &output, &written_mask))
         goto overflow;
 
@@ -687,7 +721,17 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                     set_err(err_buf, err_cap, "empty key or value");
                     return false;
                 }
-                if (sec == SEC_VIDEO) {
+                if (sec == SEC_QOL) {
+                    bool *value = NULL;
+                    if (ascii_ieq(key, kl, "camera_lookahead")) value = &tmp.camera_lookahead;
+                    else if (ascii_ieq(key, kl, "floating_combat_text")) value = &tmp.floating_combat_text;
+                    else if (ascii_ieq(key, kl, "combat_feedback_fx")) value = &tmp.combat_feedback_fx;
+                    else if (ascii_ieq(key, kl, "loot_labels")) value = &tmp.loot_labels;
+                    else if (ascii_ieq(key, kl, "corner_minimap")) value = &tmp.corner_minimap;
+                    if (value && !parse_bool_val(val, vl, value)) {
+                        set_err(err_buf, err_cap, "invalid qol flag"); return false;
+                    }
+                } else if (sec == SEC_VIDEO) {
                     if (ascii_ieq(key, kl, "width")) {
                         if (!parse_u32_range(val, vl, 640u, 7680u, &tmp.width)) {
                             set_err(err_buf, err_cap, "invalid video width"); return false;

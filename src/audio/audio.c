@@ -48,6 +48,7 @@ struct audio_voice {
     size_t offset;
     uint64_t seq;
     uint8_t volume;
+    int8_t pan;
     enum inq_audio_category cat;
     bool active;
     bool finished;
@@ -85,6 +86,7 @@ struct async_sfx_req {
     bool named;
     bool env_first;
     uint8_t volume_pct;
+    int8_t pan;
     enum inq_audio_category cat;
     uint64_t session_gen;
     uint8_t oneshot_slot;
@@ -98,6 +100,7 @@ struct async_sfx_done {
     size_t frame_count;
     size_t alloc_bytes;
     uint8_t volume_pct;
+    int8_t pan;
     enum inq_audio_category cat;
     uint64_t session_gen;
     uint8_t oneshot_slot;
@@ -1115,6 +1118,7 @@ static void process_one_async_sfx(struct inq_audio *audio)
 
     struct async_sfx_done done = {
         .volume_pct = req.volume_pct,
+        .pan = req.pan,
         .cat = req.cat,
         .session_gen = req.session_gen,
         .oneshot_slot = req.oneshot_slot,
@@ -1802,8 +1806,17 @@ static void mix_frames_locked(struct inq_audio *audio, int16_t *dst_stereo, size
             enum inq_audio_category cat = (unsigned)v->cat < INQ_AUDIO_CAT_COUNT
                                           ? v->cat : INQ_AUDIO_CAT_OTHER;
             int64_t scale_num = (int64_t)sfx_gain * audio->cat_vol[cat] * v->volume;
-            mix_samples_cat(mix, pcm->samples + v->offset * INQ_AUDIO_CHANNELS,
-                            count, scale_num, 100000000);
+            const int16_t *samples = pcm->samples + v->offset * INQ_AUDIO_CHANNELS;
+            if (v->pan == 0) {
+                mix_samples_cat(mix, samples, count, scale_num, 100000000);
+            } else {
+                int left_pct = v->pan > 0 ? 100 - (v->pan * 75) / 100 : 100;
+                int right_pct = v->pan < 0 ? 100 - ((-v->pan) * 75) / 100 : 100;
+                for (size_t j = 0u; j < count; ++j) {
+                    mix[j * 2u] += (int32_t)(((int64_t)samples[j * 2u] * scale_num * left_pct) / 10000000000LL);
+                    mix[j * 2u + 1u] += (int32_t)(((int64_t)samples[j * 2u + 1u] * scale_num * right_pct) / 10000000000LL);
+                }
+            }
             v->offset += count;
             if (v->offset == pcm->frame_count) {
                 v->active = false;
@@ -2195,8 +2208,13 @@ static bool sfx_playback_muted(struct inq_audio *audio, uint8_t volume_pct,
     return muted;
 }
 
+static int8_t clamp_pan(int8_t pan)
+{
+    return pan < -100 ? -100 : pan > 100 ? 100 : pan;
+}
+
 static bool start_voice(struct inq_audio *audio, struct audio_clip *clip, uint8_t volume,
-                        enum inq_audio_category cat)
+                        enum inq_audio_category cat, int8_t pan)
 {
     enum inq_audio_category eff_cat = (unsigned)cat < INQ_AUDIO_CAT_COUNT ? cat : INQ_AUDIO_CAT_OTHER;
     if (volume == 0u)
@@ -2231,6 +2249,7 @@ static bool start_voice(struct inq_audio *audio, struct audio_clip *clip, uint8_
     *selected = (struct audio_voice){
         .clip = clip, .seq = ++audio->voice_seq,
         .volume = (uint8_t)clamp_volume(volume),
+        .pan = clamp_pan(pan),
         .cat = eff_cat,
         .active = true
     };
@@ -2338,7 +2357,7 @@ static void drain_async_sfx(struct inq_audio *audio)
         struct audio_clip *cached = find_cached_clip(audio, ready[i].vpath);
         if (cached) {
             cached->use_seq = ++audio->use_seq;
-            (void)start_voice(audio, cached, ready[i].volume_pct, ready[i].cat);
+            (void)start_voice(audio, cached, ready[i].volume_pct, ready[i].cat, ready[i].pan);
             delivered = true;
         } else {
             struct audio_clip *clip = calloc(1u, sizeof(*clip));
@@ -2353,7 +2372,7 @@ static void drain_async_sfx(struct inq_audio *audio)
                 clip->pooled = true;
                 clip->refcount = 1u;
                 cache_clip(audio, clip);
-                (void)start_voice(audio, clip, ready[i].volume_pct, ready[i].cat);
+                (void)start_voice(audio, clip, ready[i].volume_pct, ready[i].cat, ready[i].pan);
                 delivered = true;
                 drop_clip_ref(audio, clip);
             } else {
@@ -2406,7 +2425,7 @@ static void record_sfx_key(struct inq_audio *audio, bool validated_ring,
 
 static bool queue_async_sfx(struct inq_audio *audio, const char *key, bool named,
                             bool env_first, uint8_t volume_pct, enum inq_audio_category cat,
-                            bool *out_permanent,
+                            int8_t pan, bool *out_permanent,
                             uint8_t oneshot_slot, uint8_t oneshot_idx,
                             uint64_t oneshot_zone_gen, bool *out_queued, bool validate_only)
 {
@@ -2459,6 +2478,7 @@ static bool queue_async_sfx(struct inq_audio *audio, const char *key, bool named
     req->named = named;
     req->env_first = env_first;
     req->volume_pct = volume_pct;
+    req->pan = clamp_pan(pan);
     req->cat = cat;
     req->session_gen = audio->sfx_session_gen;
     req->oneshot_slot = oneshot_slot;
@@ -2525,7 +2545,7 @@ static bool validate_sfx_asset(struct inq_audio *audio, const char *path, bool *
 
 static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
                              uint8_t volume_pct, enum inq_audio_category cat,
-                             bool *out_permanent)
+                             int8_t pan, bool *out_permanent)
 {
     if (out_permanent)
         *out_permanent = true;
@@ -2542,7 +2562,7 @@ static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
         if (muted)
             return true;
         cached->use_seq = ++audio->use_seq;
-        return start_voice(audio, cached, volume_pct, cat);
+        return start_voice(audio, cached, volume_pct, cat, pan);
     }
     bool use_worker = audio->refill_thread && audio->worker_vfs;
     if (muted) {
@@ -2574,11 +2594,11 @@ static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
                 *out_permanent = (status == ASSET_PERMANENT_FAIL);
             return false;
         }
-        return queue_async_sfx(audio, path, false, false, 0u, cat, out_permanent,
+        return queue_async_sfx(audio, path, false, false, 0u, cat, pan, out_permanent,
                                0u, 0u, 0u, NULL, true);
     }
     if (use_worker)
-        return queue_async_sfx(audio, path, false, false, volume_pct, cat, out_permanent,
+        return queue_async_sfx(audio, path, false, false, volume_pct, cat, pan, out_permanent,
                                0u, 0u, 0u, NULL, false);
 
     struct audio_clip *clip = calloc(1u, sizeof(*clip));
@@ -2606,7 +2626,7 @@ static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
         return false;
     }
     cache_clip(audio, clip);
-    bool started = start_voice(audio, clip, volume_pct, cat);
+    bool started = start_voice(audio, clip, volume_pct, cat, pan);
     drop_clip_ref(audio, clip);
     return started;
 }
@@ -2614,7 +2634,13 @@ static bool play_sfx_path_ex(struct inq_audio *audio, const char *vpath,
 bool inq_audio_play_sfx_path_cat(struct inq_audio *audio, const char *vpath,
                                  uint8_t volume_pct, enum inq_audio_category cat)
 {
-    return play_sfx_path_ex(audio, vpath, volume_pct, cat, NULL);
+    return inq_audio_play_sfx_path_cat_pan(audio, vpath, volume_pct, cat, 0);
+}
+
+bool inq_audio_play_sfx_path_cat_pan(struct inq_audio *audio, const char *vpath,
+                                    uint8_t volume_pct, enum inq_audio_category cat, int8_t pan)
+{
+    return play_sfx_path_ex(audio, vpath, volume_pct, cat, pan, NULL);
 }
 
 bool inq_audio_play_sfx_path(struct inq_audio *audio, const char *vpath, uint8_t volume_pct)
@@ -2624,7 +2650,7 @@ bool inq_audio_play_sfx_path(struct inq_audio *audio, const char *vpath, uint8_t
 
 static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short_name,
                                       uint8_t volume_pct, enum inq_audio_category cat,
-                                      bool env_first, bool *out_permanent,
+                                      int8_t pan, bool env_first, bool *out_permanent,
                                       uint8_t oneshot_slot, uint8_t oneshot_idx,
                                       uint64_t oneshot_zone_gen, bool *out_queued)
 {
@@ -2652,19 +2678,19 @@ static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short
             if (muted) {
                 if (cached || sfx_key_in_ring(audio, true, false, false, entry->vpath))
                     return true;
-                return play_sfx_path_ex(audio, entry->vpath, volume_pct, cat, out_permanent);
+                return play_sfx_path_ex(audio, entry->vpath, volume_pct, cat, pan, out_permanent);
             }
             if (cached) {
                 cached->use_seq = ++audio->use_seq;
-                return start_voice(audio, cached, volume_pct, cat);
+                return start_voice(audio, cached, volume_pct, cat, pan);
             }
             return queue_async_sfx(audio, entry->vpath, false, false, volume_pct, cat,
-                                   out_permanent, oneshot_slot, oneshot_idx,
+                                   pan, out_permanent, oneshot_slot, oneshot_idx,
                                    oneshot_zone_gen, out_queued, false);
         }
         if (!muted)
             return queue_async_sfx(audio, short_name, true, env_first, volume_pct, cat,
-                                   out_permanent, oneshot_slot, oneshot_idx,
+                                   pan, out_permanent, oneshot_slot, oneshot_idx,
                                    oneshot_zone_gen, out_queued, false);
     }
     const char *const *dirs = sfx_dirs[env_first];
@@ -2683,13 +2709,13 @@ static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short
                 enum asset_read_status status = stat_audio_asset(audio->vfs, path);
                 if (status == ASSET_OK)
                     return queue_async_sfx(audio, short_name, true, env_first, 0u, cat,
-                                           out_permanent, 0u, 0u, 0u, NULL, true);
+                                           pan, out_permanent, 0u, 0u, 0u, NULL, true);
                 if (status == ASSET_TRANSIENT_FAIL)
                     saw_transient = true;
                 continue;
             }
             bool permanent;
-            if (play_sfx_path_ex(audio, path, volume_pct, cat, &permanent))
+            if (play_sfx_path_ex(audio, path, volume_pct, cat, pan, &permanent))
                 return true;
             if (!permanent)
                 saw_transient = true;
@@ -2703,7 +2729,13 @@ static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short
 bool inq_audio_play_named_sfx_cat(struct inq_audio *audio, const char *short_name,
                                   uint8_t volume_pct, enum inq_audio_category cat)
 {
-    return play_named_sfx_in_dirs_ex(audio, short_name, volume_pct, cat, false, NULL,
+    return inq_audio_play_named_sfx_cat_pan(audio, short_name, volume_pct, cat, 0);
+}
+
+bool inq_audio_play_named_sfx_cat_pan(struct inq_audio *audio, const char *short_name,
+                                     uint8_t volume_pct, enum inq_audio_category cat, int8_t pan)
+{
+    return play_named_sfx_in_dirs_ex(audio, short_name, volume_pct, cat, pan, false, NULL,
                                      0u, 0u, 0u, NULL);
 }
 
@@ -2739,7 +2771,7 @@ bool inq_audio_play_pcm_copy(struct inq_audio *audio, const struct inq_audio_pcm
     clip->bytes = bytes;
     clip->pooled = true;
     clip->refcount = 1u;
-    bool started = start_voice(audio, clip, volume_pct, INQ_AUDIO_CAT_OTHER);
+    bool started = start_voice(audio, clip, volume_pct, INQ_AUDIO_CAT_OTHER, 0);
     drop_clip_ref(audio, clip);
     return started;
 }
@@ -3579,7 +3611,7 @@ static void update_zone(struct inq_audio *audio, struct audio_zone_state *state,
             bool queued;
             uint8_t oneshot_slot = (state == &audio->primary_zone) ? 1u : 2u;
             bool played = play_named_sfx_in_dirs_ex(audio, sound->name, sound->volume,
-                                                    INQ_AUDIO_CAT_AMBIENT, true,
+                                                    INQ_AUDIO_CAT_AMBIENT, 0, true,
                                                     &permanent, oneshot_slot,
                                                     (uint8_t)i, state->zone_gen, &queued);
             if (played && !queued) {
@@ -3607,7 +3639,7 @@ static void update_zone(struct inq_audio *audio, struct audio_zone_state *state,
             *countdown = repeat_delay(audio, sound);
             bool permanent = false;
             if (!play_named_sfx_in_dirs_ex(audio, sound->name, sound->volume,
-                                          INQ_AUDIO_CAT_AMBIENT, true,
+                                          INQ_AUDIO_CAT_AMBIENT, 0, true,
                                           &permanent, 0u, 0u, 0u, NULL)) {
                 if (permanent) {
                     state->sound_failed[i] = true;

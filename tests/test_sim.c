@@ -469,6 +469,8 @@ static int test_presentation_motion_and_lru(void)
     w->smooth_camera_enabled = true;
     w->smooth_cam_valid = true;
     w->smooth_cam_x = 0.0;
+    inq_world_update_presentation(w, UINT32_MAX, 0.0, 800u, 600u);
+    CHECK(w->render_alpha_q16 == 65536u);
     inq_world_update_presentation(w, 32768u, 0.016, 800u, 600u);
     CHECK(w->render_alpha_q16 == 32768u && w->smooth_cam_valid);
     CHECK(w->smooth_cam_x > 0.0 && w->smooth_cam_x < 4.0);

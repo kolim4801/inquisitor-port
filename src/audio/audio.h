@@ -101,6 +101,12 @@ bool inq_audio_play_sfx_path_cat(struct inq_audio *audio, const char *vpath,
                                  uint8_t volume_pct, enum inq_audio_category cat);
 bool inq_audio_play_named_sfx_cat(struct inq_audio *audio, const char *short_name,
                                   uint8_t volume_pct, enum inq_audio_category cat);
+bool inq_audio_play_sfx_path_cat_pan(struct inq_audio *audio, const char *vpath,
+                                    uint8_t volume_pct, enum inq_audio_category cat,
+                                    int8_t pan);
+bool inq_audio_play_named_sfx_cat_pan(struct inq_audio *audio, const char *short_name,
+                                     uint8_t volume_pct, enum inq_audio_category cat,
+                                     int8_t pan);
 void inq_audio_set_volumes(struct inq_audio *audio, uint32_t master_vol,
                            uint32_t music_vol, uint32_t sfx_vol);
 void inq_audio_set_paused(struct inq_audio *audio, bool paused);

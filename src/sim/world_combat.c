@@ -1255,6 +1255,7 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
     bool is_crafted_potion = !is_std_potion && !def &&
                              inq_world_alchemy_parse_potion(w, item->item_id, &pinfo);
     if (is_std_potion || is_crafted_potion) {
+        int32_t feedback_prev_hp = w->hp;
         const bool consumed_last = (item->count == 1u);
         const uint32_t worn_id = inq_world_inv_worn_id_count(item);
         if (!consumed_last && worn_id > 0u && !inq_world_equip_durability_reserve(w))
@@ -1342,6 +1343,8 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
         consume_item(w, inv_idx);
         if (consumed_last)
             inq_world_clear_inv_item_meta(w, consumed_id);
+        if (w->hp > feedback_prev_hp)
+            inq_world_push_float_text(w, w->player_x, w->player_y, INQ_FTXT_HEAL, w->hp - feedback_prev_hp, NULL);
         inq_world_push_audio_cue(w, INQ_SFX_POTION, 0u, NULL);
         return true;
     }
@@ -1740,6 +1743,7 @@ void inq_world_combat_gain_exp(struct inq_world *w, int32_t amount)
 {
     if (!w)
         return;
+    if (amount > 0) inq_world_push_float_text(w, w->player_x, w->player_y, INQ_FTXT_XP, amount, NULL);
     w->exp = clamp_i32((int64_t)w->exp + amount);
     if (w->level < 1)
         w->level = 1;
@@ -2020,6 +2024,13 @@ static bool apply_npc_damage_from(struct inq_world *w, size_t npc_index, int32_t
     }
     if (npc->debuff_curse_ticks > 0u)
         dmg = clamp_i32(dmg * INT64_C(120) / 100);
+    inq_world_push_float_text(w, npc->x, npc->y, INQ_FTXT_DMG, clamp_i32(dmg), NULL);
+    w->last_combat_sfx_wx = npc->x;
+    w->last_combat_sfx_has_wx = true;
+    if (w->combat_feedback_enabled) {
+        w->npc_hit_flash_s[npc_index] = 0.14f;
+        if (!is_melee) { w->cam_shake_s = 0.12f; w->cam_shake_mag = 3.5f; ++w->cam_shake_seq; }
+    }
     int64_t hp = (int64_t)npc->hp - dmg;
     if (hp > 0) {
         npc->hp = (int32_t)hp;
@@ -2072,6 +2083,10 @@ static bool apply_npc_damage_from(struct inq_world *w, size_t npc_index, int32_t
         if (npc->max_money >= min_money && npc->max_money > 0) {
             int32_t gold = roll_range(w, min_money, npc->max_money);
             w->gold = clamp_i32((int64_t)w->gold + gold);
+            if (gold > 0) {
+                inq_world_push_float_text(w, npc->x, npc->y, INQ_FTXT_GOLD, gold, NULL);
+                if (w->drop_chime_kind < 1u) w->drop_chime_kind = 1u;
+            }
         }
     }
     log_item(w, "Killed", npc->vis_name[0] ? npc->vis_name : npc->id);
@@ -2095,6 +2110,8 @@ bool inq_world_combat_apply_npc_damage_typed(struct inq_world *w, size_t npc_ind
 {
     if (!w || (unsigned)dmg_type >= INQ_DMG_TYPE_COUNT)
         return false;
+    if (w->eternal_bonus_power > 0)
+        raw_dmg = clamp_i32((int64_t)raw_dmg + w->eternal_bonus_power);
     return apply_npc_damage_typed(w, npc_index, raw_dmg, dmg_type, is_melee);
 }
 
@@ -2209,6 +2226,8 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     }
     if (hit_pct < 100 && next_rng(w) % 100u >= (uint64_t)hit_pct) {
         inq_world_push_log(w, "Missed!");
+        inq_world_push_float_text(w, npc->x, npc->y, INQ_FTXT_MISS, 0, NULL);
+        w->last_combat_sfx_wx = npc->x; w->last_combat_sfx_has_wx = true;
         if (!inq_world_is_party_member(w, npc_index))
             w->npcs[npc_index].hostile = true;
         inq_world_combat_after_offensive_action(w);
@@ -2221,9 +2240,12 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     const bool unaware = was_stealthed || (behind && npc->combat_state != INQ_NPC_CHASE &&
                                           npc->combat_state != INQ_NPC_ATTACK);
     int32_t raw_dmg = roll_range(w, low, high);
+    if (w->eternal_bonus_power > 0)
+        raw_dmg = clamp_i32((int64_t)raw_dmg + w->eternal_bonus_power);
     const int32_t amb_skill = unaware ? inq_world_ambush_skill(w) : 0;
     const int32_t melee_skill = inq_world_melee_skill(w);
     bool stun_hit = false;
+    bool critical = false;
     if (amb_skill >= 1) {
         const uint8_t amb_m = inq_world_skill_mastery(amb_skill);
         const int64_t mult = 150 + 35 * (int64_t)amb_m + 2 * (int64_t)amb_skill;
@@ -2244,6 +2266,7 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
                 crit_pct = 75;
             if (next_rng(w) % 100u < (uint64_t)crit_pct) {
                 amb_dmg = amb_dmg * 3 / 2;
+                critical = true;
                 inq_world_push_log(w, "Ambush critical hit!");
             } else {
                 inq_world_push_log(w, "Ambush strike!");
@@ -2264,13 +2287,27 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
             crit_pct = 75;
         if (next_rng(w) % 100u < (uint64_t)crit_pct) {
             raw_dmg = clamp_i32((int64_t)raw_dmg * 3 / 2);
+            critical = true;
             inq_world_push_log(w, "Critical hit!");
             stun_hit = w->divine_strike_ticks > 0u;
         }
     }
+    uint32_t feedback_cursor = w->float_text_cursor;
     size_t npc_count = w->npc_count;
     bool dealt = apply_npc_damage_from(w, npc_index, raw_dmg, INQ_DMG_PHYSICAL, true,
                                       true, SIZE_MAX, NULL);
+    if (dealt && critical) {
+        if (w->floating_combat_text_enabled && w->float_text_cursor != feedback_cursor) {
+            uint32_t slot = feedback_cursor % INQ_FLOAT_TEXT_MAX;
+            if (w->float_texts[slot].kind == INQ_FTXT_DMG) {
+                w->float_texts[slot].kind = INQ_FTXT_CRIT;
+                w->float_texts[slot].max_s = 1.1f;
+            }
+        }
+        if (w->combat_feedback_enabled) {
+            w->cam_shake_s = 0.12f; w->cam_shake_mag = 4.0f; ++w->cam_shake_seq;
+        }
+    }
     if (dealt && stun_hit && w->npc_count == npc_count && !w->npcs[npc_index].dead)
         w->npcs[npc_index].state_ticks = 18u;
     (void)inq_world_wear_equip_slot(w, INQ_EQUIP_WEAPON, 1);
@@ -2427,6 +2464,7 @@ static bool cast_class_slot_spell(struct inq_world *w, uint8_t slot, int32_t tar
     if (target_x != w->player_x || target_y != w->player_y)
         w->player_dir = combat_chr_dir((int64_t)target_x - w->player_x,
                                        (int64_t)target_y - w->player_y);
+    int32_t feedback_prev_hp = w->hp;
     switch (slot) {
     case 0:
         restore_vital(&w->hp, w->max_hp, INT64_C(40) + (int64_t)w->intel * 2);
@@ -2445,6 +2483,8 @@ static bool cast_class_slot_spell(struct inq_world *w, uint8_t slot, int32_t tar
     case 4: w->buff_fire_ticks = 300u; break;
     default: break;
     }
+    if (w->hp > feedback_prev_hp)
+        inq_world_push_float_text(w, w->player_x, w->player_y, INQ_FTXT_HEAL, w->hp - feedback_prev_hp, NULL);
     log_item(w, "Cast", inq_world_spell_name(w, slot));
     inq_world_push_audio_cue(w, INQ_SFX_SPELL_CAST, slot, NULL);
     if (sp->projectile != NULL)
@@ -2643,6 +2683,8 @@ static void apply_projectile_damage(struct inq_world *w, size_t npc_index,
             return;
         }
     }
+    if (w->eternal_bonus_power > 0)
+        damage = clamp_i32((int64_t)damage + w->eternal_bonus_power);
     apply_npc_damage_typed(w, npc_index, damage, dmg_type, false);
 }
 
@@ -2919,6 +2961,19 @@ static size_t party_member_target(struct inq_world *w, const struct inq_world_np
     return target;
 }
 
+/* NPC spells hit the player directly via npc_cast_spell; no NPC-to-player projectiles exist. */
+static int32_t apply_eternal_spell_resist(const struct inq_world *w, int32_t raw_dmg,
+                                          unsigned school)
+{
+    if (school >= (sizeof(w->eternal_bonus_resists) / sizeof(w->eternal_bonus_resists[0])) || w->eternal_bonus_resists[school] == 0)
+        return raw_dmg;
+    int32_t res = w->eternal_bonus_resists[school];
+    if (res < -100) res = -100;
+    if (res > 85) res = 85;
+    int32_t dmg = clamp_i32((int64_t)raw_dmg * (100 - res) / 100);
+    return dmg < 1 ? 1 : dmg;
+}
+
 static bool npc_cast_spell(struct inq_world *w, size_t caster_idx, uint32_t spell_id,
                            bool target_is_player, size_t target_npc_idx)
 {
@@ -2973,6 +3028,7 @@ static bool npc_cast_spell(struct inq_world *w, size_t caster_idx, uint32_t spel
         if (target_is_player && w->hp > 0) {
             if (inq_world_player_resist(w, info->dmg_type) >= 100)
                 return true;
+            dmg = apply_eternal_spell_resist(w, dmg, info->school);
             int32_t dealt = inq_world_combat_damage_player(w, dmg, info->dmg_type, false,
                                                          caster->map_index);
             if (dealt > 0 && w->hp > 0) {
@@ -3136,6 +3192,11 @@ int32_t inq_world_combat_damage_player(struct inq_world *w, int32_t raw_dmg,
         dmg_type = INQ_DMG_PHYSICAL;
 
     int64_t dmg = raw_dmg;
+    if (dmg_type == INQ_DMG_PHYSICAL && w->eternal_bonus_armor > 0) {
+        dmg = dmg * 100 / (100 + (int64_t)w->eternal_bonus_armor);
+        if (dmg < 1)
+            dmg = 1;
+    }
     if (dmg_type == INQ_DMG_PHYSICAL) {
         dmg -= inq_world_player_armor(w) / 4;
         if (dmg < 1)
@@ -3178,6 +3239,13 @@ int32_t inq_world_combat_damage_player(struct inq_world *w, int32_t raw_dmg,
             w->run_mode = false;
         }
         inq_world_push_log(w, "Deflected fatal blow!");
+    }
+    if (prev_hp > 0) {
+        inq_world_push_float_text(w, w->player_x, w->player_y, INQ_FTXT_PLAYER_HIT, clamp_i32(dmg), NULL);
+        if (w->combat_feedback_enabled) {
+            w->player_hit_flash_s = 0.16f; w->cam_shake_s = 0.12f;
+            w->cam_shake_mag = 2.5f; ++w->cam_shake_seq;
+        }
     }
     w->hit_ticks = 6;
     inq_world_trigger_player_anim(w, w->hp <= 0 ? INQ_PANIM_DEATH : INQ_PANIM_HIT);

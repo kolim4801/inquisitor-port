@@ -135,7 +135,7 @@ struct inq_gl_scene {
     struct gl_api gl;
     SDL_GLContext ctx;
     SDL_Window *window;
-    struct target scene_target, lightmap_target;
+    struct target scene_target, lightmap_target, world_target, hud_target;
     GLuint scene_fast_prog, scene_special_prog, light_prog;
     GLuint vbos[SCENE_VBO_RING], white_tex, dynamic_tex;
     GLsizeiptr vbo_cap[SCENE_VBO_RING];
@@ -858,11 +858,11 @@ static void emit_quad(struct inq_gl_scene *gs, struct batch *batch, GLuint tex,
 static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
                          const struct inq_draw_cmd *cmd, int32_t gw, int32_t gh)
 {
+    if ((unsigned)cmd->blend >= sizeof blends / sizeof blends[0]) return false;
     struct inq_rect_i32 clip;
     if (cmd->has_clip &&
         !clip_to_target(cmd->clip.x, cmd->clip.y, (int64_t)cmd->clip.x + cmd->clip.w,
                         (int64_t)cmd->clip.y + cmd->clip.h, gw, gh, &clip)) return true;
-    if ((unsigned)cmd->blend >= sizeof blends / sizeof blends[0]) return false;
 
     struct vertex corners[4];
     GLuint tex = gs->white_tex;
@@ -935,10 +935,25 @@ static bool cmd_index_leq(const struct inq_scene *s, uint16_t ia, uint16_t ib)
 static void build_sorted_order(const struct inq_scene *s, uint16_t *order)
 {
     uint16_t tmp[INQ_SCENE_MAX_CMDS];
-    uint32_t n = s->count;
-    for (uint32_t i = 0u; i < n; ++i) order[i] = (uint16_t)i;
-    for (uint32_t width = 1u; width < n; width *= 2u) {
-        for (uint32_t i = 0u; i < n; i += 2u * width) {
+    uint32_t count[4] = {0}, offset[5] = {0}, next[4];
+    bool sorted[4] = {true, true, true, true};
+    for (uint32_t i = 0; i < s->count; ++i)
+        ++count[s->cmds[i].layer < 3u ? s->cmds[i].layer : 3u];
+    for (uint32_t b = 0; b < 4; ++b) {
+        offset[b + 1] = offset[b] + count[b];
+        next[b] = offset[b];
+    }
+    for (uint32_t i = 0; i < s->count; ++i) {
+        uint32_t b = s->cmds[i].layer < 3u ? s->cmds[i].layer : 3u;
+        if (next[b] > offset[b] && !cmd_index_leq(s, order[next[b] - 1], (uint16_t)i))
+            sorted[b] = false;
+        order[next[b]++] = (uint16_t)i;
+    }
+    for (uint32_t b = 0; b < 4; ++b) {
+      if (sorted[b]) continue;
+      uint32_t n = offset[b + 1];
+      for (uint32_t width = 1u; width < count[b]; width *= 2u) {
+        for (uint32_t i = offset[b]; i < n; i += 2u * width) {
             uint32_t mid = (i + width < n) ? (i + width) : n;
             uint32_t end = (i + 2u * width < n) ? (i + 2u * width) : n;
             uint32_t l = i, r = mid, k = i;
@@ -948,17 +963,18 @@ static void build_sorted_order(const struct inq_scene *s, uint16_t *order)
             while (l < mid) tmp[k++] = order[l++];
             while (r < end) tmp[k++] = order[r++];
         }
-        memcpy(order, tmp, (size_t)n * sizeof order[0]);
+        memcpy(order + offset[b], tmp + offset[b], (size_t)count[b] * sizeof order[0]);
+      }
     }
 }
 
-static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *scene,
-                              int32_t gw, int32_t gh)
+static void draw_player_light_offset(struct inq_gl_scene *gs, const struct inq_scene *scene,
+                                     int32_t gw, int32_t gh, int32_t px_off, int32_t py_off)
 {
     int64_t r = scene->player_light_radius;
     if (!scene->has_player_light || r <= 0 || scene->player_light_peak == 0u) return;
 
-    int64_t px = scene->player_light_x, py = scene->player_light_y;
+    int64_t px = (int64_t)scene->player_light_x + px_off, py = (int64_t)scene->player_light_y + py_off;
     struct inq_rect_i32 bounds;
     int64_t pad = (scene->player_light_sub_x != 0.0f || scene->player_light_sub_y != 0.0f) ? 1 : 0;
     if (!clip_to_target(px - r - pad, py - r - pad, px + r + pad, py + r + pad,
@@ -979,6 +995,12 @@ static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *s
     write_quad(gs->frame_verts, corners);
     upload_vertices(gs, 6u);
     gl->DrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *scene,
+                              int32_t gw, int32_t gh)
+{
+    draw_player_light_offset(gs, scene, gw, gh, 0, 0);
 }
 
 static void apply_lightmap(struct inq_gl_scene *gs, struct batch *batch, int32_t gw, int32_t gh)
@@ -1079,6 +1101,110 @@ restore:
     return ok;
 }
 
+static struct inq_draw_cmd shifted_world_cmd(const struct inq_draw_cmd *cmd)
+{
+    struct inq_draw_cmd shifted = *cmd;
+    shifted.sub_x += 2.0f;
+    shifted.sub_y += 2.0f;
+    if (shifted.has_clip) {
+        /* Saturation is safe here: these coordinates are beyond the target. */
+        shifted.clip.x = shifted.clip.x > INT32_MAX - 2 ? INT32_MAX : shifted.clip.x + 2;
+        shifted.clip.y = shifted.clip.y > INT32_MAX - 2 ? INT32_MAX : shifted.clip.y + 2;
+    }
+    return shifted;
+}
+
+bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq_scene *scene,
+                                      int32_t gw, int32_t gh, uint32_t *out_world_tex,
+                                      int32_t *out_world_w, int32_t *out_world_h,
+                                      uint32_t *out_hud_tex, bool *out_has_hud)
+{
+    if (!gs || !scene || !out_world_tex || !out_world_w || !out_world_h ||
+        !out_hud_tex || !out_has_hud) return false;
+    if (!scene->world_subpan_active) {
+        if (!inq_gl_scene_render(gs, scene, gw, gh, out_world_tex)) return false;
+        *out_world_w = gw; *out_world_h = gh; *out_hud_tex = 0; *out_has_hud = false;
+        return true;
+    }
+    if (gw <= 0 || gh <= 0 || gw > (int32_t)INQ_RENDER_MAX_DIM - 4 ||
+        gh > (int32_t)INQ_RENDER_MAX_DIM - 4 || scene->count > INQ_SCENE_MAX_CMDS) return false;
+    int32_t ww = gw + 4, wh = gh + 4;
+    bool has_hud = false, ok = false;
+    for (uint32_t i = 0; i < scene->count; ++i)
+        if (scene->cmds[i].layer >= 2u && scene->cmds[i].blend != INQ_BLEND_LIGHTMAP_ADD)
+            has_hud = true;
+    SDL_GLContext previous_ctx = SDL_GL_GetCurrentContext();
+    SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
+    bool switched = previous_ctx != gs->ctx || previous_window != gs->window;
+    if (switched && SDL_GL_MakeCurrent(gs->window, gs->ctx) != 0) return false;
+    ++gs->frame_seq;
+    struct gl_api *gl = &gs->gl;
+    gl->ActiveTexture(GL_TEXTURE0);
+    if (!resize_target(gl, &gs->world_target, ww, wh) ||
+        (has_hud && !resize_target(gl, &gs->hud_target, gw, gh)) ||
+        (scene->use_lightmap && !resize_target(gl, &gs->lightmap_target, ww, wh))) goto restore_split;
+    uint16_t order[INQ_SCENE_MAX_CMDS];
+    build_sorted_order(scene, order);
+    struct batch batch = {0};
+    gs->cur_gw = ww; gs->cur_gh = wh; gs->active_prog = 0; gs->active_mode = -1;
+    gl->EnableVertexAttribArray(0); gl->EnableVertexAttribArray(1); gl->EnableVertexAttribArray(2);
+    gl->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl->Viewport(0, 0, ww, wh); gl->ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl->BlendEquation(GL_FUNC_ADD); gl->Enable(GL_BLEND); gl->Disable(GL_SCISSOR_TEST);
+    if (scene->use_lightmap) {
+        gl->BindFramebuffer(GL_FRAMEBUFFER, gs->lightmap_target.fbo);
+        float ambient = scene->lightmap_ambient / 255.0f;
+        gl->ClearColor(ambient, ambient, ambient, 1.0f); gl->Clear(GL_COLOR_BUFFER_BIT);
+        draw_player_light_offset(gs, scene, ww, wh, 2, 2);
+        gs->active_prog = 0; gs->active_mode = -1;
+        for (uint32_t i = 0; i < scene->count; ++i) {
+            const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+            if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
+                struct inq_draw_cmd shifted = shifted_world_cmd(cmd);
+                if (!emit_command(gs, &batch, &shifted, ww, wh)) goto cleanup_split;
+            }
+        }
+        flush_runs(gs, &batch);
+    }
+    gl->BindFramebuffer(GL_FRAMEBUFFER, gs->world_target.fbo); gl->Disable(GL_SCISSOR_TEST);
+    struct inq_rgba8 clear = scene->clear_color;
+    gl->ClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, clear.a / 255.0f);
+    gl->Clear(GL_COLOR_BUFFER_BIT); gs->active_prog = 0; gs->active_mode = -1;
+    for (uint32_t i = 0; i < scene->count; ++i) {
+        const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+        if (cmd->layer < 2u && cmd->blend != INQ_BLEND_LIGHTMAP_ADD) {
+            struct inq_draw_cmd shifted = shifted_world_cmd(cmd);
+            if (!emit_command(gs, &batch, &shifted, ww, wh)) goto cleanup_split;
+        }
+    }
+    if (scene->use_lightmap) apply_lightmap(gs, &batch, ww, wh);
+    flush_runs(gs, &batch);
+    if (has_hud) {
+        gl->BindFramebuffer(GL_FRAMEBUFFER, gs->hud_target.fbo); gl->Disable(GL_SCISSOR_TEST);
+        gl->Viewport(0, 0, gw, gh); gl->ClearColor(0, 0, 0, 0); gl->Clear(GL_COLOR_BUFFER_BIT);
+        gs->cur_gw = gw; gs->cur_gh = gh; gs->active_prog = 0; gs->active_mode = -1;
+        for (uint32_t i = 0; i < scene->count; ++i) {
+            const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+            if (cmd->layer >= 2u && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
+                !emit_command(gs, &batch, cmd, gw, gh)) goto cleanup_split;
+        }
+        flush_runs(gs, &batch);
+    }
+    ok = gl->GetError() == GL_NO_ERROR;
+cleanup_split:
+    gl->Disable(GL_SCISSOR_TEST); gl->Disable(GL_BLEND);
+    gl->DisableVertexAttribArray(2); gl->DisableVertexAttribArray(1); gl->DisableVertexAttribArray(0);
+restore_split:
+    gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (switched && SDL_GL_MakeCurrent(previous_ctx ? previous_window : gs->window, previous_ctx) != 0)
+        ok = false;
+    if (ok) {
+        *out_world_tex = gs->world_target.tex; *out_world_w = ww; *out_world_h = wh;
+        *out_hud_tex = has_hud ? gs->hud_target.tex : 0; *out_has_hud = has_hud;
+    }
+    return ok;
+}
+
 void inq_gl_scene_destroy(struct inq_gl_scene *gs)
 {
     if (!gs) return;
@@ -1088,8 +1214,12 @@ void inq_gl_scene_destroy(struct inq_gl_scene *gs)
         struct gl_api *gl = &gs->gl;
         if (gs->scene_target.fbo) gl->DeleteFramebuffers(1, &gs->scene_target.fbo);
         if (gs->lightmap_target.fbo) gl->DeleteFramebuffers(1, &gs->lightmap_target.fbo);
+        if (gs->world_target.fbo) gl->DeleteFramebuffers(1, &gs->world_target.fbo);
+        if (gs->hud_target.fbo) gl->DeleteFramebuffers(1, &gs->hud_target.fbo);
         if (gs->scene_target.tex) gl->DeleteTextures(1, &gs->scene_target.tex);
         if (gs->lightmap_target.tex) gl->DeleteTextures(1, &gs->lightmap_target.tex);
+        if (gs->world_target.tex) gl->DeleteTextures(1, &gs->world_target.tex);
+        if (gs->hud_target.tex) gl->DeleteTextures(1, &gs->hud_target.tex);
         if (gs->white_tex) gl->DeleteTextures(1, &gs->white_tex);
         if (gs->dynamic_tex) gl->DeleteTextures(1, &gs->dynamic_tex);
         for (size_t i = 0; i < gs->cache_count; ++i) {

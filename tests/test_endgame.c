@@ -65,6 +65,20 @@ static int test_tiers_resists_and_scaling(void)
     return 0;
 }
 
+static int test_warrant_claim_once(void)
+{
+    struct inq_eternal_state st;
+    inq_eternal_state_init(&st, 42u, INQ_ETERNAL_PENITENT, 1u, false, 0u, "Tester");
+    CHECK(inq_eternal_generate_warrant(&st));
+    CHECK(!inq_eternal_generate_warrant(&st));
+    CHECK(!inq_eternal_warrant_claim(&st));
+    CHECK(inq_eternal_warrant_record_kill(&st, st.active_warrant.kills_required));
+    CHECK(st.active_warrant.completed && inq_eternal_warrant_claim(&st));
+    CHECK(st.warrants_completed == 1u && !st.has_active_warrant);
+    CHECK(!inq_eternal_warrant_claim(&st));
+    return 0;
+}
+
 static int test_heresy_warrants_and_catacombs(void)
 {
     static const char *const valid_maps[INQ_HERESY_ZONE_POOL_SIZE] = {
@@ -494,6 +508,8 @@ static int test_world_state_save_roundtrip(void)
     CHECK(inq_eternal_generate_warrant(&st));
     CHECK(inq_eternal_warrant_record_kill(&st, 3u));
     st.fallen = true;
+    st.ng_plus_last_warrants = 17u;
+    st.ng_plus_last_catacomb = 23u;
     CHECK(inq_eternal_world_store(w, &st));
     size_t count = w->script_flag_count;
     CHECK(inq_eternal_world_store(w, &st));
@@ -519,6 +535,7 @@ static int test_world_state_save_roundtrip(void)
     CHECK(inq_eternal_world_load(w, &loaded, &found) && found);
     CHECK(loaded.tier == st.tier && loaded.players == st.players);
     CHECK(loaded.seed == st.seed && loaded.fallen == st.fallen);
+    CHECK(loaded.ng_plus_last_warrants == 17u && loaded.ng_plus_last_catacomb == 23u);
     CHECK(loaded.total_kills == 3u && loaded.has_active_warrant);
     CHECK(loaded.active_warrant.serial == st.active_warrant.serial);
     CHECK(loaded.active_warrant.kills_done == st.active_warrant.kills_done);
@@ -788,6 +805,7 @@ static int test_full_stash_drop_skipping(void)
 int main(void)
 {
     CHECK(test_tiers_resists_and_scaling() == 0);
+    CHECK(test_warrant_claim_once() == 0);
     CHECK(test_heresy_warrants_and_catacombs() == 0);
     CHECK(test_loot_sets_seals_cube_and_ubers() == 0);
     CHECK(test_vault_grail_commands_iron_and_codecs() == 0);

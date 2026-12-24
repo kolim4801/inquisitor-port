@@ -130,6 +130,7 @@ enum {
     INQ_ETERNAL_RELIC_COUNT = 12u,
     INQ_ETERNAL_RELIC_CHARTER = 13u,
     INQ_ETERNAL_SET_COUNT = 3u,
+    INQ_ETERNAL_CLASS_COUNT = 3u,
     INQ_ETERNAL_SET_PIECES = 4u,
     INQ_ETERNAL_RUNEWORD_COUNT = 6u,
     INQ_ETERNAL_GRAIL_TOTAL = 31u, /* 12 relics + 12 set pieces + 6 runewords + charter */
@@ -197,6 +198,12 @@ enum inq_prestige_stat {
 
 /* F-046: State, Shared Stash, Grail Codex, Hall of Martyrs */
 /** Per-character Eternal Inquisition Mode state (isolated from Classic Mode via D-013). */
+struct inq_bestiary_entry {
+    char name[40];
+    uint32_t kills;
+    bool is_boss;
+};
+
 struct inq_eternal_state {
     uint64_t seed;
     uint64_t hero_id;
@@ -214,6 +221,8 @@ struct inq_eternal_state {
     uint64_t rotation_epoch;
     uint32_t deepest_catacomb;
     uint32_t warrants_completed;
+    uint32_t ng_plus_last_warrants;
+    uint32_t ng_plus_last_catacomb;
     uint8_t uber_keys[INQ_UBER_TRIAL_COUNT];
     uint8_t uber_trials_unlocked; /* bitmask bits 0..2 */
     uint8_t uber_trials_cleared;  /* bitmask bits 0..2 */
@@ -224,6 +233,29 @@ struct inq_eternal_state {
     int16_t base_resist[INQ_SCHOOL_COUNT];
     struct inq_warrant active_warrant;
     bool has_active_warrant;
+    struct inq_eternal_item equipped[INQ_ESLOT_COUNT];
+    bool equipped_valid[INQ_ESLOT_COUNT];
+    uint16_t seal_counts[INQ_SEAL_COUNT];
+    bool catacomb_active;
+    uint32_t catacomb_depth;
+    uint16_t catacomb_kills_req, catacomb_kills_done;
+    char catacomb_level[32];
+    int32_t saved_bonus_hp;
+    char return_level[32];
+    int32_t return_x, return_y;
+    bool uber_active;
+    char uber_level[32];
+    enum inq_uber_trial_id uber_trial_active;
+    uint16_t uber_bosses_left;
+    int16_t uber_boss_idx[3];
+    bool crucible_active;
+    uint32_t crucible_wave;
+    uint32_t crucible_best_wave[INQ_ETERNAL_CLASS_COUNT];
+    uint16_t crucible_wave_kills_left;
+    uint8_t crucible_buff_mask;
+    uint32_t ng_plus_cycle, respec_count;
+    struct inq_bestiary_entry bestiary[64];
+    uint32_t bestiary_count;
 };
 
 /** Fallen Iron Inquisitor memorial entry recorded in the Hall of Martyrs. */
@@ -261,10 +293,17 @@ struct inq_eternal_vault {
 
 struct inq_world;
 
+bool inq_eternal_equip_from_stash(struct inq_eternal_state *st, struct inq_eternal_vault *vault, size_t stash_slot);
+bool inq_eternal_unequip_to_stash(struct inq_eternal_state *st, struct inq_eternal_vault *vault, enum inq_eternal_slot slot);
+void inq_eternal_calc_gear_bonuses(const struct inq_eternal_state *st, int32_t *out_power, int32_t *out_mf, int32_t *out_hp_bonus, int32_t out_resists[INQ_SCHOOL_COUNT], struct inq_set_bonus_summary *out_sets);
+void inq_eternal_record_bestiary_kill(struct inq_eternal_state *st, const char *name, bool is_boss);
+bool inq_eternal_grant_seal(struct inq_eternal_state *st, enum inq_seal_id seal, uint16_t count);
+
 /** Zero-initialize for each world; base NPC stats are never compounded on rescale. */
 struct inq_eternal_runtime {
     bool active;
     uint32_t scaled_level_gen;
+    uint32_t scaled_depth;
     int8_t scaled_tier;
     uint8_t scaled_players;
     bool scaled_heresy;
@@ -279,11 +318,14 @@ struct inq_eternal_runtime {
 };
 
 struct inq_eternal_save_guard {
+    int32_t player_hp, player_max_hp;
+    bool has_player_hp;
     int32_t hp[256];
     int32_t max_hp[256];
     int32_t attack_min[256];
     int32_t attack_max[256];
     int32_t exp_gain[256];
+    uint8_t affix_mask[256];
     bool saved[256];
     bool active;
 };
@@ -291,7 +333,7 @@ struct inq_eternal_save_guard {
 /** Atomically replace the reserved $eternal script flags with encoded state. */
 bool inq_eternal_world_store(struct inq_world *w, const struct inq_eternal_state *st);
 /** Store state and temporarily expose base NPC stats for save capture. */
-bool inq_eternal_world_begin_save(struct inq_world *w, const struct inq_eternal_state *st,
+bool inq_eternal_world_begin_save(struct inq_world *w, struct inq_eternal_state *st,
                                    const struct inq_eternal_runtime *rt,
                                    struct inq_eternal_save_guard *out_guard);
 /** Restore the exact live NPC stats after save capture. */
@@ -300,12 +342,19 @@ void inq_eternal_world_end_save(struct inq_world *w,
 /** Decode reserved flags; absence succeeds only when out_found is supplied. */
 bool inq_eternal_world_load(const struct inq_world *w, struct inq_eternal_state *out_st,
                             bool *out_found);
-bool inq_eternal_world_apply_scaling(struct inq_world *w, const struct inq_eternal_state *st,
+bool inq_eternal_world_apply_scaling(struct inq_world *w, struct inq_eternal_state *st,
                                      struct inq_eternal_runtime *rt);
 /** Track deaths once per NPC and grant loot into vault when supplied. */
 bool inq_eternal_world_sync_tick(struct inq_world *w, struct inq_eternal_state *st,
                                  struct inq_eternal_vault *vault, struct inq_eternal_runtime *rt,
                                  bool *out_just_fell, bool *out_vault_dirty);
+bool inq_eternal_enter_catacomb(struct inq_world *, struct inq_eternal_state *, struct inq_eternal_runtime *, uint32_t);
+bool inq_eternal_exit_catacomb(struct inq_world *, struct inq_eternal_state *, struct inq_eternal_runtime *);
+bool inq_eternal_enter_uber_trial(struct inq_world *, struct inq_eternal_state *, struct inq_eternal_runtime *, enum inq_uber_trial_id);
+bool inq_eternal_start_crucible(struct inq_world *, struct inq_eternal_state *, struct inq_eternal_runtime *);
+bool inq_eternal_crucible_next_wave(struct inq_world *, struct inq_eternal_state *, struct inq_eternal_runtime *, uint8_t);
+bool inq_eternal_start_ng_plus(struct inq_world *, struct inq_eternal_state *, struct inq_eternal_runtime *);
+bool inq_world_respec_player(struct inq_world *, struct inq_eternal_state *);
 /** Accept exactly /players N or /seed; persist before applying world changes. */
 bool inq_eternal_world_exec_command(struct inq_world *w, struct inq_eternal_state *st,
                                     struct inq_eternal_runtime *rt, const char *cmd);
@@ -453,11 +502,11 @@ uint64_t inq_eternal_digest(const struct inq_eternal_state *st);
 /** Compute canonical FNV-1a/64 digest of vault. */
 uint64_t inq_eternal_vault_digest(const struct inq_eternal_vault *vault);
 
-/** Encode Eternal state to portable INQE v1 binary buffer with FNV-1a/64 checksum. */
+/** Encode Eternal state to portable INQE v2 binary buffer with FNV-1a/64 checksum. */
 bool inq_eternal_state_encode(const struct inq_eternal_state *st,
                               uint8_t **out_buf, size_t *out_len);
 
-/** Decode and strictly verify INQE v1 binary buffer without mutating out_st on failure. */
+/** Decode and strictly verify INQE v1 or v2 without mutating out_st on failure. */
 bool inq_eternal_state_decode(const uint8_t *buf, size_t len,
                               struct inq_eternal_state *out_st);
 

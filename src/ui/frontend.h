@@ -56,6 +56,10 @@ struct inq_fe_new_game {
     uint8_t portrait_index;
     uint8_t difficulty;
     uint8_t magic_school_mask; /* Bits 0..5 -> INQ_MAGIC_DIVINE..INQ_MAGIC_PAGAN */
+    bool eternal_enabled;
+    uint8_t eternal_tier, eternal_players;
+    bool eternal_iron;
+    uint64_t eternal_seed;
     char player_name[32];
     int32_t str, dex, con, intel, speed; /* BaseAttrib_5 (Speed), stored in inq_world.cha */
 };
@@ -68,6 +72,8 @@ struct inq_fe_options {
     bool crt_scanlines;
     bool curved_screen;
     bool stretch_fill;
+    bool camera_lookahead, floating_combat_text, combat_feedback_fx;
+    bool loot_labels, corner_minimap;
     enum inq_border_mode borders;
     uint32_t master_volume;
     uint32_t music_volume;
