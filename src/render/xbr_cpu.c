@@ -104,6 +104,16 @@ static void xbr_scale_band(int32_t by0, int32_t by1, void *opaque)
         for (size_t x = 0; x < width; ++x) {
             const float *p = luma + (y + 2) * pitch + x + 2;
             const uint8_t *center = src + 4 * (y * width + x);
+            uint8_t *out = dst + y * scale * stride + x * scale * 4;
+            const float e = p[0], r = p[1], l = p[-1];
+            const float u = p[-(ptrdiff_t)pitch], d = p[pitch];
+            if ((e == r || e == d) && (e == u || e == r) &&
+                (e == l || e == u) && (e == d || e == l)) {
+                for (int row = 0; row < factor; ++row)
+                    for (int col = 0; col < factor; ++col)
+                        memcpy(out + (size_t)row * stride + 4 * col, center, 4);
+                continue;
+            }
             const uint8_t *colors[4];
             unsigned rules[4];
             float distances[4];
@@ -119,7 +129,6 @@ static void xbr_scale_band(int32_t by0, int32_t by1, void *opaque)
                 colors[corner] = center + 4 * pixels[pick];
             }
 
-            uint8_t *out = dst + y * scale * stride + x * scale * 4;
             for (int n = 0; n < factor * factor; ++n) {
                 int first = -1, last = -1;
                 for (int corner = 0; corner < 4; ++corner) {

@@ -769,11 +769,75 @@ static void blit_row_premul_sse2(uint8_t *drow, const uint8_t *srow, size_t px_c
 }
 #endif
 
+static inline void blit_white_row(uint8_t *d, const uint8_t *sp, size_t px_count,
+                                  enum inq_blend_mode blend)
+{
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    switch (blend) {
+    case INQ_BLEND_ALPHA: blit_row_alpha_neon(d, sp, px_count); break;
+    case INQ_BLEND_COLORKEY: blit_row_colorkey_neon(d, sp, px_count); break;
+    case INQ_BLEND_SHADOW_MUL: blit_row_shadow_mul_neon(d, sp, px_count); break;
+    case INQ_BLEND_PREMUL: blit_row_premul_neon(d, sp, px_count); break;
+    default: break;
+    }
+#elif defined(__x86_64__) && defined(__SSE2__)
+    switch (blend) {
+    case INQ_BLEND_ALPHA: blit_row_alpha_sse2(d, sp, px_count); break;
+    case INQ_BLEND_COLORKEY: blit_row_colorkey_sse2(d, sp, px_count); break;
+    case INQ_BLEND_SHADOW_MUL: blit_row_shadow_mul_sse2(d, sp, px_count); break;
+    case INQ_BLEND_PREMUL: blit_row_premul_sse2(d, sp, px_count); break;
+    default: break;
+    }
+#else
+    switch (blend) {
+    case INQ_BLEND_ALPHA:
+        for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+            blend_pixel(d, sp[0], sp[1], sp[2], sp[3]);
+        break;
+    case INQ_BLEND_COLORKEY:
+        for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+            if (!(sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u))
+                blend_pixel(d, sp[0], sp[1], sp[2], sp[3]);
+        break;
+    case INQ_BLEND_SHADOW_MUL:
+        for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+            if (sp[3] != 0u)
+                for (unsigned c = 0u; c < 3u; ++c) {
+                    uint32_t eff = div255_round((uint32_t)sp[c] * sp[3]);
+                    d[c] = (uint8_t)div255_round((uint32_t)d[c] * (255u - eff));
+                }
+        break;
+    case INQ_BLEND_PREMUL:
+        for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
+            for (unsigned c = 0u; c < 4u; ++c) {
+                uint32_t v = sp[c] + div255_round((uint32_t)d[c] * (255u - sp[3]));
+                d[c] = (uint8_t)(v > 255u ? 255u : v);
+            }
+        break;
+    default: break;
+    }
+#endif
+}
+
+static const unsigned quad_tri_corners[2][3] = {{0u, 1u, 2u}, {1u, 2u, 3u}};
+
 struct quad_chan_step {
     int64_t step_q;
     uint64_t step_r;
     uint64_t cur_q;
     uint64_t cur_r;
+};
+
+struct quad_tri_linear {
+    bool active;
+    uint64_t denom;
+    uint64_t half_d;
+    int64_t dx[3];
+    int64_t dy[3];
+    int64_t row_e[3];
+    struct quad_chan_step tx;
+    struct quad_chan_step ty;
+    struct quad_chan_step col[4];
 };
 
 static void split_euclid(int64_t step, uint64_t denom, int64_t *out_q, uint64_t *out_r)
@@ -831,6 +895,192 @@ static inline void add_lightmap_texel(uint8_t *cell, uint8_t sp_a, uint32_t tint
     if (tint_a < 255u) add = div255_round(add * tint_a);
     uint32_t v = (uint32_t)*cell + add;
     *cell = (uint8_t)(v > 255u ? 255u : v);
+}
+
+static void tri_row_span(const int64_t e[3], const int64_t dy[3],
+                         int64_t cx0, int64_t cx1, int64_t *out_s0, int64_t *out_s1)
+{
+    /* Work in offsets from the framebuffer-clipped left edge. */
+    int64_t lo = 0, hi = cx1 - cx0;
+    *out_s0 = *out_s1 = cx0;
+    for (unsigned i = 0u; i < 3u; ++i) {
+        if (dy[i] >= 0) {
+            if (e[i] < 0) return;
+            if (dy[i] != 0) {
+                int64_t last = e[i] / dy[i];
+                if (last < hi - 1) hi = last + 1;
+            }
+        } else if (e[i] < 0) {
+            /* Unsigned magnitudes also handle INT64_MIN. */
+            uint64_t n = 0u - (uint64_t)e[i];
+            uint64_t d = 0u - (uint64_t)dy[i];
+            uint64_t first = (n - 1u) / d + 1u;
+            if (first >= (uint64_t)hi) return;
+            if (first > (uint64_t)lo) lo = (int64_t)first;
+        }
+        if (lo >= hi) return;
+    }
+    *out_s0 = cx0 + lo;
+    *out_s1 = cx0 + hi;
+}
+
+static inline void chan_step_start(struct quad_chan_step *st, uint64_t num, uint64_t denom)
+{
+    st->cur_q = num / denom;
+    st->cur_r = num % denom;
+}
+
+static inline uint32_t chan_step_take(struct quad_chan_step *st, uint64_t denom)
+{
+    uint32_t value = (uint32_t)st->cur_q;
+    chan_step_next(st, denom);
+    return value;
+}
+
+static inline const uint8_t *quad_span_texel(const struct inq_surface_view *sprite,
+                                             struct quad_chan_step *tx,
+                                             struct quad_chan_step *ty, uint64_t denom)
+{
+    /* Covered pixels have nonnegative weights summing to denom. */
+    uint32_t x = chan_step_take(tx, denom);
+    uint32_t y = chan_step_take(ty, denom);
+    return sprite->rgba + (size_t)y * sprite->stride_bytes + (size_t)x * 4u;
+}
+
+static void raster_quad_tri_span(const struct inq_draw_cmd *cmd,
+                                 const struct quad_tri_linear *tl, unsigned tri,
+                                 int64_t cx0, int64_t sx0, int64_t sx1,
+                                 uint8_t *row, uint8_t *light_row,
+                                 bool uniform_color, bool white_uniform)
+{
+    const uint64_t denom = tl->denom, half_d = tl->half_d;
+    const int64_t offset = sx0 - cx0;
+    const uint64_t w0 = (uint64_t)(tl->row_e[0] - offset * tl->dy[0]);
+    const uint64_t w1 = (uint64_t)(tl->row_e[1] - offset * tl->dy[1]);
+    const uint64_t w2 = (uint64_t)(tl->row_e[2] - offset * tl->dy[2]);
+    const struct inq_surface_view *sprite = &cmd->sprite;
+    struct quad_chan_step tx = tl->tx, ty = tl->ty;
+    chan_step_start(&tx, (tri == 0u ? w1 : w0 + w2) * (sprite->w - 1u) + half_d, denom);
+    chan_step_start(&ty, (tri == 0u ? w2 : w1 + w2) * (sprite->h - 1u) + half_d, denom);
+    uint8_t *dst = row + (size_t)sx0 * 4u;
+    const enum inq_blend_mode blend = cmd->blend;
+    const struct inq_rgba8 tint = cmd->corner_color[0];
+    if (white_uniform && blend != INQ_BLEND_LIGHTMAP_ADD) {
+        switch (blend) {
+        case INQ_BLEND_COLORKEY:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                blend_white_texel(dst, sp, INQ_BLEND_COLORKEY);
+            }
+            break;
+        case INQ_BLEND_ALPHA:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                blend_white_texel(dst, sp, INQ_BLEND_ALPHA);
+            }
+            break;
+        case INQ_BLEND_SHADOW_MUL:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                blend_white_texel(dst, sp, INQ_BLEND_SHADOW_MUL);
+            }
+            break;
+        default:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                blend_white_texel(dst, sp, blend);
+            }
+            break;
+        }
+    } else if (uniform_color) {
+        if (tint.r == 255u && tint.g == 255u && tint.b == 255u &&
+            (blend == INQ_BLEND_COLORKEY || blend == INQ_BLEND_ALPHA)) {
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                if (sp[3] == 0u || (blend == INQ_BLEND_COLORKEY &&
+                    sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u)) continue;
+                uint8_t ta = (uint8_t)div255_round((uint32_t)sp[3] * tint.a);
+                if (ta) blend_pixel(dst, sp[0], sp[1], sp[2], ta);
+            }
+        } else {
+        switch (blend) {
+        case INQ_BLEND_COLORKEY:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                if (sp[3] != 0u && !(sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u))
+                    modulate_and_blend(dst, sp, tint.r, tint.g, tint.b, tint.a, INQ_BLEND_COLORKEY);
+            }
+            break;
+        case INQ_BLEND_ALPHA:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                if (sp[3] != 0u)
+                    modulate_and_blend(dst, sp, tint.r, tint.g, tint.b, tint.a, INQ_BLEND_ALPHA);
+            }
+            break;
+        case INQ_BLEND_SHADOW_MUL:
+        case INQ_BLEND_ADDITIVE:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                if (sp[3] != 0u)
+                    modulate_and_blend(dst, sp, tint.r, tint.g, tint.b, tint.a, blend);
+            }
+            break;
+        case INQ_BLEND_LIGHTMAP_ADD:
+            for (int64_t px = sx0; px < sx1; ++px) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                add_lightmap_texel(&light_row[px], sp[3], tint.a);
+            }
+            break;
+        default:
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                modulate_and_blend(dst, sp, tint.r, tint.g, tint.b, tint.a, blend);
+            }
+            break;
+        }
+        }
+    } else {
+        const unsigned *corners = quad_tri_corners[tri];
+        const struct inq_rgba8 ca = cmd->corner_color[corners[0]];
+        const struct inq_rgba8 cb = cmd->corner_color[corners[1]];
+        const struct inq_rgba8 cc = cmd->corner_color[corners[2]];
+        bool white_rgb = ca.r == 255u && ca.g == 255u && ca.b == 255u &&
+                         cb.r == 255u && cb.g == 255u && cb.b == 255u &&
+                         cc.r == 255u && cc.g == 255u && cc.b == 255u;
+        struct quad_chan_step a = tl->col[3];
+        chan_step_start(&a, w0 * ca.a + w1 * cb.a + w2 * cc.a + half_d, denom);
+        if (blend == INQ_BLEND_LIGHTMAP_ADD) {
+            for (int64_t px = sx0; px < sx1; ++px) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                add_lightmap_texel(&light_row[px], sp[3], chan_step_take(&a, denom));
+            }
+        } else if (white_rgb && (blend == INQ_BLEND_COLORKEY || blend == INQ_BLEND_ALPHA)) {
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                uint32_t alpha = chan_step_take(&a, denom);
+                if (sp[3] == 0u || (blend == INQ_BLEND_COLORKEY &&
+                    sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u)) continue;
+                uint8_t ta = (uint8_t)div255_round((uint32_t)sp[3] * alpha);
+                if (ta) blend_pixel(dst, sp[0], sp[1], sp[2], ta);
+            }
+        } else {
+            struct quad_chan_step r = tl->col[0], g = tl->col[1], b = tl->col[2];
+            chan_step_start(&r, w0 * ca.r + w1 * cb.r + w2 * cc.r + half_d, denom);
+            chan_step_start(&g, w0 * ca.g + w1 * cb.g + w2 * cc.g + half_d, denom);
+            chan_step_start(&b, w0 * ca.b + w1 * cb.b + w2 * cc.b + half_d, denom);
+            for (int64_t px = sx0; px < sx1; ++px, dst += 4u) {
+                const uint8_t *sp = quad_span_texel(sprite, &tx, &ty, denom);
+                uint32_t red = chan_step_take(&r, denom);
+                uint32_t green = chan_step_take(&g, denom);
+                uint32_t blue = chan_step_take(&b, denom);
+                uint32_t alpha = chan_step_take(&a, denom);
+                if (sp[3] != 0u || (blend != INQ_BLEND_ALPHA && blend != INQ_BLEND_COLORKEY &&
+                    blend != INQ_BLEND_SHADOW_MUL && blend != INQ_BLEND_ADDITIVE))
+                    modulate_and_blend(dst, sp, red, green, blue, alpha, blend);
+            }
+        }
+    }
 }
 
 static pthread_mutex_t g_light_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1002,7 +1252,6 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
         int64_t cy0 = cb->cy0 < by0 ? by0 : cb->cy0;
         int64_t cy1 = cb->cy1 > by1 ? by1 : cb->cy1;
         if (cmd->kind == INQ_DRAW_QUAD) {
-            static const unsigned corners[2][3] = {{0u, 1u, 2u}, {1u, 2u, 3u}};
             uint32_t tex_w = cmd->sprite.w - 1u;
             uint32_t tex_h = cmd->sprite.h - 1u;
             if (cb->small_quad) {
@@ -1016,24 +1265,36 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                         break;
                     }
                 }
+                if (cmd->corner_color[0].a == 0u && cmd->corner_color[1].a == 0u &&
+                    cmd->corner_color[2].a == 0u && cmd->corner_color[3].a == 0u &&
+                    (cmd->blend == INQ_BLEND_ALPHA || cmd->blend == INQ_BLEND_COLORKEY ||
+                     cmd->blend == INQ_BLEND_SHADOW_MUL || cmd->blend == INQ_BLEND_ADDITIVE ||
+                     cmd->blend == INQ_BLEND_LIGHTMAP_ADD)) continue;
                 const bool white_uniform = uniform_color &&
                     cmd->corner_color[0].r == 255u && cmd->corner_color[0].g == 255u &&
                     cmd->corner_color[0].b == 255u && cmd->corner_color[0].a == 255u;
-                struct quad_tri_linear {
-                    bool active;
-                    uint64_t denom;
-                    uint64_t half_d;
-                    int64_t dx[3];
-                    int64_t dy[3];
-                    int64_t row_e[3];
-                    struct quad_chan_step tx;
-                    struct quad_chan_step ty;
-                    struct quad_chan_step col[4];
-                } tri_lin[2] = {0};
+                const int32_t *q = cmd->quad;
+                if (white_uniform && q[1] == q[3] && q[5] == q[7] &&
+                    q[0] == q[4] && q[2] == q[6] &&
+                    (int64_t)q[2] - q[0] == (int64_t)tex_w &&
+                    (int64_t)q[5] - q[1] == (int64_t)tex_h && tex_w > 0u && tex_h > 0u &&
+                    (cmd->blend == INQ_BLEND_ALPHA || cmd->blend == INQ_BLEND_COLORKEY ||
+                     cmd->blend == INQ_BLEND_SHADOW_MUL || cmd->blend == INQ_BLEND_PREMUL)) {
+                    size_t src_x = (size_t)(cx0 - q[0]) * 4u;
+                    size_t px_count = (size_t)(cx1 - cx0);
+                    for (int64_t py = cy0; py < cy1; ++py) {
+                        const uint8_t *sp = cmd->sprite.rgba +
+                            (size_t)(py - q[1]) * cmd->sprite.stride_bytes + src_x;
+                        uint8_t *d = fb->rgba + (size_t)py * fb_stride + (size_t)cx0 * 4u;
+                        blit_white_row(d, sp, px_count, cmd->blend);
+                    }
+                    continue;
+                }
+                struct quad_tri_linear tri_lin[2] = {0};
                 for (unsigned t = 0u; t < 2u; ++t) {
-                    const int32_t *p0 = &cmd->quad[2u * corners[t][0]];
-                    const int32_t *p1 = &cmd->quad[2u * corners[t][1]];
-                    const int32_t *p2 = &cmd->quad[2u * corners[t][2]];
+                    const int32_t *p0 = &cmd->quad[2u * quad_tri_corners[t][0]];
+                    const int32_t *p1 = &cmd->quad[2u * quad_tri_corners[t][1]];
+                    const int32_t *p2 = &cmd->quad[2u * quad_tri_corners[t][2]];
                     int64_t area = ((int64_t)p1[0] - p0[0]) * ((int64_t)p2[1] - p0[1]) -
                                    ((int64_t)p1[1] - p0[1]) * ((int64_t)p2[0] - p0[0]);
                     tri_lin[t].active = (area != 0);
@@ -1043,8 +1304,8 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                     tri_lin[t].denom = denom;
                     tri_lin[t].half_d = denom / 2u;
                     for (unsigned i = 0u; i < 3u; ++i) {
-                        const int32_t *a = &cmd->quad[2u * corners[t][(i + 1u) % 3u]];
-                        const int32_t *b = &cmd->quad[2u * corners[t][(i + 2u) % 3u]];
+                        const int32_t *a = &cmd->quad[2u * quad_tri_corners[t][(i + 1u) % 3u]];
+                        const int32_t *b = &cmd->quad[2u * quad_tri_corners[t][(i + 2u) % 3u]];
                         int64_t dxi = ((int64_t)b[0] - a[0]) * sign;
                         int64_t dyi = ((int64_t)b[1] - a[1]) * sign;
                         tri_lin[t].dx[i] = dxi;
@@ -1056,113 +1317,46 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                     chan_step_init(&tri_lin[t].tx, step_tx, denom);
                     chan_step_init(&tri_lin[t].ty, step_ty, denom);
                     if (!uniform_color) {
-                        const struct inq_rgba8 *ca = &cmd->corner_color[corners[t][0]];
-                        const struct inq_rgba8 *cb = &cmd->corner_color[corners[t][1]];
-                        const struct inq_rgba8 *cc = &cmd->corner_color[corners[t][2]];
+                        const struct inq_rgba8 *ca = &cmd->corner_color[quad_tri_corners[t][0]];
+                        const struct inq_rgba8 *cb = &cmd->corner_color[quad_tri_corners[t][1]];
+                        const struct inq_rgba8 *cc = &cmd->corner_color[quad_tri_corners[t][2]];
                         const int64_t dw0 = -tri_lin[t].dy[0];
                         const int64_t dw1 = -tri_lin[t].dy[1];
                         const int64_t dw2 = -tri_lin[t].dy[2];
-                        chan_step_init(&tri_lin[t].col[0], dw0 * ca->r + dw1 * cb->r + dw2 * cc->r, denom);
-                        chan_step_init(&tri_lin[t].col[1], dw0 * ca->g + dw1 * cb->g + dw2 * cc->g, denom);
-                        chan_step_init(&tri_lin[t].col[2], dw0 * ca->b + dw1 * cb->b + dw2 * cc->b, denom);
+                        if (!((cmd->blend == INQ_BLEND_COLORKEY || cmd->blend == INQ_BLEND_ALPHA) &&
+                              ca->r == 255u && ca->g == 255u && ca->b == 255u &&
+                              cb->r == 255u && cb->g == 255u && cb->b == 255u &&
+                              cc->r == 255u && cc->g == 255u && cc->b == 255u)) {
+                            chan_step_init(&tri_lin[t].col[0], dw0 * ca->r + dw1 * cb->r + dw2 * cc->r, denom);
+                            chan_step_init(&tri_lin[t].col[1], dw0 * ca->g + dw1 * cb->g + dw2 * cc->g, denom);
+                            chan_step_init(&tri_lin[t].col[2], dw0 * ca->b + dw1 * cb->b + dw2 * cc->b, denom);
+                        }
                         chan_step_init(&tri_lin[t].col[3], dw0 * ca->a + dw1 * cb->a + dw2 * cc->a, denom);
                     }
                 }
                 if (!tri_lin[0].active && !tri_lin[1].active) continue;
                 for (int64_t py = cy0; py < cy1; ++py) {
                     uint8_t *row = fb->rgba + (size_t)py * fb_stride;
-                    int64_t e0[3] = {tri_lin[0].row_e[0], tri_lin[0].row_e[1], tri_lin[0].row_e[2]};
-                    int64_t e1[3] = {tri_lin[1].row_e[0], tri_lin[1].row_e[1], tri_lin[1].row_e[2]};
-                    int64_t last_px[2] = {-2, -2};
-                    for (int64_t px = cx0; px < cx1; ++px) {
-                        unsigned tri;
-                        if (tri_lin[0].active && e0[0] >= 0 && e0[1] >= 0 && e0[2] >= 0) {
-                            tri = 0u;
-                        } else if (tri_lin[1].active && e1[0] >= 0 && e1[1] >= 0 && e1[2] >= 0) {
-                            tri = 1u;
-                        } else {
-                            for (unsigned i = 0u; i < 3u; ++i) {
-                                e0[i] -= tri_lin[0].dy[i];
-                                e1[i] -= tri_lin[1].dy[i];
-                            }
-                            continue;
+                    uint8_t *light_row = lightmap ? lightmap + (size_t)py * fb->w : NULL;
+                    int64_t a0 = cx0, a1 = cx0, b0 = cx0, b1 = cx0;
+                    if (tri_lin[0].active)
+                        tri_row_span(tri_lin[0].row_e, tri_lin[0].dy, cx0, cx1, &a0, &a1);
+                    if (tri_lin[1].active)
+                        tri_row_span(tri_lin[1].row_e, tri_lin[1].dy, cx0, cx1, &b0, &b1);
+                    if (a0 < a1)
+                        raster_quad_tri_span(cmd, &tri_lin[0], 0u, cx0, a0, a1, row,
+                                             light_row, uniform_color, white_uniform);
+                    if (b0 < b1) {
+                        /* Triangle 0 owns every pixel in the overlap. */
+                        if (a0 < a1 && b0 < a1 && a0 < b1) {
+                            if (b0 < a0)
+                                raster_quad_tri_span(cmd, &tri_lin[1], 1u, cx0, b0, a0, row,
+                                                     light_row, uniform_color, white_uniform);
+                            b0 = a1;
                         }
-                        struct quad_tri_linear *tl = &tri_lin[tri];
-                        uint64_t denom = tl->denom;
-                        uint32_t tx, ty, r, g, b, a;
-                        if (px == last_px[tri] + 1) {
-                            tx = chan_step_next(&tl->tx, denom);
-                            ty = chan_step_next(&tl->ty, denom);
-                            if (uniform_color) {
-                                r = cmd->corner_color[0].r;
-                                g = cmd->corner_color[0].g;
-                                b = cmd->corner_color[0].b;
-                                a = cmd->corner_color[0].a;
-                            } else {
-                                r = chan_step_next(&tl->col[0], denom);
-                                g = chan_step_next(&tl->col[1], denom);
-                                b = chan_step_next(&tl->col[2], denom);
-                                a = chan_step_next(&tl->col[3], denom);
-                            }
-                        } else {
-                            uint64_t half_d = tl->half_d;
-                            uint64_t w0 = (uint64_t)(tri == 0u ? e0[0] : e1[0]);
-                            uint64_t w1 = (uint64_t)(tri == 0u ? e0[1] : e1[1]);
-                            uint64_t w2 = (uint64_t)(tri == 0u ? e0[2] : e1[2]);
-                            uint64_t num_tx = (tri == 0u ? w1 : (w0 + w2)) * tex_w + half_d;
-                            uint64_t num_ty = (tri == 0u ? w2 : (w1 + w2)) * tex_h + half_d;
-                            tl->tx.cur_q = num_tx / denom;
-                            tl->tx.cur_r = num_tx % denom;
-                            tl->ty.cur_q = num_ty / denom;
-                            tl->ty.cur_r = num_ty % denom;
-                            tx = (uint32_t)tl->tx.cur_q;
-                            ty = (uint32_t)tl->ty.cur_q;
-                            if (uniform_color) {
-                                r = cmd->corner_color[0].r;
-                                g = cmd->corner_color[0].g;
-                                b = cmd->corner_color[0].b;
-                                a = cmd->corner_color[0].a;
-                            } else {
-                                const struct inq_rgba8 *ca = &cmd->corner_color[corners[tri][0]];
-                                const struct inq_rgba8 *cb = &cmd->corner_color[corners[tri][1]];
-                                const struct inq_rgba8 *cc = &cmd->corner_color[corners[tri][2]];
-                                const uint64_t num_c[4] = {
-                                    w0 * ca->r + w1 * cb->r + w2 * cc->r + half_d,
-                                    w0 * ca->g + w1 * cb->g + w2 * cc->g + half_d,
-                                    w0 * ca->b + w1 * cb->b + w2 * cc->b + half_d,
-                                    w0 * ca->a + w1 * cb->a + w2 * cc->a + half_d
-                                };
-                                for (unsigned c = 0u; c < 4u; ++c) {
-                                    tl->col[c].cur_q = num_c[c] / denom;
-                                    tl->col[c].cur_r = num_c[c] % denom;
-                                }
-                                r = (uint32_t)tl->col[0].cur_q;
-                                g = (uint32_t)tl->col[1].cur_q;
-                                b = (uint32_t)tl->col[2].cur_q;
-                                a = (uint32_t)tl->col[3].cur_q;
-                            }
-                        }
-                        last_px[tri] = px;
-                        if (tx > tex_w) tx = tex_w;
-                        if (ty > tex_h) ty = tex_h;
-                        const uint8_t *sp = cmd->sprite.rgba +
-                            (size_t)ty * cmd->sprite.stride_bytes + (size_t)tx * 4u;
-                        uint8_t *drow = row + (size_t)px * 4u;
-                        if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
-                            add_lightmap_texel(&lightmap[(size_t)py * fb->w + (size_t)px], sp[3], uniform_color ? (uint32_t)cmd->corner_color[0].a : a);
-                        } else if (white_uniform) {
-                            blend_white_texel(drow, sp, cmd->blend);
-                        } else if (!(uniform_color && sp[3] == 0u &&
-                                     (cmd->blend == INQ_BLEND_ALPHA ||
-                                      cmd->blend == INQ_BLEND_COLORKEY ||
-                                      cmd->blend == INQ_BLEND_SHADOW_MUL ||
-                                      cmd->blend == INQ_BLEND_ADDITIVE))) {
-                            modulate_and_blend(drow, sp, r, g, b, a, cmd->blend);
-                        }
-                        for (unsigned i = 0u; i < 3u; ++i) {
-                            e0[i] -= tri_lin[0].dy[i];
-                            e1[i] -= tri_lin[1].dy[i];
-                        }
+                        if (b0 < b1)
+                            raster_quad_tri_span(cmd, &tri_lin[1], 1u, cx0, b0, b1, row,
+                                                 light_row, uniform_color, white_uniform);
                     }
                     for (unsigned i = 0u; i < 3u; ++i) {
                         tri_lin[0].row_e[i] += tri_lin[0].dx[i];
@@ -1184,9 +1378,9 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                     uint64_t weight[3];
                     uint64_t denom;
                     unsigned tri;
-                    if (quad_weights(cmd->quad, corners[0], area[0], px, py, weight, &denom))
+                    if (quad_weights(cmd->quad, quad_tri_corners[0], area[0], px, py, weight, &denom))
                         tri = 0u;
-                    else if (quad_weights(cmd->quad, corners[1], area[1], px, py, weight, &denom))
+                    else if (quad_weights(cmd->quad, quad_tri_corners[1], area[1], px, py, weight, &denom))
                         tri = 1u;
                     else
                         continue;
@@ -1197,9 +1391,9 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                     if (ty > tex_h) ty = tex_h;
                     const uint8_t *sp = cmd->sprite.rgba +
                         (size_t)ty * cmd->sprite.stride_bytes + (size_t)tx * 4u;
-                    const struct inq_rgba8 *ca = &cmd->corner_color[corners[tri][0]];
-                    const struct inq_rgba8 *cb = &cmd->corner_color[corners[tri][1]];
-                    const struct inq_rgba8 *cc = &cmd->corner_color[corners[tri][2]];
+                    const struct inq_rgba8 *ca = &cmd->corner_color[quad_tri_corners[tri][0]];
+                    const struct inq_rgba8 *cb = &cmd->corner_color[quad_tri_corners[tri][1]];
+                    const struct inq_rgba8 *cc = &cmd->corner_color[quad_tri_corners[tri][2]];
                     uint32_t r = quad_interpolate(weight, denom, ca->r, cb->r, cc->r);
                     uint32_t g = quad_interpolate(weight, denom, ca->g, cb->g, cc->g);
                     uint32_t b = quad_interpolate(weight, denom, ca->b, cb->b, cc->b);
@@ -1244,51 +1438,7 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
                         const uint8_t *sp = cmd->sprite.rgba +
                             ((size_t)src.y + (size_t)(py - y0)) * cmd->sprite.stride_bytes + start_sx * 4u;
                         uint8_t *d = fb->rgba + (size_t)py * fb_stride + (size_t)cx0 * 4u;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-                        switch (cmd->blend) {
-                        case INQ_BLEND_ALPHA: blit_row_alpha_neon(d, sp, px_count); break;
-                        case INQ_BLEND_COLORKEY: blit_row_colorkey_neon(d, sp, px_count); break;
-                        case INQ_BLEND_SHADOW_MUL: blit_row_shadow_mul_neon(d, sp, px_count); break;
-                        case INQ_BLEND_PREMUL: blit_row_premul_neon(d, sp, px_count); break;
-                        default: break;
-                        }
-#elif defined(__x86_64__) && defined(__SSE2__)
-                        switch (cmd->blend) {
-                        case INQ_BLEND_ALPHA: blit_row_alpha_sse2(d, sp, px_count); break;
-                        case INQ_BLEND_COLORKEY: blit_row_colorkey_sse2(d, sp, px_count); break;
-                        case INQ_BLEND_SHADOW_MUL: blit_row_shadow_mul_sse2(d, sp, px_count); break;
-                        case INQ_BLEND_PREMUL: blit_row_premul_sse2(d, sp, px_count); break;
-                        default: break;
-                        }
-#else
-                        switch (cmd->blend) {
-                        case INQ_BLEND_ALPHA:
-                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
-                                blend_pixel(d, sp[0], sp[1], sp[2], sp[3]);
-                            break;
-                        case INQ_BLEND_COLORKEY:
-                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
-                                if (!(sp[0] >= 248u && sp[1] <= 8u && sp[2] >= 248u))
-                                    blend_pixel(d, sp[0], sp[1], sp[2], sp[3]);
-                            break;
-                        case INQ_BLEND_SHADOW_MUL:
-                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
-                                if (sp[3] != 0u)
-                                    for (unsigned c = 0u; c < 3u; ++c) {
-                                        uint32_t eff = div255_round((uint32_t)sp[c] * sp[3]);
-                                        d[c] = (uint8_t)div255_round((uint32_t)d[c] * (255u - eff));
-                                    }
-                            break;
-                        case INQ_BLEND_PREMUL:
-                            for (size_t i = 0u; i < px_count; ++i, sp += 4u, d += 4u)
-                                for (unsigned c = 0u; c < 4u; ++c) {
-                                    uint32_t v = sp[c] + div255_round((uint32_t)d[c] * (255u - sp[3]));
-                                    d[c] = (uint8_t)(v > 255u ? 255u : v);
-                                }
-                            break;
-                        default: break;
-                        }
-#endif
+                        blit_white_row(d, sp, px_count, cmd->blend);
                     }
                     continue;
                 }

@@ -372,7 +372,7 @@ static bool prepare_cursor(struct inq_gl_presenter *p, GLint filter)
     return true;
 }
 static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, int32_t gh,
-                        const struct inq_display_layout *layout, bool swap)
+                        const struct inq_display_layout *layout, bool swap, bool allow_xbr_cache)
 {
     struct gl_api *g = &p->gl;
     const struct inq_rect_i32 *game = &layout->game;
@@ -414,6 +414,7 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
     bool use_fbo = ((p->opts.curved_screen && !direct_curve) ||
                     (gpu && p->opts.crt_scanlines && (!p->fbo_available || p->xbr_fbo_failed))) &&
                    framebuffer(p, dw, dh);
+    allow_xbr_cache = allow_xbr_cache || (!use_fbo && p->opts.crt_scanlines);
     p->curve_active = direct_curve || (p->opts.curved_screen && use_fbo);
     if (!use_fbo && p->fbo_available) g->BindFramebuffer(GL_FRAMEBUFFER, 0);
     g->Viewport(0, 0, dw, dh); g->Disable(GL_BLEND); g->ClearColor(0, 0, 0, 1); g->Clear(GL_COLOR_BUFFER_BIT); bind_quad(p);
@@ -426,7 +427,7 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
         }
     }
     if (gpu) {
-        bool cached = p->fbo_available && !p->xbr_fbo_failed &&
+        bool cached = allow_xbr_cache && p->fbo_available && !p->xbr_fbo_failed &&
                       render_xbr_cached(p, src_tex, gw, gh, game->w, game->h, use_fbo ? p->fbo : 0);
         g->Viewport(0, 0, dw, dh); bind_quad(p);
         if (cached) {
@@ -529,7 +530,7 @@ static bool render(struct inq_gl_presenter *p, const uint8_t *rgba, int32_t gw, 
     p->last_filtered_w = gw; p->last_filtered_h = gh;
     p->last_scene_gpu = false;
     p->last_subpan = false; p->last_hud_tex = 0;
-    present_tex(p, p->last_src_tex, gw, gh, layout, swap);
+    present_tex(p, p->last_src_tex, gw, gh, layout, swap, false);
     return true;
 }
 bool inq_gl_present_draw(struct inq_gl_presenter *p, const uint8_t *rgba, int32_t gw, int32_t gh, const struct inq_display_layout *layout)
@@ -575,7 +576,7 @@ bool inq_gl_present_draw_scene(struct inq_gl_presenter *p, const struct inq_scen
     p->last_gw = gw;
     p->last_gh = gh;
     p->last_scene_gpu = true;
-    present_tex(p, p->last_src_tex, gw, gh, layout, true);
+    present_tex(p, p->last_src_tex, gw, gh, layout, true, false);
     return true;
 }
 bool inq_gl_present_redraw_cached(struct inq_gl_presenter *p, const struct inq_display_layout *layout)
@@ -584,7 +585,7 @@ bool inq_gl_present_redraw_cached(struct inq_gl_presenter *p, const struct inq_d
     if (p->opts.filter == INQ_FILTER_XBR && !inq_gl_present_prepare_xbr(p) &&
         (p->last_scene_gpu || p->tex_w[p->tex_idx] == p->last_gw))
         return false;
-    present_tex(p, p->last_src_tex, p->last_gw, p->last_gh, layout, true);
+    present_tex(p, p->last_src_tex, p->last_gw, p->last_gh, layout, true, true);
     return true;
 }
 static bool readback(struct inq_gl_presenter *p, const struct inq_display_layout *layout,
@@ -616,6 +617,6 @@ bool inq_gl_present_readback_last_rgba(struct inq_gl_presenter *p, const struct 
     if (!out_rgba || !out_w || !out_h) return false;
     *out_rgba = NULL; *out_w = *out_h = 0;
     if (!p || !p->last_src_tex || !prepare_frame(p, p->last_gw, p->last_gh, layout)) return false;
-    present_tex(p, p->last_src_tex, p->last_gw, p->last_gh, layout, false);
+    present_tex(p, p->last_src_tex, p->last_gw, p->last_gh, layout, false, false);
     return readback(p, layout, out_rgba, out_w, out_h);
 }
