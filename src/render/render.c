@@ -16,6 +16,7 @@
 #endif
 
 #include <SDL.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +76,7 @@ void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color)
     s->world_subpan_y = 0.0f;
     s->overflow_count = 0u;
     s->use_lightmap = false;
+    s->lightmap_warm_tint = false;
     s->lightmap_ambient = 0u;
     s->has_player_light = false;
     s->player_light_x = 0;
@@ -1145,12 +1147,45 @@ static void init_scene_lightmap_band(uint8_t *lm, const struct inq_sw_fb *fb,
     }
 }
 
+/* Q15 factors for the GLES warm lightmap mix, clamped for normalized blending. */
+#define WARM_LIGHT_NUM(l, cool, warm) ((l) * ((255u - (l)) * (cool) + (l) * (warm)))
+#define WARM_LIGHT_FACTOR(l, cool, warm) \
+    (WARM_LIGHT_NUM(l, cool, warm) >= 6502500u ? 32768u : \
+     (WARM_LIGHT_NUM(l, cool, warm) * UINT64_C(32768) + 3251250u) / 6502500u)
+#define WARM_LIGHT(l) \
+    { WARM_LIGHT_FACTOR(l, 82u, 110u), WARM_LIGHT_FACTOR(l, 89u, 100u), \
+      WARM_LIGHT_FACTOR(l, 108u, 88u) }
+#define WARM_LIGHT_16(l) \
+    WARM_LIGHT(l), WARM_LIGHT(l+1u), WARM_LIGHT(l+2u), WARM_LIGHT(l+3u), \
+    WARM_LIGHT(l+4u), WARM_LIGHT(l+5u), WARM_LIGHT(l+6u), WARM_LIGHT(l+7u), \
+    WARM_LIGHT(l+8u), WARM_LIGHT(l+9u), WARM_LIGHT(l+10u), WARM_LIGHT(l+11u), \
+    WARM_LIGHT(l+12u), WARM_LIGHT(l+13u), WARM_LIGHT(l+14u), WARM_LIGHT(l+15u)
+static const uint16_t warm_light_lut[256][3] = {
+    WARM_LIGHT_16(0u), WARM_LIGHT_16(16u), WARM_LIGHT_16(32u), WARM_LIGHT_16(48u),
+    WARM_LIGHT_16(64u), WARM_LIGHT_16(80u), WARM_LIGHT_16(96u), WARM_LIGHT_16(112u),
+    WARM_LIGHT_16(128u), WARM_LIGHT_16(144u), WARM_LIGHT_16(160u), WARM_LIGHT_16(176u),
+    WARM_LIGHT_16(192u), WARM_LIGHT_16(208u), WARM_LIGHT_16(224u), WARM_LIGHT_16(240u)
+};
+#undef WARM_LIGHT_16
+#undef WARM_LIGHT
+#undef WARM_LIGHT_FACTOR
+#undef WARM_LIGHT_NUM
+
 static void apply_scene_lightmap_band(struct inq_sw_fb *fb, const uint8_t *lm,
-                                      int32_t by0, int32_t by1)
+                                      int32_t by0, int32_t by1, bool warm_tint)
 {
     size_t count = (size_t)(by1 - by0) * fb->w;
     const uint8_t *lptr = lm + (size_t)by0 * fb->w;
     uint8_t *dst = fb->rgba + (size_t)by0 * fb->w * 4u;
+    if (warm_tint) {
+        for (size_t i = 0u; i < count; ++i) {
+            const uint16_t *factors = warm_light_lut[lptr[i]];
+            uint8_t *px = dst + i * 4u;
+            for (unsigned c = 0u; c < 3u; ++c)
+                px[c] = (uint8_t)(((uint32_t)px[c] * factors[c] + 16384u) >> 15);
+        }
+        return;
+    }
     size_t i = 0u;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     for (; count - i >= 8u; i += 8u) {
@@ -1242,7 +1277,7 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
             memcpy(job->bg_save_rgba + band_offset, start, bytes);
         const struct inq_draw_cmd *cmd = &scene->cmds[order[k]];
         if (lightmap && !lightmap_applied && cmd->layer >= 2u) {
-            apply_scene_lightmap_band(fb, lightmap, by0, by1);
+            apply_scene_lightmap_band(fb, lightmap, by0, by1, scene->lightmap_warm_tint);
             lightmap_applied = true;
         }
         if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD && (!lightmap || lightmap_applied)) continue;
@@ -1505,7 +1540,8 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
     }
     if (job->bg_save_rgba && job->layer0_count == scene->count)
         memcpy(job->bg_save_rgba + band_offset, start, bytes);
-    if (lightmap && !lightmap_applied) apply_scene_lightmap_band(fb, lightmap, by0, by1);
+    if (lightmap && !lightmap_applied)
+        apply_scene_lightmap_band(fb, lightmap, by0, by1, scene->lightmap_warm_tint);
 }
 
 struct inq_bg_cache {
@@ -1708,7 +1744,7 @@ static bool g_vsync_hint = true;
 static void set_scale_hint(enum inq_display_filter filter)
 {
     (void)SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
-                      (filter == INQ_FILTER_SHARP || filter == INQ_FILTER_INTEGER) ? "0" : "1");
+                      (filter == INQ_FILTER_SHARP || filter == INQ_FILTER_INTEGER) ? "0" : "linear");
 }
 
 static int find_render_driver_index(const char *driver_name)
@@ -1779,7 +1815,9 @@ struct inq_renderer *inq_renderer_create(void *native_sdl_window,
     }
 
     SDL_Window *win = (SDL_Window *)native_sdl_window;
-    ren->display_opts = (struct inq_display_opts){ INQ_FILTER_LINEAR, false, false, false, INQ_BORDERS_TOUCH };
+    ren->display_opts = (struct inq_display_opts){
+        .filter = INQ_FILTER_LINEAR, .borders = INQ_BORDERS_TOUCH
+    };
     ren->vsync_hint = g_vsync_hint;
     ren->sdl_win = win;
     ren->sdl_tex_filter = INQ_FILTER_LINEAR;
@@ -1881,7 +1919,7 @@ void inq_renderer_set_display_opts(struct inq_renderer *ren, const struct inq_di
 {
     if (!ren || !opts) return;
     ren->display_opts = *opts;
-    if (ren->display_opts.filter < INQ_FILTER_LINEAR || ren->display_opts.filter > INQ_FILTER_XBR)
+    if (ren->display_opts.filter < INQ_FILTER_LINEAR || ren->display_opts.filter > INQ_FILTER_HD)
         ren->display_opts.filter = INQ_FILTER_LINEAR;
     if (ren->display_opts.borders < INQ_BORDERS_TOUCH || ren->display_opts.borders > INQ_BORDERS_OFF)
         ren->display_opts.borders = INQ_BORDERS_TOUCH;
@@ -2006,12 +2044,43 @@ static bool prepare_xbr(struct inq_renderer *ren)
            inq_xbr_scale_rgba(ren->fb.rgba, w, h, ren->cpu_xbr, 2);
 }
 
+/* Contrast-adaptive five-tap sharpening, kept separate from the scene buffer. */
+static bool prepare_hd(struct inq_renderer *ren)
+{
+    int32_t w = (int32_t)ren->fb.w, h = (int32_t)ren->fb.h;
+    if (!reserve_pixels(&ren->cpu_xbr, &ren->cpu_xbr_cap, w, h)) return false;
+    const uint8_t *src = ren->fb.rgba;
+    for (int32_t y = 0; y < h; ++y) for (int32_t x = 0; x < w; ++x) {
+        size_t i = ((size_t)y * (size_t)w + (size_t)x) * 4u;
+        size_t l = x > 0 ? i - 4u : i, r = x + 1 < w ? i + 4u : i;
+        size_t u = y > 0 ? i - (size_t)w * 4u : i;
+        size_t d = y + 1 < h ? i + (size_t)w * 4u : i;
+        for (size_t c = 0; c < 3u; ++c) {
+            int center = src[i + c], lo = center, hi = center;
+            int taps[4] = {src[l + c], src[r + c], src[u + c], src[d + c]};
+            int sum = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (taps[k] < lo) lo = taps[k];
+                if (taps[k] > hi) hi = taps[k];
+                sum += taps[k];
+            }
+            int headroom = lo < 255 - hi ? lo : 255 - hi;
+            int value = center + (4 * center - sum) * headroom / (8 * 255);
+            if (value < 0) value = 0;
+            if (value > 255) value = 255;
+            ren->cpu_xbr[i + c] = (uint8_t)value;
+        }
+        ren->cpu_xbr[i + 3u] = src[i + 3u];
+    }
+    return true;
+}
+
 struct compose_rect_job {
     uint8_t *dst;
-    int32_t dw, sw, sh;
+    int32_t dw, sw, sh, scan_height;
     struct inq_rect_i32 rect;
     const uint8_t *src;
-    bool linear, curve, scanlines;
+    bool linear, curve, scanlines, sharp, enhanced_gfx;
     int64_t x0, x1, y0;
 };
 
@@ -2042,14 +2111,51 @@ static void compose_rect_band(int32_t by0, int32_t by1, void *opaque)
         int32_t ix = (int32_t)sx, iy = (int32_t)sy;
         int32_t jx = ix + (ix + 1 < sw), jy = iy + (iy + 1 < sh);
         double fx = linear ? sx - ix : 0.0, fy = linear ? sy - iy : 0.0;
+        if (ctx->sharp) {
+            double scale_x = rect.w > (uint32_t)sw ? (double)rect.w / (double)sw : 1.0;
+            double scale_y = rect.h > (uint32_t)sh ? (double)rect.h / (double)sh : 1.0;
+            double edge_x = u * sw, edge_y = v * sh;
+            double floor_x = floor(edge_x), floor_y = floor(edge_y);
+            double frac_x = edge_x - floor_x, frac_y = edge_y - floor_y;
+            double blend_x = fmin(frac_x * scale_x, 0.5) + fmax((frac_x - 1.0) * scale_x + 0.5, 0.0);
+            double blend_y = fmin(frac_y * scale_y, 0.5) + fmax((frac_y - 1.0) * scale_y + 0.5, 0.0);
+            double center_x = fmax(0.0, fmin((double)(sw - 1), floor_x + blend_x - 0.5));
+            double center_y = fmax(0.0, fmin((double)(sh - 1), floor_y + blend_y - 0.5));
+            ix = (int32_t)floor(center_x); iy = (int32_t)floor(center_y);
+            jx = ix + (ix + 1 < sw); jy = iy + (iy + 1 < sh);
+            fx = (double)(int32_t)((center_x - (double)ix) * 256.0 + 0.5) / 256.0;
+            fy = (double)(int32_t)((center_y - (double)iy) * 256.0 + 0.5) / 256.0;
+        }
         uint8_t *p = dst + ((size_t)y * (size_t)dw + (size_t)x) * 4u;
+        float rgb[3];
         for (int c = 0; c < 3; ++c) {
             double a = src[((size_t)iy * (size_t)sw + (size_t)ix) * 4u + (size_t)c] * (1.0 - fx) +
                        src[((size_t)iy * (size_t)sw + (size_t)jx) * 4u + (size_t)c] * fx;
             double b = src[((size_t)jy * (size_t)sw + (size_t)ix) * 4u + (size_t)c] * (1.0 - fx) +
                        src[((size_t)jy * (size_t)sw + (size_t)jx) * 4u + (size_t)c] * fx;
             unsigned value = (unsigned)(a * (1.0 - fy) + b * fy + 0.5);
-            p[c] = (uint8_t)(scanlines && (y & 1) ? value * 217u / 256u : value);
+            rgb[c] = (float)((a * (1.0 - fy) + b * fy) / 255.0);
+            p[c] = (uint8_t)(!ctx->enhanced_gfx && scanlines && (y & 1) ? value * 217u / 256u : value);
+        }
+        if (ctx->enhanced_gfx) {
+            for (int c = 0; c < 3; ++c)
+                rgb[c] += 0.10f * (rgb[c] * rgb[c] * (3.0f - 2.0f * rgb[c]) - rgb[c]);
+            float luma = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+            rgb[0] *= 1.0f + 0.03f * luma;
+            rgb[1] *= 1.0f + 0.005f * luma;
+            rgb[2] *= 1.0f - 0.035f * luma;
+            float ex = fabsf(2.0f * (float)u - 1.0f), ey = fabsf(2.0f * (float)v - 1.0f);
+            float d = sqrtf(ex * ex + ey * ey);
+            float t = fminf(1.0f, fmaxf(0.0f, (d - 0.45f) / 0.55f));
+            t = t * t * (3.0f - 2.0f * t);
+            float vig = 1.0f - 0.09f * t;
+            float scan = 1.0f - 0.16f * (0.5f - 0.5f * cosf((float)v * (float)ctx->scan_height * 6.2831853f));
+            int phase = (int)((x - rect.x) % 3);
+            for (int c = 0; c < 3; ++c) {
+                float value = rgb[c] * vig;
+                if (scanlines) value *= 1.06f * scan * (phase == c ? 1.035f : 0.965f);
+                p[c] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, value)) * 255.0f + 0.5f);
+            }
         }
         p[3] = 255u;
     }
@@ -2057,7 +2163,7 @@ static void compose_rect_band(int32_t by0, int32_t by1, void *opaque)
 
 static void compose_rect(uint8_t *dst, int32_t dw, int32_t dh, struct inq_rect_i32 rect,
                          const uint8_t *src, int32_t sw, int32_t sh, bool linear,
-                         bool curve, bool scanlines)
+                         bool curve, bool scanlines, bool sharp, bool enhanced_gfx, int32_t scan_height)
 {
     if (!src || sw <= 0 || sh <= 0 || !rect.w || !rect.h) return;
     int64_t x0 = rect.x < 0 ? 0 : rect.x, y0 = rect.y < 0 ? 0 : rect.y;
@@ -2065,7 +2171,7 @@ static void compose_rect(uint8_t *dst, int32_t dw, int32_t dh, struct inq_rect_i
     if (x1 > dw) x1 = dw;
     if (y1 > dh) y1 = dh;
     if (x0 >= x1 || y0 >= y1) return;
-    struct compose_rect_job ctx = {dst, dw, sw, sh, rect, src, linear, curve, scanlines, x0, x1, y0};
+    struct compose_rect_job ctx = {dst, dw, sw, sh, scan_height, rect, src, linear, curve, scanlines, sharp, enhanced_gfx, x0, x1, y0};
     if (y1 - y0 >= 128)
         inq_band_pool_run((int32_t)(y1 - y0), 64, compose_rect_band, &ctx);
     else
@@ -2081,18 +2187,23 @@ static bool compose_presented_rgba(struct inq_renderer *ren, int32_t out_w, int3
     memset(ren->cpu_out, 0, pixels * 4u);
     for (size_t i = 0; i < pixels; ++i) ren->cpu_out[i * 4u + 3u] = 255u;
     if (layout->borders_visible && ren->borders_visible) {
-        compose_rect(ren->cpu_out, out_w, out_h, layout->left, ren->border_px[0], ren->border_w[0], ren->border_h[0], true, false, false);
-        compose_rect(ren->cpu_out, out_w, out_h, layout->right, ren->border_px[1], ren->border_w[1], ren->border_h[1], true, false, false);
+        compose_rect(ren->cpu_out, out_w, out_h, layout->left, ren->border_px[0], ren->border_w[0], ren->border_h[0], true, false, false, false, false, 0);
+        compose_rect(ren->cpu_out, out_w, out_h, layout->right, ren->border_px[1], ren->border_w[1], ren->border_h[1], true, false, false, false, false, 0);
     }
     const uint8_t *src = ren->fb.rgba;
     int32_t w = (int32_t)ren->fb.w, h = (int32_t)ren->fb.h;
     if (ren->display_opts.filter == INQ_FILTER_XBR) {
         if (!prepare_xbr(ren)) return false;
         src = ren->cpu_xbr; w *= 2; h *= 2;
+    } else if (ren->display_opts.filter == INQ_FILTER_HD) {
+        if (!prepare_hd(ren)) return false;
+        src = ren->cpu_xbr;
     }
-    bool linear = ren->display_opts.filter == INQ_FILTER_LINEAR || ren->display_opts.filter == INQ_FILTER_XBR;
+    bool linear = ren->display_opts.filter == INQ_FILTER_LINEAR || ren->display_opts.filter == INQ_FILTER_XBR ||
+                  ren->display_opts.filter == INQ_FILTER_HD;
     compose_rect(ren->cpu_out, out_w, out_h, layout->game, src, w, h, linear,
-                 ren->display_opts.curved_screen, ren->display_opts.crt_scanlines);
+                 ren->display_opts.curved_screen, ren->display_opts.crt_scanlines,
+                 ren->display_opts.filter == INQ_FILTER_HD, ren->display_opts.enhanced_gfx, (int32_t)ren->fb.h);
     *out_buf = ren->cpu_out;
     return true;
 }
@@ -2134,7 +2245,8 @@ bool inq_renderer_present(struct inq_renderer *ren, const struct inq_scene *scen
             out_w <= 0 || out_h <= 0) {
             return false;
         }
-        if (ren->display_opts.crt_scanlines || ren->display_opts.curved_screen) {
+        if (ren->display_opts.crt_scanlines || ren->display_opts.curved_screen ||
+            ren->display_opts.filter == INQ_FILTER_HD || ren->display_opts.enhanced_gfx) {
             const uint8_t *pixels;
             if (!compose_presented_rgba(ren, out_w, out_h, &layout, &pixels) || out_w > INT32_MAX / 4) return false;
             if (!ren->sdl_out_tex || ren->sdl_out_w != out_w || ren->sdl_out_h != out_h) {

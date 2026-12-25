@@ -101,7 +101,8 @@ enum inq_display_filter {
     INQ_FILTER_LINEAR = 0,
     INQ_FILTER_SHARP,
     INQ_FILTER_INTEGER,
-    INQ_FILTER_XBR
+    INQ_FILTER_XBR,
+    INQ_FILTER_HD
 };
 
 enum inq_border_mode {
@@ -116,6 +117,7 @@ struct inq_display_opts {
     bool curved_screen;
     bool stretch_fill;
     enum inq_border_mode borders;
+    bool enhanced_gfx;
 };
 
 /** Display, language, and audio settings. */
@@ -131,6 +133,7 @@ struct inq_settings {
     bool loot_labels;
     bool corner_minimap;
     enum inq_display_filter display_filter;
+    bool enhanced_gfx;
     bool crt_scanlines;
     bool curved_screen;
     bool stretch_fill;
@@ -179,7 +182,8 @@ enum {
     INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT = 1u << 20,
     INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX = 1u << 21,
     INQ_SETTINGS_FIELD_LOOT_LABELS = 1u << 22,
-    INQ_SETTINGS_FIELD_CORNER_MINIMAP = 1u << 23
+    INQ_SETTINGS_FIELD_CORNER_MINIMAP = 1u << 23,
+    INQ_SETTINGS_FIELD_ENHANCED_GFX = 1u << 24
 };
 
 void inq_settings_merge_fields(struct inq_settings *dst,

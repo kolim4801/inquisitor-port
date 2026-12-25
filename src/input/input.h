@@ -74,7 +74,9 @@ enum inq_cmd_kind {
     INQ_CMD_ATTACK_MODE,
     INQ_CMD_SKILL_DEFENSE,
     INQ_CMD_SKILL_STRIKE,
-    INQ_CMD_MENU_ACTION
+    INQ_CMD_MENU_ACTION,
+    INQ_CMD_WEAPON_SET_CYCLE,
+    INQ_CMD_QUICK_BELT
 };
 
 /** Tick-stamped logical command consumed by sim and UI. */
@@ -124,7 +126,8 @@ enum inq_key_code {
     INQ_KEY_T,
     INQ_KEY_V,
     INQ_KEY_Q,
-    INQ_KEY_W, INQ_KEY_K
+    INQ_KEY_W, INQ_KEY_K,
+    INQ_KEY_U, INQ_KEY_F1, INQ_KEY_F2, INQ_KEY_F3, INQ_KEY_F4
 };
 
 enum inq_mouse_button {

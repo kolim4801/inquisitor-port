@@ -39,7 +39,8 @@
  X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
  X(void, TexParameteri, (GLenum, GLenum, GLint)) \
  X(void, TexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
- X(void, Uniform1i, (GLint, GLint)) X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
+ X(void, Uniform1i, (GLint, GLint)) X(void, Uniform2f, (GLint, GLfloat, GLfloat)) \
+ X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
  X(void, UseProgram, (GLuint)) X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
  X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))
 #define FBO_PROCS(X) \
@@ -58,6 +59,7 @@ struct inq_gl_presenter {
     bool gl_scene_tried, last_scene_gpu;
     GLuint prog, vbo, game_tex[2], border_tex[2], fbo, fbo_tex;
     GLint u_tex, u_dst, u_src, u_crt, u_scan_rect, u_alpha;
+    GLint u_enhance, u_src_size, u_scale;
     int32_t fbo_w, fbo_h;
     GLuint xbr_fbo, xbr_tex;
     int32_t xbr_w, xbr_h;
@@ -97,19 +99,66 @@ static bool load_proc(void *dst, size_t sz, const char *name)
     return true;
 }
 
+#define FRAME_VARYING \
+    "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n" \
+    "varying highp vec2 v_uv;\n#else\nvarying mediump vec2 v_uv;\n#endif\n" \
+    "#else\nvarying vec2 v_uv;\n#endif\n"
+
 static const char kVs[] =
-    "attribute vec2 a_p; uniform vec4 u_dst; uniform vec4 u_src; varying vec2 v_uv;\n"
+    FRAME_VARYING
+    "attribute vec2 a_p; uniform vec4 u_dst; uniform vec4 u_src;\n"
     "void main() { v_uv = u_src.xy + a_p * u_src.zw; gl_Position = vec4(u_dst.xy + a_p * u_dst.zw, 0.0, 1.0); }\n";
 static const char kFsFrame[] =
     "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#endif\n"
-    "varying vec2 v_uv; uniform sampler2D u_tex; uniform vec4 u_crt; uniform vec4 u_scan_rect; uniform int u_alpha;\n"
+    FRAME_VARYING
+    "uniform sampler2D u_tex; uniform vec4 u_crt; uniform vec4 u_scan_rect; uniform int u_alpha;\n"
+    "uniform vec4 u_enhance; uniform vec2 u_src_size; uniform vec2 u_scale;\n"
+    "vec4 sharpen(vec2 uv, vec2 low, vec2 high) {\n"
+    " vec2 texel = uv * u_src_size;\n"
+    " vec2 f = fract(texel);\n"
+    " vec2 blend = min(f * u_scale, 0.5) + max((f - 1.0) * u_scale + 0.5, 0.0);\n"
+    " vec2 step_uv = u_enhance.zw;\n"
+    " uv = clamp((floor(texel) + blend) * step_uv, low, high);\n"
+    " vec4 center = texture2D(u_tex, uv);\n"
+    " vec2 dx = vec2(step_uv.x, 0.0), dy = vec2(0.0, step_uv.y);\n"
+    " vec3 l = texture2D(u_tex, clamp(uv - dx, low, high)).rgb;\n"
+    " vec3 r = texture2D(u_tex, clamp(uv + dx, low, high)).rgb;\n"
+    " vec3 d = texture2D(u_tex, clamp(uv - dy, low, high)).rgb;\n"
+    " vec3 u = texture2D(u_tex, clamp(uv + dy, low, high)).rgb;\n"
+    " vec3 lo = min(center.rgb, min(min(l, r), min(d, u)));\n"
+    " vec3 hi = max(center.rgb, max(max(l, r), max(d, u)));\n"
+    " vec3 headroom = min(lo, 1.0 - hi);\n"
+    " vec3 weight = -0.25 * u_enhance.x * sqrt(clamp(headroom / max(hi, 0.001), 0.0, 1.0));\n"
+    " return vec4(clamp((center.rgb + weight * (l + r + d + u)) / (1.0 + 4.0 * weight),"
+    " lo, hi), center.a);\n"
+    "}\n"
     "void main() {\n"
     " vec2 sample_uv = v_uv; float screen = 1.0;\n"
     " if (u_crt.z > 0.0) { vec2 p = v_uv * 2.0 - 1.0; vec2 q = p * (1.0 + u_crt.z * p.yx * p.yx);"
     " sample_uv = q * 0.5 + 0.5; vec2 edge = 1.0 - abs(q); screen = smoothstep(0.0, u_crt.w, min(edge.x, edge.y)); }\n"
-    " vec4 color = texture2D(u_tex, sample_uv); vec3 rgb = color.rgb;\n"
-    " if (u_crt.x > 0.0 && all(greaterThanEqual(sample_uv, u_scan_rect.xy)) && all(lessThanEqual(sample_uv, u_scan_rect.xy + u_scan_rect.zw))) {"
-    " float y = (sample_uv.y - u_scan_rect.y) / u_scan_rect.w; rgb *= 1.0 - u_crt.x * (0.5 - 0.5 * cos(y * u_crt.y * 6.2831853)); }\n"
+    " vec2 low = u_scan_rect.xy, high = low + u_scan_rect.zw;\n"
+    " bool inside = all(greaterThanEqual(sample_uv, low)) && all(lessThanEqual(sample_uv, high));\n"
+    " vec4 color;\n"
+    " if (inside && u_enhance.x > 0.0) color = sharpen(sample_uv, low, high);\n"
+    " else color = texture2D(u_tex, sample_uv);\n"
+    " vec3 rgb = color.rgb;\n"
+    " if (inside && u_enhance.y > 0.0) {\n"
+    "   rgb = mix(rgb, rgb * rgb * (3.0 - 2.0 * rgb), 0.10 * u_enhance.y);\n"
+    "   float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+    "   rgb *= mix(vec3(1.0), vec3(1.03, 1.005, 0.965), luma * u_enhance.y);\n"
+    "   vec2 edge = abs(2.0 * (sample_uv - low) / u_scan_rect.zw - 1.0);\n"
+    "   rgb *= 1.0 - 0.09 * u_enhance.y * smoothstep(0.45, 1.0, length(edge));\n"
+    " }\n"
+    " if (inside && u_crt.x > 0.0) {\n"
+    "   float y = (sample_uv.y - low.y) / u_scan_rect.w;\n"
+    "   float scan = 1.0 - u_crt.x * (0.5 - 0.5 * cos(y * u_crt.y * 6.2831853));\n"
+    "   if (u_enhance.y > 0.0) {\n"
+    "   float phase = mod(gl_FragCoord.x, 3.0);\n"
+    "   vec3 phosphor = vec3(phase < 1.0 ? 1.035 : 0.965,"
+    "     phase >= 1.0 && phase < 2.0 ? 1.035 : 0.965, phase >= 2.0 ? 1.035 : 0.965);\n"
+    "   rgb = clamp(rgb * (1.06 * scan) * phosphor, 0.0, 1.0);\n"
+    "   } else rgb *= scan;\n"
+    " }\n"
     " gl_FragColor = vec4(rgb * screen, u_alpha != 0 ? color.a : 1.0); }\n";
 
 static GLuint shader(struct gl_api *g, GLenum type, const char *source)
@@ -130,7 +179,7 @@ static void texture_params(struct gl_api *g, GLint filter)
 }
 static GLint desired_filter(const struct inq_gl_presenter *p, bool gpu_xbr)
 {
-    return p->opts.filter == INQ_FILTER_LINEAR ||
+    return p->opts.filter == INQ_FILTER_LINEAR || p->opts.filter == INQ_FILTER_HD ||
            (p->opts.filter == INQ_FILTER_XBR && !gpu_xbr) ? GL_LINEAR : GL_NEAREST;
 }
 static void game_filter(struct inq_gl_presenter *p, GLint filter)
@@ -172,6 +221,9 @@ struct inq_gl_presenter *inq_gl_present_create(SDL_Window *win, const struct inq
     p->u_crt = p->gl.GetUniformLocation(p->prog, "u_crt");
     p->u_scan_rect = p->gl.GetUniformLocation(p->prog, "u_scan_rect");
     p->u_alpha = p->gl.GetUniformLocation(p->prog, "u_alpha");
+    p->u_enhance = p->gl.GetUniformLocation(p->prog, "u_enhance");
+    p->u_src_size = p->gl.GetUniformLocation(p->prog, "u_src_size");
+    p->u_scale = p->gl.GetUniformLocation(p->prog, "u_scale");
     p->gl.GenBuffers(1, &p->vbo); p->gl.BindBuffer(GL_ARRAY_BUFFER, p->vbo);
     p->gl.BufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
     p->gl.GenTextures(2, p->game_tex); p->gl.GenTextures(2, p->border_tex);
@@ -318,9 +370,14 @@ fail:
     g->BindFramebuffer(GL_FRAMEBUFFER, target_fbo);
     return false;
 }
+struct frame_enhance {
+    float cas, atmosphere;
+    float src_w, src_h, scale_x, scale_y;
+};
+
 static void frame_uv(struct inq_gl_presenter *p, GLuint tex, float x, float y, float w, float h,
-                  float ux, float uy, float uw, float uh, bool alpha, float scan, float lines, float curve,
-                  float sx, float sy, float sw, float sh)
+                  float ux, float uy, float uw, float uh, int alpha, float scan, float lines, float curve,
+                  float sx, float sy, float sw, float sh, const struct frame_enhance *enhance)
 {
     struct gl_api *g = &p->gl; GLuint prog = p->prog;
     g->UseProgram(prog); g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, tex);
@@ -330,14 +387,22 @@ static void frame_uv(struct inq_gl_presenter *p, GLuint tex, float x, float y, f
     g->Uniform4f(p->u_src, ux, uy, uw, uh);
     g->Uniform4f(p->u_crt, scan, lines, curve, 0.0040f);
     g->Uniform4f(p->u_scan_rect, sx, sy, sw, sh);
+    if (enhance && (enhance->cas > 0.0f || enhance->atmosphere > 0.0f)) {
+        g->Uniform4f(p->u_enhance, enhance->cas, enhance->atmosphere,
+                     1.0f / enhance->src_w, 1.0f / enhance->src_h);
+        g->Uniform2f(p->u_src_size, enhance->src_w, enhance->src_h);
+        g->Uniform2f(p->u_scale, enhance->scale_x, enhance->scale_y);
+    } else {
+        g->Uniform4f(p->u_enhance, 0, 0, 0, 0);
+    }
     g->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 static void frame(struct inq_gl_presenter *p, GLuint tex, float x, float y, float w, float h,
-                  bool flip, bool alpha, float scan, float lines, float curve,
+                  bool flip, int alpha, float scan, float lines, float curve,
                   float sx, float sy, float sw, float sh)
 {
     frame_uv(p, tex, x, y, w, h, 0, flip ? 1.0f : 0.0f, 1, flip ? -1.0f : 1.0f,
-             alpha, scan, lines, curve, sx, sy, sw, sh);
+             alpha, scan, lines, curve, sx, sy, sw, sh, NULL);
 }
 static bool prepare_frame(struct inq_gl_presenter *p, int32_t gw, int32_t gh,
                           const struct inq_display_layout *layout)
@@ -414,7 +479,7 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
     bool use_fbo = ((p->opts.curved_screen && !direct_curve) ||
                     (gpu && p->opts.crt_scanlines && (!p->fbo_available || p->xbr_fbo_failed))) &&
                    framebuffer(p, dw, dh);
-    allow_xbr_cache = allow_xbr_cache || (!use_fbo && p->opts.crt_scanlines);
+    allow_xbr_cache = allow_xbr_cache || p->opts.enhanced_gfx || (!use_fbo && p->opts.crt_scanlines);
     p->curve_active = direct_curve || (p->opts.curved_screen && use_fbo);
     if (!use_fbo && p->fbo_available) g->BindFramebuffer(GL_FRAMEBUFFER, 0);
     g->Viewport(0, 0, dw, dh); g->Disable(GL_BLEND); g->ClearColor(0, 0, 0, 1); g->Clear(GL_COLOR_BUFFER_BIT); bind_quad(p);
@@ -426,43 +491,52 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
                 frame(p, p->border_tex[i], 2.0f * r->x / dw - 1.0f, 1.0f - 2.0f * (r->y + r->h) / dh, 2.0f * r->w / dw, 2.0f * r->h / dh, true, false, 0, 0, 0, 0, 0, 1, 1);
         }
     }
+    struct frame_enhance enhance = {
+        .cas = p->opts.filter == INQ_FILTER_HD ? 0.38f : 0.0f,
+        .atmosphere = p->opts.enhanced_gfx ? 1.0f : 0.0f,
+        .src_w = (float)gw, .src_h = (float)gh,
+        .scale_x = game->w > (uint32_t)gw ? (float)game->w / gw : 1.0f,
+        .scale_y = game->h > (uint32_t)gh ? (float)game->h / gh : 1.0f
+    };
+    bool cached = gpu && allow_xbr_cache && p->fbo_available && !p->xbr_fbo_failed &&
+                  render_xbr_cached(p, src_tex, gw, gh, game->w, game->h, use_fbo ? p->fbo : 0);
     if (gpu) {
-        bool cached = allow_xbr_cache && p->fbo_available && !p->xbr_fbo_failed &&
-                      render_xbr_cached(p, src_tex, gw, gh, game->w, game->h, use_fbo ? p->fbo : 0);
         g->Viewport(0, 0, dw, dh); bind_quad(p);
-        if (cached) {
-            frame(p, p->xbr_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
-                  2.0f * game->w / dw, 2.0f * game->h / dh, false, false,
-                  !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
-                  direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1);
-        } else {
-            g->Viewport(game->x, vy, game->w, game->h);
-            g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, src_tex);
-            inq_xbr_gl_draw(p->xbr, gw, gh, NULL); bind_quad(p); g->Viewport(0, 0, dw, dh);
-        }
+    }
+    if (cached) {
+        enhance.src_w = (float)p->xbr_w; enhance.src_h = (float)p->xbr_h;
+        frame_uv(p, p->xbr_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
+                 2.0f * game->w / dw, 2.0f * game->h / dh, 0, 0, 1, 1, 0,
+                 !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
+                 direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1, &enhance);
+    } else if (gpu) {
+        g->Viewport(game->x, vy, game->w, game->h);
+        g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, src_tex);
+        inq_xbr_gl_draw(p->xbr, gw, gh, NULL); bind_quad(p); g->Viewport(0, 0, dw, dh);
     } else if (p->last_subpan && p->last_world_w > gw && p->last_world_h > gh) {
         float u0 = (2.0f + p->last_subpan_x) / (float)p->last_world_w;
         float v0 = (2.0f + p->last_subpan_y + (float)gh) / (float)p->last_world_h;
         float uw = (float)gw / (float)p->last_world_w;
         float vh = -(float)gh / (float)p->last_world_h;
+        enhance.src_w = (float)p->last_world_w; enhance.src_h = (float)p->last_world_h;
         frame_uv(p, src_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
                  2.0f * game->w / dw, 2.0f * game->h / dh, u0, v0, uw, vh, false,
                  !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
-                 direct_curve ? (float)INQ_MONITOR_CURVE : 0, u0, v0 + vh, uw, -vh);
+                 direct_curve ? (float)INQ_MONITOR_CURVE : 0, u0, v0 + vh, uw, -vh, &enhance);
         if (p->last_hud_tex) {
             g->BindTexture(GL_TEXTURE_2D, p->last_hud_tex); texture_params(g, filter);
             g->Enable(GL_BLEND); g->BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             frame(p, p->last_hud_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
-                  2.0f * game->w / dw, 2.0f * game->h / dh, true, true,
+                  2.0f * game->w / dw, 2.0f * game->h / dh, true, 2,
                   !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
                   direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1);
             g->Disable(GL_BLEND);
         }
     } else {
-        frame(p, src_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
-              2.0f * game->w / dw, 2.0f * game->h / dh, true, false,
-              !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
-              direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1);
+        frame_uv(p, src_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
+                 2.0f * game->w / dw, 2.0f * game->h / dh, 0, 1, 1, -1, 0,
+                 !use_fbo && p->opts.crt_scanlines ? 0.16f : 0, (float)gh,
+                 direct_curve ? (float)INQ_MONITOR_CURVE : 0, 0, 0, 1, 1, &enhance);
     }
     if (cursor) {
         float sx = (float)game->w / gw, sy = (float)game->h / gh;
@@ -548,7 +622,8 @@ bool inq_gl_present_draw_scene(struct inq_gl_presenter *p, const struct inq_scen
         return false;
     if (!inq_gl_present_prepare_scene(p))
         return false;
-    bool subpan = scene->world_subpan_active && p->opts.filter == INQ_FILTER_LINEAR;
+    bool subpan = scene->world_subpan_active &&
+                  (p->opts.filter == INQ_FILTER_LINEAR || p->opts.filter == INQ_FILTER_HD);
     bool rendered = subpan
         ? inq_gl_scene_render_world_and_hud(p->gl_scene, scene, gw, gh, &scene_tex,
                                             &ww, &wh, &hud_tex, &has_hud)

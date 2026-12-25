@@ -3539,7 +3539,14 @@ bool inq_world_get_equip_durability(const struct inq_world *w, enum inq_equip_sl
     if (!w || (unsigned)slot >= INQ_EQUIP_COUNT || !w->equip[slot][0])
         return false;
     const struct inq_item_def *def = w->has_itm_db ? inq_itm_find(&w->itm_db, w->equip[slot]) : NULL;
-    const int32_t max_dur = def ? def->max_durability : 0;
+    int32_t max_dur = def ? def->max_durability : 0;
+    if (slot == INQ_EQUIP_WEAPON || slot == INQ_EQUIP_SHIELD) {
+        size_t hand = (size_t)(slot - INQ_EQUIP_WEAPON);
+        size_t set = w->active_weapon_set;
+        if (set < 3u && w->weapon_set_max_dur[set][hand] > 0 &&
+            strcmp(w->equip[slot], w->weapon_set_equip[set][hand]) == 0)
+            max_dur = w->weapon_set_max_dur[set][hand];
+    }
     if (out_max_durability)
         *out_max_durability = max_dur;
     if (out_durability)
@@ -3556,6 +3563,20 @@ bool inq_world_get_equip_durability(const struct inq_world *w, enum inq_equip_sl
     return true;
 }
 
+static void sync_active_weapon_set(struct inq_world *w)
+{
+    size_t set = w->active_weapon_set;
+    for (size_t hand = 0; hand < 2u; ++hand) {
+        enum inq_equip_slot slot = (enum inq_equip_slot)(INQ_EQUIP_WEAPON + hand);
+        int32_t dur = 0, max_dur = 0;
+        if (!inq_world_get_equip_durability(w, slot, &dur, &max_dur))
+            dur = max_dur = 0;
+        w->weapon_set_dur[set][hand] = dur;
+        w->weapon_set_max_dur[set][hand] = max_dur;
+        memcpy(w->weapon_set_equip[set][hand], w->equip[slot], sizeof w->equip[slot]);
+    }
+}
+
 bool inq_world_set_equip_durability(struct inq_world *w, enum inq_equip_slot slot,
                                     int32_t durability, int32_t max_durability)
 {
@@ -3565,10 +3586,58 @@ bool inq_world_set_equip_durability(struct inq_world *w, enum inq_equip_slot slo
     if (max_durability <= 0 || durability >= max_durability) {
         if (has_script_var(w, "$eq_dur", slot_key))
             set_script_var(w, "$eq_dur", slot_key, 0);
-        return true;
+    } else {
+        durability = clamp_coord(durability, 0, max_durability - 1);
+        if (!write_dlg_var(w, "$eq_dur", slot_key, durability + 1))
+            return false;
     }
-    durability = clamp_coord(durability, 0, max_durability - 1);
-    return write_dlg_var(w, "$eq_dur", slot_key, durability + 1);
+    if (slot == INQ_EQUIP_WEAPON || slot == INQ_EQUIP_SHIELD) {
+        size_t set = w->active_weapon_set;
+        size_t hand = (size_t)(slot - INQ_EQUIP_WEAPON);
+        memcpy(w->weapon_set_equip[set][hand], w->equip[slot], sizeof w->equip[slot]);
+        w->weapon_set_max_dur[set][hand] = max_durability > 0 ? max_durability : 0;
+        sync_active_weapon_set(w);
+    }
+    return true;
+}
+
+bool inq_world_set_weapon_set(struct inq_world *w, uint8_t set_idx)
+{
+    if (!w || set_idx >= 3u)
+        return false;
+    uint8_t previous = w->active_weapon_set;
+    if (set_idx == previous)
+        return true;
+    if (!reserve_script_vars(w, 2u))
+        return false;
+
+    sync_active_weapon_set(w);
+    int32_t dur[2], max_dur[2];
+    memcpy(dur, w->weapon_set_dur[set_idx], sizeof dur);
+    memcpy(max_dur, w->weapon_set_max_dur[set_idx], sizeof max_dur);
+    w->active_weapon_set = set_idx;
+    memcpy(&w->equip[INQ_EQUIP_WEAPON], w->weapon_set_equip[set_idx],
+           sizeof w->weapon_set_equip[set_idx]);
+    if (!inq_world_combat_reload_player_lp2(w)) {
+        w->active_weapon_set = previous;
+        memcpy(&w->equip[INQ_EQUIP_WEAPON], w->weapon_set_equip[previous],
+               sizeof w->weapon_set_equip[previous]);
+        return false;
+    }
+    if (!w->vfs || !w->lp2_layers[0].loaded)
+        inq_world_combat_reload_extra_lp2(w);
+    for (size_t hand = 0; hand < 2u; ++hand)
+        (void)inq_world_set_equip_durability(w, (enum inq_equip_slot)(INQ_EQUIP_WEAPON + hand),
+                                            dur[hand], max_dur[hand]);
+    static const char *const labels[] = {"Weapon set 1", "Weapon set 2", "Weapon set 3"};
+    inq_world_push_audio_cue(w, INQ_SFX_EQUIP, 0u, NULL);
+    inq_world_push_log(w, labels[set_idx]);
+    return true;
+}
+
+bool inq_world_cycle_weapon_set(struct inq_world *w)
+{
+    return w && inq_world_set_weapon_set(w, (uint8_t)((w->active_weapon_set + 1u) % 3u));
 }
 
 bool inq_world_wear_equip_slot(struct inq_world *w, enum inq_equip_slot slot, int32_t amount)
@@ -3651,7 +3720,7 @@ bool inq_world_add_inventory(struct inq_world *w, const char *item_id,
     if (w->inventory_count >= INQ_WORLD_MAX_INVENTORY)
         return false;
     struct inq_world_inv_item *item = &w->inventory[w->inventory_count++];
-    *item = (struct inq_world_inv_item){ 0 };
+    *item = (struct inq_world_inv_item){ .bag_x = -1, .bag_y = -1 };
     if (!vis_name || !vis_name[0])
         vis_name = item_id;
     copy_slice(item->item_id, sizeof(item->item_id), item_id, len);
@@ -10922,6 +10991,20 @@ static bool valid_saved_records(const struct inq_world *w, const struct inq_worl
                           save->level_delta_count, save->level_name))
         return false;
 
+    for (size_t s = 0; s < 3u; ++s) {
+        for (size_t h = 0; h < 2u; ++h) {
+            if (!has_nul(save->weapon_set_equip[s][h], sizeof save->weapon_set_equip[s][h]) ||
+                save->weapon_set_dur[s][h] < 0 || save->weapon_set_max_dur[s][h] < 0 ||
+                save->weapon_set_dur[s][h] > save->weapon_set_max_dur[s][h] ||
+                (save->weapon_set_equip[s][h][0] == '\0' &&
+                 (save->weapon_set_dur[s][h] != 0 || save->weapon_set_max_dur[s][h] != 0)))
+                return false;
+        }
+    }
+    for (size_t i = 0; i < 5u; ++i) {
+        if (!has_nul(save->quick_belt[i], sizeof save->quick_belt[i]))
+            return false;
+    }
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
         if (save->projs[i].active &&
             !valid_saved_projectile((enum inq_player_class)save->player_class, &save->projs[i]))
@@ -11130,6 +11213,11 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
             snap.projs[i] = w->projs[i];
     }
     memcpy(snap.equip, w->equip, sizeof(snap.equip));
+    snap.active_weapon_set = w->active_weapon_set;
+    memcpy(snap.weapon_set_equip, w->weapon_set_equip, sizeof snap.weapon_set_equip);
+    memcpy(snap.weapon_set_dur, w->weapon_set_dur, sizeof snap.weapon_set_dur);
+    memcpy(snap.weapon_set_max_dur, w->weapon_set_max_dur, sizeof snap.weapon_set_max_dur);
+    memcpy(snap.quick_belt, w->quick_belt, sizeof snap.quick_belt);
     snap.gold = w->gold;
     snap.exp = w->exp;
     snap.reputation = w->reputation;
@@ -11330,7 +11418,7 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         save->hp > save->max_hp || save->stamina > save->max_stamina ||
         save->mana > save->max_mana ||
         save->attack_cd < 0 || save->hit_ticks < 0 ||
-        save->inventory_count > INQ_WORLD_MAX_INVENTORY ||
+        save->inventory_count > INQ_WORLD_MAX_INVENTORY || save->active_weapon_set >= 3u ||
         save->log_count > INQ_WORLD_LOG_MAX ||
         save->npc_count > INQ_WORLD_MAX_NPCS ||
         save->active_npc_index < -1 ||
@@ -11568,6 +11656,11 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
     w->selected_spell = save->selected_spell;
     w->combat_rng = save->combat_rng;
     memcpy(w->equip, save->equip, sizeof(w->equip));
+    w->active_weapon_set = save->active_weapon_set;
+    memcpy(w->weapon_set_equip, save->weapon_set_equip, sizeof w->weapon_set_equip);
+    memcpy(w->weapon_set_dur, save->weapon_set_dur, sizeof w->weapon_set_dur);
+    memcpy(w->weapon_set_max_dur, save->weapon_set_max_dur, sizeof w->weapon_set_max_dur);
+    memcpy(w->quick_belt, save->quick_belt, sizeof w->quick_belt);
     memset(w->projs, 0, sizeof(w->projs));
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
         if (!save->projs[i].active)
@@ -11790,6 +11883,8 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
         }
     }
     w->script_flag_count = keep;
+    /* Sync active weapon set after saved script_flags ($eq_dur) are finalized. */
+    sync_active_weapon_set(w);
     inq_world_reveal_automap(w, w->player_x, w->player_y);
     if (muc_level[0] && muc_ticks > 0) {
         copy_slice(w->muc_timer_level, sizeof(w->muc_timer_level), muc_level,
@@ -14638,6 +14733,94 @@ bool inq_world_swap_inventory(struct inq_world *w, size_t a, size_t b)
     return true;
 }
 
+_Static_assert(INQ_WORLD_MAX_INVENTORY <= 88u, "8x11 bag grid fits every inventory stack");
+static void resolve_all_bag_cells(const struct inq_world *w,
+                                  int32_t out_cells[INQ_WORLD_MAX_INVENTORY])
+{
+    bool used[88] = {false};
+    size_t count = w->inventory_count <= INQ_WORLD_MAX_INVENTORY ? w->inventory_count : INQ_WORLD_MAX_INVENTORY;
+    for (size_t i = 0; i < count; ++i) {
+        int32_t x = w->inventory[i].bag_x, y = w->inventory[i].bag_y;
+        out_cells[i] = -1;
+        if (x >= 0 && x < 8 && y >= 0 && y < 11 && !used[y * 8 + x]) {
+            out_cells[i] = y * 8 + x;
+            used[out_cells[i]] = true;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (out_cells[i] >= 0)
+            continue;
+        for (int32_t cell = 0; cell < 88; ++cell) {
+            if (!used[cell]) {
+                out_cells[i] = cell;
+                used[cell] = true;
+                break;
+            }
+        }
+    }
+}
+
+int32_t inq_world_inv_cell_of(const struct inq_world *w, size_t inv_idx)
+{
+    if (!w || inv_idx >= w->inventory_count)
+        return -1;
+    int32_t cells[INQ_WORLD_MAX_INVENTORY];
+    resolve_all_bag_cells(w, cells);
+    return cells[inv_idx];
+}
+
+static void set_bag_cell(struct inq_world_inv_item *item, int32_t cell)
+{
+    item->bag_x = (int8_t)(cell % 8);
+    item->bag_y = (int8_t)(cell / 8);
+}
+
+bool inq_world_move_inventory_cell(struct inq_world *w, size_t inv_idx, int32_t target_cell)
+{
+    if (!w || inv_idx >= w->inventory_count || target_cell < 0 || target_cell >= 88)
+        return false;
+    int32_t cells[INQ_WORLD_MAX_INVENTORY];
+    resolve_all_bag_cells(w, cells);
+    size_t other = w->inventory_count;
+    for (size_t i = 0; i < w->inventory_count; ++i) {
+        if (cells[i] < 0)
+            return false;
+        if (cells[i] == target_cell)
+            other = i;
+    }
+    if (other < w->inventory_count && other != inv_idx) {
+        cells[other] = cells[inv_idx];
+    }
+    cells[inv_idx] = target_cell;
+    for (size_t i = 0; i < w->inventory_count; ++i)
+        set_bag_cell(&w->inventory[i], cells[i]);
+    return true;
+}
+
+bool inq_world_quick_belt_assign(struct inq_world *w, size_t belt_slot, size_t inv_idx)
+{
+    if (!w || belt_slot >= 5u || inv_idx >= w->inventory_count)
+        return false;
+    copy_slice(w->quick_belt[belt_slot], sizeof w->quick_belt[belt_slot],
+               w->inventory[inv_idx].item_id, strlen(w->inventory[inv_idx].item_id));
+    return true;
+}
+
+bool inq_world_quick_belt_use(struct inq_world *w, size_t belt_slot)
+{
+    static const char *const fallback[] = {"LektvarZivota", "LektvarMany", "LektvarStaminy"};
+    if (!w || belt_slot >= 5u)
+        return false;
+    const char *id = w->quick_belt[belt_slot];
+    if (!id[0]) {
+        if (belt_slot >= sizeof fallback / sizeof fallback[0])
+            return false;
+        id = fallback[belt_slot];
+    }
+    size_t idx = find_inventory_item(w, id);
+    return idx < w->inventory_count && inq_world_use_or_equip_inv(w, idx);
+}
+
 bool inq_world_quick_cast_selected(struct inq_world *w)
 {
     if (!w || w->dlg.active || w->hp <= 0)
@@ -14856,6 +15039,8 @@ bool inq_world_sort_inventory(struct inq_world *w)
     bool changed = false;
     for (size_t i = 0; i < w->inventory_count; ++i) {
         struct inq_world_inv_item *a = &w->inventory[i];
+        changed |= a->bag_x != -1 || a->bag_y != -1;
+        a->bag_x = a->bag_y = -1;
         if (feedback_item_category(w, a) != 2 || a->max_durability > 0 ||
             a->unidentified || a->unidentified_count || a->worn_count) continue;
         for (size_t j = i + 1; j < w->inventory_count;) {

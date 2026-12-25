@@ -121,7 +121,7 @@ struct tex_ref {
 struct draw_run {
     GLuint tex;
     enum inq_blend_mode blend;
-    bool has_clip;
+    bool has_clip, warm_tint;
     struct inq_rect_i32 clip;
     uint32_t first, count;
 };
@@ -142,7 +142,8 @@ struct inq_gl_scene {
     uint32_t vbo_idx;
     GLuint active_prog;
     GLint active_mode, cur_gw, cur_gh;
-    GLint fast_size, fast_tex, special_size, special_tex, special_mode;
+    bool active_warm;
+    GLint fast_size, fast_tex, special_size, special_tex, special_mode, u_warm;
     GLint light_size, light_center, light_radius, light_peak;
     uint32_t dynamic_w, dynamic_h;
 
@@ -228,9 +229,14 @@ static const char scene_special_fs[] =
     GLSL_VARYINGS
     "uniform sampler2D u_tex;\n"
     "uniform int u_mode;\n"
+    "uniform bool u_warm;\n"
     "void main() {\n"
     "    vec4 t = texture2D(u_tex, v_uv);\n"
-    "    if (u_mode == 1) {\n"
+    "    if (u_warm) {\n"
+    "        float L = t.r;\n"
+    "        vec3 tint = mix(vec3(0.82, 0.89, 1.08), vec3(1.10, 1.00, 0.88), L) * L;\n"
+    "        gl_FragColor = vec4(clamp(tint, 0.0, 1.0), 1.0);\n"
+    "    } else if (u_mode == 1) {\n"
     "        gl_FragColor = vec4(t.rgb * v_color.rgb * t.a * v_color.a, 0.0);\n"
     "    } else if (u_mode == 3) {\n"
     "        gl_FragColor = vec4(t.rgb * v_color.rgb * v_color.a, t.a * v_color.a);\n"
@@ -343,6 +349,7 @@ struct inq_gl_scene *inq_gl_scene_create(void)
 
     struct inq_gl_scene *gs = calloc(1, sizeof *gs);
     if (!gs) return NULL;
+    gs->active_warm = false;
     gs->ctx = ctx;
     gs->window = SDL_GL_GetCurrentWindow();
     struct gl_api *gl = &gs->gl;
@@ -381,12 +388,13 @@ struct inq_gl_scene *inq_gl_scene_create(void)
     gs->special_size = gl->GetUniformLocation(gs->scene_special_prog, "u_size");
     gs->special_tex = gl->GetUniformLocation(gs->scene_special_prog, "u_tex");
     gs->special_mode = gl->GetUniformLocation(gs->scene_special_prog, "u_mode");
+    gs->u_warm = gl->GetUniformLocation(gs->scene_special_prog, "u_warm");
     gs->light_size = gl->GetUniformLocation(gs->light_prog, "u_size");
     gs->light_center = gl->GetUniformLocation(gs->light_prog, "u_center");
     gs->light_radius = gl->GetUniformLocation(gs->light_prog, "u_radius");
     gs->light_peak = gl->GetUniformLocation(gs->light_prog, "u_peak");
     if (gs->fast_size < 0 || gs->fast_tex < 0 || gs->special_size < 0 ||
-        gs->special_tex < 0 || gs->special_mode < 0 ||
+        gs->special_tex < 0 || gs->special_mode < 0 || gs->u_warm < 0 ||
         gs->light_size < 0 || gs->light_center < 0 || gs->light_radius < 0 ||
         gs->light_peak < 0) goto fail;
 
@@ -467,12 +475,19 @@ static void flush_runs(struct inq_gl_scene *gs, struct batch *batch)
     for (uint32_t i = 0u; i < batch->run_count; ++i) {
         const struct draw_run *run = &gs->runs[i];
         const struct blend_state *blend = &blends[run->blend];
-        GLuint target_prog = blend->mode == 0 ? gs->scene_fast_prog : gs->scene_special_prog;
+        GLuint target_prog = blend->mode == 0 && !run->warm_tint
+            ? gs->scene_fast_prog : gs->scene_special_prog;
         if (target_prog != gs->active_prog)
             use_scene_program(gs, target_prog, gs->cur_gw, gs->cur_gh);
-        if (blend->mode != 0 && blend->mode != gs->active_mode) {
-            gl->Uniform1i(gs->special_mode, blend->mode);
-            gs->active_mode = blend->mode;
+        if (target_prog == gs->scene_special_prog) {
+            if (run->warm_tint != gs->active_warm) {
+                gl->Uniform1i(gs->u_warm, run->warm_tint);
+                gs->active_warm = run->warm_tint;
+            }
+            if (blend->mode != gs->active_mode) {
+                gl->Uniform1i(gs->special_mode, blend->mode);
+                gs->active_mode = blend->mode;
+            }
         }
         if (!last || run->tex != last->tex) gl->BindTexture(GL_TEXTURE_2D, run->tex);
         if (!last || run->blend != last->blend) {
@@ -841,11 +856,11 @@ static void emit_quad(struct inq_gl_scene *gs, struct batch *batch, GLuint tex,
         flush_runs(gs, batch);
 
     struct draw_run *run = batch->run_count ? &gs->runs[batch->run_count - 1u] : NULL;
-    if (!run || run->tex != tex || run->blend != blend || run->has_clip != (clip != NULL) ||
+    if (!run || run->warm_tint != false || run->tex != tex || run->blend != blend || run->has_clip != (clip != NULL) ||
         (clip && !same_rect(&run->clip, clip))) {
         run = &gs->runs[batch->run_count++];
         *run = (struct draw_run){
-            .tex = tex, .blend = blend, .has_clip = clip != NULL, .first = batch->vert_count
+            .tex = tex, .blend = blend, .has_clip = clip != NULL, .warm_tint = false, .first = batch->vert_count
         };
         if (clip) run->clip = *clip;
     }
@@ -1003,12 +1018,15 @@ static void draw_player_light(struct inq_gl_scene *gs, const struct inq_scene *s
     draw_player_light_offset(gs, scene, gw, gh, 0, 0);
 }
 
-static void apply_lightmap(struct inq_gl_scene *gs, struct batch *batch, int32_t gw, int32_t gh)
+static void apply_lightmap(struct inq_gl_scene *gs, struct batch *batch, int32_t gw, int32_t gh,
+                           bool warm_tint)
 {
     struct vertex corners[4];
     rect_corners(corners, (struct inq_rect_i32){0, 0, (uint32_t)gw, (uint32_t)gh},
                  0.0f, 0.0f, 1.0f, 1.0f, (struct inq_rgba8){255, 255, 255, 255});
+    if (warm_tint) flush_runs(gs, batch);
     emit_quad(gs, batch, gs->lightmap_target.tex, INQ_BLEND_MODULATE, NULL, corners);
+    if (batch->run_count > 0u) gs->runs[batch->run_count - 1u].warm_tint = warm_tint;
 }
 
 bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
@@ -1076,12 +1094,13 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
         const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
         if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) continue;
         if (scene->use_lightmap && !lightmap_applied && cmd->layer >= 2u) {
-            apply_lightmap(gs, &batch, gw, gh);
+            apply_lightmap(gs, &batch, gw, gh, scene->lightmap_warm_tint);
             lightmap_applied = true;
         }
         if (!emit_command(gs, &batch, cmd, gw, gh)) goto cleanup;
     }
-    if (scene->use_lightmap && !lightmap_applied) apply_lightmap(gs, &batch, gw, gh);
+    if (scene->use_lightmap && !lightmap_applied)
+        apply_lightmap(gs, &batch, gw, gh, scene->lightmap_warm_tint);
     flush_runs(gs, &batch);
     ok = true;
     if (gl->GetError() != GL_NO_ERROR) ok = false;
@@ -1177,7 +1196,7 @@ bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq
             if (!emit_command(gs, &batch, &shifted, ww, wh)) goto cleanup_split;
         }
     }
-    if (scene->use_lightmap) apply_lightmap(gs, &batch, ww, wh);
+    if (scene->use_lightmap) apply_lightmap(gs, &batch, ww, wh, scene->lightmap_warm_tint);
     flush_runs(gs, &batch);
     if (has_hud) {
         gl->BindFramebuffer(GL_FRAMEBUFFER, gs->hud_target.fbo); gl->Disable(GL_SCISSOR_TEST);

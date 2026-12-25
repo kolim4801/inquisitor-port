@@ -196,8 +196,11 @@ static size_t raw_write_being(uint8_t *being, const struct raw_item equip[RAW_EQ
     pos += 62u;
     raw_u32(pos, (uint32_t)count);
     pos += 4u;
-    for (size_t i = 0u; i < count; ++i)
+    for (size_t i = 0u; i < count; ++i) {
+        raw_u32(pos, (uint32_t)(i % 8u));
+        raw_u32(pos + 4u, (uint32_t)(i / 8u));
         pos = raw_write_item(pos + 8u, &backpack[i]);
+    }
     raw_u32(tag + 1u, (uint32_t)(pos - inventory));
     *pos++ = 0xffu;
     return (size_t)(pos - being);
@@ -293,11 +296,11 @@ static int test_classic_buf_roundtrip_all_classes(void)
             [INQ_EQUIP_BOOTS] = "Boty"
         },
         .inventory = {
-            {.item_id = "LektvarZivota", .count = 2},
-            {.item_id = "LektvarMany", .count = 1},
-            {.item_id = "LektvarStaminy", .count = 1},
-            {.item_id = "Pecet1", .count = 1, .unidentified = true, .unidentified_count = 1},
-            {.item_id = "VelkaSekera", .count = 4, .durability = 12,
+            {.item_id = "LektvarZivota", .count = 2, .bag_x = -1, .bag_y = -1},
+            {.item_id = "LektvarMany", .count = 1, .bag_x = -1, .bag_y = -1},
+            {.item_id = "LektvarStaminy", .count = 1, .bag_x = -1, .bag_y = -1},
+            {.item_id = "Pecet1", .count = 1, .bag_x = -1, .bag_y = -1, .unidentified = true, .unidentified_count = 1},
+            {.item_id = "VelkaSekera", .count = 4, .bag_x = -1, .bag_y = -1, .durability = 12,
              .max_durability = 30, .worn_count = 4, .unidentified = true,
              .unidentified_count = 2, .durability_rem = 1, .worn_unid_count = 2,
              .worn_unid_durability = 20, .worn_unid_rem = 1}
@@ -326,10 +329,16 @@ static int test_classic_buf_roundtrip_all_classes(void)
         src.stamina = 30;
         src.mana = 25;
         strcpy(src.player_name, names[i]);
+        src.active_weapon_set = (uint8_t)i;
+        src.inventory[1].bag_x = (int8_t)(i == 2u ? 7 : i);
+        src.inventory[1].bag_y = (int8_t)(i == 2u ? 10 : i);
         free(dpk);
         dpk = NULL;
         CHECK(inq_classic_save_export_buf(&src, &slot, &dpk, &len, info));
         CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &dst, &meta));
+        const struct inq_world_inv_item *placed = find_item(&dst, src.inventory[1].item_id);
+        CHECK(dst.active_weapon_set == i && placed &&
+              placed->bag_x == src.inventory[1].bag_x && placed->bag_y == src.inventory[1].bag_y);
         CHECK(dst.player_class == cls && dst.portrait_index == src.portrait_index &&
               dst.difficulty == src.difficulty && strcmp(dst.player_name, src.player_name) == 0);
         CHECK(dst.level == src.level && dst.str == src.str && dst.dex == src.dex &&

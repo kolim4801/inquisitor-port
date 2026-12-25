@@ -58,3 +58,7 @@ Physical VIM1S `v0.2.1` observations (`OWN-4` / `OWN-5`):
 - The 10-min Classic soak ran `18,000` ticks in `10m 2.13s`, with `132,144 KiB` / `129.05 MiB` peak RSS, `45.5 -> 46.8 C peak -> 46.3 C`, `54%` CPU, `0` major faults, and digest `0xa911be86e6df231a`.
 - The 10-min Eternal Heretic p4 soak ran `18,000` ticks in `10m 2.10s`, with `131,948 KiB` / `128.86 MiB` peak RSS, `45.9 -> 46.8 C peak -> 45.8 C`, `55%` CPU, `0` major faults, and digests `0xe2919777841d3829` / `0x7d737a2951a1ff17`.
 - MSI Claw 1920x1200 Wayland GLES3 (xbr-curved + borders=art) and strict private 0700 save-dir support were verified. Interactive launches default to fullscreen (`fullscreen=true`, `--fullscreen`); `--window <WxH>` selects a windowed size.
+
+`v0.2.4` adds three quick-weapon sets (`lqweapon1/2/3_btn`, `U`), spatial 8x11 bag grid placement, and a five-slot interactive quick-belt (`F1`–`F4`). V4 `.inqs` saves retain V1/V2/V3 backwards compatibility. Classic `FMT-8` round-trips `active_set` and `(gx, gy)`, and fails closed on unrepresentable inactive weapon sets or quick-belt state.
+
+Presentation additions include `INQ_FILTER_HD` (sharp-bilinear and five-tap CAS), `enhanced_gfx` (interactive default `true`, `--classic-gfx` / `F8` toggle, headless default `false`), warm/cool RGB dungeon lightmaps (`lightmap_warm_tint`), dual-harmonic torch flicker, contact shadows, spell and portal glows, 24 ambient motes, aperture-grille CRT lift, and stone/bronze border polish.

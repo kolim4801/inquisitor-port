@@ -43,12 +43,50 @@ static void text(uint8_t *p,int w,int h,int cx,int y,const char *s,int scale,int
 static void circle(uint8_t *p,int w,int h,int cx,int cy,int radius,int r,int g,int b) {
     int x,y; for(y=-radius;y<=radius;y++)for(x=-radius;x<=radius;x++){int d=x*x+y*y;if(d<=radius*radius&&d>=(radius-2)*(radius-2))pixel(p,w,h,cx+x,cy+y,r,g,b);}
 }
-static void background(uint8_t *p,int w,int h) {
-    int x,y; for(y=0;y<h;y++)for(x=0;x<w;x++){int v=17+(y*9/h)+((x%37)<3?5:0)+((x*13+y*7)%29==0?2:0);pixel(p,w,h,x,y,v,v+1,v+2);}
-    rect(p,w,h,4,4,w-8,2,113,82,39);rect(p,w,h,4,h-6,w-8,2,76,55,31);
-    rect(p,w,h,4,4,2,h-8,107,77,39);rect(p,w,h,w-6,4,2,h-8,67,48,29);
+static void background(uint8_t *p,int w,int h,bool enhanced) {
+    if (!enhanced) {
+        int x,y; for(y=0;y<h;y++)for(x=0;x<w;x++){int v=17+(y*9/h)+((x%37)<3?5:0)+((x*13+y*7)%29==0?2:0);pixel(p,w,h,x,y,v,v+1,v+2);}
+        rect(p,w,h,4,4,w-8,2,113,82,39);rect(p,w,h,4,h-6,w-8,2,76,55,31);
+        rect(p,w,h,4,4,2,h-8,107,77,39);rect(p,w,h,w-6,4,2,h-8,67,48,29);
+        rect(p,w,h,10,10,1,h-20,58,50,37);rect(p,w,h,w-11,10,1,h-20,58,50,37);
+        for(y=14;y<h;y+=h-29)for(x=14;x<w;x+=w-29){circle(p,w,h,x,y,3,155,117,57);pixel(p,w,h,x,y,205,158,76);}
+        line(p,w,h,16,63,w/2,16,111,80,40);line(p,w,h,w/2,16,w-16,63,111,80,40);
+        line(p,w,h,19,65,w/2,21,62,54,39);line(p,w,h,w/2,21,w-19,65,62,54,39);
+        return;
+    }
+    for (int y = 0; y < h; ++y) {
+        int depth = (h - y) * 32 / h;
+        int torch = depth * depth / 64;
+        for (int x = 0; x < w; ++x) {
+            uint32_t grain = (uint32_t)(x + y / 3) * UINT32_C(0x9e3779b9) ^
+                             (uint32_t)y * UINT32_C(0x85ebca6b);
+            grain ^= grain >> 15;
+            int cut = (x + y / 4 + (int)(grain & 3u)) % 23;
+            int edge = x < w - 1 - x ? x : w - 1 - x;
+            int bevel = edge < 14 ? (14 - edge) / 2 : 0;
+            int stone = 23 - bevel + (int)((grain >> 5) & 3u);
+            stone += cut == 0 ? -4 : cut == 1 ? 2 : 0;
+            pixel(p, w, h, x, y, stone + torch,
+                  stone + torch * 2 / 3, stone + 2 + torch / 4);
+        }
+    }
+    rect(p,w,h,4,4,w-8,2,126,91,49);rect(p,w,h,4,h-6,w-8,2,78,54,34);
+    rect(p,w,h,4,4,2,h-8,112,79,44);rect(p,w,h,w-6,4,2,h-8,74,51,32);
     rect(p,w,h,10,10,1,h-20,58,50,37);rect(p,w,h,w-11,10,1,h-20,58,50,37);
-    for(y=14;y<h;y+=h-29)for(x=14;x<w;x+=w-29){circle(p,w,h,x,y,3,155,117,57);pixel(p,w,h,x,y,205,158,76);}
+    for (int side = 0; side < 2; ++side) {
+        int x = side ? w - 6 : 5;
+        int dx = side ? -1 : 1;
+        for (int end = 0; end < 2; ++end) {
+            int y = end ? h - 6 : 5;
+            int dy = end ? -1 : 1;
+            line(p,w,h,x,y,x+19*dx,y,163,116,65);
+            line(p,w,h,x,y,x,y+19*dy,139,92,50);
+            line(p,w,h,x+dx,y+8*dy,x+8*dx,y+dy,184,137,77);
+            line(p,w,h,x+2*dx,y+9*dy,x+9*dx,y+2*dy,89,58,36);
+            circle(p,w,h,x+9*dx,y+9*dy,3,155,117,57);
+            pixel(p,w,h,x+9*dx,y+9*dy,205,158,76);
+        }
+    }
     line(p,w,h,16,63,w/2,16,111,80,40);line(p,w,h,w/2,16,w-16,63,111,80,40);
     line(p,w,h,19,65,w/2,21,62,54,39);line(p,w,h,w/2,21,w-19,65,62,54,39);
 }
@@ -87,7 +125,7 @@ bool inq_side_borders_update(struct inq_side_borders *s,const struct inq_border_
     {double d=(double)st->border_px_w*600.0/(st->game_h>0?st->game_h:1);w=d<96?96:d>180?180:(int)(d+0.5);}
     inq_hash64_init(&hash);
 #define H(v) inq_hash64_i64_le(&hash,(int64_t)(v))
-    H(st->context);H(st->mode);H(st->display_opts.filter);H(st->display_opts.crt_scanlines);H(st->display_opts.curved_screen);H(st->display_opts.stretch_fill);H(st->display_opts.borders);
+    H(st->context);H(st->mode);H(st->display_opts.filter);H(st->display_opts.crt_scanlines);H(st->display_opts.curved_screen);H(st->display_opts.stretch_fill);H(st->display_opts.borders);H(st->display_opts.enhanced_gfx);
     H(st->paused);H(st->running);H(st->stealth);H(st->tap_rmb);H(st->video_paused);H(st->fe_can_back);H(st->eternal_mode);H(st->player_class);H(st->combat_stance);H(st->party_stance);H(st->active_source);
     H(st->hp);H(st->hp_max);H(st->mp);H(st->mp_max);H(st->ui_screen);H(st->fe_screen);H(st->game_w);H(st->game_h);H(st->border_px_w);H(st->border_px_h);H(w);H(s->pressed_side);H(s->pressed_idx);H((int)(s->stick_nx*64));H((int)(s->stick_ny*64));
 #undef H
@@ -96,7 +134,7 @@ bool inq_side_borders_update(struct inq_side_borders *s,const struct inq_border_
     s->button_counts[0]=s->button_counts[1]=0;s->stick_radius=0;half=(w-30)/2;
 #define FULL(side,y,h,act,label,sub,lit) add(s,side,12,y,w-24,h,act,label,sub,lit)
 #define PAIR(side,col,y,act,label,sub,lit) add(s,side,12+(col)*(half+6),y,half,34,act,label,sub,lit)
-    background(s->left_rgba,w,600);background(s->right_rgba,w,600);
+    background(s->left_rgba,w,600,st->display_opts.enhanced_gfx);background(s->right_rgba,w,600,st->display_opts.enhanced_gfx);
     if(st->mode==INQ_BORDERS_ART){FULL(0,548,30,INQ_BORDER_ACT_CYCLE_STYLE,"STYLE","",false);for(side=0;side<2;side++){uint8_t *p=side?s->right_rgba:s->left_rgba;line(p,w,600,22,510,22,180,83,68,46);line(p,w,600,22,180,w/2,115,83,68,46);line(p,w,600,w/2,115,w-22,180,83,68,46);line(p,w,600,w-22,180,w-22,510,83,68,46);}}
     else if(st->context==INQ_BORDER_CTX_GAMEPLAY){
         FULL(0,82,34,INQ_BORDER_ACT_TOGGLE_PAUSE,"PAUSE","",st->paused);

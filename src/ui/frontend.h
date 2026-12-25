@@ -69,6 +69,7 @@ struct inq_fe_options {
     uint32_t height;
     bool fullscreen;
     enum inq_display_filter display_filter;
+    bool enhanced_gfx;
     bool crt_scanlines;
     bool curved_screen;
     bool stretch_fill;

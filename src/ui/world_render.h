@@ -18,6 +18,10 @@ int32_t inq_world_panel_tab_at(const struct inq_world *world,
                                int32_t x, int32_t y);
 int32_t inq_world_inv_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                              int32_t scroll_offset, int32_t x, int32_t y);
+int32_t inq_world_inv_weapon_set_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    int32_t x, int32_t y);
+int32_t inq_world_inv_cell_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                              int32_t x, int32_t y);
 size_t inq_world_trade_visible_rows(const struct inq_world *world, uint32_t vw, uint32_t vh);
 size_t inq_world_trade_buy_start(const struct inq_world *world, int32_t scroll_offset);
 int32_t inq_world_trade_buy_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,

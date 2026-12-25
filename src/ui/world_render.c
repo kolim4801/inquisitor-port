@@ -1066,6 +1066,67 @@ static bool probe_ani_frame_dims(struct inq_world *world, const struct inq_ani_f
     return probe_sprite_dims(world, frame->path, out_w, out_h);
 }
 
+static void push_effect_ellipse(struct inq_scene *scene, uint8_t layer, int32_t sort,
+                                int64_t x, int64_t y, int rx, int ry,
+                                struct inq_rgba8 color, enum inq_blend_mode blend)
+{
+    static const int width_pct[] = { 60, 87, 100, 87, 60 };
+    for (int band = 0; band < 5; ++band) {
+        int half_w = rx * width_pct[band] / 100;
+        int top = band * (2 * ry) / 5;
+        int bottom = (band + 1) * (2 * ry) / 5;
+        struct inq_rgba8 tint = color;
+        tint.a = (uint8_t)(color.a * width_pct[band] / 100);
+        if (inq_scene_push_rect(scene, layer, sort,
+                (struct inq_rect_i32){ clamp_i32(x - half_w), clamp_i32(y - ry + top),
+                                       (uint32_t)(2 * half_w), (uint32_t)(bottom - top) },
+                tint))
+            inq_scene_set_last_blend(scene, blend);
+    }
+}
+
+static void push_contact_shadow(struct inq_scene *scene, int32_t sort, int64_t x, int64_t y)
+{
+    push_effect_ellipse(scene, 1u, sort, x, y + 7, 15, 5,
+                        (struct inq_rgba8){ 10u, 8u, 9u, 43u }, INQ_BLEND_ALPHA);
+    (void)inq_scene_push_rect(scene, 1u, sort,
+        (struct inq_rect_i32){ clamp_i32(x - 9), clamp_i32(y + 5), 18u, 4u },
+        (struct inq_rgba8){ 10u, 8u, 9u, 37u });
+}
+
+static struct inq_rgba8 projectile_glow_color(const char *name)
+{
+    static const struct {
+        struct inq_rgba8 color;
+        const char *words[5];
+    } families[] = {
+        {{ 255u, 140u, 45u, 0u }, { "fire", "flame", "meteor" }},
+        {{ 110u, 195u, 255u, 0u }, { "lightning", "shock", "ice", "frost", "blesk" }},
+        {{ 255u, 225u, 120u, 0u }, { "divine", "holy", "heal", "bless", "goraphiel" }},
+        {{ 70u, 220u, 105u, 0u }, { "poison", "acid", "plague" }}
+    };
+    for (size_t i = 0; i < sizeof families / sizeof families[0]; ++i) {
+        for (size_t j = 0; j < 5u && families[i].words[j]; ++j) {
+            const char *word = families[i].words[j];
+            size_t len = strlen(word);
+            for (const char *p = name; *p; ++p) {
+                if (prefix_eq_ci(p, word, len))
+                    return families[i].color;
+            }
+        }
+    }
+    return (struct inq_rgba8){ 240u, 185u, 95u, 0u };
+}
+
+static void push_glow(struct inq_scene *scene, int64_t x, int64_t y, int rx, int ry,
+                      struct inq_rgba8 color)
+{
+    push_effect_ellipse(scene, 2u, -1, x, y, rx, ry, color, INQ_BLEND_ADDITIVE);
+    color.a = (uint8_t)(color.a + color.a / 2u);
+    push_effect_ellipse(scene, 2u, -1, x, y, rx * 2 / 3, ry * 2 / 3,
+                        color, INQ_BLEND_ADDITIVE);
+}
+
 static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
 {
     int32_t cam_x = world_render_cam_x(world);
@@ -1088,6 +1149,12 @@ static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
             sub_y += (float)(render_lerp_f(world->prev_proj_y[i], proj->y, world->render_alpha_q16) - world_render_proj_y(world, i));
         }
         uint32_t cmd0 = scene->count;
+        if (world->enhanced_gfx) {
+            struct inq_rgba8 color = projectile_glow_color(proj->proj_name);
+            color.a = proj->impacted ? 29u : 22u;
+            push_glow(scene, px, py, proj->impacted ? 30 : 20,
+                      proj->impacted ? 24 : 16, color);
+        }
         bool drew_sprite = false;
         if (pro && pro->phase_count > 0u) {
             size_t ph_idx = proj->impacted && pro->phase_count > 1u ? 1u : 0u;
@@ -1851,7 +1918,12 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
             item->draw_x = draw_x; item->draw_y = draw_y;
             item->sub_x = sub_x; item->sub_y = sub_y;
         } else {
-            push_actor_tinted(scene, clamp_i32(INT64_C(500000) + ny), sv, draw_x, draw_y, flip_x, vw, vh, hit_tint(white, world->combat_feedback_enabled, world->npc_hit_flash_s[n]));
+            int32_t sort = clamp_i32(INT64_C(500000) + ny);
+            if (world->enhanced_gfx) {
+                if (!npc->dead && npc->combat_state != INQ_NPC_DEAD)
+                    push_contact_shadow(scene, sort, sx, sy);
+            }
+            push_actor_tinted(scene, sort, sv, draw_x, draw_y, flip_x, vw, vh, hit_tint(white, world->combat_feedback_enabled, world->npc_hit_flash_s[n]));
         }
         inq_scene_apply_subpixel_range(scene, cmd0, sub_x, sub_y);
     }
@@ -1914,7 +1986,12 @@ static void collect_actors_into_fg(struct fg_collect *ctx)
                     world->player_w * 4u, world->player_cache_id
                 };
                 uint32_t cmd0 = scene->count;
-                push_actor_tinted(scene, clamp_i32(INT64_C(500000) + py), sv, sx, sy, false, vw, vh,
+                int32_t sort = clamp_i32(INT64_C(500000) + py);
+                if (world->enhanced_gfx) {
+                    if (world->hp > 0)
+                        push_contact_shadow(scene, sort, px + ctx->off_x, py + ctx->off_y);
+                }
+                push_actor_tinted(scene, sort, sv, sx, sy, false, vw, vh,
                                   hit_tint(world->stealth_active ? (struct inq_rgba8){ 145u, 165u, 200u, 140u } : white, world->combat_feedback_enabled, world->player_hit_flash_s));
                 inq_scene_apply_subpixel_range(scene, cmd0, sub_x, sub_y);
             }
@@ -2124,6 +2201,12 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
             push_ani_frame(scene, world, 1u, ys, item->ani, item->fidx, item->fx_idx, true, ctx->off_x, ctx->off_y, ctx->vw, ctx->vh);
         } else if (item->kind == FG_NPC) {
             struct inq_surface_view sv;
+            if (world->enhanced_gfx) {
+                const struct inq_world_npc *npc = &world->npcs[item->npc_idx];
+                if (!npc->dead && npc->combat_state != INQ_NPC_DEAD)
+                    push_contact_shadow(scene, ys, item->world_x + ctx->off_x,
+                                        item->world_y + ctx->off_y);
+            }
             if (item->sv.rgba != NULL) {
                 push_actor_tinted(scene, ys, item->sv, item->draw_x, item->draw_y, item->flip_x, ctx->vw, ctx->vh, hit_tint(white, world->combat_feedback_enabled, world->npc_hit_flash_s[item->npc_idx]));
             } else if (load_sprite(world, item->path, false, &sv)) {
@@ -2137,6 +2220,11 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
                                       (struct inq_rect_i32){ clamp_i32(item->draw_x - 2), clamp_i32(item->draw_y - 2), 4u, 4u },
                                       (struct inq_rgba8){ 235u, 195u, 70u, 245u });
         } else if (item->kind == FG_PLAYER) {
+            if (world->enhanced_gfx) {
+                if (world->hp > 0)
+                    push_contact_shadow(scene, ys, item->world_x + ctx->off_x,
+                                        item->world_y + ctx->off_y);
+            }
             struct inq_surface_view sv = {
                 world->player_rgba, world->player_w, world->player_h,
                 world->player_w * 4u, world->player_cache_id
@@ -2162,6 +2250,47 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
         }
     }
 
+}
+
+static void push_ambient_effects(const struct fg_collect *ctx)
+{
+    const struct inq_world *world = ctx->world;
+    struct inq_scene *scene = ctx->scene;
+    float phase = (float)(world->tick % 128u) * (6.283185307f / 128.0f);
+    uint32_t first = scene->count;
+    for (size_t i = 0; i < world->object_count; ++i) {
+        const struct inq_world_object *obj = &world->objects[i];
+        int64_t x = obj->x + ctx->off_x, y = obj->y + ctx->off_y;
+        if (obj->kind != INQ_OBJ_PORTAL || x < 0 || y < 0 ||
+            x >= ctx->vw || y >= ctx->vh || !inq_world_object_is_active(world, obj))
+            continue;
+        float pulse = sinf(phase + (float)(i % 16u) * 0.39f);
+        push_glow(scene, x, y - 10, 23 + (int)(3.0f * pulse), 19,
+                  (struct inq_rgba8){ 155u, 177u, 255u, (uint8_t)(15.0f + 5.0f * pulse) });
+    }
+    inq_scene_apply_subpixel_range(scene, first, ctx->cam_sub_x, ctx->cam_sub_y);
+
+    uint64_t span_x = (uint64_t)ctx->vw + 8u, span_y = (uint64_t)ctx->vh + 8u;
+    for (uint32_t i = 0; i < 24u; ++i) {
+        uint32_t hash = (i + 1u) * UINT32_C(0x9e3779b9);
+        hash ^= hash >> 16;
+        hash *= UINT32_C(0x85ebca6b);
+        hash ^= hash >> 13;
+        /* Keep the seed stable while the tick advances drift and opacity. */
+        uint64_t dx = (world->tick / 8u) * (1u + (hash & 3u));
+        uint64_t dy = (world->tick / 8u) * (1u + ((hash >> 2) & 1u));
+        int64_t x = (int64_t)((hash + dx / 3u) % span_x) - 4;
+        int64_t y = (int64_t)((span_y + (hash >> 8) % span_y - dy % span_y) % span_y) - 4;
+        unsigned age = (unsigned)((world->tick + (hash >> 16)) % 192u);
+        unsigned fade = age < 96u ? age : 192u - age;
+        uint8_t alpha = (uint8_t)(18u + fade * (world->level_outdoor ? 20u : 37u) / 96u);
+        struct inq_rgba8 color = world->level_outdoor
+            ? (struct inq_rgba8){ 224u, 224u, 197u, alpha }
+            : (struct inq_rgba8){ 247u, 166u, 82u, alpha };
+        uint32_t size = 1u + ((hash >> 4) & 1u);
+        (void)inq_scene_push_rect(scene, 2u, -2,
+            (struct inq_rect_i32){ clamp_i32(x), clamp_i32(y), size, size }, color);
+    }
 }
 
 static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_world *world,
@@ -2223,13 +2352,26 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
     emit_fg_sorted(&ctx, sc);
 
     push_projectiles(scene, world);
+    if (world->enhanced_gfx) {
+        push_ambient_effects(&ctx);
+    }
 
     if (!world->level_outdoor && ctx.has_lightmap_masks) {
         uint8_t ambient = strcmp(world->level_loading_screen, "mucirna") == 0 ? 124u : 26u;
+        int32_t radius = 195;
+        uint8_t peak = 185u;
+        if (world->enhanced_gfx) {
+            scene->lightmap_warm_tint = true;
+            float phase = (float)(world->tick % 4096u) * (6.283185307f / 4096.0f);
+            float slow = sinf(46.0f * phase);
+            float fast = sinf(103.0f * phase + 1.1f);
+            radius += (int32_t)lroundf(5.5f * slow + 2.5f * fast);
+            peak = (uint8_t)(185 + lroundf(7.0f * slow + 3.0f * fast));
+        }
         inq_scene_set_lightmap(scene, ambient, world->hp > 0,
                                clamp_i32(world_render_player_x(world) + ctx.off_x),
                                clamp_i32(world_render_player_y(world) + ctx.off_y - 32),
-                               195, 185u);
+                               radius, peak);
         float psub_x = ctx.cam_sub_x, psub_y = ctx.cam_sub_y;
         if (world->interp_valid && world->render_alpha_q16 < 65536u) {
             psub_x += (float)(render_lerp_f(world->prev_player_x, world->player_x, world->render_alpha_q16) - world_render_player_x(world));
@@ -3264,6 +3406,9 @@ static const struct inq_lgfx_node *find_inv_right_node(const struct inq_world *w
 
 static const char inv_bag_widget[] = "#x0_#y0_#r_#2_bag_ia";
 static const char inv_cash_widget[] = "cashcounterbagright_dw";
+static const char *const inv_weapon_set_widgets[] = {
+    "lqweapon1_btn", "lqweapon2_btn", "lqweapon3_btn"
+};
 
 static bool has_inv_gfx_layout(const struct inq_world *world)
 {
@@ -3331,7 +3476,14 @@ static struct inq_rect_i32 inv_bag_cell_rect(const struct inq_lgfx_node *right,
     int64_t row = (int64_t)(cell_idx / INV_BAG_COLS);
     box[0] = clamp_i32(box[0] + col * box[2]);
     box[1] = clamp_i32(box[1] + row * box[3]);
-    return panel_ui_rect(box, vw, vh);
+    struct inq_rect_i32 rect = panel_ui_rect(box, vw, vh);
+    /* Scale shared cell edges so adjacent cells meet at small viewports. */
+    box[0] = clamp_i32((int64_t)box[0] + box[2]);
+    box[1] = clamp_i32((int64_t)box[1] + box[3]);
+    struct inq_rect_i32 end = panel_ui_rect(box, vw, vh);
+    rect.w = (uint32_t)((int64_t)end.x - rect.x);
+    rect.h = (uint32_t)((int64_t)end.y - rect.y);
+    return rect;
 }
 
 static struct inq_rect_i32 inv_equip_slot_rect(const struct inq_lgfx_node *left,
@@ -3430,9 +3582,9 @@ static void push_inv_left_lgfx_node(struct inq_scene *scene, struct inq_world *w
     size_t equip_anim[INQ_EQUIP_COUNT];
     for (size_t slot = 0u; slot < INQ_EQUIP_COUNT; ++slot)
         equip_anim[slot] = find_widget_anim_idx(left, inv_equip_widget_for_slot((enum inq_equip_slot)slot));
-    size_t q1 = find_widget_anim_idx(left, "lqweapon1_btn");
-    size_t q2 = find_widget_anim_idx(left, "lqweapon2_btn");
-    size_t q3 = find_widget_anim_idx(left, "lqweapon3_btn");
+    size_t q1 = find_widget_anim_idx(left, inv_weapon_set_widgets[0]);
+    size_t q2 = find_widget_anim_idx(left, inv_weapon_set_widgets[1]);
+    size_t q3 = find_widget_anim_idx(left, inv_weapon_set_widgets[2]);
     struct panel_text text = { 0 };
     bool loaded_text = false, has_text = false;
 
@@ -3443,7 +3595,9 @@ static void push_inv_left_lgfx_node(struct inq_scene *scene, struct inq_world *w
         while (slot < INQ_EQUIP_COUNT && (i != equip_anim[slot] || !world->equip[slot][0]))
             ++slot;
         if (i == q1 || i == q2 || i == q3) {
-            size_t frame = find_ani_frame_ci(ani, i == q1 ? "-!lock." : "-normal.");
+            uint8_t set = i == q1 ? 0u : i == q2 ? 1u : 2u;
+            size_t frame = find_ani_frame_ci(ani,
+                set == world->active_weapon_set ? "-!lock." : "-normal.");
             push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, 22, dst);
         } else if (slot < INQ_EQUIP_COUNT) {
             push_scaled_ui_ani(scene, world, ani, 3u, 6, dst);
@@ -3480,6 +3634,37 @@ static void push_inv_right_lgfx_node(struct inq_scene *scene, struct inq_world *
     }
 }
 
+int32_t inq_world_inv_weapon_set_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                                    int32_t x, int32_t y)
+{
+    if (!has_inv_gfx_layout(world))
+        return -1;
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    const struct inq_lgfx_node *left = find_inv_left_node(world);
+    for (size_t i = 0u; i < sizeof inv_weapon_set_widgets / sizeof inv_weapon_set_widgets[0]; ++i) {
+        const struct inq_ani *anim = find_widget_anim(left, inv_weapon_set_widgets[i]);
+        if (anim && ui_rect_contains(panel_ui_rect(anim->box, vw, vh), x, y))
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+int32_t inq_world_inv_cell_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
+                              int32_t x, int32_t y)
+{
+    if (!has_inv_gfx_layout(world))
+        return -1;
+    vw = vw ? vw : INQ_RENDER_DEFAULT_W;
+    vh = vh ? vh : INQ_RENDER_DEFAULT_H;
+    const struct inq_lgfx_node *right = find_inv_right_node(world);
+    for (size_t cell = 0u; cell < INV_BAG_CELLS; ++cell) {
+        if (ui_rect_contains(inv_bag_cell_rect(right, cell, vw, vh), x, y))
+            return (int32_t)cell;
+    }
+    return -1;
+}
+
 int32_t inq_world_inv_row_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
                              int32_t scroll_offset, int32_t x, int32_t y)
 {
@@ -3489,7 +3674,8 @@ int32_t inq_world_inv_row_at(const struct inq_world *world, uint32_t vw, uint32_
         const struct inq_lgfx_node *right = find_inv_right_node(world);
         size_t count = inv_bag_item_count(world);
         for (size_t i = 0u; i < count; ++i) {
-            if (ui_rect_contains(inv_bag_cell_rect(right, i, vw, vh), x, y))
+            int32_t cell = inq_world_inv_cell_of(world, i);
+            if (cell >= 0 && ui_rect_contains(inv_bag_cell_rect(right, (size_t)cell, vw, vh), x, y))
                 return (int32_t)i;
         }
         return -1;
@@ -4898,7 +5084,10 @@ static void push_widget_inventory_panel(struct inq_scene *scene, struct inq_worl
     char line[16];
     for (size_t i = 0u; i < count; ++i) {
         const struct inq_world_inv_item *item = &world->inventory[i];
-        struct inq_rect_i32 cell = inv_bag_cell_rect(right, i, vw, vh);
+        int32_t cell_idx = inq_world_inv_cell_of(world, i);
+        if (cell_idx < 0)
+            continue;
+        struct inq_rect_i32 cell = inv_bag_cell_rect(right, (size_t)cell_idx, vw, vh);
         if (world->inv_mode == 3u && (int32_t)i == world->alchemy_slot_a)
             (void)inq_scene_push_rect(scene, 3u, 7, cell,
                                       (struct inq_rgba8){ 105u, 77u, 36u, 115u });
@@ -4910,6 +5099,13 @@ static void push_widget_inventory_panel(struct inq_scene *scene, struct inq_worl
             band.h = cell.h < line_h ? cell.h : line_h;
             band.y = clamp_i32((int64_t)cell.y + cell.h - band.h);
             snprintf(line, sizeof line, "%" PRIu32, item->count);
+            uint32_t badge_w = (uint32_t)bfi_text_width(text.font, line) + 2u;
+            if (badge_w < band.w) {
+                band.x = clamp_i32((int64_t)cell.x + cell.w - badge_w);
+                band.w = badge_w;
+            }
+            (void)inq_scene_push_rect(scene, 3u, 29, band,
+                                      (struct inq_rgba8){ 20u, 18u, 24u, 225u });
             push_stats_box(&text, band, 16, 2, line, ivory);
         }
     }
@@ -7511,8 +7707,7 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
         (void)inq_scene_push_rect(scene, 1u, INT32_MAX,
                                   (struct inq_rect_i32){ 0, 0, world_vw, world_vh },
                                   (struct inq_rgba8){ 140u, 20u, 25u, 28u });
-    if (world->floating_combat_text_enabled || world->combat_feedback_enabled ||
-        world->loot_labels_toggle || world->corner_minimap_open || world->radial_wheel_open) {
+    if (inq_hud_qol_visible(world)) {
         const struct inq_hud_qol_opts opts = { world->floating_combat_text_enabled,
             world->combat_feedback_enabled, world->loot_labels_toggle, world->corner_minimap_open, world->eternal_heresy_active };
         inq_hud_qol_render(scene, world, vw, vh, ui_screen, cursor_x, cursor_y, &opts, NULL);
@@ -7705,7 +7900,8 @@ static struct inq_rect_i32 input_focus_rect(const struct inq_world *world, uint3
         }
         if (row >= inv_bag_item_count(world))
             return empty;
-        return inv_bag_cell_rect(find_inv_right_node(world), row, vw, vh);
+        int32_t cell = inq_world_inv_cell_of(world, row);
+        return cell >= 0 ? inv_bag_cell_rect(find_inv_right_node(world), (size_t)cell, vw, vh) : empty;
     }
     if (focus->ui_screen == 7 || focus->ui_screen == 9) {
         struct trade_layout layout = trade_layout(world, vw, vh);

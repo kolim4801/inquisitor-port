@@ -232,7 +232,8 @@ static const char *const display_filter_names[] = {
     [INQ_FILTER_LINEAR] = "linear",
     [INQ_FILTER_SHARP] = "sharp",
     [INQ_FILTER_INTEGER] = "integer",
-    [INQ_FILTER_XBR] = "xbr"
+    [INQ_FILTER_XBR] = "xbr",
+    [INQ_FILTER_HD] = "hd"
 };
 
 static const char *const border_mode_names[] = {
@@ -275,6 +276,7 @@ void inq_settings_defaults(struct inq_settings *out)
     out->loot_labels = false;
     out->corner_minimap = false;
     out->display_filter = INQ_FILTER_LINEAR;
+    out->enhanced_gfx = true;
     out->crt_scanlines = false;
     out->curved_screen = false;
     out->stretch_fill = false;
@@ -299,7 +301,7 @@ bool inq_settings_validate(const struct inq_settings *cfg, char *err_buf, size_t
     if (!cfg) msg = "missing settings";
     else if (cfg->width < 640u || cfg->width > 7680u) msg = "invalid video width";
     else if (cfg->height < 480u || cfg->height > 4320u) msg = "invalid video height";
-    else if ((unsigned int)cfg->display_filter > INQ_FILTER_XBR) msg = "invalid display filter";
+    else if ((unsigned int)cfg->display_filter > INQ_FILTER_HD) msg = "invalid display filter";
     else if ((unsigned int)cfg->borders > INQ_BORDERS_OFF) msg = "invalid border mode";
     else if ((unsigned int)cfg->lang > INQ_LANG_ES) msg = "invalid language code";
     else if ((unsigned int)cfg->renderer > INQ_RENDER_SOFTWARE) msg = "invalid renderer backend";
@@ -331,7 +333,7 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
     int n = snprintf(buf, cap,
                      "[video]\nwidth=%" PRIu32 "\nheight=%" PRIu32 "\n"
                      "fullscreen=%s\nvsync=%s\nsmooth_camera=%s\nrenderer=%s\n"
-                     "display_filter=%s\ncrt_scanlines=%s\ncurved_screen=%s\n"
+                     "display_filter=%s\nenhanced_gfx=%s\ncrt_scanlines=%s\ncurved_screen=%s\n"
                      "stretch_fill=%s\nborders=%s\n"
                      "[qol]\ncamera_lookahead=%s\nfloating_combat_text=%s\n"
                      "combat_feedback_fx=%s\nloot_labels=%s\ncorner_minimap=%s\n"
@@ -343,6 +345,7 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
                      cfg->width, cfg->height, cfg->fullscreen ? "true" : "false",
                      cfg->vsync ? "true" : "false", cfg->smooth_camera ? "true" : "false",
                      renderer_names[cfg->renderer], display_filter_names[cfg->display_filter],
+                     cfg->enhanced_gfx ? "true" : "false",
                      cfg->crt_scanlines ? "true" : "false", cfg->curved_screen ? "true" : "false",
                      cfg->stretch_fill ? "true" : "false", border_mode_names[cfg->borders],
                      cfg->camera_lookahead ? "true" : "false",
@@ -378,6 +381,7 @@ void inq_settings_merge_fields(struct inq_settings *dst,
     if (field_mask & INQ_SETTINGS_FIELD_LOOT_LABELS) dst->loot_labels = src->loot_labels;
     if (field_mask & INQ_SETTINGS_FIELD_CORNER_MINIMAP) dst->corner_minimap = src->corner_minimap;
     if (field_mask & INQ_SETTINGS_FIELD_DISPLAY_FILTER) dst->display_filter = src->display_filter;
+    if (field_mask & INQ_SETTINGS_FIELD_ENHANCED_GFX) dst->enhanced_gfx = src->enhanced_gfx;
     if (field_mask & INQ_SETTINGS_FIELD_CRT_SCANLINES) dst->crt_scanlines = src->crt_scanlines;
     if (field_mask & INQ_SETTINGS_FIELD_CURVED_SCREEN) dst->curved_screen = src->curved_screen;
     if (field_mask & INQ_SETTINGS_FIELD_STRETCH_FILL) dst->stretch_fill = src->stretch_fill;
@@ -412,7 +416,8 @@ enum {
                               INQ_SETTINGS_FIELD_FULLSCREEN | INQ_SETTINGS_FIELD_DISPLAY_FILTER |
                               INQ_SETTINGS_FIELD_CRT_SCANLINES | INQ_SETTINGS_FIELD_CURVED_SCREEN |
                               INQ_SETTINGS_FIELD_STRETCH_FILL | INQ_SETTINGS_FIELD_BORDERS |
-                              INQ_SETTINGS_FIELD_VSYNC | INQ_SETTINGS_FIELD_SMOOTH_CAMERA,
+                              INQ_SETTINGS_FIELD_VSYNC | INQ_SETTINGS_FIELD_SMOOTH_CAMERA |
+                              INQ_SETTINGS_FIELD_ENHANCED_GFX,
     INQ_SETTINGS_QOL_MASK = INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD | INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT |
                             INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX | INQ_SETTINGS_FIELD_LOOT_LABELS |
                             INQ_SETTINGS_FIELD_CORNER_MINIMAP,
@@ -439,6 +444,7 @@ static const struct settings_field {
     { INQ_SETTINGS_FIELD_LOOT_LABELS, "loot_labels", offsetof(struct inq_settings, loot_labels) },
     { INQ_SETTINGS_FIELD_CORNER_MINIMAP, "corner_minimap", offsetof(struct inq_settings, corner_minimap) },
     { INQ_SETTINGS_FIELD_DISPLAY_FILTER, "display_filter",   offsetof(struct inq_settings, display_filter) },
+    { INQ_SETTINGS_FIELD_ENHANCED_GFX,   "enhanced_gfx",     offsetof(struct inq_settings, enhanced_gfx) },
     { INQ_SETTINGS_FIELD_CRT_SCANLINES,   "crt_scanlines",    offsetof(struct inq_settings, crt_scanlines) },
     { INQ_SETTINGS_FIELD_CURVED_SCREEN,   "curved_screen",    offsetof(struct inq_settings, curved_screen) },
     { INQ_SETTINGS_FIELD_STRETCH_FILL,    "stretch_fill",     offsetof(struct inq_settings, stretch_fill) },
@@ -494,6 +500,7 @@ static const char *settings_field_value(const struct inq_settings *src,
     case INQ_SETTINGS_FIELD_FULLSCREEN:
     case INQ_SETTINGS_FIELD_VSYNC:
     case INQ_SETTINGS_FIELD_SMOOTH_CAMERA:
+    case INQ_SETTINGS_FIELD_ENHANCED_GFX:
     case INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD:
     case INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT:
     case INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX:
@@ -758,11 +765,15 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                         else if (ascii_ieq(val, vl, "software")) tmp.renderer = INQ_RENDER_SOFTWARE;
                         else { set_err(err_buf, err_cap, "invalid renderer backend"); return false; }
                     } else if (ascii_ieq(key, kl, "display_filter")) {
-                        int filter = parse_named_value(val, vl, display_filter_names, INQ_FILTER_XBR + 1);
+                        int filter = parse_named_value(val, vl, display_filter_names, INQ_FILTER_HD + 1);
                         if (filter < 0) {
                             set_err(err_buf, err_cap, "invalid display filter"); return false;
                         }
                         tmp.display_filter = (enum inq_display_filter)filter;
+                    } else if (ascii_ieq(key, kl, "enhanced_gfx")) {
+                        if (!parse_bool_val(val, vl, &tmp.enhanced_gfx)) {
+                            set_err(err_buf, err_cap, "invalid enhanced graphics flag"); return false;
+                        }
                     } else if (ascii_ieq(key, kl, "crt_scanlines")) {
                         if (!parse_bool_val(val, vl, &tmp.crt_scanlines)) {
                             set_err(err_buf, err_cap, "invalid CRT scanlines flag"); return false;

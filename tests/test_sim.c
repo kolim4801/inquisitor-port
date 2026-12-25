@@ -392,6 +392,7 @@ static int test_map_scripts_switches_hazards_and_minecart(void);
 static int test_l309_books_maps_ini(void);
 static int test_l310_controller_touch_gameplay(void);
 static int test_player_compass_and_shift_attack(void);
+static int test_inventory_qol(void);
 static int test_player_gamedata_animations(void);
 static int test_player_anim_timing_and_walk_start(void);
 
@@ -1057,6 +1058,7 @@ int main(void)
     CHECK(test_map_scripts_switches_hazards_and_minecart() == 0);
     CHECK(test_l309_books_maps_ini() == 0);
     CHECK(test_l310_controller_touch_gameplay() == 0);
+    CHECK(test_inventory_qol() == 0);
     CHECK(test_player_compass_and_shift_attack() == 0);
     CHECK(test_player_anim_timing_and_walk_start() == 0);
     CHECK(test_player_gamedata_animations() == 0);
@@ -11076,6 +11078,59 @@ static int test_l310_controller_touch_gameplay(void)
 
     result = 0;
 cleanup:
+    free(w);
+    return result;
+}
+
+static int test_inventory_qol(void)
+{
+    int result = 1;
+    struct inq_world *w = calloc(1u, sizeof *w);
+    int32_t dur, max_dur;
+    CHECK(w != NULL);
+    w->hp = 10;
+    w->max_hp = 200;
+    for (uint8_t set = 0u; set < 3u; ++set) {
+        CHECK(inq_world_set_weapon_set(w, set));
+        strcpy(w->equip[INQ_EQUIP_WEAPON], "Sword");
+        strcpy(w->equip[INQ_EQUIP_SHIELD], "Shield");
+        CHECK(inq_world_set_equip_durability(w, INQ_EQUIP_WEAPON, 2 + set, 20));
+        CHECK(inq_world_set_equip_durability(w, INQ_EQUIP_SHIELD, 5 + set, 20));
+        CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur));
+        CHECK(dur == 2 + set && max_dur == 20);
+        CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_SHIELD, &dur, &max_dur));
+        CHECK(dur == 5 + set && max_dur == 20);
+    }
+    for (uint8_t set = 0u; set < 3u; ++set) {
+        CHECK(inq_world_cycle_weapon_set(w) && w->active_weapon_set == set);
+        CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_WEAPON, &dur, &max_dur));
+        CHECK(dur == 2 + set && max_dur == 20);
+        CHECK(inq_world_get_equip_durability(w, INQ_EQUIP_SHIELD, &dur, &max_dur));
+        CHECK(dur == 5 + set && max_dur == 20);
+    }
+    w->inventory_count = 2u;
+    w->inventory[0] = (struct inq_world_inv_item){ .item_id = "ItemA", .count = 1u, .bag_x = -1, .bag_y = -1 };
+    w->inventory[1] = (struct inq_world_inv_item){ .item_id = "ItemB", .count = 1u, .bag_x = -1, .bag_y = -1 };
+    CHECK(inq_world_move_inventory_cell(w, 0u, 5));
+    CHECK(inq_world_inv_cell_of(w, 0u) == 5 && inq_world_inv_cell_of(w, 1u) == 1);
+    CHECK(inq_world_move_inventory_cell(w, 0u, 1));
+    CHECK(inq_world_inv_cell_of(w, 0u) == 1 && inq_world_inv_cell_of(w, 1u) == 5);
+    CHECK(inq_world_sort_inventory(w));
+    for (size_t i = 0u; i < w->inventory_count; ++i) {
+        CHECK(w->inventory[i].bag_x == -1 && w->inventory[i].bag_y == -1);
+        CHECK(inq_world_inv_cell_of(w, i) == (int32_t)i);
+    }
+    w->inventory_count = 0u;
+    CHECK(inq_world_add_inventory(w, "LektvarZivota", "Health", 2u));
+    CHECK(inq_world_quick_belt_assign(w, 1u, 0u));
+    CHECK(inq_world_quick_belt_use(w, 1u));
+    CHECK(w->hp > 10 && w->inventory[0].count == 1u);
+    w->hp = 10;
+    CHECK(inq_world_quick_belt_use(w, 0u));
+    CHECK(w->hp > 10 && w->inventory_count == 0u);
+    result = 0;
+cleanup:
+    if (w) inq_world_destroy(w);
     free(w);
     return result;
 }

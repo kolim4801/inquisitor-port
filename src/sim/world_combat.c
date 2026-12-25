@@ -365,6 +365,10 @@ void inq_world_combat_reset_player(struct inq_world *w)
     w->exhausted = false;
     w->defense_skill_ticks = 0u;
     w->divine_strike_ticks = 0u;
+    w->active_weapon_set = 0u;
+    memset(w->weapon_set_equip, 0, sizeof w->weapon_set_equip);
+    memset(w->weapon_set_dur, 0, sizeof w->weapon_set_dur);
+    memset(w->weapon_set_max_dur, 0, sizeof w->weapon_set_max_dur);
     inq_world_combat_default_equip(w, w->equip);
     for (size_t s = 0u; s < INQ_EQUIP_COUNT; ++s)
         (void)inq_world_set_equip_durability(w, (enum inq_equip_slot)s, 0, 0);

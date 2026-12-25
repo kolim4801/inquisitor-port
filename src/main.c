@@ -356,6 +356,7 @@ static void sync_world_presentation(struct interactive_ctx *ctx)
 {
     if (!ctx->world) return;
     ctx->world->camera_lookahead_enabled = ctx->cfg->camera_lookahead;
+    ctx->world->enhanced_gfx = ctx->cfg->enhanced_gfx;
     bool visual_qol = !ctx->dump_frame_path && !ctx->dump_presented_path;
     ctx->world->floating_combat_text_enabled = visual_qol && ctx->cfg->floating_combat_text;
     ctx->world->combat_feedback_enabled = visual_qol && ctx->cfg->combat_feedback_fx;
@@ -1192,6 +1193,7 @@ static void fe_options_from_settings(const struct inq_settings *s, struct inq_fe
         .height = s->height,
         .fullscreen = s->fullscreen,
         .display_filter = s->display_filter,
+        .enhanced_gfx = s->enhanced_gfx,
         .crt_scanlines = s->crt_scanlines,
         .curved_screen = s->curved_screen,
         .camera_lookahead = s->camera_lookahead,
@@ -1285,7 +1287,7 @@ static void update_side_borders(struct interactive_ctx *ctx)
     st.eternal_mode = ctx->eternal != NULL;
     st.display_opts = (struct inq_display_opts){
         ctx->cfg->display_filter, ctx->cfg->crt_scanlines, ctx->cfg->curved_screen,
-        ctx->cfg->stretch_fill, ctx->cfg->borders };
+        ctx->cfg->stretch_fill, ctx->cfg->borders, ctx->cfg->enhanced_gfx };
     if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
         st.context = INQ_BORDER_CTX_FRONTEND;
         st.fe_screen = (int32_t)inq_frontend_screen(ctx->frontend);
@@ -3057,6 +3059,19 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
 {
     struct inq_world *w = ctx->world;
     switch (cmd->kind) {
+    case INQ_CMD_WEAPON_SET_CYCLE:
+        if (w && (ctx->ui_screen == 0 || ctx->ui_screen == 1)) {
+            (void)inq_world_cycle_weapon_set(w);
+            inq_pacer_mark_dirty(&ctx->pacer);
+        }
+        break;
+    case INQ_CMD_QUICK_BELT:
+        if (w && ctx->ui_screen == 0 && !w->dlg.active && !ctx->manual_paused) {
+            (void)inq_world_quick_belt_use(w, cmd->param);
+            (void)apply_world_ui_action(ctx, ctx->last_event_ns);
+            inq_pacer_mark_dirty(&ctx->pacer);
+        }
+        break;
     case INQ_CMD_MENU_NAV: {
         int32_t step = (cmd->dy != 0) ? cmd->dy : cmd->dx;
         if (ctx->ui_screen == 8) break;
@@ -3500,7 +3515,12 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             if (ctx->ui_screen == 1) {
                 int32_t btn = inq_world_inv_action_btn_at(w, vw, vh, cmd->x, cmd->y);
                 if (ctx->drag_kind == UI_DRAG_INV_ITEM && row < w->inventory_count) {
-                    if (btn == INQ_INV_BTN_REPAIR) {
+                    int32_t belt = inq_hud_qol_visible(w) ?
+                        inq_hud_qol_hit_quick_belt(vw, vh, cmd->x, cmd->y) : -1;
+                    if (belt >= 0) {
+                        (void)inq_world_quick_belt_assign(w, (size_t)belt, row);
+                        inq_pacer_mark_dirty(&ctx->pacer);
+                    } else if (btn == INQ_INV_BTN_REPAIR) {
                         (void)inq_world_self_repair_inv(w, row);
                     } else if (btn == INQ_INV_BTN_IDENTIFY) {
                         (void)inq_world_self_identify_inv(w, row);
@@ -3514,15 +3534,17 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                     } else {
                         int32_t target_row = inq_world_inv_row_at(
                             w, vw, vh, ctx->scroll_offset, cmd->x, cmd->y);
+                        int32_t cell = inq_world_inv_cell_at(w, vw, vh, cmd->x, cmd->y);
                         if (target_row >= 0 && (size_t)target_row < w->inventory_count &&
-                            target_row != drag_index) {
-                            size_t target = (size_t)target_row;
-                            if (w->inv_mode == 3u && inq_world_alchemy_is_potion(w, row) &&
-                                inq_world_alchemy_is_potion(w, target)) {
-                                (void)inq_world_alchemy_mix(w, row, target);
-                            } else {
-                                (void)inq_world_swap_inventory(w, row, target);
-                            }
+                            target_row != drag_index && w->inv_mode == 3u &&
+                            inq_world_alchemy_is_potion(w, row) &&
+                            inq_world_alchemy_is_potion(w, (size_t)target_row)) {
+                            (void)inq_world_alchemy_mix(w, row, (size_t)target_row);
+                        } else if (cell >= 0) {
+                            (void)inq_world_move_inventory_cell(w, row, cell);
+                            inq_pacer_mark_dirty(&ctx->pacer);
+                        } else if (target_row >= 0 && (size_t)target_row < w->inventory_count) {
+                            (void)inq_world_swap_inventory(w, row, (size_t)target_row);
                         } else if (inq_world_inv_drop_zone_at(w, vw, vh, cmd->x, cmd->y) == 2) {
                             int32_t drop_slot = inq_world_equip_slot_at(
                                 w, vw, vh, ctx->scroll_offset, cmd->x, cmd->y);
@@ -3748,6 +3770,13 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             }
             if (ctx->world && ctx->ui_screen >= 1 && ctx->ui_screen <= 5) {
                 if (ctx->ui_screen == 1) {
+                    int32_t ws = inq_world_inv_weapon_set_at(
+                        w, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
+                    if (ws >= 0) {
+                        (void)inq_world_set_weapon_set(w, (uint8_t)ws);
+                        inq_pacer_mark_dirty(&ctx->pacer);
+                        break;
+                    }
                     int32_t inv_btn = inq_world_inv_action_btn_at(
                         ctx->world, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y);
                     if (inv_btn == INQ_INV_BTN_REPAIR) {
@@ -4568,7 +4597,7 @@ static void apply_display_opts_and_save(struct interactive_ctx *ctx, uint32_t ma
     const struct inq_settings *cfg = ctx->cfg;
     inq_renderer_set_display_opts(ctx->ren, &(struct inq_display_opts){
         cfg->display_filter, cfg->crt_scanlines, cfg->curved_screen,
-        cfg->stretch_fill, cfg->borders });
+        cfg->stretch_fill, cfg->borders, cfg->enhanced_gfx });
     sync_world_presentation(ctx);
     sync_frontend_options(ctx);
     sync_input_viewport(ctx);
@@ -4602,6 +4631,7 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
     if (opts->fullscreen != old_fs)
         mode_mask |= INQ_SETTINGS_FIELD_FULLSCREEN;
     if (opts->display_filter != cfg->display_filter) display_mask |= INQ_SETTINGS_FIELD_DISPLAY_FILTER;
+    if (opts->enhanced_gfx != cfg->enhanced_gfx) display_mask |= INQ_SETTINGS_FIELD_ENHANCED_GFX;
     if (opts->crt_scanlines != cfg->crt_scanlines) display_mask |= INQ_SETTINGS_FIELD_CRT_SCANLINES;
     if (opts->curved_screen != cfg->curved_screen) display_mask |= INQ_SETTINGS_FIELD_CURVED_SCREEN;
     if (opts->stretch_fill != cfg->stretch_fill) display_mask |= INQ_SETTINGS_FIELD_STRETCH_FILL;
@@ -4676,13 +4706,14 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
 
     if (display_mask != 0u) {
         cfg->display_filter = opts->display_filter;
+        cfg->enhanced_gfx = opts->enhanced_gfx;
         cfg->crt_scanlines = opts->crt_scanlines;
         cfg->curved_screen = opts->curved_screen;
         cfg->stretch_fill = opts->stretch_fill;
         cfg->borders = opts->borders;
         inq_renderer_set_display_opts(ctx->ren, &(struct inq_display_opts){
             cfg->display_filter, cfg->crt_scanlines, cfg->curved_screen,
-            cfg->stretch_fill, cfg->borders });
+            cfg->stretch_fill, cfg->borders, cfg->enhanced_gfx });
         sync_input_viewport(ctx);
         ctx->have_rendered = false;
         inq_pacer_mark_dirty(&ctx->pacer);
@@ -4935,6 +4966,20 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
 static void dispatch_game_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd,
                               uint64_t at_time_ns)
 {
+    if (ctx->world && !ctx->manual_paused && !ctx->world->dlg.active && ctx->ui_screen == 0 &&
+        !(ctx->frontend && inq_frontend_is_open(ctx->frontend))) {
+        if (cmd->kind == INQ_CMD_WEAPON_SET_CYCLE) {
+            (void)inq_world_cycle_weapon_set(ctx->world);
+            inq_pacer_mark_dirty(&ctx->pacer);
+            return;
+        }
+        if (cmd->kind == INQ_CMD_QUICK_BELT) {
+            (void)inq_world_quick_belt_use(ctx->world, cmd->param);
+            (void)apply_world_ui_action(ctx, at_time_ns);
+            inq_pacer_mark_dirty(&ctx->pacer);
+            return;
+        }
+    }
     if (ctx->world && ctx->ui_screen == 0 && cmd->kind == INQ_CMD_PRIMARY_ACTION) {
         struct inq_world *w = ctx->world;
         if (w->radial_wheel_open) {
@@ -4972,6 +5017,23 @@ static void dispatch_game_cmd(struct interactive_ctx *ctx, const struct inq_inpu
         }
         if (!ctx->manual_paused && ctx->ui_screen == 0 && !w->dlg.active &&
             !inq_frontend_is_open(ctx->frontend)) {
+            if (w->floating_combat_text_enabled || w->combat_feedback_enabled) {
+                uint32_t vw = ctx->cfg->width;
+                uint32_t vh = ctx->cfg->height;
+                int32_t ws = inq_hud_qol_hit_weapon_set(vw, vh, cmd->x, cmd->y);
+                if (ws >= 0) {
+                    (void)inq_world_set_weapon_set(w, (uint8_t)ws);
+                    inq_pacer_mark_dirty(&ctx->pacer);
+                    return;
+                }
+                int32_t belt = inq_hud_qol_hit_quick_belt(vw, vh, cmd->x, cmd->y);
+                if (belt >= 0) {
+                    (void)inq_world_quick_belt_use(w, (size_t)belt);
+                    (void)apply_world_ui_action(ctx, at_time_ns);
+                    inq_pacer_mark_dirty(&ctx->pacer);
+                    return;
+                }
+            }
             bool labels = w->loot_labels_toggle || (SDL_GetModState() & KMOD_ALT) != 0;
             int32_t item = inq_hud_qol_hit_loot_label(w, ctx->cfg->width, ctx->cfg->height, cmd->x, cmd->y, labels);
             if (item >= 0) {
@@ -5109,6 +5171,7 @@ static void handle_border_action(struct interactive_ctx *ctx, enum inq_border_ac
         } styles[] = {
             {INQ_FILTER_LINEAR, false, false}, {INQ_FILTER_SHARP, false, false},
             {INQ_FILTER_INTEGER, false, false}, {INQ_FILTER_XBR, false, false},
+            {INQ_FILTER_HD, false, false},
             {INQ_FILTER_LINEAR, true, false}, {INQ_FILTER_LINEAR, true, true},
             {INQ_FILTER_XBR, false, true}
         };
@@ -5245,7 +5308,8 @@ static void drain_input_cmds(struct interactive_ctx *ctx, uint64_t at_time_ns)
                 ctx->stop_on_resume = false;
                 ctx->reconcile_pad_on_resume = false;
             } else if (is_ui_cmd(cmd.kind) ||
-                       (cmd.kind == INQ_CMD_PARTY_ATTACK && ctx->ui_screen == 1) ||
+                       ((cmd.kind == INQ_CMD_PARTY_ATTACK || cmd.kind == INQ_CMD_WEAPON_SET_CYCLE) &&
+                        ctx->ui_screen == 1) ||
                        (cmd.kind == INQ_CMD_HOTBAR_SLOT && cmd.source == INQ_INPUT_KBM &&
                         (ctx->ui_screen == 6 || ctx->ui_screen == 7 || ctx->ui_screen == 9)) ||
                        ((cmd.kind == INQ_CMD_PRIMARY_ACTION ||
@@ -5423,6 +5487,13 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     if (ev_ns < ctx->last_event_ns) ev_ns = ctx->last_event_ns;
     uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
     const SDL_Event *sdl_ev = ev_ptr;
+    if (inq_platform_keydown_fkey(sdl_ev) == 8 && !(sdl_ev->key.keysym.mod & KMOD_SHIFT)) {
+        ctx->cfg->enhanced_gfx = !ctx->cfg->enhanced_gfx;
+        apply_display_opts_and_save(ctx, INQ_SETTINGS_FIELD_ENHANCED_GFX);
+        fprintf(stderr, "Enhanced Graphics: %s\n",
+                ctx->cfg->enhanced_gfx ? "On" : "Off");
+        return;
+    }
     if (ctx->world && !(ctx->frontend && inq_frontend_is_open(ctx->frontend)) &&
         sdl_ev->type == SDL_KEYDOWN && !sdl_ev->key.repeat) {
         SDL_Keycode key = sdl_ev->key.keysym.sym;
@@ -5453,7 +5524,7 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
             inq_pacer_mark_dirty(&ctx->pacer);
             return;
         }
-        if (key == SDLK_F7 || key == SDLK_F8) {
+        if (key == SDLK_F7 || (key == SDLK_F8 && (sdl_ev->key.keysym.mod & KMOD_SHIFT))) {
             toggle_screen(ctx, key == SDLK_F8 ? 13 : (ctx->eternal ? 12 : 13));
             mark_dirty_if_visual_changed(ctx);
             return;
@@ -6000,6 +6071,7 @@ struct interactive_opts {
     bool cli_fullscreen;
     bool has_cli_vsync, cli_vsync;
     bool has_cli_smooth_camera, cli_smooth_camera;
+    bool has_cli_enhanced_gfx, cli_enhanced_gfx;
     const char *dump_presented_path;
     bool has_display_filter; enum inq_display_filter cli_display_filter;
     bool has_borders; enum inq_border_mode cli_borders;
@@ -6184,7 +6256,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     ctx->dump_presented_path = iopts ? iopts->dump_presented_path : NULL;
     inq_renderer_set_display_opts(ren, &(struct inq_display_opts){
         active_cfg.display_filter, active_cfg.crt_scanlines, active_cfg.curved_screen,
-        active_cfg.stretch_fill, active_cfg.borders });
+        active_cfg.stretch_fill, active_cfg.borders, active_cfg.enhanced_gfx });
     bool deterministic_dump = (ctx->dump_frame_path != NULL || ctx->dump_presented_path != NULL);
     inq_renderer_set_gpu_scene(ren, ctx->dump_frame_path == NULL);
     uint32_t display_hz = inq_window_refresh_hz(win);
@@ -6756,12 +6828,12 @@ int main(int argc, char *argv[])
         (void)inq_platform_api_version();
         (void)inq_sim_name();
         (void)inq_sim_api_version();
-        puts("inquisitorport 0.2.3");
+        puts("inquisitorport 0.2.4");
         return 0;
     }
     if (argc == 2) {
         if (strcmp(argv[1], "--version") == 0) {
-            puts("inquisitorport 0.2.3");
+            puts("inquisitorport 0.2.4");
             return 0;
         }
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
@@ -6774,7 +6846,8 @@ int main(int argc, char *argv[])
                    "[--class <paladin|priest|thief>] [--lang <en|cz|fr|es>] "
                    "[--window <WxH>] [--fullscreen] [--vsync|--no-vsync] "
                    "[--smooth-camera|--no-smooth-camera] "
-                   "[--display-style <linear|sharp|integer|xbr|crt|crt-curved|xbr-curved>] "
+                   "[--display-style <linear|sharp|integer|xbr|hd|crt|crt-curved|xbr-curved>] "
+                   "[--enhanced-gfx|--classic-gfx] "
                    "[--borders <touch|art|off>] [--crt] [--curved] [--stretch] "
                    "[--dump-frame <path.ppm>] [--dump-presented <path.ppm>]%s\n",
                    disk_supported ? " [--save-file <path>|--save-dir <dir>] [--load-save <path>]" : "");
@@ -6848,6 +6921,9 @@ int main(int argc, char *argv[])
         } else if (strcmp(arg, "--smooth-camera") == 0 || strcmp(arg, "--no-smooth-camera") == 0) {
             iopts.has_cli_smooth_camera = true;
             iopts.cli_smooth_camera = strcmp(arg, "--smooth-camera") == 0;
+        } else if (strcmp(arg, "--enhanced-gfx") == 0 || strcmp(arg, "--classic-gfx") == 0) {
+            iopts.has_cli_enhanced_gfx = true;
+            iopts.cli_enhanced_gfx = strcmp(arg, "--enhanced-gfx") == 0;
         } else if (strcmp(arg, "--display-style") == 0) {
             const char *value = i + 1 < argc ? argv[++i] : "";
             iopts.has_display_filter = true;
@@ -6855,6 +6931,7 @@ int main(int argc, char *argv[])
                 strcmp(value, "crt-curved") == 0) iopts.cli_display_filter = INQ_FILTER_LINEAR;
             else if (strcmp(value, "sharp") == 0) iopts.cli_display_filter = INQ_FILTER_SHARP;
             else if (strcmp(value, "integer") == 0) iopts.cli_display_filter = INQ_FILTER_INTEGER;
+            else if (strcmp(value, "hd") == 0) iopts.cli_display_filter = INQ_FILTER_HD;
             else if (strcmp(value, "xbr") == 0 || strcmp(value, "xbr-curved") == 0)
                 iopts.cli_display_filter = INQ_FILTER_XBR;
             else { fputs("inquisitorport: invalid --display-style value\n", stderr); return 2; }
@@ -7113,6 +7190,7 @@ int main(int argc, char *argv[])
     }
 
     if (iopts.has_display_filter) cfg.display_filter = iopts.cli_display_filter;
+    if (iopts.has_cli_enhanced_gfx) cfg.enhanced_gfx = iopts.cli_enhanced_gfx;
     if (iopts.has_borders) cfg.borders = iopts.cli_borders;
     if (iopts.cli_crt) cfg.crt_scanlines = true;
     if (iopts.cli_curved) cfg.curved_screen = true;
@@ -7185,6 +7263,7 @@ int main(int argc, char *argv[])
         if (ok)
             ok = inq_world_init_ex(w, iopts.gamedata_dir, &wopts, cfg.width, cfg.height);
         if (ok) {
+            w->enhanced_gfx = iopts.has_cli_enhanced_gfx && iopts.cli_enhanced_gfx;
             est.player_class = (uint8_t)w->player_class;
             snprintf(est.char_name, sizeof est.char_name, "%s",
                      w->player_name[0] ? w->player_name : "Inquisitor");

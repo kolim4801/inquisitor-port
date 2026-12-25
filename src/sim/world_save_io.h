@@ -8,7 +8,7 @@
 
 #include "sim/world.h"
 
-enum { INQ_SAVE_FORMAT_VERSION = 3u };
+enum { INQ_SAVE_FORMAT_VERSION = 4u };
 #define INQ_SAVE_MAX_FILE_BYTES ((size_t)16u * 1024u * 1024u)
 
 enum inq_save_mode { INQ_SAVE_MODE_CLASSIC = 0u, INQ_SAVE_MODE_ETERNAL = 1u };

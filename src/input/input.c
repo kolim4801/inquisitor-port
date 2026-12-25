@@ -333,6 +333,11 @@ static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_ev
         set_hotbar = true;
         break;
     case INQ_KEY_A: kind = INQ_CMD_PARTY_ATTACK; break;
+    case INQ_KEY_U: kind = INQ_CMD_WEAPON_SET_CYCLE; break;
+    case INQ_KEY_F1: case INQ_KEY_F2: case INQ_KEY_F3: case INQ_KEY_F4:
+        kind = INQ_CMD_QUICK_BELT;
+        param = ev->code - (uint32_t)INQ_KEY_F1;
+        break;
     case INQ_KEY_F: kind = INQ_CMD_PARTY_FOLLOW; break;
     case INQ_KEY_G: kind = INQ_CMD_PARTY_GUARD; break;
     case INQ_KEY_Z: kind = INQ_CMD_PARTY_HOLD; break;
@@ -1255,6 +1260,9 @@ static enum inq_key_code map_sdl_key(SDL_Keycode sym)
     case SDLK_v: return INQ_KEY_V;
     case SDLK_q: return INQ_KEY_Q;
     case SDLK_w: return INQ_KEY_W;
+    case SDLK_u: return INQ_KEY_U;
+    case SDLK_F1: return INQ_KEY_F1; case SDLK_F2: return INQ_KEY_F2;
+    case SDLK_F3: return INQ_KEY_F3; case SDLK_F4: return INQ_KEY_F4;
     case SDLK_k: return INQ_KEY_K;
     case SDLK_z: return INQ_KEY_Z;
     case SDLK_ESCAPE: return INQ_KEY_ESCAPE;

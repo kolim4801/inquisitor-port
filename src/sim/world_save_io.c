@@ -34,6 +34,7 @@ enum {
     HEADER_BYTES = 32,
     SAVE_FORMAT_V1 = 1u,
     SAVE_FORMAT_V2 = 2u,
+    SAVE_FORMAT_V3 = 3u,
     EQUIP_COUNT_V12 = 9u,
     PREFIX_BYTES_V1 = 320,
     PREFIX_BYTES = 352,
@@ -320,8 +321,8 @@ static void wire_projectile(struct wire *w, struct inq_world_projectile *p)
 
 static void wire_fixed_tables(struct wire *w, struct inq_world_save *s, uint32_t version)
 {
-    size_t equip_count = version < INQ_SAVE_FORMAT_VERSION ? EQUIP_COUNT_V12 : INQ_EQUIP_COUNT;
-    if (version < INQ_SAVE_FORMAT_VERSION)
+    size_t equip_count = version < SAVE_FORMAT_V3 ? EQUIP_COUNT_V12 : INQ_EQUIP_COUNT;
+    if (version < SAVE_FORMAT_V3)
         memset(s->equip[INQ_EQUIP_RING2], 0, sizeof s->equip[INQ_EQUIP_RING2]);
     for (size_t i = 0; i < equip_count; ++i)
         STRING(s->equip[i]);
@@ -428,6 +429,41 @@ static void wire_payload(struct wire *w, struct inq_world_save *s, struct inq_sa
     wire_prefix(w, s, m, version);
     wire_fixed_tables(w, s, version);
     wire_dynamic_tables(w, s);
+    if (!w->ok)
+        return;
+    if (version < INQ_SAVE_FORMAT_VERSION) {
+        memcpy(s->weapon_set_equip[0], &s->equip[INQ_EQUIP_WEAPON],
+               sizeof s->weapon_set_equip[0]);
+        for (size_t i = 0; i < s->inventory_count; ++i)
+            s->inventory[i].bag_x = s->inventory[i].bag_y = -1;
+        return;
+    }
+
+    U8(s->active_weapon_set);
+    for (size_t i = 0; i < 3u; ++i) {
+        for (size_t j = 0; j < 2u; ++j) {
+            STRING(s->weapon_set_equip[i][j]);
+            I32(s->weapon_set_dur[i][j]);
+            I32(s->weapon_set_max_dur[i][j]);
+        }
+    }
+    for (size_t i = 0; i < 5u; ++i)
+        STRING(s->quick_belt[i]);
+    for (size_t i = 0; w->ok && i < s->inventory_count; ++i) {
+        struct inq_world_inv_item *item = &s->inventory[i];
+        if (w->input) {
+            uint64_t x = get_uint(w, 1), y = get_uint(w, 1);
+            if ((x != UINT8_MAX && x >= 8u) || (y != UINT8_MAX && y >= 11u))
+                w->ok = false;
+            else {
+                item->bag_x = x == UINT8_MAX ? -1 : (int8_t)x;
+                item->bag_y = y == UINT8_MAX ? -1 : (int8_t)y;
+            }
+        } else {
+            put_uint(w, (uint8_t)item->bag_x, 1);
+            put_uint(w, (uint8_t)item->bag_y, 1);
+        }
+    }
 }
 
 enum {
@@ -680,12 +716,25 @@ static bool validate_save(const struct inq_world_save *s)
         s->note_count > INQ_WORLD_SAVE_MAX_RECORDS || (s->note_count && !s->notes))
         return false;
 
-    if (s->inventory_count > INQ_WORLD_MAX_INVENTORY)
+    if (s->inventory_count > INQ_WORLD_MAX_INVENTORY || s->active_weapon_set >= 3u)
         return false;
+    for (size_t i = 0; i < 3u; ++i) {
+        for (size_t j = 0; j < 2u; ++j) {
+            if (!has_nul(s->weapon_set_equip[i][j], sizeof s->weapon_set_equip[i][j]) ||
+                s->weapon_set_dur[i][j] < 0 || s->weapon_set_max_dur[i][j] < 0 ||
+                s->weapon_set_dur[i][j] > s->weapon_set_max_dur[i][j] ||
+                (s->weapon_set_equip[i][j][0] == '\0' &&
+                 (s->weapon_set_dur[i][j] != 0 || s->weapon_set_max_dur[i][j] != 0)))
+                return false;
+        }
+    }
+    for (size_t i = 0; i < 5u; ++i)
+        if (!has_nul(s->quick_belt[i], sizeof s->quick_belt[i])) return false;
     for (size_t i = 0; i < s->inventory_count; ++i) {
         const struct inq_world_inv_item *item = &s->inventory[i];
         if (!has_nul(item->item_id, sizeof item->item_id) ||
-            item->item_id[0] == '\0' || item->count == 0u)
+            item->item_id[0] == '\0' || item->count == 0u ||
+            item->bag_x < -1 || item->bag_x >= 8 || item->bag_y < -1 || item->bag_y >= 11)
             return false;
         for (size_t j = 0; j < i; ++j) {
             if (ascii_ieq(item->item_id, s->inventory[j].item_id))
@@ -799,7 +848,7 @@ static bool parse_header(const uint8_t *buf, size_t file_bytes, struct save_head
     uint64_t checksum = get_uint(&w, 8);
     size_t min_prefix = (version == SAVE_FORMAT_V1) ? PREFIX_BYTES_V1 : PREFIX_BYTES;
     if (!w.ok || (version != SAVE_FORMAT_V1 && version != SAVE_FORMAT_V2 &&
-                  version != INQ_SAVE_FORMAT_VERSION) ||
+                  version != SAVE_FORMAT_V3 && version != INQ_SAVE_FORMAT_VERSION) ||
         mode > INQ_SAVE_MODE_ETERNAL || flags != 0u || payload_bytes < min_prefix ||
         payload_bytes != file_bytes - HEADER_BYTES)
         return false;

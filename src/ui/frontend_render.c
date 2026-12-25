@@ -835,7 +835,8 @@ static void fe_render_options_video(struct inq_scene *scene, const struct inq_fr
         [INQ_FILTER_LINEAR] = "Filter: Linear",
         [INQ_FILTER_SHARP] = "Filter: Sharp Pixel",
         [INQ_FILTER_INTEGER] = "Filter: Integer Sharp",
-        [INQ_FILTER_XBR] = "Filter: xBR Lv2"
+        [INQ_FILTER_XBR] = "Filter: xBR Lv2",
+        [INQ_FILTER_HD] = "Filter: HD"
     };
     static const char *const border_labels[] = {
         [INQ_BORDERS_TOUCH] = "4:3 Borders: Touch",
@@ -874,6 +875,10 @@ static void fe_render_options_video(struct inq_scene *scene, const struct inq_fr
             case FE_OPT_VIDEO_FILTER:
                 active = draft->display_filter != INQ_FILTER_LINEAR;
                 label = filter_labels[draft->display_filter];
+                break;
+            case FE_OPT_VIDEO_ENHANCED_GFX:
+                active = draft->enhanced_gfx;
+                label = active ? "Enhanced Graphics: On" : "Enhanced Graphics: Off";
                 break;
             case FE_OPT_VIDEO_SCANLINES:
                 active = draft->crt_scanlines;

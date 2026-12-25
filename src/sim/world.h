@@ -412,6 +412,7 @@ struct inq_world_inv_item {
     uint32_t worn_unid_count;
     int32_t worn_unid_durability;
     uint32_t worn_unid_rem;
+    int8_t bag_x, bag_y;
 };
 
 struct inq_world_dim_entry {
@@ -653,6 +654,11 @@ struct inq_world {
     int32_t attack_cd, hit_ticks;
     uint16_t buff_bless_ticks, buff_shield_ticks, buff_fire_ticks;
     char equip[INQ_EQUIP_COUNT][64];
+    uint8_t active_weapon_set;
+    char weapon_set_equip[3][2][64];
+    int32_t weapon_set_dur[3][2];
+    int32_t weapon_set_max_dur[3][2];
+    char quick_belt[5][64];
     uint8_t selected_spell;
     uint64_t combat_rng;
     struct inq_world_projectile projs[INQ_WORLD_MAX_PROJS];
@@ -686,6 +692,7 @@ struct inq_world {
     bool camera_lookahead_enabled;
     double lookahead_x, lookahead_y;
     bool world_subpan_enabled;
+    bool enhanced_gfx;
     bool fx_interp_enabled;
     double smooth_cam_x, smooth_cam_y;
     double smooth_cam_vx, smooth_cam_vy;
@@ -829,6 +836,11 @@ struct inq_world_save {
     int32_t level, stat_points, str, dex, con, intel, cha, attack_cd, hit_ticks;
     uint16_t buff_bless_ticks, buff_shield_ticks, buff_fire_ticks;
     char equip[INQ_EQUIP_COUNT][64];
+    uint8_t active_weapon_set;
+    char weapon_set_equip[3][2][64];
+    int32_t weapon_set_dur[3][2];
+    int32_t weapon_set_max_dur[3][2];
+    char quick_belt[5][64];
     uint8_t selected_spell;
     uint64_t combat_rng;
     struct inq_world_projectile projs[INQ_WORLD_MAX_PROJS];
@@ -1194,6 +1206,12 @@ const char *inq_world_level_display_name(const struct inq_world *w, const char *
 bool inq_world_travel_to_target(struct inq_world *w, const char *level_name,
                                 uint32_t vw, uint32_t vh);
 bool inq_world_swap_inventory(struct inq_world *w, size_t a, size_t b);
+int32_t inq_world_inv_cell_of(const struct inq_world *w, size_t inv_idx);
+bool inq_world_move_inventory_cell(struct inq_world *w, size_t inv_idx, int32_t target_cell);
+bool inq_world_set_weapon_set(struct inq_world *w, uint8_t set_idx);
+bool inq_world_cycle_weapon_set(struct inq_world *w);
+bool inq_world_quick_belt_assign(struct inq_world *w, size_t belt_slot, size_t inv_idx);
+bool inq_world_quick_belt_use(struct inq_world *w, size_t belt_slot);
 bool inq_world_quick_cast_selected(struct inq_world *w);
 
 /* Internal world/combat hooks. */

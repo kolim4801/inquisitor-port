@@ -115,6 +115,7 @@ static bool options_equal(const struct inq_fe_options *a, const struct inq_fe_op
 {
     if (a->width != b->width || a->height != b->height || a->fullscreen != b->fullscreen ||
         a->display_filter != b->display_filter || a->crt_scanlines != b->crt_scanlines ||
+        a->enhanced_gfx != b->enhanced_gfx ||
         a->curved_screen != b->curved_screen || a->stretch_fill != b->stretch_fill ||
         a->borders != b->borders)
         return false;
@@ -272,7 +273,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     const struct inq_rect_i32 sidebar = inq_fe_main_btn_rect(fe, 4, fit);
     struct inq_fe_options opts, committed;
     inq_fe_options_defaults(&opts);
-    CHECK(opts.fullscreen);
+    CHECK(opts.fullscreen && opts.enhanced_gfx);
     CHECK(!opts.camera_lookahead && opts.floating_combat_text && opts.combat_feedback_fx);
     CHECK(!opts.loot_labels && !opts.corner_minimap);
     CHECK(opts.master_volume == 80u && opts.music_volume == 70u && opts.sfx_volume == 80u);
@@ -295,7 +296,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
         const struct inq_rect_i32 preset = inq_fe_opt_video_row_rect(fe, 1, fit);
         const struct inq_rect_i32 fullscreen = inq_fe_opt_video_row_rect(fe, 6, fit);
         uint64_t digests[4];
-        CHECK(inq_fe_opt_video_row_count(fe) == 17);
+        CHECK(inq_fe_opt_video_row_count(fe) == 18);
         CHECK(frame(fe, fb, 1u, digests, 0u));
         CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, preset).kind == INQ_FE_ACT_NONE);
         CHECK(fe->opt_draft.width == 1024u && fe->opt_draft.height == 768u);
@@ -319,7 +320,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     inq_frontend_set_options(fe, &opts);
     CHECK(options_click(fe, 0).kind == INQ_FE_ACT_NONE);
     CHECK(fe->screen == INQ_FE_OPTIONS_VIDEO && fe->opt_selected == 6);
-    CHECK(inq_fe_opt_video_row_count(fe) == 18);
+    CHECK(inq_fe_opt_video_row_count(fe) == 19);
     uint32_t width, height;
     bool fullscreen;
     CHECK(inq_fe_opt_video_row_value(fe, 6, &width, &height, &fullscreen));
@@ -348,13 +349,17 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     CHECK(send(fe, INQ_CMD_MENU_NAV, 1, 0u).kind == INQ_FE_ACT_NONE);
     CHECK(fe->opt_selected == 8 && fe->opt_scroll > 0);
     const enum inq_display_filter filters[] = {
-        INQ_FILTER_SHARP, INQ_FILTER_INTEGER, INQ_FILTER_XBR, INQ_FILTER_LINEAR
+        INQ_FILTER_SHARP, INQ_FILTER_INTEGER, INQ_FILTER_XBR, INQ_FILTER_HD, INQ_FILTER_LINEAR
     };
     for (size_t i = 0; i < sizeof filters / sizeof filters[0]; ++i) {
         CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
         CHECK(fe->opt_draft.display_filter == filters[i]);
     }
-    CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
+    CHECK(apply(fe, (struct inq_input_cmd){.kind = INQ_CMD_MENU_NAV, .dx = -1}).kind ==
+          INQ_FE_ACT_NONE && fe->opt_draft.display_filter == INQ_FILTER_HD);
+    CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && !fe->opt_draft.enhanced_gfx);
+    CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE && fe->opt_draft.enhanced_gfx);
+    CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE && !fe->opt_draft.enhanced_gfx);
     CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.crt_scanlines);
     CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.curved_screen);
     CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.borders == INQ_BORDERS_ART);
@@ -365,7 +370,8 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     CHECK(send(fe, INQ_CMD_MENU_CONFIRM, 0, 0u).kind == INQ_FE_ACT_NONE);
     CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.stretch_fill);
     CHECK(activate(fe, 1).kind == INQ_FE_ACT_NONE && fe->opt_draft.camera_lookahead);
-    opts.display_filter = INQ_FILTER_SHARP;
+    opts.display_filter = INQ_FILTER_HD;
+    opts.enhanced_gfx = false;
     opts.crt_scanlines = true;
     opts.curved_screen = true;
     opts.stretch_fill = true;
@@ -427,7 +433,7 @@ static bool check_options(struct inq_frontend *fe, struct inq_sw_fb *fb,
     CHECK(fe->opt_scroll == 3);
     CHECK(check_audio_row(fe, fb, 8, 50u));
     const struct inq_fe_options defaults = {
-        .width = 1024u, .height = 768u, .fullscreen = true,
+        .width = 1024u, .height = 768u, .fullscreen = true, .enhanced_gfx = true,
         .music_volume = 70u, .ambient_volume = 100u, .player_volume = 100u,
         .npc_volume = 100u, .other_volume = 100u, .ui_volume = 100u,
         .ambient_ogg_volume = 100u, .sfx_volume = 80u, .master_volume = 80u

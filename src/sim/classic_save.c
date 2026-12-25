@@ -1297,6 +1297,7 @@ static bool classic_worn_pool_add_exact(uint32_t *n, int32_t *q, uint32_t *r,
 
 static bool push_classic_inv(struct inq_world_save *save, const char *id,
                              int32_t cur_dur, int32_t max_dur, bool unid,
+                             int8_t bag_x, int8_t bag_y,
                              const struct classic_item_mods *mods,
                              struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY])
 {
@@ -1315,6 +1316,8 @@ static bool push_classic_inv(struct inq_world_save *save, const char *id,
         if (index >= INQ_WORLD_MAX_INVENTORY)
             return false;
         memcpy(next.item_id, id, len + 1u);
+        next.bag_x = bag_x;
+        next.bag_y = bag_y;
         next.max_durability = max_dur;
         next.durability = max_dur;
         next.worn_unid_durability = max_dur;
@@ -1368,6 +1371,7 @@ struct classic_equip_meta {
 
 static bool add_classic_item(const uint8_t **pos, const uint8_t *end,
                              struct inq_world_save *save, bool equipped, size_t slot,
+                             int8_t bag_x, int8_t bag_y,
                              struct classic_equip_meta equip_meta[INQ_EQUIP_COUNT],
                              struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY])
 {
@@ -1392,12 +1396,12 @@ static bool add_classic_item(const uint8_t **pos, const uint8_t *end,
     if (!classic_read_mods(tail, &mods))
         return false;
     if (!equipped)
-        return push_classic_inv(save, id, cur_dur, max_dur, unid, &mods, inv_mods);
+        return push_classic_inv(save, id, cur_dur, max_dur, unid, bag_x, bag_y, &mods, inv_mods);
 
     enum inq_equip_slot equip = classic_equip_slot(slot);
     if (equip == INQ_EQUIP_COUNT || save->equip[equip][0] != '\0' ||
         (slot == 2u && unid))
-        return push_classic_inv(save, id, cur_dur, max_dur, unid, &mods, inv_mods);
+        return push_classic_inv(save, id, cur_dur, max_dur, unid, -1, -1, &mods, inv_mods);
     if (unid)
         return false;
     size_t len = strlen(id);
@@ -1421,12 +1425,21 @@ static bool being_inventory_decode(const uint8_t *pos, const uint8_t *end,
     memset(inv_mods, 0, INQ_WORLD_MAX_INVENTORY * sizeof inv_mods[0]);
     if (end - pos < 5)
         return false;
+    uint32_t active_set = u32le(pos + 1u);
+    save->active_weapon_set = active_set <= 2u ? (uint8_t)active_set : 0u;
     pos += 5u;
     save->inventory_count = 0u;
     memset(save->equip, 0, sizeof save->equip);
     for (size_t slot = 0u; slot < 16u; ++slot) {
-        if (!add_classic_item(&pos, end, save, true, slot, equip_meta, inv_mods))
+        if (!add_classic_item(&pos, end, save, true, slot, -1, -1, equip_meta, inv_mods))
             return false;
+    }
+    for (size_t hand = 0; hand < 2u; ++hand) {
+        size_t slot = INQ_EQUIP_WEAPON + hand;
+        memcpy(save->weapon_set_equip[save->active_weapon_set][hand], save->equip[slot],
+               sizeof save->equip[slot]);
+        save->weapon_set_dur[save->active_weapon_set][hand] = equip_meta[slot].cur_dur;
+        save->weapon_set_max_dur[save->active_weapon_set][hand] = equip_meta[slot].max_dur;
     }
     if (end - pos < QUICKBAR_SIZE + 4)
         return false;
@@ -1439,8 +1452,12 @@ static bool being_inventory_decode(const uint8_t *pos, const uint8_t *end,
     for (uint32_t i = 0u; i < count; ++i) {
         if (end - pos < 8)
             return false;
+        uint32_t gx = u32le(pos), gy = u32le(pos + 4u);
+        bool valid_cell = gx < 8u && gy < 11u;
         pos += 8u;
-        if (!add_classic_item(&pos, end, save, false, 0u, NULL, inv_mods))
+        if (!add_classic_item(&pos, end, save, false, 0u,
+                              valid_cell ? (int8_t)gx : -1, valid_cell ? (int8_t)gy : -1,
+                              NULL, inv_mods))
             return false;
     }
     return true;
@@ -1614,7 +1631,7 @@ static void being_inventory_encode(const struct inq_world_save *save,
     bytes_le(out, 0u, 4u);
     size_t start = out->len;
     bytes_le(out, 0u, 1u);
-    bytes_le(out, 1u, 4u);
+    bytes_le(out, save->active_weapon_set, 4u);
     for (size_t slot = 0u; slot < 16u; ++slot) {
         enum inq_equip_slot equip = classic_equip_slot(slot);
         if (equip != INQ_EQUIP_COUNT && equip_encode_slots[equip] == slot &&
@@ -1629,6 +1646,21 @@ static void being_inventory_encode(const struct inq_world_save *save,
     size_t count_offset = out->len;
     bytes_le(out, 0u, 4u);
     uint32_t k = 0u;
+    bool used[88] = {false};
+    int32_t placed_cells[INQ_WORLD_MAX_INVENTORY];
+    for (size_t i = 0u; i < save->inventory_count; ++i) {
+        const struct inq_world_inv_item *item = &save->inventory[i];
+        placed_cells[i] = -1;
+        if (item->item_id[0] && item->bag_x >= 0 && item->bag_x < 8 &&
+            item->bag_y >= 0 && item->bag_y < 11) {
+            int32_t cell = item->bag_y * 8 + item->bag_x;
+            if (!used[cell]) {
+                used[cell] = true;
+                placed_cells[i] = cell;
+            }
+        }
+    }
+    size_t cursor = 0u;
     for (size_t i = 0u; i < save->inventory_count; ++i) {
         const struct inq_world_inv_item *item = &save->inventory[i];
         if (!item->item_id[0])
@@ -1650,8 +1682,21 @@ static void being_inventory_encode(const struct inq_world_save *save,
                 dur = unid_dur + (index < unid_rem);
             else if (!unidentified && index < worn_id)
                 dur = item->durability + (index < item->durability_rem);
-            bytes_le(out, k % 8u, 4u);
-            bytes_le(out, k / 8u, 4u);
+            uint32_t cell;
+            if (j == 0u && placed_cells[i] >= 0) {
+                cell = (uint32_t)placed_cells[i];
+            } else {
+                while (cursor < 88u && used[cursor])
+                    ++cursor;
+                if (cursor >= 88u) {
+                    out->failed = true;
+                    return;
+                }
+                cell = (uint32_t)cursor;
+                used[cursor++] = true;
+            }
+            bytes_le(out, cell % 8u, 4u);
+            bytes_le(out, cell / 8u, 4u);
             write_classic_item(out, item->item_id, dur, item->max_durability,
                                unidentified ? 0x08u : 0x18u, &inv_mods[i]);
         }
@@ -2284,6 +2329,20 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
         !inq_world_valid_player_name(save->player_name, sizeof save->player_name))
         return false;
 
+    for (size_t s = 0u; s < 3u; ++s) {
+        if (s == save->active_weapon_set)
+            continue;
+        for (size_t h = 0u; h < 2u; ++h) {
+            if (save->weapon_set_equip[s][h][0] || save->weapon_set_dur[s][h] ||
+                save->weapon_set_max_dur[s][h])
+                return false;
+        }
+    }
+    for (size_t i = 0u; i < 5u; ++i) {
+        if (save->quick_belt[i][0])
+            return false;
+    }
+
     int32_t drv_hp, drv_sta, drv_mana;
     classic_derived_max_vitals((enum inq_player_class)save->player_class, save->level,
                                save->str, save->dex, save->con, save->intel,
@@ -2304,13 +2363,18 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
     for (size_t i = 0u; i < save->inventory_count; ++i) {
         const struct inq_world_inv_item *item = &save->inventory[i];
         if (!item->item_id[0] || !memchr(item->item_id, 0, sizeof item->item_id) ||
-            item->count == 0u || item->count > BACKPACK_MAX - total_bp ||
+            item->count == 0u || item->count > 88u - total_bp ||
             item->max_durability < 0 || item->unidentified_count > item->count ||
             item->worn_count > item->count || item->worn_unid_count > item->worn_count ||
             (item->max_durability == 0 && item->worn_count > 0u))
             return false;
         for (size_t j = 0u; j < i; ++j) {
             if (ascii_ieq(item->item_id, save->inventory[j].item_id))
+                return false;
+            if (item->bag_x >= 0 && item->bag_x < 8 &&
+                item->bag_y >= 0 && item->bag_y < 11 &&
+                item->bag_x == save->inventory[j].bag_x &&
+                item->bag_y == save->inventory[j].bag_y)
                 return false;
         }
 

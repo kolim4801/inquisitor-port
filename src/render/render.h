@@ -91,6 +91,7 @@ struct inq_scene {
     uint32_t count;
     uint32_t overflow_count;
     bool use_lightmap;
+    bool lightmap_warm_tint;
     uint8_t lightmap_ambient;
     bool has_player_light;
     int32_t player_light_x;

@@ -34,6 +34,42 @@ static void text(struct inq_scene *s, int x, int y, const char *p, struct inq_rg
 }
 static bool hit(struct inq_rect_i32 r,int x,int y)
 { return x>=r.x && y>=r.y && (int64_t)x<(int64_t)r.x+r.w && (int64_t)y<(int64_t)r.y+r.h; }
+static struct inq_rect_i32 belt_rect(uint32_t vh,int i)
+{ return (struct inq_rect_i32){10+i*28,(int32_t)(vh?vh:600)-134,26,22}; }
+static struct inq_rect_i32 weapon_rect(uint32_t vh,int i)
+{ return (struct inq_rect_i32){150+i*24,(int32_t)(vh?vh:600)-134,22,22}; }
+int32_t inq_hud_qol_hit_quick_belt(uint32_t vw,uint32_t vh,int32_t x,int32_t y)
+{ (void)vw; for(int i=0;i<5;++i) if(hit(belt_rect(vh,i),x,y)) return i; return -1; }
+int32_t inq_hud_qol_hit_weapon_set(uint32_t vw,uint32_t vh,int32_t x,int32_t y)
+{ (void)vw; for(int i=0;i<3;++i) if(hit(weapon_rect(vh,i),x,y)) return i; return -1; }
+static void belt_strip(struct inq_scene *s,const struct inq_world *w,uint32_t vh,bool weapons)
+{
+    static const char *const fallback[3] = {"LektvarZivota", "LektvarMany", "LektvarStaminy"};
+    const struct inq_rgba8 gold={210,175,90,240}, dark={20,17,22,220}, white={245,245,240,255};
+    for(int i=0;i<5;++i) {
+        struct inq_rect_i32 r=belt_rect(vh,i); char label[16];
+        rect(s,60,r.x,r.y,r.w,r.h,gold); rect(s,61,r.x+1,r.y+1,r.w-2,r.h-2,dark);
+        snprintf(label,sizeof label,"%d",i+1); text(s,r.x+2,r.y+2,label,gold);
+        const char *item_id=w->quick_belt[i][0]?w->quick_belt[i]:(i<3?fallback[i]:"");
+        if(item_id[0]) {
+            uint64_t count=0;
+            for(size_t j=0;j<w->inventory_count && j<INQ_WORLD_MAX_INVENTORY;++j)
+                if(strcmp(w->inventory[j].item_id,item_id)==0) count+=w->inventory[j].count;
+            const struct inq_item_def *def=w->has_itm_db?inq_itm_find(&w->itm_db,item_id):NULL;
+            if(def && def->type==3) {
+                int p=def->potion_type; label[0]=p==1?'B':p==2?'G':'R'; label[1]='\0';
+                text(s,r.x+10,r.y+2,label,p==1?(struct inq_rgba8){80,140,255,255}:p==2?(struct inq_rgba8){80,220,100,255}:(struct inq_rgba8){240,75,75,255});
+            } else { snprintf(label,sizeof label,"%.2s",item_id); text(s,r.x+10,r.y+2,label,white); }
+            snprintf(label,sizeof label,"%llu",(unsigned long long)(count>999?999:count));
+            text(s,r.x+2,r.y+12,label,white);
+        }
+    }
+    if(weapons) for(int i=0;i<3;++i) {
+        struct inq_rect_i32 r=weapon_rect(vh,i); char label[3]={'W',(char)('1'+i),'\0'};
+        rect(s,60,r.x,r.y,r.w,r.h,i==w->active_weapon_set?gold:white);
+        rect(s,61,r.x+1,r.y+1,r.w-2,r.h-2,dark); text(s,r.x+5,r.y+7,label,i==w->active_weapon_set?gold:white);
+    }
+}
 static struct inq_rect_i32 sort_rect(uint32_t vw,uint32_t vh)
 { (void)vh; return (struct inq_rect_i32){(int32_t)vw/2+40,30,44,16}; }
 bool inq_hud_qol_hit_inv_sort(uint32_t vw,uint32_t vh,int32_t x,int32_t y)
@@ -104,6 +140,7 @@ void inq_hud_qol_render(struct inq_scene *s,const struct inq_world *w,uint32_t v
     const struct inq_rgba8 gold={210,175,90,240}, dark={20,17,22,220}, white={245,245,240,255};
     int cx,cy; inq_world_render_cam(w,&cx,&cy);
     if(screen==1) {
+        belt_strip(s,w,vh,false);
         struct inq_rect_i32 r=sort_rect(vw,vh); rect(s,60,r.x,r.y,r.w,r.h,gold); rect(s,61,r.x+1,r.y+1,r.w-2,r.h-2,dark); text(s,r.x+10,r.y+4,"SORT",white);
         int32_t i=inq_world_inv_row_at(w,vw,vh,0,mx,my);
         if(w->has_itm_db && w->itm_db.items && i>=0 && (size_t)i<w->inventory_count && (size_t)i<INQ_WORLD_MAX_INVENTORY) {
@@ -130,6 +167,7 @@ void inq_hud_qol_render(struct inq_scene *s,const struct inq_world *w,uint32_t v
         return;
     }
     if(screen!=0) return;
+    if(o->floating_combat_text || o->combat_feedback_fx) belt_strip(s,w,vh,true);
     if(o->floating_combat_text) for(size_t i=0;i<INQ_FLOAT_TEXT_MAX;++i) {
         const struct inq_float_text *t=&w->float_texts[i]; if(!t->active||t->max_s<=0||t->age_s>=t->max_s) continue;
         static const struct inq_rgba8 colors[]={{255,255,255,255},{255,215,55,255},{235,55,65,255},{160,160,160,255},{40,230,130,255},{80,225,255,255},{255,185,55,255},{165,245,130,255}};

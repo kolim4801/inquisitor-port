@@ -341,7 +341,10 @@ static bool build_v1_from_v2(const uint8_t *v2_buf, size_t v2_len,
 {
     if (!v2_buf || !out_buf || !out_len || v2_len < HEADER_BYTES + PREFIX_BYTES + 10u * 64u)
         return false;
-    size_t tail_len = v2_len - (HEADER_BYTES + PREFIX_BYTES + 10u * 64u);
+    const size_t trailer = 1u + 3u * 2u * (64u + 4u + 4u) + 5u * 64u + INVENTORY_COUNT * 2u;
+    if (v2_len < HEADER_BYTES + PREFIX_BYTES + 10u * 64u + trailer)
+        return false;
+    size_t tail_len = v2_len - (HEADER_BYTES + PREFIX_BYTES + 10u * 64u) - trailer;
     size_t v1_len = HEADER_BYTES + PREFIX_BYTES_V1 + 9u * 64u + tail_len;
     uint8_t *v1_buf = malloc(v1_len);
     if (!v1_buf)
@@ -383,24 +386,68 @@ static int test_memory_codec(void)
 
     CHECK(inq_world_save_capture(source, &save));
     strcpy(save.equip[INQ_EQUIP_RING2], "SecondRing");
+    strcpy(save.equip[INQ_EQUIP_WEAPON], "Sword");
+    strcpy(save.equip[INQ_EQUIP_SHIELD], "Shield");
+    save.active_weapon_set = 2u;
+    for (size_t i = 0; i < 3u; ++i)
+        for (size_t j = 0; j < 2u; ++j) {
+            snprintf(save.weapon_set_equip[i][j], 64u, "set%zuhand%zu", i, j);
+            save.weapon_set_dur[i][j] = (int32_t)(i * 2u + j + 1u);
+            save.weapon_set_max_dur[i][j] = 20;
+        }
+    for (size_t i = 0; i < 5u; ++i)
+        snprintf(save.quick_belt[i], 64u, "belt%zu", i);
+    save.inventory[0].bag_x = 7;
+    save.inventory[0].bag_y = 10;
     CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
     CHECK(rejects_invalid_npc_ranges(&save));
     CHECK(inq_world_save_decode(buf, len, slot.mode, &decoded, &meta));
     CHECK(strcmp(decoded.equip[INQ_EQUIP_RING2], "SecondRing") == 0);
+    CHECK(decoded.active_weapon_set == 2u &&
+          memcmp(decoded.weapon_set_equip, save.weapon_set_equip, sizeof save.weapon_set_equip) == 0 &&
+          memcmp(decoded.weapon_set_dur, save.weapon_set_dur, sizeof save.weapon_set_dur) == 0 &&
+          memcmp(decoded.weapon_set_max_dur, save.weapon_set_max_dur, sizeof save.weapon_set_max_dur) == 0 &&
+          memcmp(decoded.quick_belt, save.quick_belt, sizeof save.quick_belt) == 0 &&
+          decoded.inventory[0].bag_x == 7 && decoded.inventory[0].bag_y == 10);
     {
+        const size_t trailer = 1u + 3u * 2u * (64u + 4u + 4u) + 5u * 64u + save.inventory_count * 2u;
+        size_t v3_len = len - trailer;
+        uint8_t *v3 = malloc(v3_len);
+        CHECK(v3);
+        memcpy(v3, buf, v3_len);
+        put_le(v3 + VERSION_OFFSET, 3u, 4u);
+        put_le(v3 + PAYLOAD_OFFSET, v3_len - HEADER_BYTES, 8u);
+        refresh_hash(v3, v3_len);
+        bool ok = inq_world_save_decode(v3, v3_len, slot.mode, &v1_dec, &v1_meta);
+        free(v3);
+        CHECK(ok && v1_dec.active_weapon_set == 0u);
+        CHECK(strcmp(v1_dec.weapon_set_equip[0][0], v1_dec.equip[INQ_EQUIP_WEAPON]) == 0 &&
+              strcmp(v1_dec.weapon_set_equip[0][1], v1_dec.equip[INQ_EQUIP_SHIELD]) == 0);
+        for (size_t i = 0; i < 5u; ++i)
+            CHECK(v1_dec.quick_belt[i][0] == '\0');
+        CHECK(v1_dec.inventory[0].bag_x == -1 && v1_dec.inventory[0].bag_y == -1);
+        inq_world_save_free(&v1_dec);
         const size_t ring2_offset = HEADER_BYTES + PREFIX_BYTES + 9u * 64u;
-        uint8_t *legacy = malloc(len - 64u);
+        uint8_t *legacy = malloc(v3_len - 64u);
         CHECK(legacy);
         memcpy(legacy, buf, ring2_offset);
-        memcpy(legacy + ring2_offset, buf + ring2_offset + 64u, len - ring2_offset - 64u);
+        memcpy(legacy + ring2_offset, buf + ring2_offset + 64u, v3_len - ring2_offset - 64u);
         put_le(legacy + VERSION_OFFSET, 2u, 4u);
-        put_le(legacy + PAYLOAD_OFFSET, len - 64u - HEADER_BYTES, 8u);
-        refresh_hash(legacy, len - 64u);
-        bool ok = inq_world_save_decode(legacy, len - 64u, slot.mode, &v1_dec, &v1_meta);
+        put_le(legacy + PAYLOAD_OFFSET, v3_len - 64u - HEADER_BYTES, 8u);
+        refresh_hash(legacy, v3_len - 64u);
+        ok = inq_world_save_decode(legacy, v3_len - 64u, slot.mode, &v1_dec, &v1_meta);
         free(legacy);
         CHECK(ok && v1_dec.equip[INQ_EQUIP_RING2][0] == '\0');
         inq_world_save_free(&v1_dec);
     }
+    memcpy(save.equip, source->equip, sizeof save.equip);
+    save.active_weapon_set = source->active_weapon_set;
+    memcpy(save.weapon_set_equip, source->weapon_set_equip, sizeof save.weapon_set_equip);
+    memcpy(save.weapon_set_dur, source->weapon_set_dur, sizeof save.weapon_set_dur);
+    memcpy(save.weapon_set_max_dur, source->weapon_set_max_dur, sizeof save.weapon_set_max_dur);
+    memcpy(save.quick_belt, source->quick_belt, sizeof save.quick_belt);
+    save.inventory[0].bag_x = source->inventory[0].bag_x;
+    save.inventory[0].bag_y = source->inventory[0].bag_y;
     save.equip[INQ_EQUIP_RING2][0] = '\0';
     free(buf);
     buf = NULL;

@@ -30,6 +30,7 @@
   5. *Uber Inquisition Trials*, with Sealed Indictments and multi-boss Pinnacle Trials.
   6. Cross-class Shared Stash, Holy Grail Codex, a `/players 1..8` scaling knob, Hardcore *Iron Inquisitor* with Hall of Martyrs, Prestige Ranks, and deterministic shareable seeds (`seed=0x...`).
 - **D-003e** — Binding, owner-approved 2026-12-16: JA2-matching display styles Linear, Sharp Pixel, Integer Sharp, Hyllian xBR Lv2 No Blend, CRT Scanlines, and Curved CRT monitor curvature; Aspect Fit and Stretch Fill; fitted gothic 4:3 side borders with ergonomic zero-duplicate touch controls; and a public open-source GitHub release at `kolim4801/inquisitor-port`.
+- **D-003f** — Binding, owner-approved 2026-12-25: HD Sharp-Bilinear+CAS display filter and Enhanced Graphics atmosphere/lighting mode, enabled by default in interactive sessions with a Classic 1:1 override and explicit headless opt-in.
 
 ## D-009 addendum
 

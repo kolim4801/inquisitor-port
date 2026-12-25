@@ -877,6 +877,7 @@ void inq_fe_options_defaults(struct inq_fe_options *out)
         *out = (struct inq_fe_options){
             .width = 800, .height = 600, .fullscreen = true,
             .display_filter = INQ_FILTER_LINEAR, .crt_scanlines = false,
+            .enhanced_gfx = true,
             .curved_screen = false, .stretch_fill = false, .borders = INQ_BORDERS_TOUCH,
             .camera_lookahead = false, .floating_combat_text = true,
             .combat_feedback_fx = true, .loot_labels = false, .corner_minimap = false,
@@ -901,7 +902,7 @@ void inq_frontend_set_options(struct inq_frontend *fe, const struct inq_fe_optio
         fe->options.width = 800;
         fe->options.height = 600;
     }
-    if ((unsigned int)fe->options.display_filter > INQ_FILTER_XBR)
+    if ((unsigned int)fe->options.display_filter > INQ_FILTER_HD)
         fe->options.display_filter = INQ_FILTER_LINEAR;
     if ((unsigned int)fe->options.borders > INQ_BORDERS_OFF)
         fe->options.borders = INQ_BORDERS_TOUCH;
@@ -1193,6 +1194,7 @@ static void hash_options(struct inq_hash64 *hash, const struct inq_fe_options *o
     inq_hash64_u32_le(hash, opts->height);
     inq_hash64_u32_le(hash, opts->fullscreen);
     inq_hash64_u32_le(hash, opts->display_filter);
+    inq_hash64_u32_le(hash, opts->enhanced_gfx);
     inq_hash64_u32_le(hash, opts->crt_scanlines);
     inq_hash64_u32_le(hash, opts->curved_screen);
     inq_hash64_u32_le(hash, opts->stretch_fill);
@@ -1676,7 +1678,10 @@ static void activate_video_row(struct inq_frontend *fe, int32_t direction)
         switch (fe->opt_selected - video_resolution_fullscreen_count(fe)) {
         case FE_OPT_VIDEO_FILTER:
             draft->display_filter = (draft->display_filter +
-                (direction < 0 ? INQ_FILTER_XBR : 1)) % (INQ_FILTER_XBR + 1);
+                (direction < 0 ? INQ_FILTER_HD : 1)) % (INQ_FILTER_HD + 1);
+            break;
+        case FE_OPT_VIDEO_ENHANCED_GFX:
+            draft->enhanced_gfx = !draft->enhanced_gfx;
             break;
         case FE_OPT_VIDEO_SCANLINES:
             draft->crt_scanlines = !draft->crt_scanlines;
@@ -1764,6 +1769,7 @@ static void activate_options_sub_ctrl(struct inq_frontend *fe, int32_t ctrl,
             fe->opt_draft.height = defs.height;
             fe->opt_draft.fullscreen = defs.fullscreen;
             fe->opt_draft.display_filter = defs.display_filter;
+            fe->opt_draft.enhanced_gfx = defs.enhanced_gfx;
             fe->opt_draft.crt_scanlines = defs.crt_scanlines;
             fe->opt_draft.curved_screen = defs.curved_screen;
             fe->opt_draft.stretch_fill = defs.stretch_fill;

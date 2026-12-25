@@ -3944,6 +3944,32 @@ static int test_xbr_cpu_and_side_borders(void)
     return 0;
 }
 
+static int test_warm_lightmap(void)
+{
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    CHECK(scene != NULL && inq_sw_fb_create(&fb, 4u, 4u));
+    inq_scene_init(scene, (struct inq_rgba8){ 255u, 255u, 255u, 255u });
+    inq_scene_set_lightmap(scene, 64u, false, 0, 0, 0, 0u);
+    CHECK(inq_sw_fb_render_scene(&fb, scene));
+    uint8_t gray[4];
+    memcpy(gray, fb.rgba, sizeof gray);
+    CHECK(gray[0] == gray[1] && gray[1] == gray[2]);
+    scene->lightmap_warm_tint = true;
+    CHECK(inq_sw_fb_render_scene(&fb, scene));
+    CHECK(memcmp(gray, fb.rgba, sizeof gray) != 0 && fb.rgba[2] > fb.rgba[0]);
+    inq_scene_set_lightmap(scene, 210u, false, 0, 0, 0, 0u);
+    scene->lightmap_warm_tint = false;
+    CHECK(inq_sw_fb_render_scene(&fb, scene));
+    memcpy(gray, fb.rgba, sizeof gray);
+    scene->lightmap_warm_tint = true;
+    CHECK(inq_sw_fb_render_scene(&fb, scene));
+    CHECK(memcmp(gray, fb.rgba, sizeof gray) != 0 && fb.rgba[0] > fb.rgba[2]);
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    return 0;
+}
+
 static int test_render_digest_invariance_and_dump_presented(void)
 {
     struct inq_scene *scene = calloc(1u, sizeof *scene);
@@ -3953,7 +3979,7 @@ static int test_render_digest_invariance_and_dump_presented(void)
     struct inq_renderer *ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 800u, 600u);
     CHECK(ren != NULL && inq_renderer_present(ren, scene));
     uint64_t baseline_digest = inq_renderer_last_digest(ren);
-    const enum inq_display_filter filters[] = { INQ_FILTER_LINEAR, INQ_FILTER_SHARP, INQ_FILTER_INTEGER, INQ_FILTER_XBR };
+    const enum inq_display_filter filters[] = { INQ_FILTER_LINEAR, INQ_FILTER_SHARP, INQ_FILTER_INTEGER, INQ_FILTER_XBR, INQ_FILTER_HD };
     const enum inq_border_mode borders[] = { INQ_BORDERS_TOUCH, INQ_BORDERS_ART, INQ_BORDERS_OFF };
     struct inq_display_opts opts;
     inq_renderer_get_display_opts(ren, &opts);
@@ -4516,6 +4542,7 @@ int main(void)
     CHECK(test_l503_modal_visual_fixes() == 0);
     CHECK(test_npc_combat_flyer_and_pill_layout() == 0);
     CHECK(test_v3_render_quad_blend_lightmap() == 0);
+    CHECK(test_warm_lightmap() == 0);
     uint64_t render_digest = 0u;
     CHECK(test_smoothness_render_paths() == 0);
     CHECK(test_wave3_subpixel_fx_and_present_paths() == 0);

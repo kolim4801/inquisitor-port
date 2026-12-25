@@ -811,7 +811,7 @@ int main(void)
     char err[128];
     inq_settings_defaults(&cfg);
     CHECK(cfg.width == 800u && cfg.height == 600u && cfg.fullscreen && cfg.lang == INQ_LANG_EN);
-    CHECK(cfg.vsync && cfg.smooth_camera);
+    CHECK(cfg.vsync && cfg.smooth_camera && cfg.enhanced_gfx);
     CHECK(cfg.display_filter == INQ_FILTER_LINEAR && !cfg.crt_scanlines &&
           !cfg.curved_screen && !cfg.stretch_fill && cfg.borders == INQ_BORDERS_TOUCH);
     CHECK(cfg.master_volume == 80u && cfg.music_volume == 70u && cfg.sfx_volume == 80u);
@@ -821,6 +821,7 @@ int main(void)
 
     static const char legacy_ini[] = "[audio]\nmaster_volume=80\nmusic_volume=70\nsfx_volume=80\n";
     CHECK(inq_settings_parse_buf(legacy_ini, sizeof legacy_ini - 1u, &cfg, err, sizeof err));
+    CHECK(cfg.enhanced_gfx);
     CHECK(cfg.ambient_volume == 100u && cfg.ambient_ogg_volume == 100u &&
           cfg.player_volume == 100u && cfg.npc_volume == 100u &&
           cfg.other_volume == 100u && cfg.ui_volume == 100u);
@@ -858,6 +859,7 @@ int main(void)
     changed.renderer = INQ_RENDER_SOFTWARE;
     changed.master_volume = 10u;
     changed.ui_volume = 20u;
+    changed.enhanced_gfx = false;
     changed.music_volume = 30u;
     inq_settings_merge_fields(&disk_cfg, &changed,
                               INQ_SETTINGS_FIELD_WIDTH | INQ_SETTINGS_FIELD_HEIGHT);
@@ -865,12 +867,14 @@ int main(void)
     CHECK(disk_cfg.fullscreen && disk_cfg.lang == INQ_LANG_FR &&
           disk_cfg.renderer == INQ_RENDER_GLES2);
     CHECK(disk_cfg.master_volume == 44u && disk_cfg.ui_volume == 77u);
+    CHECK(disk_cfg.enhanced_gfx);
 
     changed.width = cfg.width;
     changed.height = cfg.height;
     inq_settings_merge_fields(&disk_cfg, &changed,
-                              INQ_SETTINGS_FIELD_MASTER_VOL | INQ_SETTINGS_FIELD_UI_VOL);
-    CHECK(disk_cfg.master_volume == 10u && disk_cfg.ui_volume == 20u);
+                              INQ_SETTINGS_FIELD_MASTER_VOL | INQ_SETTINGS_FIELD_UI_VOL |
+                              INQ_SETTINGS_FIELD_ENHANCED_GFX);
+    CHECK(disk_cfg.master_volume == 10u && disk_cfg.ui_volume == 20u && !disk_cfg.enhanced_gfx);
     CHECK(disk_cfg.width == 1920u && disk_cfg.height == 1080u &&
           disk_cfg.fullscreen && disk_cfg.lang == INQ_LANG_FR &&
           disk_cfg.renderer == INQ_RENDER_GLES2 && disk_cfg.music_volume == 40u);
@@ -911,7 +915,8 @@ int main(void)
           patched_cfg.music_volume == 50u);
 
     changed = cfg;
-    changed.display_filter = INQ_FILTER_XBR;
+    changed.display_filter = INQ_FILTER_HD;
+    changed.enhanced_gfx = false;
     changed.crt_scanlines = true;
     changed.curved_screen = true;
     changed.stretch_fill = true;
@@ -920,7 +925,8 @@ int main(void)
     changed.smooth_camera = false;
     changed.width = 1920u;
     CHECK(inq_settings_patch_buf(ini_ok, strlen(ini_ok), &changed,
-                                 INQ_SETTINGS_FIELD_DISPLAY_FILTER | INQ_SETTINGS_FIELD_CRT_SCANLINES |
+                                 INQ_SETTINGS_FIELD_DISPLAY_FILTER | INQ_SETTINGS_FIELD_ENHANCED_GFX |
+                                 INQ_SETTINGS_FIELD_CRT_SCANLINES |
                                  INQ_SETTINGS_FIELD_CURVED_SCREEN | INQ_SETTINGS_FIELD_STRETCH_FILL |
                                  INQ_SETTINGS_FIELD_BORDERS | INQ_SETTINGS_FIELD_VSYNC |
                                  INQ_SETTINGS_FIELD_SMOOTH_CAMERA, patched_ini, sizeof patched_ini,
@@ -934,10 +940,12 @@ int main(void)
           patched_cfg.ambient_ogg_volume == cfg.ambient_ogg_volume &&
           patched_cfg.player_volume == cfg.player_volume && patched_cfg.npc_volume == cfg.npc_volume &&
           patched_cfg.other_volume == cfg.other_volume && patched_cfg.ui_volume == cfg.ui_volume &&
-          patched_cfg.display_filter == INQ_FILTER_XBR && patched_cfg.crt_scanlines &&
+          patched_cfg.display_filter == INQ_FILTER_HD && !patched_cfg.enhanced_gfx &&
+          patched_cfg.crt_scanlines &&
           patched_cfg.curved_screen && patched_cfg.stretch_fill && patched_cfg.borders == INQ_BORDERS_ART &&
           !patched_cfg.vsync && !patched_cfg.smooth_camera);
-    cfg.display_filter = INQ_FILTER_XBR;
+    cfg.display_filter = INQ_FILTER_HD;
+    cfg.enhanced_gfx = false;
     cfg.crt_scanlines = true;
     cfg.curved_screen = true;
     cfg.stretch_fill = true;
@@ -961,7 +969,8 @@ int main(void)
           roundtrip.ambient_ogg_volume == cfg.ambient_ogg_volume &&
           roundtrip.player_volume == cfg.player_volume && roundtrip.npc_volume == cfg.npc_volume &&
           roundtrip.other_volume == cfg.other_volume && roundtrip.ui_volume == cfg.ui_volume &&
-          roundtrip.display_filter == INQ_FILTER_XBR && roundtrip.crt_scanlines &&
+          roundtrip.display_filter == INQ_FILTER_HD && !roundtrip.enhanced_gfx &&
+          roundtrip.crt_scanlines &&
           roundtrip.curved_screen && roundtrip.stretch_fill && roundtrip.borders == INQ_BORDERS_ART &&
           roundtrip.vsync == cfg.vsync && roundtrip.smooth_camera == cfg.smooth_camera);
     memset(small, 'x', sizeof small);
