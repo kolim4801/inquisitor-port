@@ -40,6 +40,8 @@
 
 The VIM1S console OS boots an always-on kiosk Wayland session, `/sbin/vim1s-session`, which holds DRM master. Wayland/Panfrost GLES2 is its supported production presentation path.
 
+`v0.2.3` adds the second ring slot (`INQ_EQUIP_RING2`), V3 `.inqs` saves with V1/V2 compatibility, and `FMT-8` Classic slot 2. Verified bit-exact measurements: `RENDER_DIGEST=0x530fb1027def8ac2`, VIM1S `render_digest=0xce0f16eaf5053341`; CPU quad rasterizer VIM1S `57.57 ms -> 24.54 ms` / `16.6 -> 36.8 FPS` and x86_64 `5.87 ms -> 2.89 ms` / `161.2 -> 313.6 FPS`. Live VIM1S GLES2 produced `linear` 95 fr and `sharp+curved+art` 109 fr per 90 ticks. xBR improvements include a direct GPU pass, low-register shader, and CPU cardinal-luma early-out.
+
 Physical VIM1S `v0.2.1` observations (`OWN-4` / `OWN-5`):
 
 - All five real WMV cutscenes in `01_video.dat` were decoded and verified via `test_video` in `4 s`: `movie00.wmv` (960x600, synced 44.1 kHz stereo audio), `movie01.wmv`, `movie02.wmv`, `movie02a.wmv`, and `movie03.wmv`.

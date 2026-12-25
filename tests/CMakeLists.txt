@@ -170,7 +170,7 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME cli_version COMMAND ${CMAKE_COMMAND}
         -DEXPECTED_RC=0
         -DSTREAM=STDOUT
-        "-DEXPECT_REGEX=^inquisitorport 0\\.2\\.2$"
+        "-DEXPECT_REGEX=^inquisitorport 0\\.2\\.3$"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --version)
     add_test(NAME cli_usage_error COMMAND ${CMAKE_COMMAND}

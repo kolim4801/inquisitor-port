@@ -2,10 +2,11 @@
 
 Baseline 2026-11-26
 
-## v0.2.2 Status
+## v0.2.3 Status
 
 - **Complete — v0.2.1 Release:** always-fullscreen default (`fullscreen=true`, `--fullscreen`, `--window <WxH>`), proportionally scaled GL/CPU presented-frame dumps, stateless Linux no-udev SDL wait handling, and strict `CMAKE_SYSROOT` mode in `cmake/toolchain-aarch64-gnu.cmake`.
 - **Complete — v0.2.2:** OWN-3 CZ/FR/ES installers, manifests, localized overlays and media verified; all L0–L6 gates are complete. See `docs/formats/release-audit.md`.
+- **Complete — v0.2.3:** `INQ_EQUIP_RING2` adds a second ring slot with paperdoll `#l_#2_mapchar_ring2_ia`, V3 `.inqs` saves with V1/V2 compatibility, and `FMT-8` Classic slot 2. The bit-exact CPU quad rasterizer is 2.35× faster on VIM1S (57.57 ms → 24.54 ms; 16.6 → 36.8 FPS) and improves x86_64 from 5.87 ms → 2.89 ms (161.2 → 313.6 FPS); xBR gains a direct live GPU pass, low-register shader, and CPU cardinal-luma early-out.
 
 - **Complete — Display Styles:** `Linear`, `Sharp`, `Integer`, Hyllian `xbr-lv2-noblend` GPU and CPU, `CRT` scanlines, `Curved` (0.031 screen curvature and pointer uncurving), and `Stretch`. Fitted Gothic 4:3 Side Borders offer `Touch`, `Art`, and `Off`, with a lower-left compass stick and strictly zero duplicate HUD buttons.
 - **Complete — Performance Optimization:** deterministic 4-core `band_pool` rasterizer, exact `div255_round` arithmetic, ARM64 NEON lightmap and four NEON sprite blitters (`Alpha`, `Colorkey`, `Shadow`, `Premul`), and zero-stall Panfrost `gl_present.c`.
@@ -125,4 +126,4 @@ Baseline 2026-11-26
 
 ## Next Dispatch
 
-Release `v0.2.2`; all L0–L6 gates are complete.
+Release v0.2.3; all L0–L6 gates are complete.
