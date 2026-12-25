@@ -2069,7 +2069,46 @@ static int test_hub_primary_keys(void)
     CHECK(!inq_eternal_hub_key(&ui, w, &st, &vault, &rt, INQ_HUB_KEY_CONFIRM, &close, &dirty));
     result = EXIT_SUCCESS;
 cleanup:
+    if (w) free(w->script_flags);
     free(w);
+    return result;
+}
+
+static int test_localized_unit_render(void)
+{
+    const enum inq_lang langs[] = {INQ_LANG_CZ, INQ_LANG_FR, INQ_LANG_ES};
+    const char *names[] = {"ěščřžýáíéůúďťň", "éèêëàâçîïôùûüœ", "áéíóúüñ¿¡"};
+    const enum inq_fe_screen screens[] = {
+        INQ_FE_MAIN, INQ_FE_DIFFICULTY, INQ_FE_SELECT_PLAYER, INQ_FE_ATTRIB,
+        INQ_FE_OPTIONS, INQ_FE_OPTIONS_VIDEO, INQ_FE_OPTIONS_AUDIO, INQ_FE_OPTIONS_CONTROLS
+    };
+    struct inq_frontend *fe = NULL;
+    struct inq_sw_fb fb = {0};
+    static struct inq_scene scene;
+    int result = EXIT_FAILURE;
+    CHECK(inq_sw_fb_create(&fb, WIDTH, HEIGHT));
+    for (size_t l = 0u; l < sizeof langs / sizeof langs[0]; ++l) {
+        fe = inq_frontend_create_lang(NULL, langs[l]);
+        CHECK(fe);
+        for (size_t i = 0u; i < sizeof screens / sizeof screens[0]; ++i) {
+            inq_frontend_open(fe, screens[i], false);
+            if (screens[i] == INQ_FE_ATTRIB) {
+                set_name(fe, names[l]);
+                CHECK(strcmp(fe->name_edit, names[l]) == 0);
+            }
+            inq_frontend_render(fe, &scene, WIDTH, HEIGHT, 0, 0);
+            inq_scene_sort(&scene);
+            CHECK(scene.count > 0u && scene.overflow_count == 0u &&
+                  inq_sw_fb_render_scene(&fb, &scene));
+            inq_frontend_end_frame(fe);
+        }
+        inq_frontend_destroy(fe);
+        fe = NULL;
+    }
+    result = EXIT_SUCCESS;
+cleanup:
+    inq_frontend_destroy(fe);
+    inq_sw_fb_destroy(&fb);
     return result;
 }
 
@@ -2081,7 +2120,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: %s [--unit-only | --mounted-only]\n", argv[0]);
         return EXIT_FAILURE;
     }
-    int result = test_hub_primary_keys();
+    int result = test_localized_unit_render();
+    if (result == EXIT_SUCCESS)
+        result = test_hub_primary_keys();
     if (result == EXIT_SUCCESS)
         result = test_unit_frontend();
     if (result == EXIT_SUCCESS)

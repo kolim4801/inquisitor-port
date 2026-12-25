@@ -1148,6 +1148,9 @@ struct classic_being_extra {
     int32_t skills[CLASSIC_SKILL_COUNT];
     int32_t alignment;
     bool has_alignment;
+    uint8_t quickbar[QUICKBAR_SIZE], spell_flags[80];
+    uint32_t stance;
+    bool has_stance;
 };
 
 static bool is_valid_classic_being_flag(const struct inq_world_script_var *flag)
@@ -1410,7 +1413,8 @@ static bool add_classic_item(const uint8_t **pos, const uint8_t *end,
 static bool being_inventory_decode(const uint8_t *pos, const uint8_t *end,
                                    struct inq_world_save *save,
                                    struct classic_equip_meta equip_meta[INQ_EQUIP_COUNT],
-                                   struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY])
+                                   struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY],
+                                   struct classic_being_extra *extra)
 {
     memset(equip_meta, 0, INQ_EQUIP_COUNT * sizeof equip_meta[0]);
     memset(inv_mods, 0, INQ_WORLD_MAX_INVENTORY * sizeof inv_mods[0]);
@@ -1425,6 +1429,7 @@ static bool being_inventory_decode(const uint8_t *pos, const uint8_t *end,
     }
     if (end - pos < QUICKBAR_SIZE + 4)
         return false;
+    memcpy(extra->quickbar, pos, QUICKBAR_SIZE);
     pos += QUICKBAR_SIZE;
     uint32_t count = u32le(pos);
     pos += 4u;
@@ -1483,6 +1488,7 @@ static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *
 
     const uint8_t *prof = nul + 2u;
     const uint8_t *pos = prof + PROFILE_SIZE;
+    memcpy(extra->spell_flags, prof + 0x90u, sizeof extra->spell_flags);
     int32_t *const stats[] = {&save->str, &save->dex, &save->con, &save->intel, &save->cha};
     for (size_t i = 0u; i < sizeof stats / sizeof stats[0]; ++i) {
         int32_t value = i32le(prof + 0x50u + i * 4u);
@@ -1550,7 +1556,10 @@ static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *
             return false;
         if (value)
             *value = i32le(pos);
-        else if (tag == 0x26u) {
+        else if (tag == 0x03u) {
+            extra->stance = u32le(pos);
+            extra->has_stance = true;
+        } else if (tag == 0x26u) {
             int32_t alignment = i32le(pos);
             extra->alignment = alignment < 0 ? 0 : (alignment > 100 ? 100 : alignment);
             extra->has_alignment = true;
@@ -1563,7 +1572,7 @@ static bool being_decode(const uint8_t *buf, size_t len, struct inq_world_save *
             save->player_x = i32le(pos + width - 8u);
             save->player_y = i32le(pos + width - 4u);
         } else if (tag == 0x22u &&
-                   !being_inventory_decode(pos, pos + width, save, equip_meta, inv_mods))
+                   !being_inventory_decode(pos, pos + width, save, equip_meta, inv_mods, extra))
             return false;
         pos += width;
     }
@@ -1596,6 +1605,7 @@ static void write_classic_item(struct bytes *b, const char *id, int32_t cur_dur,
 static void being_inventory_encode(const struct inq_world_save *save,
                                    const struct classic_equip_meta eq[INQ_EQUIP_COUNT],
                                    const struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY],
+                                   const uint8_t quickbar[QUICKBAR_SIZE],
                                    struct bytes *out)
 {
     bytes_le(out, 0x22u, 1u);
@@ -1614,7 +1624,7 @@ static void being_inventory_encode(const struct inq_world_save *save,
             write_classic_item(out, "", 0, 0, 0x18u, NULL);
     }
 
-    bytes_add(out, NULL, QUICKBAR_SIZE);
+    bytes_add(out, quickbar, QUICKBAR_SIZE);
     size_t count_offset = out->len;
     bytes_le(out, 0u, 4u);
     uint32_t k = 0u;
@@ -1655,6 +1665,8 @@ static void being_inventory_encode(const struct inq_world_save *save,
 static bool being_encode(const struct inq_world_save *save,
                          const struct classic_equip_meta eq[INQ_EQUIP_COUNT],
                          const struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY],
+                         const uint8_t quickbar[QUICKBAR_SIZE],
+                         const uint8_t spell_flags[80], uint32_t stance,
                          struct bytes *out)
 {
     if (!save || !out || save->player_class >= INQ_CLASS_COUNT ||
@@ -1679,6 +1691,7 @@ static bool being_encode(const struct inq_world_save *save,
     for (size_t i = 0u; i < sizeof stats / sizeof stats[0]; ++i)
         put_le(prof + 0x50u + i * 4u, stats[i], 4u);
     put_le(prof + 0x8cu, 1000u, 4u);
+    memcpy(prof + 0x90u, spell_flags, 80u);
     for (size_t s = 0u; s < CLASSIC_SKILL_COUNT; ++s) {
         const struct inq_world_script_var *skill = find_classic_script_var(
             save->script_flags, save->script_flag_count, "$skill", classic_being_skills[s].skill_key);
@@ -1720,8 +1733,8 @@ static bool being_encode(const struct inq_world_save *save,
     bytes_le(out, (uint32_t)save->player_x, 4u);
     bytes_le(out, (uint32_t)save->player_y, 4u);
     bytes_le(out, 0x03u, 1u);
-    bytes_le(out, 2u, 4u);
-    being_inventory_encode(save, eq, inv_mods, out);
+    bytes_le(out, stance, 4u);
+    being_inventory_encode(save, eq, inv_mods, quickbar, out);
     const struct inq_world_script_var *alignment = find_classic_script_var(
         save->script_flags, save->script_flag_count, "$player", "alignment");
     bytes_le(out, 0x26u, 1u);
@@ -1840,6 +1853,22 @@ static bool append_classic_being_flag(struct classic_xml_data *x, const char *sc
 static bool append_classic_being_flags(struct classic_xml_data *x,
                                        const struct classic_being_extra *extra)
 {
+    const uint8_t *blocks[] = {extra->quickbar, extra->spell_flags};
+    const size_t counts[] = {QUICKBAR_SIZE / 2u, 40u};
+    const char *scopes[] = {"$cl_qb", "$cl_sp"};
+    for (size_t b = 0u; b < 2u; ++b) {
+        for (size_t i = 0u; i < counts[b]; ++i) {
+            int32_t value = (int32_t)blocks[b][i * 2u] | (int32_t)blocks[b][i * 2u + 1u] << 8;
+            char name[32];
+            (void)snprintf(name, sizeof name, "%c%zu", b == 0u ? 'q' : 's', i);
+            if (value && !append_classic_script_var(x, scopes[b], name, value))
+                return false;
+        }
+    }
+    if (extra->has_stance && extra->stance != 2u &&
+        (extra->stance > INT32_MAX ||
+         !append_classic_script_var(x, "$cl_meta", "stance", (int32_t)extra->stance)))
+        return false;
     int32_t alignment = extra->has_alignment ? extra->alignment : CLASSIC_DEFAULT_ALIGNMENT;
     if (!append_classic_being_flag(x, "$player", "alignment", alignment))
         return false;
@@ -2153,6 +2182,44 @@ static bool parse_classic_item_mods(const struct inq_world_save *save,
     return true;
 }
 
+static bool parse_classic_binary_flags(const struct inq_world_save *save,
+                                       uint8_t quickbar[QUICKBAR_SIZE],
+                                       uint8_t spells[80], uint32_t *stance)
+{
+    bool seen_q[31] = {0}, seen_s[40] = {0}, seen_stance = false;
+    memset(quickbar, 0, QUICKBAR_SIZE);
+    memset(spells, 0, 80u);
+    *stance = 2u;
+    for (size_t i = 0u; i < save->script_flag_count; ++i) {
+        const struct inq_world_script_var *flag = &save->script_flags[i];
+        if (strcmp(flag->scope, "$cl_meta") == 0) {
+            if (seen_stance || strcmp(flag->name, "stance") != 0 || flag->value < 0)
+                return false;
+            seen_stance = true;
+            *stance = (uint32_t)flag->value;
+        } else if (strcmp(flag->scope, "$cl_qb") == 0 || strcmp(flag->scope, "$cl_sp") == 0) {
+            bool qb = strcmp(flag->scope, "$cl_qb") == 0;
+            size_t count = qb ? 31u : 40u;
+            bool *seen = qb ? seen_q : seen_s;
+            uint8_t *block = qb ? quickbar : spells;
+            if (flag->value < 0 || flag->value > 0xffff)
+                return false;
+            size_t k;
+            for (k = 0u; k < count; ++k) {
+                char name[8];
+                (void)snprintf(name, sizeof name, "%c%zu", qb ? 'q' : 's', k);
+                if (strcmp(flag->name, name) == 0)
+                    break;
+            }
+            if (k == count || seen[k])
+                return false;
+            seen[k] = true;
+            put_le(block + k * 2u, (uint32_t)flag->value, 2u);
+        }
+    }
+    return true;
+}
+
 static bool parse_classic_time_flags(const struct inq_world_save *save,
                                      uint64_t *out_mis, uint64_t *out_ai)
 {
@@ -2292,6 +2359,8 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
         size_t dummy_idx;
         if (flag->scope[0] && strcmp(flag->scope, "$eq_dur") != 0 &&
             strcmp(flag->scope, "$eq_max") != 0 && strcmp(flag->scope, "$cl_time") != 0 &&
+            strcmp(flag->scope, "$cl_qb") != 0 && strcmp(flag->scope, "$cl_sp") != 0 &&
+            strcmp(flag->scope, "$cl_meta") != 0 &&
             !parse_classic_mod_scope(flag->scope, &dummy_eq, &dummy_val, &dummy_idx) &&
             !classic_inv_meta_flag_matches(save, flag))
             return false;
@@ -2299,8 +2368,11 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
     struct classic_equip_meta eq[INQ_EQUIP_COUNT];
     struct classic_item_mods inv_mods[INQ_WORLD_MAX_INVENTORY];
     uint64_t mis_game_time, ai_act_time;
+    uint8_t quickbar[QUICKBAR_SIZE], spells[80];
+    uint32_t stance;
     if (!parse_classic_equip_meta(save, eq) || !parse_classic_item_mods(save, eq, inv_mods) ||
-        !parse_classic_time_flags(save, &mis_game_time, &ai_act_time))
+        !parse_classic_time_flags(save, &mis_game_time, &ai_act_time) ||
+        !parse_classic_binary_flags(save, quickbar, spells, &stance))
         return false;
 
     struct inq_classic_info info = {0};
@@ -2313,7 +2385,7 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
 
     struct bytes xml = {0}, being = {0}, dpk = {0};
     bool ok = xml_encode(save, mis_game_time, ai_act_time, &xml) &&
-              being_encode(save, eq, inv_mods, &being);
+              being_encode(save, eq, inv_mods, quickbar, spells, stance, &being);
     if (ok)
         drpk_write(&dpk, &xml, &being);
     free(xml.data);

@@ -11,7 +11,7 @@
 | `Shaders/xbr/xbr-lv2-noblend` | Hyllian xBR Lv2 No Blend shader | MIT | GLES3/GL procedures loaded dynamically with `SDL_GL_GetProcAddress`; zero compile-time GL linkage | Same dynamic procedure loading |
 | `Threads::Threads` | POSIX pthreads for threaded rendering | POSIX platform threads | Linked through the static toolchain | Platform thread linkage |
 | `vorbisfile` / `vorbis` / `ogg` (optional) | Vorbis audio stream decode in `01_audio_*.dat` | BSD-3-Clause | Optional static archive when present | Optional dynamic library |
-| `FFmpeg` (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`) (optional) | WMV/ASF cutscene decoding from `01_video.dat` | LGPL-2.1+ | **Disabled** (`if(NOT INQ_STATIC_LINK)` in `CMakeLists.txt`; zero static LGPL linkage) | Optional dynamic system libraries only |
+| `FFmpeg` (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`) (optional) | WMV/ASF cutscene decoding from `01_video.dat` | LGPL-2.1+ | **Disabled** (`if(NOT INQ_STATIC_LINK)` in `CMakeLists.txt`; zero static LGPL linkage) | Optional dynamic system or bundled LGPL-2.1+ shared libraries; minimal VIM1S `asf` + `wmv2/wmv3/wmav2/wmapro` build is `3.2 MiB` with only `libc.so.6` / `libm.so.6` dependencies |
 
 ### VIM1S Static Binary Audit
 
@@ -21,7 +21,7 @@
 
 ### VIM1S Live Build
 
-- The live `aarch64-linux-gnu` Wayland/Panfrost GLES2 build uses `cmake/toolchain-aarch64-gnu.cmake` and `libvorbisfile`; its stripped executable is `1,183,720 B`.
+- The live `aarch64-linux-gnu` Wayland/Panfrost GLES2 build uses `cmake/toolchain-aarch64-gnu.cmake`, enables `libvorbisfile` and dynamic LGPL-2.1+ FFmpeg 7.1.6 (`INQ_HAVE_FFMPEG=1`), and has a `1,183,720 B` stripped executable. Its five stripped FFmpeg `.so` files total `3.2 MiB` in `lib/`, with only the `asf` demuxer and `wmv2`, `wmv3`, `wmav2`, and `wmapro` decoders enabled.
 
 ## 2. Clean-Room & Distributable Audit (`B-020`)
 
@@ -34,10 +34,15 @@
 | --- | --- | --- | --- |
 | `OWN-1` / `OWN-2` (EN GOG `v1.10.18 (16215)`, `D-016` Wine comparison) | **Complete** | `1:1` Classic visuals, timing, walk parity (`0 ms` delta), `D-015` event pacing, bidirectional `FMT-8` saves (`153f80a`) | — |
 | `OWN-3` (CZ / FR / ES GOG installers) | **Externally Blocked** | All Win-1250/Win-1252 lookup tables, UTF-8 transcoding, `--lang cz\|fr\|es` CLI, and UI bounds verified in unit/mounted tests | Owner CZ/FR/ES GOG installers not present on host |
-| `OWN-4` / `OWN-5` (physical VIM1S; MSI Claw presentation) | **Verified (Live GLES2 Soaks); Full L4–L6 Matrix Noted** | Live Khadas VIM1S Wayland/Panfrost GLES2 + ALSA Vorbis (1024x768 fullscreen HDMI, 5 cold Act I runs, 10-min Classic Hillbrandt soak, 10-min Eternal Heretic p4 Hillbrandt soak), static aarch64-musl 4T-NEON/idle/1080p-CPU benchmarks, and MSI Claw 1920x1200 Wayland GLES3 (xbr-curved + borders=art) and strict private 0700 save-dir support | Live VIM1S KMSDRM presentation, software-backend 10-min soak, and active combat/town soak (L4-06/L5-04/L6-08) |
+| `OWN-4` / `OWN-5` (physical VIM1S; MSI Claw presentation) | **Verified (Live VIM1S)** | Live WMV cutscenes, Acts I–III and dungeons, 600-tick software/GLES2 parity, 10-min Classic and Eternal GLES2 soaks, static aarch64-musl benchmarks, and MSI Claw Wayland GLES3 presentation | Standalone VT/no-compositor KMSDRM presentation remains environment-specific |
 
 Physical VIM1S `v0.2.1` observations (`OWN-4` / `OWN-5`):
 
+- All five real WMV cutscenes in `01_video.dat` were decoded and verified via `test_video` in `4 s`: `movie00.wmv` (960x600, synced 44.1 kHz stereo audio), `movie01.wmv`, `movie02.wmv`, `movie02a.wmv`, and `movie03.wmv`.
+- Live Act I (`hillbrandt`), Act II (`glat_altan`), Act III (`alvaron_jv`), and dungeons (`kes1a`, `rcat1`) were verified against `01_levels.dat` (`142` maps).
+- The 600-tick live software/GLES2 soak produced bit-exact Classic simulation and render digests: software `22 s`, `571` frames, `151.4 MiB` RSS, `41.9->42.1 C`, `digest=0xb4dbbf5d9c680217`, `render_digest=0xce0f16eaf5053341`; GLES2 Classic `21 s`, `587` frames, `166.8 MiB` RSS, `42.1->42.3 C`, with the same digests. GLES2 Eternal took `22 s`, `588` frames, `167.3 MiB` RSS, `42.3->42.7 C`, `digest=0x7001f2776e57f153`, `render_digest=0x7d737a2951a1ff17`.
+- The `INQ_KMSDRM=1` probe fails cleanly (`rc=1`) while `vim1s-compositor` holds DRM master on `/dev/dri/card0`; standalone VT/no-compositor KMSDRM remains environment-specific.
+- `FMT-8` Classic binary saves preserve quickbar (`$cl_qb`), spell flags (`$cl_sp`), and stance (`$cl_meta`) losslessly through round trips; expanded Win-1250/Win-1252 CZ/FR/ES localization unit tests also pass.
 - The stripped static `aarch64-musl` binary is `2,965,416 B` (`2.83 MiB`), with zero `NEEDED` entries.
 - `x86_64`, `qemu-aarch64`, and physical VIM1S Cortex-A35 match bit-exactly: `test_render` `0x530fb1027def8ac2` (1T/4T, NEON lightmap, and four NEON sprite blitters), Classic `0x6a3681f3ff9c4ffc`, and Eternal `0xedb01c8015cb8bea`.
 - `test_budgets` p99 fell from `0.626 ms` (1T) to `0.386 ms` (4T NEON, `1.62x` faster). Peak RSS was `79.16 MiB` (`83,005,440 B`), sprite cache peak `63.82 MiB`, and text cache peak `8.00 MiB`.

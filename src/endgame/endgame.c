@@ -2608,7 +2608,7 @@ bool inq_eternal_start_ng_plus(struct inq_world *w, struct inq_eternal_state *st
     w->quests = NULL; w->quest_cap = 0u;
     w->notes = NULL; w->note_cap = 0u;
     w->quest_count = w->note_count = 0u;
-    if (w->vfs && !inq_world_change_level(w, "hlb_mesto", false, 0, 0, 0, 0))
+    if (w->vfs && !inq_world_change_level(w, "hillbrandt", false, 0, 0, 0, 0))
         goto restore;
     w->level_delta_count = 0u;
     w->journal_tab = 0u; w->journal_detail_scroll = 0;

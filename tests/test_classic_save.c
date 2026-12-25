@@ -270,7 +270,10 @@ static int test_classic_buf_roundtrip_all_classes(void)
         {"$cl_time", "mis0", 0x9abc}, {"$cl_time", "mis1", 0x5678},
         {"$cl_time", "mis2", 0x1234}, {"$cl_time", "mis3", 0},
         {"$cl_time", "ai0", 0xc5b1}, {"$cl_time", "ai1", 0},
-        {"$cl_time", "ai2", 0}, {"$cl_time", "ai3", 0}
+        {"$cl_time", "ai2", 0}, {"$cl_time", "ai3", 0},
+        {"$cl_qb", "q0", 0x1234}, {"$cl_qb", "q30", 0xabcd},
+        {"$cl_sp", "s0", 0x5678}, {"$cl_sp", "s39", 0xffff},
+        {"$cl_meta", "stance", 7}
     };
     const struct inq_world_script_var inv_flags[] = {
         {"$inv_uid", "pecet1", 1},
@@ -387,6 +390,11 @@ static int test_classic_buf_roundtrip_all_classes(void)
         CHECK(inq_classic_save_export_buf(&dst, &slot, &dpk2, &len2, info));
         CHECK(inq_classic_save_import_buf(dpk2, len2, info, sizeof info, &dst, &meta));
         CHECK(dst.tick == 0u && meta.tick == 0u);
+        CHECK(find_var(&dst, "$cl_qb", "q0", 0x1234) &&
+              find_var(&dst, "$cl_qb", "q30", 0xabcd) &&
+              find_var(&dst, "$cl_sp", "s0", 0x5678) &&
+              find_var(&dst, "$cl_sp", "s39", 0xffff) &&
+              find_var(&dst, "$cl_meta", "stance", 7));
         CHECK(find_var(&dst, "$cl_time", "mis0", 0x9abc) &&
               find_var(&dst, "$cl_time", "mis1", 0x5678) &&
               find_var(&dst, "$cl_time", "mis2", 0x1234) &&
@@ -436,6 +444,22 @@ static int test_classic_buf_roundtrip_all_classes(void)
     bad.inventory_count = 1u;
     bad.inventory[0].count = 257u;
     CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    struct inq_world_script_var invalid_binary[][2] = {
+        {{"$cl_qb", "q31", 1}}, {{"$cl_qb", "q01", 1}},
+        {{"$cl_qb", "q0", -1}}, {{"$cl_qb", "q0", 65536}},
+        {{"$cl_qb", "q0", 1}, {"$cl_qb", "q0", 2}},
+        {{"$cl_sp", "s40", 1}}, {{"$cl_sp", "s00", 1}},
+        {{"$cl_sp", "s0", -1}}, {{"$cl_sp", "s0", 65536}},
+        {{"$cl_sp", "s0", 1}, {"$cl_sp", "s0", 2}},
+        {{"$cl_meta", "other", 1}}, {{"$cl_meta", "stance", -1}},
+        {{"$cl_meta", "stance", 1}, {"$cl_meta", "stance", 2}}
+    };
+    for (size_t i = 0u; i < sizeof invalid_binary / sizeof invalid_binary[0]; ++i) {
+        bad = src;
+        bad.script_flags = invalid_binary[i];
+        bad.script_flag_count = invalid_binary[i][1].scope[0] ? 2u : 1u;
+        CHECK(!inq_classic_save_export_buf(&bad, &slot, &rejected, &rejected_len, info));
+    }
     bad = src;
     bad.level_deltas = &d;
     bad.level_delta_count = 1u;
