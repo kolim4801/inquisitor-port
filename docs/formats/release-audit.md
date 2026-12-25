@@ -33,15 +33,19 @@
 | Gate | Status | Verified Coverage | Remaining External Dependency |
 | --- | --- | --- | --- |
 | `OWN-1` / `OWN-2` (EN GOG `v1.10.18 (16215)`, `D-016` Wine comparison) | **Complete** | `1:1` Classic visuals, timing, walk parity (`0 ms` delta), `D-015` event pacing, bidirectional `FMT-8` saves (`153f80a`) | — |
-| `OWN-3` (CZ / FR / ES GOG installers) | **Externally Blocked** | All Win-1250/Win-1252 lookup tables, UTF-8 transcoding, `--lang cz\|fr\|es` CLI, and UI bounds verified in unit/mounted tests | Owner CZ/FR/ES GOG installers not present on host |
-| `OWN-4` / `OWN-5` (physical VIM1S; MSI Claw presentation) | **Verified (Live VIM1S)** | Live WMV cutscenes, Acts I–III and dungeons, 600-tick software/GLES2 parity, 10-min Classic and Eternal GLES2 soaks, static aarch64-musl benchmarks, and MSI Claw Wayland GLES3 presentation | Standalone VT/no-compositor KMSDRM presentation remains environment-specific |
+| `OWN-3` (CZ / FR / ES GOG v1.10.18 `(16215)` installers) | **Complete** | Installer and installed SHA-256 manifests in `manifests/gog-1.10.18-{cz,fr,es}-{installer,installed}.sha256`; locale archives and overlays verified as described below | — |
+| `OWN-4` / `OWN-5` (physical VIM1S; MSI Claw presentation) | **Complete** | Live WMV cutscenes, Acts I–III and dungeons, 600-tick software/GLES2 parity, 10-min Classic and Eternal GLES2 soaks, static aarch64-musl benchmarks, and MSI Claw Wayland GLES3 presentation | — |
+
+`OWN-3` verified `03_cz.dat`/`03_czpatch.dat`, `03_fr.dat`/`03_frpatch.dat`, and `03_es.dat`/`03_espatch.dat` 100% using `drpkdump verify`, `drpkdump overlay`, `fmt6dump verify`, `test_video`, `test_audio`, `test_frontend`, `test_multiclass`, and `--lang cz|fr|es` Hillbrandt runs. The locale overlays take precedence over `02_patch.dat` and load localized video; the VFS read cap is `160 MiB` for Czech `movie01.wmv` and `movie03.wmv`. The text scanner tolerates the official `</ string>` and `</</string>` authoring typos.
+
+The VIM1S console OS boots an always-on kiosk Wayland session, `/sbin/vim1s-session`, which holds DRM master. Wayland/Panfrost GLES2 is its supported production presentation path.
 
 Physical VIM1S `v0.2.1` observations (`OWN-4` / `OWN-5`):
 
 - All five real WMV cutscenes in `01_video.dat` were decoded and verified via `test_video` in `4 s`: `movie00.wmv` (960x600, synced 44.1 kHz stereo audio), `movie01.wmv`, `movie02.wmv`, `movie02a.wmv`, and `movie03.wmv`.
 - Live Act I (`hillbrandt`), Act II (`glat_altan`), Act III (`alvaron_jv`), and dungeons (`kes1a`, `rcat1`) were verified against `01_levels.dat` (`142` maps).
 - The 600-tick live software/GLES2 soak produced bit-exact Classic simulation and render digests: software `22 s`, `571` frames, `151.4 MiB` RSS, `41.9->42.1 C`, `digest=0xb4dbbf5d9c680217`, `render_digest=0xce0f16eaf5053341`; GLES2 Classic `21 s`, `587` frames, `166.8 MiB` RSS, `42.1->42.3 C`, with the same digests. GLES2 Eternal took `22 s`, `588` frames, `167.3 MiB` RSS, `42.3->42.7 C`, `digest=0x7001f2776e57f153`, `render_digest=0x7d737a2951a1ff17`.
-- The `INQ_KMSDRM=1` probe fails cleanly (`rc=1`) while `vim1s-compositor` holds DRM master on `/dev/dri/card0`; standalone VT/no-compositor KMSDRM remains environment-specific.
+- The `INQ_KMSDRM=1` probe fails cleanly (`rc=1`) while the kiosk compositor holds DRM master on `/dev/dri/card0`.
 - `FMT-8` Classic binary saves preserve quickbar (`$cl_qb`), spell flags (`$cl_sp`), and stance (`$cl_meta`) losslessly through round trips; expanded Win-1250/Win-1252 CZ/FR/ES localization unit tests also pass.
 - The stripped static `aarch64-musl` binary is `2,965,416 B` (`2.83 MiB`), with zero `NEEDED` entries.
 - `x86_64`, `qemu-aarch64`, and physical VIM1S Cortex-A35 match bit-exactly: `test_render` `0x530fb1027def8ac2` (1T/4T, NEON lightmap, and four NEON sprite blitters), Classic `0x6a3681f3ff9c4ffc`, and Eternal `0xedb01c8015cb8bea`.

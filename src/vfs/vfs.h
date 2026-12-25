@@ -19,7 +19,8 @@ unsigned int inq_vfs_api_version(void);
 #define INQ_DRPK_CHUNK_LZSS 0x40u
 #define INQ_DRPK_CHUNK_RAW 0x80u
 #define INQ_VFS_PATH_MAX 512u
-#define INQ_VFS_MAX_SINGLE_READ ((size_t)64u * 1024u * 1024u)
+/* Accommodates the largest localized GOG movie while bounding allocations. */
+#define INQ_VFS_MAX_SINGLE_READ ((size_t)160u * 1024u * 1024u)
 
 enum inq_vfs_error {
     INQ_VFS_OK = 0,
@@ -123,7 +124,7 @@ void inq_vfs_destroy(struct inq_vfs *vfs);
 /** Mount a single archive atomically with later mounts overriding identical paths. */
 enum inq_vfs_error inq_vfs_mount_archive(struct inq_vfs *vfs, const char *path);
 
-/** Selectively scan gamedata_dir for *.dat archives, sorting so 02_patch.dat mounts last. */
+/** Selectively scan gamedata_dir for *.dat archives in overlay precedence order. */
 enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamedata_dir,
                                           const struct inq_vfs_mount_opts *opts);
 

@@ -1098,8 +1098,17 @@ static bool vfs_archive_selected(const char *name, const struct inq_vfs_mount_op
 
 static int vfs_cand_tier(const char *name)
 {
-    if (ascii_strcasecmp_vfs(name, "02_patch.dat") == 0) return 2;
     if (name[0] == '0' && name[1] == '1' && name[2] == '_') return 0;
+    if (name[0] == '0' && name[1] == '2' && name[2] == '_')
+        return ascii_strcasecmp_vfs(name, "02_patch.dat") == 0 ? 3 : 2;
+    if (name[0] >= '0' && name[0] <= '9' && name[1] >= '0' &&
+        name[1] <= '9' && name[2] == '_') {
+        int nn = (name[0] - '0') * 10 + (name[1] - '0');
+        size_t len = strlen(name);
+        if (nn >= 3)
+            return nn * 2 + (len >= 9u &&
+                ascii_strcasecmp_vfs(name + len - 9u, "patch.dat") == 0);
+    }
     return 1;
 }
 

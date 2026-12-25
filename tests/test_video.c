@@ -114,6 +114,8 @@ int main(void)
     CHECK(p == NULL);
     p = inq_video_open_gamedata(gd ? gd : "/nonexistent", "../movie00.wmv");
     CHECK(p == NULL);
+    CHECK(inq_video_open_gamedata_lang(gd ? gd : "/nonexistent", "movie00.wmv",
+                                       (enum inq_lang)99) == NULL);
     CHECK(inq_video_next_deadline_ns(NULL, 1000u) == UINT64_MAX);
     static const uint8_t concat_txt[] = "ffconcat version 1.0\nfile '/etc/passwd'\n";
     p = inq_video_open_memory(concat_txt, sizeof concat_txt - 1u);

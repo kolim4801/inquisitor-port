@@ -7,7 +7,7 @@ if(_inq_in_tree)
     message(FATAL_ERROR "Build directory must be outside the source tree (for example, /srv/storage/tmp/inquisitor-build); in-tree builds fail the clean-room gate.")
 endif()
 
-project(inquisitorport VERSION 0.2.1 LANGUAGES C)
+project(inquisitorport VERSION 0.2.2 LANGUAGES C)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "RelWithDebInfo" CACHE STRING "Build type" FORCE)

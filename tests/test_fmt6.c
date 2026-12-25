@@ -213,7 +213,8 @@ int main(void)
     CHECK(inq_textxml_scan(adjacent_attrs, sizeof adjacent_attrs - 1u, NULL, NULL) == INQ_FMT_ERR_BAD_DATA);
     CHECK(inq_textxml_scan(trailing_bare_attr, sizeof trailing_bare_attr - 1u, NULL, NULL) == INQ_FMT_ERR_BAD_DATA);
     CHECK(inq_textxml_scan("< bad>", 6u, NULL, NULL) == INQ_FMT_ERR_BAD_DATA);
-    CHECK(inq_textxml_scan("</ bad>", 7u, NULL, NULL) == INQ_FMT_ERR_BAD_DATA);
+    CHECK(inq_textxml_scan("</ string>", sizeof "</ string>" - 1u, NULL, NULL) == INQ_FMT_OK);
+    CHECK(inq_textxml_scan("<string id=\"1\">x</</string>", sizeof "<string id=\"1\">x</</string>" - 1u, NULL, NULL) == INQ_FMT_OK);
     CHECK(inq_textxml_scan("<bad / >", 8u, NULL, NULL) == INQ_FMT_ERR_BAD_DATA);
     CHECK(inq_textxml_scan("<ok >", 5u, NULL, NULL) == INQ_FMT_OK);
     CHECK(inq_textxml_scan("<ok a=\"1\" />", 12u, NULL, NULL) == INQ_FMT_OK);

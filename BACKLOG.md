@@ -3,7 +3,7 @@
 | ID / tags | Item and completion condition | Dependencies / target |
 | --- | --- | --- |
 | B-001 [PARITY] [RE] | Complete the named content census across all acts, locations, quests, NPCs, enemies, bosses, items, spells, and other named content. Reconcile counts and identifiers against the owner’s baseline and record discrepancies. | B-002, B-003, B-004 / Classic |
-| B-002 [PARITY] [GATE] | Reconcile the GOG v1.10.18 EN, CZ, FR, and ES installer parts, installed files, and extras against SHA-256 manifests. EN v1.10.18 verification is complete under OWN-1; OWN-3 is externally blocked because CZ/FR/ES installers are not on the host. Win-1250/1252 lookup and UI bounds have been tested. | OWN-1, OWN-3 / Classic |
+| B-002 [PARITY] [GATE] | Reconcile the GOG v1.10.18 EN, CZ, FR, and ES installer parts, installed files, and extras against SHA-256 manifests. OWN-1 and OWN-3 are complete; Win-1250/1252 lookup and UI bounds have been tested. | OWN-1, OWN-3 / Classic |
 | B-003 [RE] | Document the `DRPK` archive format and compression contract in prose. Verify directory entries, offsets, sizes, and decoding against owner archives, including bounds checks for malformed entries. | B-002 / Classic |
 | B-004 [PARITY] [RE] | Run reproducible Wine black-box probes for behavior, combat, formulas, and script triggers and outcomes. Record starting conditions, inputs, and observed results for parity checks. | OWN-2 / Classic |
 | B-005 [PARITY] [RE] | Document level, collision, roof-cutaway, lighting, and tree-sway formats and verify decoded behavior against representative original scenes. | B-003, B-004 / Classic |
@@ -27,6 +27,6 @@
 | B-023 [ADDITION] [ENDGAME] | Implement the D2 Loot Chase, Consecration Seals Runewords, Alchemical Cube, and Uber Trials. Verify loot rules, seal combinations, recipes, and trial progression. | D-003d, B-010, B-021 / L6 |
 | B-024 [ADDITION] [ENDGAME] | Implement Shared Stash, Holy Grail Codex, `/players 1..8`, Hardcore Iron Inquisitor and Hall of Martyrs, Prestige Ranks, and deterministic shareable seeds. Verify persistence and seed reproducibility and confirm that L6 saves and shared state are strictly isolated from Classic 1:1 saves. | D-003d, B-012, B-019, B-021–B-023 / L6 |
 
-`OPEN-001` is closed: `CREDITS.md` and `THIRD_PARTY.md` record attribution, including Hyllian xBR Lv2 No Blend. Live VIM1S verification covers dynamic LGPL-2.1+ FFmpeg WMV cutscenes, Acts I–III and dungeons, and 600-tick bit-exact Classic software/GLES2 soak parity; `FMT-8` preserves quickbar, stance, and spell flags. See `docs/formats/release-audit.md` for measurements and prior soaks. The remaining external items are `OWN-3` CZ/FR/ES GOG installers (**Externally Blocked**) and standalone non-compositor KMSDRM verification.
+`OWN-1`–`OWN-5`, `OPEN-001`–`OPEN-020`, and all L0–L6 gates are closed. CZ/FR/ES installers and localized overlays are verified and manifested. Live VIM1S verification covers WMV cutscenes, Acts I–III and dungeons, and Classic software/GLES2 parity; Wayland/Panfrost GLES2 is the supported console presentation path. See `docs/formats/release-audit.md` for measurements and prior soaks.
 
 Owner approval excludes online play and networking, split-screen, balance changes inside Classic 1:1 Mode, and unapproved external art packs.

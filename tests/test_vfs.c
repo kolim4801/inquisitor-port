@@ -591,6 +591,30 @@ int main(void)
     inq_vfs_destroy(tier_vfs);
     unlink(tie_00);
     unlink(tie_01);
+    /* Each successive localized archive must override the previous tier. */
+    static const char *const tier_names[] = {
+        "01_local.dat", "02_patch.dat", "03_cz.dat", "03_czpatch.dat"
+    };
+    static const uint8_t tier_values[][8] = { "base", "patch", "czech", "czpatch" };
+    char tier_paths[4][700];
+    for (size_t i = 0u; i < 4u; ++i) {
+        wn = snprintf(tier_paths[i], sizeof tier_paths[i], "%s/%s", tie_dir, tier_names[i]);
+        CHECK(wn > 0 && (size_t)wn < sizeof tier_paths[i]);
+        const struct synth_file tier_file[] = {
+            { "x", "k.txt", tier_values[i], strlen((const char *)tier_values[i]) }
+        };
+        CHECK(write_synth_drpk(tier_paths[i], tier_file, 1u));
+    }
+    for (size_t count = 4u; count > 0u; --count) {
+        tier_vfs = inq_vfs_create();
+        CHECK(tier_vfs != NULL && inq_vfs_mount_gamedata(tier_vfs, tie_dir, NULL) == INQ_VFS_OK);
+        CHECK(inq_vfs_read_alloc(tier_vfs, "x/k.txt", &rd, &rlen) == INQ_VFS_OK);
+        CHECK(rlen == strlen((const char *)tier_values[count - 1u]) &&
+              memcmp(rd, tier_values[count - 1u], rlen) == 0);
+        free(rd);
+        inq_vfs_destroy(tier_vfs);
+        CHECK(unlink(tier_paths[count - 1u]) == 0);
+    }
     char bad_link[700];
     wn = snprintf(bad_link, sizeof bad_link, "%s/02_patch.dat", tie_dir);
     CHECK(wn > 0 && (size_t)wn < sizeof bad_link);

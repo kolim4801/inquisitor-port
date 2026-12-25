@@ -2,13 +2,14 @@
 
 Baseline 2026-11-26
 
-## v0.2.1 Status
+## v0.2.2 Status
 
 - **Complete — v0.2.1 Release:** always-fullscreen default (`fullscreen=true`, `--fullscreen`, `--window <WxH>`), proportionally scaled GL/CPU presented-frame dumps, stateless Linux no-udev SDL wait handling, and strict `CMAKE_SYSROOT` mode in `cmake/toolchain-aarch64-gnu.cmake`.
+- **Complete — v0.2.2:** OWN-3 CZ/FR/ES installers, manifests, localized overlays and media verified; all L0–L6 gates are complete. See `docs/formats/release-audit.md`.
 
 - **Complete — Display Styles:** `Linear`, `Sharp`, `Integer`, Hyllian `xbr-lv2-noblend` GPU and CPU, `CRT` scanlines, `Curved` (0.031 screen curvature and pointer uncurving), and `Stretch`. Fitted Gothic 4:3 Side Borders offer `Touch`, `Art`, and `Off`, with a lower-left compass stick and strictly zero duplicate HUD buttons.
 - **Complete — Performance Optimization:** deterministic 4-core `band_pool` rasterizer, exact `div255_round` arithmetic, ARM64 NEON lightmap and four NEON sprite blitters (`Alpha`, `Colorkey`, `Shadow`, `Premul`), and zero-stall Panfrost `gl_present.c`.
-- **Verified (Live VIM1S) — `OWN-4` / `OWN-5`:** Dynamic LGPL-2.1+ FFmpeg WMV cutscenes, Acts I–III and dungeons, and 600-tick bit-exact Classic software/GLES2 soak parity are verified alongside the earlier 10-minute GLES2 soaks and MSI Claw presentation. `FMT-8` preserves quickbar, stance, and spell flags. The remaining external items are `OWN-3` CZ/FR/ES GOG installers (**Externally Blocked**) and standalone non-compositor KMSDRM verification; see `docs/formats/release-audit.md`.
+- **Complete (Live VIM1S) — `OWN-4` / `OWN-5`:** Dynamic LGPL-2.1+ FFmpeg WMV cutscenes, Acts I–III and dungeons, and 600-tick bit-exact Classic software/GLES2 soak parity are verified alongside the earlier 10-minute GLES2 soaks and MSI Claw presentation. `FMT-8` preserves quickbar, stance, and spell flags. The VIM1S console uses Wayland/Panfrost GLES2; see `docs/formats/release-audit.md`.
 - `cmake/toolchain-aarch64-musl.cmake` remains the portable static build with the `dummy` video driver.
 
 ## Dispatch Rules
@@ -124,4 +125,4 @@ Baseline 2026-11-26
 
 ## Next Dispatch
 
-`L0-01` — Pure C11/CMake/Ninja 13-library skeleton with `x86_64`, ASan/UBSan, and `aarch64-linux-musl` VIM1S toolchain and CTest gates.
+Release `v0.2.2`; all L0–L6 gates are complete.

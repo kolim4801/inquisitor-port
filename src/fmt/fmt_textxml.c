@@ -416,6 +416,9 @@ static bool parse_tag(const char *begin, const char *end, struct inq_xml_tok *to
 {
     if (begin < end && *begin == '/') {
         ++begin;
+        while (begin < end && ascii_space(*begin)) {
+            ++begin;
+        }
         while (begin < end && ascii_space(end[-1])) {
             --end;
         }
@@ -556,6 +559,9 @@ enum inq_fmt_err inq_textxml_scan(const char *utf8, size_t len,
             continue;
         }
 
+        if (starts_with(pos, end, "</</", 4u)) {
+            pos += 2u;
+        }
         ++pos;
         const char *next;
         enum inq_fmt_err tag_err = find_tag_end(pos, end, &next);

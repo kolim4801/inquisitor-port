@@ -2,6 +2,8 @@
 #ifndef INQ_VIDEO_H
 #define INQ_VIDEO_H
 
+#include "core/core.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,6 +24,8 @@ const char *inq_video_name(void);
 unsigned int inq_video_api_version(void);
 bool inq_video_decoder_supported(void);
 struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len);
+struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, const char *movie_name,
+                                                      enum inq_lang lang);
 struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const char *movie_name);
 void inq_video_destroy(struct inq_video_player *p);
 bool inq_video_has_frame(const struct inq_video_player *p);

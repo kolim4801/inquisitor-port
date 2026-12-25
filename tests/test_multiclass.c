@@ -415,9 +415,14 @@ static int test_mounted_multiclass(void)
         CHECK(inq_world_init_ex(w, gamedata, &opts, WIDTH, HEIGHT));
         CHECK(!inq_world_combat_has_nondefault_state(w));
         CHECK(w->player_class == opts.player_class && has_class_assets(w) && w->has_ui_strings);
-        CHECK(streq(inq_world_ui_text(w, "Video", ""), "Video"));
-        CHECK(streq(inq_world_ui_text(w, "Audio", ""), "Audio"));
-        CHECK(streq(inq_world_ui_text(w, "SaveSuccessful", ""), "Save succesful"));
+        CHECK(inq_world_ui_text(w, "Video", "")[0] != '\0');
+        CHECK(inq_world_ui_text(w, "Audio", "")[0] != '\0');
+        CHECK(inq_world_ui_text(w, "SaveSuccessful", "")[0] != '\0');
+        if (streq(inq_world_ui_text(w, "SaveSuccessful", ""), "Save succesful")) {
+            CHECK(streq(inq_world_ui_text(w, "Video", ""), "Video"));
+            CHECK(streq(inq_world_ui_text(w, "Audio", ""), "Audio"));
+            CHECK(streq(inq_world_ui_text(w, "SaveSuccessful", ""), "Save succesful"));
+        }
         CHECK(inq_world_spell_desc(w, 5u)[0] != '\0' &&
               streq(inq_world_spell_desc(w, 5u), inq_world_ui_text(w, desc_keys[i], "")));
         CHECK(w->hp == expected[i].hp && w->max_hp == expected[i].hp);

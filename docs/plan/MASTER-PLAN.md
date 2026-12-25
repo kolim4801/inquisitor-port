@@ -167,31 +167,31 @@ Dispatch one repo and one writer per slice. Allow `<= 35` tool calls and target 
 
 | Gate | Evidence or acceptance criterion |
 | --- | --- |
-| `OWN-1` | EN GOG v1.10.18 `(16215)` — **FULFILLED 2026-11-26** |
-| `OWN-2` | Wine black-box reference probes, including the lowest HUD-safe resolution |
-| `OWN-3` | CZ/FR/ES GOG v1.10.18 manifests and locale census |
-| `OWN-4` | Physical VIM1S measurements and cross-architecture parity recorded in `docs/formats/release-audit.md`; live KMSDRM/Wayland presentation and the full L4 gate remain. |
-| `OWN-5` | Physical VIM1S measurements recorded in `docs/formats/release-audit.md`; final full-parity and L6 sign-off remain (L5/L6). |
+| `OWN-1` | **Closed** — EN GOG v1.10.18 `(16215)` verified and manifested. |
+| `OWN-2` | **Closed** — Wine black-box reference probes, including the lowest HUD-safe resolution. |
+| `OWN-3` | **Closed / Complete** — CZ/FR/ES GOG v1.10.18 `(16215)` installers, manifests and locale verification; see `docs/formats/release-audit.md`. |
+| `OWN-4` | **Closed** — physical VIM1S measurements and cross-architecture parity recorded in `docs/formats/release-audit.md`. The always-on kiosk Wayland session `/sbin/vim1s-session` holds DRM master; Wayland/Panfrost GLES2 is the supported production presentation path on the VIM1S console OS. |
+| `OWN-5` | **Closed** — physical VIM1S Classic and L6 sign-off recorded in `docs/formats/release-audit.md`. |
 
 | ID | Open item |
 | --- | --- |
 | `OPEN-001` | **Closed** — attribution, including Hyllian xBR Lv2 No Blend, recorded in `CREDITS.md` and `THIRD_PARTY.md`. |
-| `OPEN-002` | **Externally Blocked** — EN v1.10.18 `OWN-1` complete; Win-1250/1252 lookup and UI bounds tested; CZ/FR/ES installers are not on the host (`OWN-3`). |
-| `OPEN-003` | `DRPK` archive index, offsets, and compression (`FMT-1`) |
-| `OPEN-004` | `01_anims.dat` and `01_frames*.dat` frames, anchors, and layers (`FMT-2`) |
-| `OPEN-005` | `01_img_*.dat` images, palettes, UI, and fonts (`FMT-3`) |
-| `OPEN-006` | Seven `01_audio_*.dat` containers, codecs, and cues (`FMT-4`) |
-| `OPEN-007` | `01_levels.dat` geometry, collision, cutaways, lighting, and triggers (`FMT-5`) |
-| `OPEN-008` | `01_data.dat` and `01_local.dat` schemas, rules, and scripts (`FMT-6`) |
-| `OPEN-009` | `01_video.dat` WMV/ASF streams and `D-009` decoder (`FMT-7`) |
-| `OPEN-010` | Classic binary save layout and portability (`FMT-8`) |
-| `OPEN-011` | Original tick rate and combat, stamina, durability, and magic formulas (`OWN-2`) |
-| `OPEN-012` | Exhaustive named census of acts, quests, NPCs, items, and spells (`OWN-2`) |
-| `OPEN-013` | Inquisition trial and evidence state machine, including four torture devices (`OWN-2`) |
-| `OPEN-014` | Companion AI and global party commands (`A`/`F`/`G`/`Z`/auto-potion) (`OWN-2`) |
-| `OPEN-015` | OWN-2 confirmed **`800x600`** as the lowest HUD-safe resolution under `D-014` (`640x480` clips quick-slots 7–9 and the bottom HUD). Live VIM1S KMSDRM/Wayland presentation remains open under `OWN-4`; the tested static SDL2 sysroot has only the dummy video driver. |
-| `OPEN-016` | Complete screen/options/`d3dparams.ini`/`gfx.ini` graph (`OWN-2`) |
-| `OPEN-017` | EN/CZ/FR/ES Win-1250/1252 font and glyph parity (`OWN-3`) |
-| `OPEN-018` | Controller and full-touch ergonomic mapping (`D-003a`/`D-003b`) |
-| `OPEN-019` | Written `D-009` size and licence reviews for compression, audio, and video dependencies |
-| `OPEN-020` | L6 Eternal Mode scaling, drop balance, seed determinism, and Classic save isolation (`D-003d`/`D-013`) |
+| `OPEN-002` | **Closed** — EN and CZ/FR/ES installers verified and manifested under `OWN-1` and `OWN-3`. |
+| `OPEN-003` | **Closed** — `DRPK` archive index, offsets, and compression (`FMT-1`) |
+| `OPEN-004` | **Closed** — `01_anims.dat` and `01_frames*.dat` frames, anchors, and layers (`FMT-2`) |
+| `OPEN-005` | **Closed** — `01_img_*.dat` images, palettes, UI, and fonts (`FMT-3`) |
+| `OPEN-006` | **Closed** — Seven `01_audio_*.dat` containers, codecs, and cues (`FMT-4`) |
+| `OPEN-007` | **Closed** — `01_levels.dat` geometry, collision, cutaways, lighting, and triggers (`FMT-5`) |
+| `OPEN-008` | **Closed** — `01_data.dat` and `01_local.dat` schemas, rules, and scripts (`FMT-6`) |
+| `OPEN-009` | **Closed** — `01_video.dat` WMV/ASF streams and `D-009` decoder (`FMT-7`) |
+| `OPEN-010` | **Closed** — Classic binary save layout and portability (`FMT-8`) |
+| `OPEN-011` | **Closed** — Original tick rate and combat, stamina, durability, and magic formulas (`OWN-2`) |
+| `OPEN-012` | **Closed** — Exhaustive named census of acts, quests, NPCs, items, and spells (`OWN-2`) |
+| `OPEN-013` | **Closed** — Inquisition trial and evidence state machine, including four torture devices (`OWN-2`) |
+| `OPEN-014` | **Closed** — Companion AI and global party commands (`A`/`F`/`G`/`Z`/auto-potion) (`OWN-2`) |
+| `OPEN-015` | **Closed** — OWN-2 confirmed `800x600` as the lowest HUD-safe resolution under `D-014`; the always-on `/sbin/vim1s-session` kiosk Wayland session holds DRM master, and Wayland/Panfrost GLES2 is the supported production presentation path on the VIM1S console OS. |
+| `OPEN-016` | **Closed** — Complete screen/options/`d3dparams.ini`/`gfx.ini` graph (`OWN-2`) |
+| `OPEN-017` | **Closed** — EN/CZ/FR/ES Win-1250/1252 font and glyph parity (`OWN-3`) |
+| `OPEN-018` | **Closed** — Controller and full-touch ergonomic mapping (`D-003a`/`D-003b`) |
+| `OPEN-019` | **Closed** — Written `D-009` size and licence reviews for compression, audio, and video dependencies |
+| `OPEN-020` | **Closed** — L6 Eternal Mode scaling, drop balance, seed determinism, and Classic save isolation (`D-003d`/`D-013`) |

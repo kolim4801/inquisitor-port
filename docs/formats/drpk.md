@@ -83,7 +83,8 @@ After reading `compressed_size` bytes at `data_offset` and unmasking with `0x4A`
 
 ## 7. Overlay Precedence & VIM1S Selective Mounting (`D-011`)
 
-- Archives mount atomically in deterministic three-tier order (`01_*.dat` base packs first in ASCII case-insensitive lexical order, non-base add-on `.dat` packs second, and `02_patch.dat` guaranteed last). Later mounts override earlier entries sharing the same normalized virtual path.
+- Archives mount atomically in deterministic tier order: `01_*.dat` base packs, unnumbered and `00_*` add-ons, other `02_*` packs, then `02_patch.dat`. Numbered `03_*` through `99_*` packs follow in numeric order, with names ending in `patch.dat` after other packs at the same number. Thus `03_<lang>.dat` overlays the English patch and `03_<lang>patch.dat` overlays the language pack. Ties use ASCII case-insensitive lexical order with a case-sensitive tie-breaker. Later mounts override earlier entries sharing the same normalized virtual path.
+- Single-entry reads are capped at `160 MiB` to accommodate localized movies while bounding allocations.
 - Selective mounting (`struct inq_vfs_mount_opts`) lets the runtime mount only active class frame packs (`INQ_VFS_CLASS_{PALADIN,PRIEST,THIEF}`), active act image packs (`INQ_VFS_ACT_{1,2,3}`), audio packs (`include_audio`), and video pack (`include_video`) to respect Khadas VIM1S memory budgets.
 
 ## 8. GOG v1.10.18 EN Empirical Verification Summary
@@ -94,4 +95,4 @@ Verified read-only across all 22 archives via `drpkdump verify` and `drpkdump ov
 - **Total archive entries decompressed:** `112,752` (`112,752` passed, `0` failed; `3,886,507,977` uncompressed bytes from `2,316,143,594` compressed bytes under an `8 GiB` cumulative verification ceiling; `reserved=0x0000` on `84,665`, `0xEFBE` on `28,087`; canonical FNV-1a digest `0x7566f1d31bde959c`)
 - **Full overlay namespace (`drpkdump overlay`):** `112,321` unique normalized files, `431` shadowed overrides; all `431` overridden paths in `02_patch.dat` (`last_archive_index=21`) verified against earlier archives `0..20`, and `16/16` sampled overrides matched `02_patch.dat` payload hashes cleanly (`content_changed=16`)
 - **Selective baseline (`Paladin` + `Act 1`, audio/video off):** `10` archives mounted, `101,264` unique files, `431` overrides
-- **Largest single entry (`max_uncomp`):** `59,877,006` bytes (under the `64 MiB` single-read safety cap)
+- **Largest single entry (`max_uncomp`):** `59,877,006` bytes (under the `160 MiB` single-read safety cap)

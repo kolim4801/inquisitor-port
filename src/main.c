@@ -4128,7 +4128,7 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
             movie[0] != '\0') {
             close_cutscene_player(ctx);
             if (ctx->gamedata_dir != NULL)
-                ctx->video_player = inq_video_open_gamedata(ctx->gamedata_dir, movie);
+                ctx->video_player = inq_video_open_gamedata_lang(ctx->gamedata_dir, movie, ctx->world->lang);
             if (ctx->video_player != NULL) {
                 ctx->video_last_ns = at_time_ns;
                 ctx->video_paused = false;
@@ -6750,12 +6750,12 @@ int main(int argc, char *argv[])
         (void)inq_platform_api_version();
         (void)inq_sim_name();
         (void)inq_sim_api_version();
-        puts("inquisitorport 0.2.1");
+        puts("inquisitorport 0.2.2");
         return 0;
     }
     if (argc == 2) {
         if (strcmp(argv[1], "--version") == 0) {
-            puts("inquisitorport 0.2.1");
+            puts("inquisitorport 0.2.2");
             return 0;
         }
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {

@@ -485,9 +485,10 @@ struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len)
     return open_owned_buffer(raw, len);
 }
 
-struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const char *movie_name)
+struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, const char *movie_name,
+                                                      enum inq_lang lang)
 {
-    if (!gamedata_dir || !*gamedata_dir || strlen(gamedata_dir) > 512u ||
+    if ((unsigned)lang > INQ_LANG_ES || !gamedata_dir || !*gamedata_dir || strlen(gamedata_dir) > 512u ||
         !movie_name || !*movie_name || strlen(movie_name) >= 64u ||
         strchr(movie_name, '/') || strchr(movie_name, '\\') || strstr(movie_name, ".."))
         return NULL;
@@ -495,7 +496,7 @@ struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const
     struct inq_vfs *vfs = inq_vfs_create();
     if (!vfs)
         return NULL;
-    char archive[512u + sizeof("/01_video.dat")];
+    char archive[512u + 32u];
     snprintf(archive, sizeof(archive), "%s/01_video.dat", gamedata_dir);
     enum inq_vfs_error err = inq_vfs_mount_archive(vfs, archive);
     if (err == INQ_VFS_OK) {
@@ -503,6 +504,22 @@ struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const
         FILE *patch = fopen(archive, "rb");
         if (patch) {
             fclose(patch);
+            err = inq_vfs_mount_archive(vfs, archive);
+        } else if (errno != ENOENT) {
+            err = INQ_VFS_ERR_IO;
+        }
+    }
+    static const char *const overlays[][2] = {
+        [INQ_LANG_EN] = { NULL, NULL },
+        [INQ_LANG_CZ] = { "03_cz.dat", "03_czpatch.dat" },
+        [INQ_LANG_FR] = { "03_fr.dat", "03_frpatch.dat" },
+        [INQ_LANG_ES] = { "03_es.dat", "03_espatch.dat" }
+    };
+    for (size_t i = 0u; err == INQ_VFS_OK && i < 2u && overlays[lang][i]; ++i) {
+        snprintf(archive, sizeof archive, "%s/%s", gamedata_dir, overlays[lang][i]);
+        FILE *overlay = fopen(archive, "rb");
+        if (overlay) {
+            fclose(overlay);
             err = inq_vfs_mount_archive(vfs, archive);
         } else if (errno != ENOENT) {
             err = INQ_VFS_ERR_IO;
@@ -522,6 +539,11 @@ struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const
         return NULL;
     }
     return open_owned_buffer(raw, len);
+}
+
+struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const char *movie_name)
+{
+    return inq_video_open_gamedata_lang(gamedata_dir, movie_name, INQ_LANG_EN);
 }
 
 void inq_video_destroy(struct inq_video_player *p)
@@ -630,11 +652,18 @@ struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len)
     return NULL;
 }
 
-struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const char *movie_name)
+struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, const char *movie_name,
+                                                      enum inq_lang lang)
 {
     (void)gamedata_dir;
     (void)movie_name;
+    (void)lang;
     return NULL;
+}
+
+struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const char *movie_name)
+{
+    return inq_video_open_gamedata_lang(gamedata_dir, movie_name, INQ_LANG_EN);
 }
 
 void inq_video_destroy(struct inq_video_player *p) { (void)p; }
