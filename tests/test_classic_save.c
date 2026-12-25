@@ -553,8 +553,9 @@ static int test_classic_equip_spill_and_durability(void)
 {
     const struct raw_item equip[RAW_EQUIP_SLOTS] = {
         [0] = {.id = "Sipy", .cur = 20, .max = 20, .flags = 0x18, .mod0 = 0xff},
-        [1] = {.id = "Prsten1", .cur = 20, .max = 20, .flags = 0x18, .mod0 = 0xff},
-        [2] = {.id = "Prsten2", .cur = 10, .max = 20, .flags = 0x08, .mod0 = 0xff},
+        [1] = {.id = "Prsten1", .cur = 15, .max = 20, .flags = 0x18, .mod0 = 0xff},
+        [2] = {.id = "Prsten2", .cur = 10, .max = 20, .flags = 0x18, .mod0 = 0xff},
+        [12] = {.id = "Spill", .cur = 10, .max = 20, .flags = 0x08, .mod0 = 0xff},
         [11] = {.id = "Lektvar", .flags = 0x18, .mod0 = 0xf5}
     };
     const struct raw_item worn_eq[RAW_EQUIP_SLOTS] = {
@@ -592,12 +593,38 @@ static int test_classic_equip_spill_and_durability(void)
 
     CHECK(import_raw_inventory(equip, NULL, 0u, &dst));
     CHECK(strcmp(dst.equip[INQ_EQUIP_RING], "Prsten1") == 0);
+    CHECK(strcmp(dst.equip[INQ_EQUIP_RING2], "Prsten2") == 0 &&
+          find_var(&dst, "$eq_max", "9", 20) && find_var(&dst, "$eq_dur", "9", 11));
     CHECK(find_item(&dst, "Sipy"));
-    const struct inq_world_inv_item *ring = find_item(&dst, "Prsten2");
+    const struct inq_world_inv_item *ring = find_item(&dst, "Spill");
     CHECK(ring && ring->count == 1u && ring->durability == 10 && ring->max_durability == 20 &&
           ring->worn_count == 1u && ring->worn_unid_count == 1u && ring->unidentified);
     const struct inq_world_inv_item *potion = find_item(&dst, "LektvarZivota");
     CHECK(potion && potion->count == 1u);
+    CHECK(inq_classic_save_export_buf(&dst, &slot, &dpk, &len, info));
+    CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &dst, NULL));
+    CHECK(strcmp(dst.equip[INQ_EQUIP_RING], "Prsten1") == 0 &&
+          strcmp(dst.equip[INQ_EQUIP_RING2], "Prsten2") == 0 &&
+          find_var(&dst, "$eq_max", "7", 20) && find_var(&dst, "$eq_dur", "7", 16) &&
+          find_var(&dst, "$eq_max", "9", 20) && find_var(&dst, "$eq_dur", "9", 11));
+    free(dpk);
+    dpk = NULL;
+    struct raw_item unidentified[RAW_EQUIP_SLOTS] = {0};
+    unidentified[2] = equip[2];
+    unidentified[2].flags = 0x08;
+    CHECK(import_raw_inventory(unidentified, NULL, 0u, &dst));
+    ring = find_item(&dst, "Prsten2");
+    CHECK(!dst.equip[INQ_EQUIP_RING2][0] && ring && ring->count == 1u &&
+          ring->durability == 10 && ring->max_durability == 20 &&
+          ring->worn_count == 1u && ring->worn_unid_count == 1u && ring->unidentified);
+    for (size_t i = 1u; i <= 10u; ++i) {
+        if (i == 2u) continue;
+        unidentified[i] = unidentified[2];
+        unidentified[2] = (struct raw_item){0};
+        CHECK(!import_raw_inventory(unidentified, NULL, 0u, &dst));
+        unidentified[2] = unidentified[i];
+        unidentified[i] = (struct raw_item){0};
+    }
 
     CHECK(import_raw_inventory(worn_eq, NULL, 0u, &dst));
     CHECK(strcmp(dst.equip[INQ_EQUIP_WEAPON], "Tesak") == 0 &&

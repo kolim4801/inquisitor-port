@@ -71,7 +71,7 @@ A sequential tag stream follows the profile. The one-byte sentinel `0xFF` termin
 | `0x27` | `i32` gold, clamped to a minimum of `0`. Defaults to `0`. |
 | `0x2e` | `u8` portrait index. The adapter uses the low two bits (`& 3`). Defaults to `0`. |
 
-The inventory block starts with `u8 ver` and `u32 active_set`, followed by 16 equipment slots indexed `0..15`. Slots `1` and `2` are rings, `3` is boots, `4` is amulet, `5` is belt, `6` is helm, `7` is armor, `8` is gloves, `9` is weapon, and `10` is shield.
+The inventory block starts with `u8 ver` and `u32 active_set`, followed by 16 equipment slots indexed `0..15`. Slot `1` maps to `INQ_EQUIP_RING`, `2` to `INQ_EQUIP_RING2`, `3` is boots, `4` is amulet, `5` is belt, `6` is helm, `7` is armor, `8` is gloves, `9` is weapon, and `10` is shield.
 
 A 62-byte quickbar follows the equipment slots. Then `u32 backpack_count` gives the number of backpack records. Each record contains `u32 gx`, `u32 gy`, `cstr id`, `u32 cur_dur`, `u32 max_dur`, `u8 flags`, and five consecutive modifier pairs (`u8 mod`, `u32 val`). Potion subtype is distinguished by `mod[0]` values `0xF6`, `0xF7`, and `0xF5`. The identified flag is bit mask `0x10` in `flags`.
 
@@ -104,7 +104,7 @@ Classic export emits `being_0.stt`, `level_.sta`, and `main_save_data.dat` in th
 | Tag `0x26` | `$player` / `alignment` is always present after import. |
 | Tag `0x27` | `gold`. |
 | Profile `+0x0e0`–`+0x4ff` | Positive ranks populate `$skill`, clamped to `0..99`. A positive rank in one of the first seven slots also sets the corresponding `$ms` flag to `1`. |
-| Equipment slots and up to 256 backpack items | `equip` and `inventory` with `inventory_count`. On Classic import, occupied slots without a native equipment mapping spill into `inventory`. These include the second ring (slot `2`) and slots `0` and `11..15`. |
+| Equipment slots and up to 256 backpack items | `equip` and `inventory` with `inventory_count`. On Classic import, occupied slots without a native equipment mapping (slots `0` and `11..15`) spill into `inventory`. |
 | Notes, quests, and unscoped global variables (`<globalVars>`) | `notes`, `quests`, and unscoped `script_flags`, with their corresponding counts. |
 | Active `level_.sta` and `level_<level>*.sta` entries | Import validates their headers (`u16 version == 1`) when present. Full world snapshots remain in native `.inqs` saves. |
 
@@ -119,7 +119,7 @@ The `$ms` keys for indices `0..6` are `divine`, `true_faith`, `miracles`, `inqui
 
 Classic import matches backpack item IDs case-insensitively and requires a uniform `max_dur` for each ID. Within each identification group, an exact `(q, q+1)` durability pool records the count of worn items at each durability and stays synchronized with the native `$inv_*` metadata flags. Import fails closed on invalid durability bounds, conflicting `max_dur` values for the same ID, or a worn durability spread greater than `1` within an identification group.
 
-Classic import rejects unidentified items in directly mapped equipment slots. Import and export preserve equipment durability through native `$eq_max` (maximum durability) and `$eq_dur` (current durability encoded as `dur + 1`) metadata flags. Export fails closed on orphaned or mismatched `$eq_*` flags or a worn `$eq_dur` without `$eq_max`.
+Classic import maps an identified item in slot `2` directly to `INQ_EQUIP_RING2`, but spills an unidentified item in that slot into backpack inventory for compatibility. Import rejects unidentified items in the other directly mapped equipment slots. Import and export preserve equipment durability through native `$eq_max` (maximum durability) and `$eq_dur` (current durability encoded as `dur + 1`) metadata flags. Export fails closed on orphaned or mismatched `$eq_*` flags or a worn `$eq_dur` without `$eq_max`.
 
 Import and export preserve all five `(mod, val)` pairs for mapped equipment via `$eq_mt0..4` and `$eq_mv0..4`, and for backpack items via `$inv_mt0..4` and `$inv_mv0..4`. An unused modifier slot has `mod == 0xff` and `val == 0`. `Lektvar*` potions default to subtype modifiers `0xf5..0xf7` with `val == 1`.
 

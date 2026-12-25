@@ -174,6 +174,7 @@ enum inq_equip_slot {
     INQ_EQUIP_AMULET,
     INQ_EQUIP_RING,
     INQ_EQUIP_BELT,
+    INQ_EQUIP_RING2,
     INQ_EQUIP_COUNT
 };
 
@@ -926,6 +927,8 @@ const char *inq_world_spell_desc(const struct inq_world *w, uint8_t slot);
 int32_t inq_world_spell_mana_cost(uint8_t slot);
 int32_t inq_world_spell_mana_cost_for_world(const struct inq_world *w, uint8_t slot);
 bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx);
+bool inq_world_equip_inv_to_slot(struct inq_world *w, size_t inv_idx,
+                                 enum inq_equip_slot target_slot);
 bool inq_world_unequip_slot(struct inq_world *w, enum inq_equip_slot slot);
 bool inq_world_spend_stat(struct inq_world *w, uint8_t stat_idx);
 bool inq_world_cast_spell(struct inq_world *w, uint8_t slot, int32_t target_x, int32_t target_y);

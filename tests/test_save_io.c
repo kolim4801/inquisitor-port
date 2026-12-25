@@ -339,17 +339,19 @@ static bool rejects_invalid_npc_ranges(const struct inq_world_save *save)
 static bool build_v1_from_v2(const uint8_t *v2_buf, size_t v2_len,
                              uint8_t **out_buf, size_t *out_len)
 {
-    if (!v2_buf || !out_buf || !out_len || v2_len < HEADER_BYTES + PREFIX_BYTES)
+    if (!v2_buf || !out_buf || !out_len || v2_len < HEADER_BYTES + PREFIX_BYTES + 10u * 64u)
         return false;
-    size_t tail_len = v2_len - (HEADER_BYTES + PREFIX_BYTES);
-    size_t v1_len = HEADER_BYTES + PREFIX_BYTES_V1 + tail_len;
+    size_t tail_len = v2_len - (HEADER_BYTES + PREFIX_BYTES + 10u * 64u);
+    size_t v1_len = HEADER_BYTES + PREFIX_BYTES_V1 + 9u * 64u + tail_len;
     uint8_t *v1_buf = malloc(v1_len);
     if (!v1_buf)
         return false;
     memcpy(v1_buf, v2_buf, PORTRAIT_INDEX_OFFSET);
     memset(v1_buf + PORTRAIT_INDEX_OFFSET, 0, 4u);
     memcpy(v1_buf + HEADER_BYTES + PREFIX_BYTES_V1,
-           v2_buf + HEADER_BYTES + PREFIX_BYTES, tail_len);
+           v2_buf + HEADER_BYTES + PREFIX_BYTES, 9u * 64u);
+    memcpy(v1_buf + HEADER_BYTES + PREFIX_BYTES_V1 + 9u * 64u,
+           v2_buf + HEADER_BYTES + PREFIX_BYTES + 10u * 64u, tail_len);
     put_le(v1_buf + VERSION_OFFSET, 1u, 4u);
     put_le(v1_buf + PAYLOAD_OFFSET, v1_len - HEADER_BYTES, 8u);
     refresh_hash(v1_buf, v1_len);
@@ -380,8 +382,29 @@ static int test_memory_codec(void)
     strcpy(restored->level_name, source->level_name);
 
     CHECK(inq_world_save_capture(source, &save));
+    strcpy(save.equip[INQ_EQUIP_RING2], "SecondRing");
     CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
     CHECK(rejects_invalid_npc_ranges(&save));
+    CHECK(inq_world_save_decode(buf, len, slot.mode, &decoded, &meta));
+    CHECK(strcmp(decoded.equip[INQ_EQUIP_RING2], "SecondRing") == 0);
+    {
+        const size_t ring2_offset = HEADER_BYTES + PREFIX_BYTES + 9u * 64u;
+        uint8_t *legacy = malloc(len - 64u);
+        CHECK(legacy);
+        memcpy(legacy, buf, ring2_offset);
+        memcpy(legacy + ring2_offset, buf + ring2_offset + 64u, len - ring2_offset - 64u);
+        put_le(legacy + VERSION_OFFSET, 2u, 4u);
+        put_le(legacy + PAYLOAD_OFFSET, len - 64u - HEADER_BYTES, 8u);
+        refresh_hash(legacy, len - 64u);
+        bool ok = inq_world_save_decode(legacy, len - 64u, slot.mode, &v1_dec, &v1_meta);
+        free(legacy);
+        CHECK(ok && v1_dec.equip[INQ_EQUIP_RING2][0] == '\0');
+        inq_world_save_free(&v1_dec);
+    }
+    save.equip[INQ_EQUIP_RING2][0] = '\0';
+    free(buf);
+    buf = NULL;
+    CHECK(inq_world_save_encode(&save, &slot, &buf, &len));
     CHECK(inq_world_save_decode(buf, len, slot.mode, &decoded, &meta));
     CHECK(meta_matches(&meta, source));
     CHECK(inq_world_save_restore(restored, &decoded, VIEW_W, VIEW_H));

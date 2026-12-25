@@ -3524,7 +3524,13 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
                                 (void)inq_world_swap_inventory(w, row, target);
                             }
                         } else if (inq_world_inv_drop_zone_at(w, vw, vh, cmd->x, cmd->y) == 2) {
-                            (void)inq_world_use_or_equip_inv(w, row);
+                            int32_t drop_slot = inq_world_equip_slot_at(
+                                w, vw, vh, ctx->scroll_offset, cmd->x, cmd->y);
+                            if (drop_slot >= 0 && drop_slot < INQ_EQUIP_COUNT)
+                                (void)inq_world_equip_inv_to_slot(w, row,
+                                    (enum inq_equip_slot)drop_slot);
+                            else
+                                (void)inq_world_use_or_equip_inv(w, row);
                             (void)apply_world_ui_action(ctx, ctx->last_event_ns);
                         }
                     }

@@ -50,6 +50,11 @@ static enum inq_equip_slot fallback_default_slot(const char *id)
     return INQ_EQUIP_COUNT;
 }
 
+static bool equip_slot_matches(enum inq_equip_slot base, enum inq_equip_slot slot)
+{
+    return base == slot || (base == INQ_EQUIP_RING && slot == INQ_EQUIP_RING2);
+}
+
 struct class_spell {
     uint32_t id;
     const char *name;
@@ -1037,9 +1042,9 @@ bool inq_world_combat_valid_equip_slot(const struct inq_world *w, enum inq_equip
     if (!safe_asset_segment(id) || strlen(id) >= sizeof(((struct inq_world_inv_item *)0)->item_id))
         return false;
     if (!w || !w->has_itm_db)
-        return fallback_default_slot(id) == slot;
+        return equip_slot_matches(fallback_default_slot(id), slot);
     const struct inq_item_def *def = inq_itm_find(&w->itm_db, id);
-    return def && slot_for_type(def->type) == slot;
+    return def && equip_slot_matches(slot_for_type(def->type), slot);
 }
 
 static void consume_item(struct inq_world *w, size_t index)
@@ -1406,17 +1411,38 @@ bool inq_world_use_or_equip_inv(struct inq_world *w, size_t inv_idx)
     } else {
         return false;
     }
+    if (slot == INQ_EQUIP_RING && w->equip[INQ_EQUIP_RING][0] &&
+        !w->equip[INQ_EQUIP_RING2][0])
+        slot = INQ_EQUIP_RING2;
     if (slot == INQ_EQUIP_COUNT || strlen(item->item_id) >= sizeof w->equip[0] ||
         !inq_world_combat_valid_equip_slot(w, slot, item->item_id))
         return false;
     return change_equipment(w, slot, inv_idx);
 }
 
+bool inq_world_equip_inv_to_slot(struct inq_world *w, size_t inv_idx,
+                                 enum inq_equip_slot target_slot)
+{
+    if (!w || w->hp <= 0 || inv_idx >= w->inventory_count ||
+        (unsigned int)target_slot >= INQ_EQUIP_COUNT)
+        return false;
+    const struct inq_world_inv_item *item = &w->inventory[inv_idx];
+    if (!has_nul_str(item->item_id, sizeof item->item_id) || !item->item_id[0] ||
+        !has_nul_str(item->vis_name, sizeof item->vis_name) || !item->count ||
+        item->count <= inq_world_inv_unidentified_count(item))
+        return false;
+    const struct inq_item_def *def = find_item(w, item->item_id);
+    if ((w->has_itm_db && (!def || def->req_level > w->level)) ||
+        !inq_world_combat_valid_equip_slot(w, target_slot, item->item_id))
+        return false;
+    return change_equipment(w, target_slot, inv_idx);
+}
+
 bool inq_world_unequip_slot(struct inq_world *w, enum inq_equip_slot slot)
 {
     return w && w->hp > 0 && (unsigned int)slot < INQ_EQUIP_COUNT && w->equip[slot][0] &&
            has_nul_str(w->equip[slot], sizeof w->equip[slot]) &&
-           (w->has_itm_db || fallback_default_slot(w->equip[slot]) == slot) &&
+           (w->has_itm_db || equip_slot_matches(fallback_default_slot(w->equip[slot]), slot)) &&
            change_equipment(w, slot, w->inventory_count);
 }
 

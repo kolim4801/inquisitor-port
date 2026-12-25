@@ -114,7 +114,9 @@ void inq_hud_qol_render(struct inq_scene *s,const struct inq_world *w,uint32_t v
                 enum inq_equip_slot slot=weapon?INQ_EQUIP_WEAPON:item->type==1?INQ_EQUIP_SHIELD:
                     item->type==7?INQ_EQUIP_HELM:item->type==8?INQ_EQUIP_BOOTS:
                     item->type==9?INQ_EQUIP_GLOVES:item->type==10?INQ_EQUIP_AMULET:
-                    item->type==11?INQ_EQUIP_RING:item->type==12?INQ_EQUIP_BELT:INQ_EQUIP_ARMOR;
+                    item->type==11?(!w->equip[INQ_EQUIP_RING][0]?INQ_EQUIP_RING:
+                        (!w->equip[INQ_EQUIP_RING2][0]?INQ_EQUIP_RING2:INQ_EQUIP_RING)):
+                    item->type==12?INQ_EQUIP_BELT:INQ_EQUIP_ARMOR;
                 const char *id=w->equip[slot];
                 const struct inq_item_def *equipped=id[0]?inq_itm_find(&w->itm_db,id):NULL;
                 int64_t value=weapon?((int64_t)item->hit_min+item->hit_max)/2:item->quality;

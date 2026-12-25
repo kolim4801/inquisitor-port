@@ -1173,12 +1173,12 @@ static bool is_valid_classic_being_flag(const struct inq_world_script_var *flag)
     return false;
 }
 
-static const uint8_t equip_encode_slots[INQ_EQUIP_COUNT] = {7, 9, 10, 6, 3, 8, 4, 1, 5};
+static const uint8_t equip_encode_slots[INQ_EQUIP_COUNT] = {7, 9, 10, 6, 3, 8, 4, 1, 5, 2};
 
 static enum inq_equip_slot classic_equip_slot(size_t slot)
 {
     static const enum inq_equip_slot slots[] = {
-        INQ_EQUIP_COUNT, INQ_EQUIP_RING, INQ_EQUIP_RING, INQ_EQUIP_BOOTS,
+        INQ_EQUIP_COUNT, INQ_EQUIP_RING, INQ_EQUIP_RING2, INQ_EQUIP_BOOTS,
         INQ_EQUIP_AMULET, INQ_EQUIP_BELT, INQ_EQUIP_HELM, INQ_EQUIP_ARMOR,
         INQ_EQUIP_GLOVES, INQ_EQUIP_WEAPON, INQ_EQUIP_SHIELD
     };
@@ -1395,7 +1395,8 @@ static bool add_classic_item(const uint8_t **pos, const uint8_t *end,
         return push_classic_inv(save, id, cur_dur, max_dur, unid, &mods, inv_mods);
 
     enum inq_equip_slot equip = classic_equip_slot(slot);
-    if (equip == INQ_EQUIP_COUNT || save->equip[equip][0] != '\0')
+    if (equip == INQ_EQUIP_COUNT || save->equip[equip][0] != '\0' ||
+        (slot == 2u && unid))
         return push_classic_inv(save, id, cur_dur, max_dur, unid, &mods, inv_mods);
     if (unid)
         return false;

@@ -2779,6 +2779,8 @@ static int test_world_combat_and_spells(void)
         { .name = "PestniStit", .type = 1, .quality = 5 },
         { .name = "Lektvar", .type = 3, .potion_type = 0 },
         { .name = "ManaPot", .type = 3, .potion_type = 1 },
+        { .name = "RingOne", .type = 11 },
+        { .name = "RingTwo", .type = 11 },
         { .name = "../evil", .type = 0, .quality = 1 },
     };
     static const char dlg[] =
@@ -2847,6 +2849,27 @@ static int test_world_combat_and_spells(void)
     w->hp = w->max_hp = 100;
     w->stamina = w->max_stamina = 100;
     w->mana = w->max_mana = 100;
+
+    CHECK(inq_world_add_inventory(w, "RingOne", "Ring one", 1u));
+    CHECK(inq_world_add_inventory(w, "RingTwo", "Ring two", 1u));
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "RingOne")));
+    CHECK(inq_world_use_or_equip_inv(w, combat_inventory_index(w, "RingTwo")));
+    CHECK(strcmp(w->equip[INQ_EQUIP_RING], "RingOne") == 0 &&
+          strcmp(w->equip[INQ_EQUIP_RING2], "RingTwo") == 0);
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_RING2));
+    CHECK(w->equip[INQ_EQUIP_RING2][0] == '\0' &&
+          combat_inventory_index(w, "RingTwo") < w->inventory_count);
+    CHECK(inq_world_equip_inv_to_slot(w, combat_inventory_index(w, "RingTwo"), INQ_EQUIP_RING2));
+    CHECK(strcmp(w->equip[INQ_EQUIP_RING2], "RingTwo") == 0);
+    CHECK(inq_world_add_inventory(w, "KozenaZbroj", "Leather armor", 1u));
+    CHECK(!inq_world_equip_inv_to_slot(w, combat_inventory_index(w, "KozenaZbroj"), INQ_EQUIP_RING2));
+    CHECK(strcmp(w->equip[INQ_EQUIP_RING2], "RingTwo") == 0);
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_RING2));
+    CHECK(w->equip[INQ_EQUIP_RING2][0] == '\0' &&
+          combat_inventory_index(w, "RingTwo") < w->inventory_count);
+    CHECK(inq_world_unequip_slot(w, INQ_EQUIP_RING));
+    memset(w->inventory, 0, sizeof w->inventory);
+    w->inventory_count = 0u;
 
     CHECK(inq_world_add_inventory(w, "../evil", "Evil", 1u));
     CHECK(!inq_world_use_or_equip_inv(w, combat_inventory_index(w, "../evil")));

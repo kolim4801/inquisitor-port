@@ -1822,7 +1822,7 @@ static int test_world_render_npc_and_panels(void)
         CHECK_PIPELINE(scene->overflow_count == 0u);
         CHECK_PIPELINE(inq_sw_fb_render_scene(&short_fb, scene));
         CHECK_PIPELINE(inq_sw_fb_digest(&short_fb) != eq_unscrolled);
-        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 64, rx_220, y) == INQ_EQUIP_BELT);
+        CHECK_PIPELINE(inq_world_equip_slot_at(w, 800u, 220u, 64, rx_220, y) == INQ_EQUIP_RING2);
         CHECK_PIPELINE(inq_world_inv_row_at(w, 800u, 220u, 64, ix_220, short_iy) == 0);
 
         struct inq_world_inv_item saved_items[11];
@@ -2954,7 +2954,7 @@ static int test_l502b_gfx_panels(void)
         { 203 + 20, 321 + 40, INQ_EQUIP_WEAPON },
         { 399 + 20, 314 + 40, INQ_EQUIP_SHIELD },
         { 289 + 20, 277 + 30, INQ_EQUIP_ARMOR },
-        { 439 + 10, 484 + 10, INQ_EQUIP_RING },
+        { 439 + 10, 484 + 10, INQ_EQUIP_RING2 },
     };
     const int32_t book_hits[] = {
         1, 2, 3, 4, 5, 6, 7, INQ_SPELLBOOK_TAB_SKILLS,

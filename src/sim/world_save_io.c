@@ -33,6 +33,8 @@
 enum {
     HEADER_BYTES = 32,
     SAVE_FORMAT_V1 = 1u,
+    SAVE_FORMAT_V2 = 2u,
+    EQUIP_COUNT_V12 = 9u,
     PREFIX_BYTES_V1 = 320,
     PREFIX_BYTES = 352,
     FLAG_BYTES = 100,
@@ -316,9 +318,12 @@ static void wire_projectile(struct wire *w, struct inq_world_projectile *p)
     U16(p->impact_ticks);
 }
 
-static void wire_fixed_tables(struct wire *w, struct inq_world_save *s)
+static void wire_fixed_tables(struct wire *w, struct inq_world_save *s, uint32_t version)
 {
-    for (size_t i = 0; i < INQ_EQUIP_COUNT; ++i)
+    size_t equip_count = version < INQ_SAVE_FORMAT_VERSION ? EQUIP_COUNT_V12 : INQ_EQUIP_COUNT;
+    if (version < INQ_SAVE_FORMAT_VERSION)
+        memset(s->equip[INQ_EQUIP_RING2], 0, sizeof s->equip[INQ_EQUIP_RING2]);
+    for (size_t i = 0; i < equip_count; ++i)
         STRING(s->equip[i]);
     wire_count(w, &s->path_count, INQ_WORLD_PATH_MAX, 8);
     wire_count(w, &s->path_index, s->path_count, 0);
@@ -421,7 +426,7 @@ static void wire_payload(struct wire *w, struct inq_world_save *s, struct inq_sa
                          uint32_t version)
 {
     wire_prefix(w, s, m, version);
-    wire_fixed_tables(w, s);
+    wire_fixed_tables(w, s, version);
     wire_dynamic_tables(w, s);
 }
 
@@ -793,7 +798,8 @@ static bool parse_header(const uint8_t *buf, size_t file_bytes, struct save_head
     uint64_t payload_bytes = get_uint(&w, 8);
     uint64_t checksum = get_uint(&w, 8);
     size_t min_prefix = (version == SAVE_FORMAT_V1) ? PREFIX_BYTES_V1 : PREFIX_BYTES;
-    if (!w.ok || (version != SAVE_FORMAT_V1 && version != INQ_SAVE_FORMAT_VERSION) ||
+    if (!w.ok || (version != SAVE_FORMAT_V1 && version != SAVE_FORMAT_V2 &&
+                  version != INQ_SAVE_FORMAT_VERSION) ||
         mode > INQ_SAVE_MODE_ETERNAL || flags != 0u || payload_bytes < min_prefix ||
         payload_bytes != file_bytes - HEADER_BYTES)
         return false;

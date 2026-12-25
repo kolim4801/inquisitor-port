@@ -3287,7 +3287,8 @@ static const char *inv_equip_widget_for_slot(enum inq_equip_slot slot)
         [INQ_EQUIP_GLOVES] = "#l_#2_mapchar_hands_ia",
         [INQ_EQUIP_AMULET] = "#l_#2_mapchar_neck_ia",
         [INQ_EQUIP_RING] = "#l_#2_mapchar_ring1_ia",
-        [INQ_EQUIP_BELT] = "#l_#2_mapchar_belt_ia"
+        [INQ_EQUIP_BELT] = "#l_#2_mapchar_belt_ia",
+        [INQ_EQUIP_RING2] = "#l_#2_mapchar_ring2_ia"
     };
     return widgets[slot];
 }
@@ -3688,10 +3689,6 @@ int32_t inq_world_equip_slot_at(const struct inq_world *world, uint32_t vw, uint
         for (size_t i = 0u; i < INQ_EQUIP_COUNT; ++i) {
             if (ui_rect_contains(inv_equip_slot_rect(left, (enum inq_equip_slot)i, vw, vh), x, y))
                 return (int32_t)i;
-            if (i == INQ_EQUIP_RING &&
-                ui_rect_contains(panel_widget_rect(left, "#l_#2_mapchar_ring2_ia",
-                                                  (const int32_t[4]){ 0 }, vw, vh), x, y))
-                return INQ_EQUIP_RING;
         }
         return -1;
     }
@@ -4604,7 +4601,8 @@ static void push_inventory_panel(struct panel_text *left, struct panel_text *rig
                                  uint32_t vw, uint32_t vh)
 {
     static const char *const slots[INQ_EQUIP_COUNT] = {
-        "ARMOR", "WEAPON", "SHIELD", "HELM", "BOOTS", "GLOVES", "AMULET", "RING", "BELT"
+        "ARMOR", "WEAPON", "SHIELD", "HELM", "BOOTS", "GLOVES", "AMULET", "RING", "BELT",
+        [INQ_EQUIP_RING2] = "Ring 2"
     };
     char line[128];
     push_panel_row(left, step, "INVENTORY", panel_gold);
