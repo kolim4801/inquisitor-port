@@ -3958,6 +3958,8 @@ static int test_warm_lightmap(void)
     scene->lightmap_warm_tint = true;
     CHECK(inq_sw_fb_render_scene(&fb, scene));
     CHECK(memcmp(gray, fb.rgba, sizeof gray) != 0 && fb.rgba[2] > fb.rgba[0]);
+    uint8_t shadow[4];
+    memcpy(shadow, fb.rgba, sizeof shadow);
     inq_scene_set_lightmap(scene, 210u, false, 0, 0, 0, 0u);
     scene->lightmap_warm_tint = false;
     CHECK(inq_sw_fb_render_scene(&fb, scene));
@@ -3965,6 +3967,50 @@ static int test_warm_lightmap(void)
     scene->lightmap_warm_tint = true;
     CHECK(inq_sw_fb_render_scene(&fb, scene));
     CHECK(memcmp(gray, fb.rgba, sizeof gray) != 0 && fb.rgba[0] > fb.rgba[2]);
+    CHECK((unsigned)fb.rgba[0] + fb.rgba[1] + fb.rgba[2] >
+          2u * ((unsigned)shadow[0] + shadow[1] + shadow[2]));
+    inq_sw_fb_destroy(&fb);
+    free(scene);
+    return 0;
+}
+
+static int test_sw_biome_hud_isolation(void)
+{
+    const struct inq_rgba8 world = { 120u, 120u, 100u, 255u };
+    const struct inq_rgba8 hud = { 200u, 140u, 80u, 255u };
+    struct inq_scene *scene = calloc(1u, sizeof *scene);
+    struct inq_sw_fb fb = { 0 };
+    struct inq_renderer *ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 64u, 64u);
+    CHECK(scene != NULL && ren != NULL && inq_sw_fb_create(&fb, 64u, 64u));
+    struct inq_display_opts opts;
+    inq_renderer_get_display_opts(ren, &opts);
+    opts.enhanced_gfx = true;
+    opts.crt_scanlines = false;
+    opts.curved_screen = false;
+    opts.filter = INQ_FILTER_SHARP;
+    inq_renderer_set_display_opts(ren, &opts);
+    inq_scene_init(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
+    scene->gfx_biome = INQ_BIOME_FOREST;
+    scene->gfx_time = 0.25f;
+    CHECK(inq_scene_push_rect(scene, 0u, 0, (struct inq_rect_i32){ 0, 0, 64u, 64u }, world));
+    CHECK(inq_scene_push_rect(scene, 3u, 0, (struct inq_rect_i32){ 0, 0, 16u, 16u }, hud));
+    CHECK(inq_renderer_sync_sw(ren, scene));
+    CHECK(inq_sw_fb_render_scene(&fb, scene));
+    CHECK(inq_renderer_last_digest(ren) == inq_sw_fb_digest(&fb));
+    CHECK(!pixel_is(&fb, 40u, 40u, world));
+    CHECK(pixel_is(&fb, 4u, 4u, hud));
+
+    const char *path = "/srv/storage/tmp/test_sw_hud_iso.ppm";
+    const char hdr[] = "P6\n64 64\n255\n";
+    uint8_t rgb[3];
+    CHECK(inq_renderer_dump_presented_ppm(ren, 64, 64, path));
+    FILE *fp = fopen(path, "rb");
+    CHECK(fp != NULL);
+    CHECK(fseek(fp, (long)(sizeof hdr - 1u + (4u * 64u + 4u) * 3u), SEEK_SET) == 0);
+    CHECK(fread(rgb, 1u, sizeof rgb, fp) == sizeof rgb);
+    CHECK(fclose(fp) == 0 && remove(path) == 0);
+    CHECK(rgb[0] == hud.r && rgb[1] == hud.g && rgb[2] == hud.b);
+    inq_renderer_destroy(ren);
     inq_sw_fb_destroy(&fb);
     free(scene);
     return 0;
@@ -3979,6 +4025,10 @@ static int test_render_digest_invariance_and_dump_presented(void)
     struct inq_renderer *ren = inq_renderer_create(NULL, INQ_RENDER_SOFTWARE, 800u, 600u);
     CHECK(ren != NULL && inq_renderer_present(ren, scene));
     uint64_t baseline_digest = inq_renderer_last_digest(ren);
+    scene->gfx_biome = INQ_BIOME_NONE;
+    scene->gfx_time = 10.0f;
+    CHECK(inq_renderer_present(ren, scene));
+    CHECK(inq_renderer_last_digest(ren) == baseline_digest);
     const enum inq_display_filter filters[] = { INQ_FILTER_LINEAR, INQ_FILTER_SHARP, INQ_FILTER_INTEGER, INQ_FILTER_XBR, INQ_FILTER_HD };
     const enum inq_border_mode borders[] = { INQ_BORDERS_TOUCH, INQ_BORDERS_ART, INQ_BORDERS_OFF };
     struct inq_display_opts opts;
@@ -4543,6 +4593,7 @@ int main(void)
     CHECK(test_npc_combat_flyer_and_pill_layout() == 0);
     CHECK(test_v3_render_quad_blend_lightmap() == 0);
     CHECK(test_warm_lightmap() == 0);
+    CHECK(test_sw_biome_hud_isolation() == 0);
     uint64_t render_digest = 0u;
     CHECK(test_smoothness_render_paths() == 0);
     CHECK(test_wave3_subpixel_fx_and_present_paths() == 0);

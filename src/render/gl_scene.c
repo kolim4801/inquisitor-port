@@ -233,8 +233,11 @@ static const char scene_special_fs[] =
     "void main() {\n"
     "    vec4 t = texture2D(u_tex, v_uv);\n"
     "    if (u_warm) {\n"
-    "        float L = t.r;\n"
-    "        vec3 tint = mix(vec3(0.82, 0.89, 1.08), vec3(1.10, 1.00, 0.88), L) * L;\n"
+    "        float L = clamp(t.r, 0.0, 1.0);\n"
+    "        float Ld = max(pow(L, 0.96), 0.14);\n"
+    "        float w = smoothstep(0.20, 0.82, L);\n"
+    "        vec3 tint = mix(vec3(0.54, 0.70, 1.16), vec3(1.48, 1.08, 0.60), w) * Ld;\n"
+    "        tint = tint / (1.0 + 0.18 * max(tint - 0.85, vec3(0.0)));\n"
     "        gl_FragColor = vec4(clamp(tint, 0.0, 1.0), 1.0);\n"
     "    } else if (u_mode == 1) {\n"
     "        gl_FragColor = vec4(t.rgb * v_color.rgb * t.a * v_color.a, 0.0);\n"
@@ -1120,37 +1123,46 @@ restore:
     return ok;
 }
 
-static struct inq_draw_cmd shifted_world_cmd(const struct inq_draw_cmd *cmd)
+static bool is_world(const struct inq_draw_cmd *cmd)
 {
+    return cmd->layer < 2u || (cmd->layer == 2u && cmd->y_sort_key <= 0);
+}
+
+static bool emit_world_command(struct inq_gl_scene *gs, struct batch *batch,
+                               const struct inq_draw_cmd *cmd, int32_t ww, int32_t wh, int pad)
+{
+    if (pad == 0) return emit_command(gs, batch, cmd, ww, wh);
     struct inq_draw_cmd shifted = *cmd;
-    shifted.sub_x += 2.0f;
-    shifted.sub_y += 2.0f;
+    shifted.sub_x += (float)pad;
+    shifted.sub_y += (float)pad;
     if (shifted.has_clip) {
         /* Saturation is safe here: these coordinates are beyond the target. */
-        shifted.clip.x = shifted.clip.x > INT32_MAX - 2 ? INT32_MAX : shifted.clip.x + 2;
-        shifted.clip.y = shifted.clip.y > INT32_MAX - 2 ? INT32_MAX : shifted.clip.y + 2;
+        shifted.clip.x = shifted.clip.x > INT32_MAX - pad ? INT32_MAX : shifted.clip.x + pad;
+        shifted.clip.y = shifted.clip.y > INT32_MAX - pad ? INT32_MAX : shifted.clip.y + pad;
     }
-    return shifted;
+    return emit_command(gs, batch, &shifted, ww, wh);
 }
 
 bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq_scene *scene,
-                                      int32_t gw, int32_t gh, uint32_t *out_world_tex,
+                                      int32_t gw, int32_t gh, bool allow_subpan, uint32_t *out_world_tex,
                                       int32_t *out_world_w, int32_t *out_world_h,
                                       uint32_t *out_hud_tex, bool *out_has_hud)
 {
     if (!gs || !scene || !out_world_tex || !out_world_w || !out_world_h ||
         !out_hud_tex || !out_has_hud) return false;
-    if (!scene->world_subpan_active) {
+    bool use_subpan = allow_subpan && scene->world_subpan_active;
+    if (!use_subpan && scene->gfx_biome == INQ_BIOME_NONE) {
         if (!inq_gl_scene_render(gs, scene, gw, gh, out_world_tex)) return false;
         *out_world_w = gw; *out_world_h = gh; *out_hud_tex = 0; *out_has_hud = false;
         return true;
     }
-    if (gw <= 0 || gh <= 0 || gw > (int32_t)INQ_RENDER_MAX_DIM - 4 ||
-        gh > (int32_t)INQ_RENDER_MAX_DIM - 4 || scene->count > INQ_SCENE_MAX_CMDS) return false;
-    int32_t ww = gw + 4, wh = gh + 4;
+    int pad = use_subpan ? 2 : 0;
+    if (gw <= 0 || gh <= 0 || gw > (int32_t)INQ_RENDER_MAX_DIM - 2 * pad ||
+        gh > (int32_t)INQ_RENDER_MAX_DIM - 2 * pad || scene->count > INQ_SCENE_MAX_CMDS) return false;
+    int32_t ww = gw + 2 * pad, wh = gh + 2 * pad;
     bool has_hud = false, ok = false;
     for (uint32_t i = 0; i < scene->count; ++i)
-        if (scene->cmds[i].layer >= 2u && scene->cmds[i].blend != INQ_BLEND_LIGHTMAP_ADD)
+        if (!is_world(&scene->cmds[i]) && scene->cmds[i].blend != INQ_BLEND_LIGHTMAP_ADD)
             has_hud = true;
     SDL_GLContext previous_ctx = SDL_GL_GetCurrentContext();
     SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
@@ -1174,14 +1186,12 @@ bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq
         gl->BindFramebuffer(GL_FRAMEBUFFER, gs->lightmap_target.fbo);
         float ambient = scene->lightmap_ambient / 255.0f;
         gl->ClearColor(ambient, ambient, ambient, 1.0f); gl->Clear(GL_COLOR_BUFFER_BIT);
-        draw_player_light_offset(gs, scene, ww, wh, 2, 2);
+        draw_player_light_offset(gs, scene, ww, wh, pad, pad);
         gs->active_prog = 0; gs->active_mode = -1;
         for (uint32_t i = 0; i < scene->count; ++i) {
             const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
-            if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) {
-                struct inq_draw_cmd shifted = shifted_world_cmd(cmd);
-                if (!emit_command(gs, &batch, &shifted, ww, wh)) goto cleanup_split;
-            }
+            if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD &&
+                !emit_world_command(gs, &batch, cmd, ww, wh, pad)) goto cleanup_split;
         }
         flush_runs(gs, &batch);
     }
@@ -1191,12 +1201,15 @@ bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq
     gl->Clear(GL_COLOR_BUFFER_BIT); gs->active_prog = 0; gs->active_mode = -1;
     for (uint32_t i = 0; i < scene->count; ++i) {
         const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
-        if (cmd->layer < 2u && cmd->blend != INQ_BLEND_LIGHTMAP_ADD) {
-            struct inq_draw_cmd shifted = shifted_world_cmd(cmd);
-            if (!emit_command(gs, &batch, &shifted, ww, wh)) goto cleanup_split;
-        }
+        if (cmd->layer < 2u && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
+            !emit_world_command(gs, &batch, cmd, ww, wh, pad)) goto cleanup_split;
     }
     if (scene->use_lightmap) apply_lightmap(gs, &batch, ww, wh, scene->lightmap_warm_tint);
+    for (uint32_t i = 0u; i < scene->count; ++i) {
+        const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+        if (cmd->layer == 2u && is_world(cmd) && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
+            !emit_world_command(gs, &batch, cmd, ww, wh, pad)) goto cleanup_split;
+    }
     flush_runs(gs, &batch);
     if (has_hud) {
         gl->BindFramebuffer(GL_FRAMEBUFFER, gs->hud_target.fbo); gl->Disable(GL_SCISSOR_TEST);
@@ -1204,7 +1217,7 @@ bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq
         gs->cur_gw = gw; gs->cur_gh = gh; gs->active_prog = 0; gs->active_mode = -1;
         for (uint32_t i = 0; i < scene->count; ++i) {
             const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
-            if (cmd->layer >= 2u && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
+            if (!is_world(cmd) && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
                 !emit_command(gs, &batch, cmd, gw, gh)) goto cleanup_split;
         }
         flush_runs(gs, &batch);

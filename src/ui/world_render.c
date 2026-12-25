@@ -1087,11 +1087,13 @@ static void push_effect_ellipse(struct inq_scene *scene, uint8_t layer, int32_t 
 
 static void push_contact_shadow(struct inq_scene *scene, int32_t sort, int64_t x, int64_t y)
 {
-    push_effect_ellipse(scene, 1u, sort, x, y + 7, 15, 5,
-                        (struct inq_rgba8){ 10u, 8u, 9u, 43u }, INQ_BLEND_ALPHA);
+    push_effect_ellipse(scene, 1u, sort, x + 3, y + 8, 19, 7,
+                        (struct inq_rgba8){ 8u, 6u, 12u, 58u }, INQ_BLEND_ALPHA);
+    push_effect_ellipse(scene, 1u, sort, x + 1, y + 7, 12, 4,
+                        (struct inq_rgba8){ 6u, 4u, 8u, 64u }, INQ_BLEND_ALPHA);
     (void)inq_scene_push_rect(scene, 1u, sort,
         (struct inq_rect_i32){ clamp_i32(x - 9), clamp_i32(y + 5), 18u, 4u },
-        (struct inq_rgba8){ 10u, 8u, 9u, 37u });
+        (struct inq_rgba8){ 8u, 6u, 10u, 32u });
 }
 
 static struct inq_rgba8 projectile_glow_color(const char *name)
@@ -1646,6 +1648,9 @@ struct fg_collect {
     int32_t bg_seq, pl_seq, lm_seq;
     uint32_t node_seq;
     bool has_lightmap_masks;
+    int32_t light_pos_x[32];
+    int32_t light_pos_y[32];
+    size_t light_pos_count;
     struct fg_item *fg;
     size_t fg_count;
     size_t anim_count;
@@ -1797,6 +1802,30 @@ static void collect_node_anims(struct fg_collect *ctx, const char *node_name,
                         push_ani_frame(ctx->scene, ctx->world, 1u, clamp_i32(500000 + fallback_y), ani, fidx, fx_idx, true, ctx->off_x, ctx->off_y, ctx->vw, ctx->vh);
                     }
                 }
+            }
+        }
+        if (ctx->world->enhanced_gfx && ctx->light_pos_count < 32u) {
+            for (uint32_t c = cmd0; c < ctx->scene->count; ++c) {
+                if (ctx->scene->cmds[c].blend != INQ_BLEND_LIGHTMAP_ADD)
+                    continue;
+                int64_t x0, y0, x1, y1;
+                if (!compute_anim_screen_box(ctx->world, ani, fidx, ctx->off_x, ctx->off_y,
+                                             ctx->vw, ctx->vh, &x0, &y0, &x1, &y1))
+                    continue;
+                int32_t cx = clamp_i32(x0 + (x1 - x0) / 2);
+                int32_t cy = clamp_i32(y0 + (y1 - y0) / 2);
+                bool duplicate = false;
+                for (size_t j = 0; j < ctx->light_pos_count; ++j) {
+                    int64_t dx = (int64_t)cx - ctx->light_pos_x[j];
+                    int64_t dy = (int64_t)cy - ctx->light_pos_y[j];
+                    if (llabs(dx) + llabs(dy) < 28) { duplicate = true; break; }
+                }
+                if (!duplicate) {
+                    size_t j = ctx->light_pos_count++;
+                    ctx->light_pos_x[j] = cx;
+                    ctx->light_pos_y[j] = cy;
+                }
+                break;
             }
         }
         inq_scene_apply_subpixel_range(ctx->scene, cmd0, ctx->cam_sub_x, ctx->cam_sub_y);
@@ -2252,13 +2281,36 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
 
 }
 
+static enum inq_gfx_biome classify_gfx_biome(const struct inq_world *world)
+{
+    if (!world || !world->enhanced_gfx) return INQ_BIOME_NONE;
+    if (!world->level_outdoor) return INQ_BIOME_DUNGEON;
+    if (prefix_eq_ci(world->level_name, "glat", 4u)) return INQ_BIOME_RAIN;
+    if (prefix_eq_ci(world->level_name, "alvaron", 7u) ||
+        prefix_eq_ci(world->level_name, "alv", 3u) ||
+        prefix_eq_ci(world->level_name, "ctd", 3u)) return INQ_BIOME_ASH;
+    return INQ_BIOME_FOREST;
+}
+
 static void push_ambient_effects(const struct fg_collect *ctx)
 {
     const struct inq_world *world = ctx->world;
     struct inq_scene *scene = ctx->scene;
+    enum inq_gfx_biome biome = classify_gfx_biome(world);
     float phase = (float)(world->tick % 128u) * (6.283185307f / 128.0f);
     uint32_t first = scene->count;
+    if (biome == INQ_BIOME_DUNGEON) {
+        for (size_t i = 0; i < ctx->light_pos_count; ++i) {
+            if (INQ_SCENE_MAX_CMDS - scene->count < 200u) break;
+            float f = sinf(phase * 3.0f + (float)i * 1.3f) * 0.65f +
+                      sinf(phase * 7.0f + (float)i * 2.1f) * 0.35f;
+            push_glow(scene, ctx->light_pos_x[i], ctx->light_pos_y[i],
+                      48 + (int)(5.0f * f), 40 + (int)(4.0f * f),
+                      (struct inq_rgba8){255u, 162u, 56u, (uint8_t)(30.0f + 7.0f * f)});
+        }
+    }
     for (size_t i = 0; i < world->object_count; ++i) {
+        if (INQ_SCENE_MAX_CMDS - scene->count < 200u) break;
         const struct inq_world_object *obj = &world->objects[i];
         int64_t x = obj->x + ctx->off_x, y = obj->y + ctx->off_y;
         if (obj->kind != INQ_OBJ_PORTAL || x < 0 || y < 0 ||
@@ -2266,30 +2318,46 @@ static void push_ambient_effects(const struct fg_collect *ctx)
             continue;
         float pulse = sinf(phase + (float)(i % 16u) * 0.39f);
         push_glow(scene, x, y - 10, 23 + (int)(3.0f * pulse), 19,
-                  (struct inq_rgba8){ 155u, 177u, 255u, (uint8_t)(15.0f + 5.0f * pulse) });
+                  (struct inq_rgba8){155u, 177u, 255u, (uint8_t)(15.0f + 5.0f * pulse)});
     }
     inq_scene_apply_subpixel_range(scene, first, ctx->cam_sub_x, ctx->cam_sub_y);
 
     uint64_t span_x = (uint64_t)ctx->vw + 8u, span_y = (uint64_t)ctx->vh + 8u;
-    for (uint32_t i = 0; i < 24u; ++i) {
+    uint32_t count = biome == INQ_BIOME_DUNGEON || biome == INQ_BIOME_RAIN ? 48u : 56u;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (INQ_SCENE_MAX_CMDS - scene->count < 200u) break;
         uint32_t hash = (i + 1u) * UINT32_C(0x9e3779b9);
         hash ^= hash >> 16;
         hash *= UINT32_C(0x85ebca6b);
         hash ^= hash >> 13;
-        /* Keep the seed stable while the tick advances drift and opacity. */
-        uint64_t dx = (world->tick / 8u) * (1u + (hash & 3u));
-        uint64_t dy = (world->tick / 8u) * (1u + ((hash >> 2) & 1u));
-        int64_t x = (int64_t)((hash + dx / 3u) % span_x) - 4;
-        int64_t y = (int64_t)((span_y + (hash >> 8) % span_y - dy % span_y) % span_y) - 4;
-        unsigned age = (unsigned)((world->tick + (hash >> 16)) % 192u);
-        unsigned fade = age < 96u ? age : 192u - age;
-        uint8_t alpha = (uint8_t)(18u + fade * (world->level_outdoor ? 20u : 37u) / 96u);
-        struct inq_rgba8 color = world->level_outdoor
-            ? (struct inq_rgba8){ 224u, 224u, 197u, alpha }
-            : (struct inq_rgba8){ 247u, 166u, 82u, alpha };
-        uint32_t size = 1u + ((hash >> 4) & 1u);
+        uint64_t drift = world->tick / 8u;
+        uint64_t x_off = (drift * (1u + (hash & 3u)) / 3u) % span_x;
+        uint64_t y_base = (hash >> 8) % span_y;
+        uint64_t y_drift = ((drift % span_y) * (1u + ((hash >> 2) & 1u))) % span_y;
+        int64_t x = (int64_t)(((uint64_t)hash % span_x + x_off) % span_x) - 4;
+        int64_t y = (int64_t)((y_base + span_y - y_drift) % span_y) - 4;
+        struct inq_rgba8 color;
+        uint32_t w = 2u, h = 2u;
+        if (biome == INQ_BIOME_RAIN) {
+            x = (int64_t)(((uint64_t)hash % span_x + ((world->tick % span_x) * 2u) % span_x) % span_x) - 4;
+            y = (int64_t)((y_base + ((world->tick % span_y) * 7u) % span_y) % span_y) - 4;
+            color = (struct inq_rgba8){205u, 226u, 250u, (uint8_t)(68u + hash % 51u)};
+            for (int j = 0; j < 4; ++j)
+                (void)inq_scene_push_rect(scene, 2u, -2,
+                    (struct inq_rect_i32){clamp_i32(x - j * 2), clamp_i32(y + j * 4), 1u, 4u}, color);
+            continue;
+        } else if (biome == INQ_BIOME_FOREST && i >= 48u) {
+            w = 3u; color = (struct inq_rgba8){255u, 238u, 162u, (uint8_t)(68u + hash % 59u)};
+        } else if (biome == INQ_BIOME_FOREST) {
+            color = (struct inq_rgba8){255u, 238u, 162u, (uint8_t)(68u + hash % 59u)};
+        } else if (biome == INQ_BIOME_ASH) {
+            w = 2u + (i & 1u);
+            color = (struct inq_rgba8){255u, 130u, 36u, (uint8_t)(125u + hash % 91u)};
+        } else {
+            color = (struct inq_rgba8){255u, 185u, 78u, (uint8_t)(86u + hash % 80u)};
+        }
         (void)inq_scene_push_rect(scene, 2u, -2,
-            (struct inq_rect_i32){ clamp_i32(x), clamp_i32(y), size, size }, color);
+            (struct inq_rect_i32){clamp_i32(x), clamp_i32(y), w, h}, color);
     }
 }
 
@@ -2353,7 +2421,12 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
 
     push_projectiles(scene, world);
     if (world->enhanced_gfx) {
+        scene->gfx_biome = (uint8_t)classify_gfx_biome(world);
+        scene->gfx_time = (float)(world->tick % 65536u) / 30.0f;
         push_ambient_effects(&ctx);
+    } else {
+        scene->gfx_biome = INQ_BIOME_NONE;
+        scene->gfx_time = 0.0f;
     }
 
     if (!world->level_outdoor && ctx.has_lightmap_masks) {
@@ -2365,8 +2438,11 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
             float phase = (float)(world->tick % 4096u) * (6.283185307f / 4096.0f);
             float slow = sinf(46.0f * phase);
             float fast = sinf(103.0f * phase + 1.1f);
-            radius += (int32_t)lroundf(5.5f * slow + 2.5f * fast);
-            peak = (uint8_t)(185 + lroundf(7.0f * slow + 3.0f * fast));
+            radius = 250 + (int32_t)lroundf(9.0f * slow + 4.0f * fast);
+            long warm_peak = 225 + lroundf(12.0f * slow + 6.0f * fast);
+            if (warm_peak > 255) warm_peak = 255;
+            if (warm_peak < 0) warm_peak = 0;
+            peak = (uint8_t)warm_peak;
         }
         inq_scene_set_lightmap(scene, ambient, world->hp > 0,
                                clamp_i32(world_render_player_x(world) + ctx.off_x),

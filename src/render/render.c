@@ -77,6 +77,8 @@ void inq_scene_clear(struct inq_scene *s, struct inq_rgba8 clear_color)
     s->overflow_count = 0u;
     s->use_lightmap = false;
     s->lightmap_warm_tint = false;
+    s->gfx_biome = INQ_BIOME_NONE;
+    s->gfx_time = 0.0f;
     s->lightmap_ambient = 0u;
     s->has_player_light = false;
     s->player_light_x = 0;
@@ -1147,29 +1149,26 @@ static void init_scene_lightmap_band(uint8_t *lm, const struct inq_sw_fb *fb,
     }
 }
 
-/* Q15 factors for the GLES warm lightmap mix, clamped for normalized blending. */
-#define WARM_LIGHT_NUM(l, cool, warm) ((l) * ((255u - (l)) * (cool) + (l) * (warm)))
-#define WARM_LIGHT_FACTOR(l, cool, warm) \
-    (WARM_LIGHT_NUM(l, cool, warm) >= 6502500u ? 32768u : \
-     (WARM_LIGHT_NUM(l, cool, warm) * UINT64_C(32768) + 3251250u) / 6502500u)
-#define WARM_LIGHT(l) \
-    { WARM_LIGHT_FACTOR(l, 82u, 110u), WARM_LIGHT_FACTOR(l, 89u, 100u), \
-      WARM_LIGHT_FACTOR(l, 108u, 88u) }
-#define WARM_LIGHT_16(l) \
-    WARM_LIGHT(l), WARM_LIGHT(l+1u), WARM_LIGHT(l+2u), WARM_LIGHT(l+3u), \
-    WARM_LIGHT(l+4u), WARM_LIGHT(l+5u), WARM_LIGHT(l+6u), WARM_LIGHT(l+7u), \
-    WARM_LIGHT(l+8u), WARM_LIGHT(l+9u), WARM_LIGHT(l+10u), WARM_LIGHT(l+11u), \
-    WARM_LIGHT(l+12u), WARM_LIGHT(l+13u), WARM_LIGHT(l+14u), WARM_LIGHT(l+15u)
-static const uint16_t warm_light_lut[256][3] = {
-    WARM_LIGHT_16(0u), WARM_LIGHT_16(16u), WARM_LIGHT_16(32u), WARM_LIGHT_16(48u),
-    WARM_LIGHT_16(64u), WARM_LIGHT_16(80u), WARM_LIGHT_16(96u), WARM_LIGHT_16(112u),
-    WARM_LIGHT_16(128u), WARM_LIGHT_16(144u), WARM_LIGHT_16(160u), WARM_LIGHT_16(176u),
-    WARM_LIGHT_16(192u), WARM_LIGHT_16(208u), WARM_LIGHT_16(224u), WARM_LIGHT_16(240u)
-};
-#undef WARM_LIGHT_16
-#undef WARM_LIGHT
-#undef WARM_LIGHT_FACTOR
-#undef WARM_LIGHT_NUM
+static uint16_t warm_light_lut[256][3];
+static pthread_once_t warm_light_once = PTHREAD_ONCE_INIT;
+
+/* Quantize the scene_special_fs warm light curve to Q15 before rendering bands. */
+static void init_warm_light_lut(void)
+{
+    const double cool[3] = {0.54, 0.70, 1.16};
+    const double warm[3] = {1.48, 1.08, 0.60};
+    for (unsigned i = 0u; i < 256u; ++i) {
+        double light = i / 255.0;
+        double shaped = fmax(pow(light, 0.96), 0.14);
+        double w = fmin(1.0, fmax(0.0, (light - 0.20) / (0.82 - 0.20)));
+        w = w * w * (3.0 - 2.0 * w);
+        for (unsigned c = 0u; c < 3u; ++c) {
+            double tint = (cool[c] * (1.0 - w) + warm[c] * w) * shaped;
+            tint /= 1.0 + 0.18 * fmax(tint - 0.85, 0.0);
+            warm_light_lut[i][c] = (uint16_t)(fmin(tint, 1.0) * 32768.0 + 0.5);
+        }
+    }
+}
 
 static void apply_scene_lightmap_band(struct inq_sw_fb *fb, const uint8_t *lm,
                                       int32_t by0, int32_t by1, bool warm_tint)
@@ -1178,6 +1177,7 @@ static void apply_scene_lightmap_band(struct inq_sw_fb *fb, const uint8_t *lm,
     const uint8_t *lptr = lm + (size_t)by0 * fb->w;
     uint8_t *dst = fb->rgba + (size_t)by0 * fb->w * 4u;
     if (warm_tint) {
+        pthread_once(&warm_light_once, init_warm_light_lut);
         for (size_t i = 0u; i < count; ++i) {
             const uint16_t *factors = warm_light_lut[lptr[i]];
             uint8_t *px = dst + i * 4u;
@@ -1227,6 +1227,63 @@ static void apply_scene_lightmap_band(struct inq_sw_fb *fb, const uint8_t *lm,
     }
 }
 
+static inline bool sw_cmd_is_world(const struct inq_draw_cmd *cmd)
+{
+    return cmd->layer < 2u || (cmd->layer == 2u && cmd->y_sort_key <= 0);
+}
+
+static void apply_world_biome_grade_band(struct inq_sw_fb *fb, int32_t by0, int32_t by1,
+                                        uint8_t gfx_biome, float gfx_time)
+{
+    if (!fb || !fb->rgba || !fb->w || !fb->h ||
+        gfx_biome == INQ_BIOME_NONE || gfx_biome > INQ_BIOME_ASH) return;
+    static const struct {
+        float tint[3], vignette;
+    } grades[] = {
+        [INQ_BIOME_DUNGEON] = {{-0.09f, -0.04f,  0.14f}, 0.22f},
+        [INQ_BIOME_FOREST]  = {{ 0.14f,  0.06f, -0.10f}, 0.18f},
+        [INQ_BIOME_RAIN]    = {{-0.13f,  0.04f,  0.09f}, 0.20f},
+        [INQ_BIOME_ASH]     = {{ 0.16f, -0.09f, -0.07f}, 0.22f}
+    };
+    bool forest = gfx_biome == INQ_BIOME_FOREST;
+    float beam_drift = forest && isfinite(gfx_time) ? 0.035f * sinf(0.45f * gfx_time) : 0.0f;
+    const float beam_color[3] = {1.0f, 0.72f, 0.36f};
+    for (int32_t y = by0; y < by1; ++y) {
+        float v = ((float)y + 0.5f) / (float)fb->h;
+        uint8_t *p = fb->rgba + (size_t)y * fb->w * 4u;
+        for (uint32_t x = 0u; x < fb->w; ++x, p += 4u) {
+            float u = ((float)x + 0.5f) / (float)fb->w;
+            float rgb[3];
+            for (int c = 0; c < 3; ++c) {
+                rgb[c] = (float)p[c] / 255.0f;
+                rgb[c] += 0.22f * (rgb[c] * rgb[c] * (3.0f - 2.0f * rgb[c]) - rgb[c]);
+            }
+            float luma = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+            float chroma = fmaxf(rgb[0], fmaxf(rgb[1], rgb[2])) - fminf(rgb[0], fminf(rgb[1], rgb[2]));
+            float vibrance = 0.16f * (1.0f - chroma);
+            float tint_weight = forest ? luma : 1.0f - luma;
+            float beam = 0.0f;
+            if (forest) {
+                float across = u - 0.55f * v - beam_drift;
+                float distance = fminf(fabsf(across - 0.12f), fabsf(across - 0.47f));
+                float shaft = fmaxf(0.0f, 1.0f - distance / 0.13f);
+                beam = 0.12f * shaft * shaft * (1.0f - v);
+            }
+            float ex = fabsf(2.0f * u - 1.0f), ey = fabsf(2.0f * v - 1.0f);
+            float d = sqrtf(ex * ex + ey * ey);
+            float t = fminf(1.0f, fmaxf(0.0f, (d - 0.45f) / 0.55f));
+            t = t * t * (3.0f - 2.0f * t);
+            float vig = 1.0f - grades[gfx_biome].vignette * t;
+            for (int c = 0; c < 3; ++c) {
+                float value = rgb[c] + vibrance * (rgb[c] - luma);
+                value *= 1.0f + grades[gfx_biome].tint[c] * tint_weight;
+                value = (value + beam * beam_color[c]) * vig;
+                p[c] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, value)) * 255.0f + 0.5f);
+            }
+        }
+    }
+}
+
 struct cmd_bounds {
     int32_t cx0, cy0, cx1, cy1;
     struct inq_rect_i32 src;
@@ -1271,6 +1328,8 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
     }
     if (lightmap) init_scene_lightmap_band(lightmap, fb, scene, job->light_lut, by0, by1);
     bool lightmap_applied = false;
+    bool world_grade_applied = false;
+    bool grade_world = fb->w && fb->h && scene->gfx_biome != INQ_BIOME_NONE;
 
     for (uint32_t k = bg_hit ? job->layer0_count : 0u; k < scene->count; ++k) {
         if (job->bg_save_rgba && k == job->layer0_count)
@@ -1281,6 +1340,14 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
             lightmap_applied = true;
         }
         if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD && (!lightmap || lightmap_applied)) continue;
+        if (grade_world && !world_grade_applied && !sw_cmd_is_world(cmd)) {
+            if (lightmap && !lightmap_applied) {
+                apply_scene_lightmap_band(fb, lightmap, by0, by1, scene->lightmap_warm_tint);
+                lightmap_applied = true;
+            }
+            apply_world_biome_grade_band(fb, by0, by1, scene->gfx_biome, scene->gfx_time);
+            world_grade_applied = true;
+        }
         const struct cmd_bounds *cb = &job->bounds[k];
         if (!cb->valid || cb->cy1 <= by0 || cb->cy0 >= by1) continue;
         int64_t cx0 = cb->cx0, cx1 = cb->cx1;
@@ -1542,6 +1609,8 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
         memcpy(job->bg_save_rgba + band_offset, start, bytes);
     if (lightmap && !lightmap_applied)
         apply_scene_lightmap_band(fb, lightmap, by0, by1, scene->lightmap_warm_tint);
+    if (grade_world && !world_grade_applied)
+        apply_world_biome_grade_band(fb, by0, by1, scene->gfx_biome, scene->gfx_time);
 }
 
 struct inq_bg_cache {
@@ -1717,6 +1786,7 @@ struct inq_renderer {
     SDL_Window *sdl_win;
     struct inq_gl_presenter *gl_pres;
     struct inq_display_opts display_opts;
+    uint8_t last_gfx_biome;
     bool vsync_hint;
     const uint8_t *border_px[2];
     int32_t border_w[2], border_h[2];
@@ -1993,6 +2063,7 @@ size_t inq_renderer_preupload_sprites(struct inq_renderer *ren,
 bool inq_renderer_sync_sw(struct inq_renderer *ren, const struct inq_scene *scene)
 {
     if (!ren || !sw_fb_render_scene_cached(&ren->fb, scene, &ren->bg_cache)) return false;
+    ren->last_gfx_biome = scene->gfx_biome;
     ren->has_presented = true;
     ren->sw_fb_current = true;
     return true;
@@ -2081,6 +2152,7 @@ struct compose_rect_job {
     struct inq_rect_i32 rect;
     const uint8_t *src;
     bool linear, curve, scanlines, sharp, enhanced_gfx;
+    uint8_t gfx_biome;
     int64_t x0, x1, y0;
 };
 
@@ -2093,6 +2165,8 @@ static void compose_rect_band(int32_t by0, int32_t by1, void *opaque)
     const uint8_t *src = ctx->src;
     bool linear = ctx->linear, curve = ctx->curve, scanlines = ctx->scanlines;
     int64_t x0 = ctx->x0, x1 = ctx->x1;
+    bool grade_menu = ctx->enhanced_gfx &&
+        (ctx->gfx_biome == INQ_BIOME_NONE || ctx->gfx_biome > INQ_BIOME_ASH);
     for (int64_t y = ctx->y0 + by0; y < ctx->y0 + by1; ++y) for (int64_t x = x0; x < x1; ++x) {
         double u = ((double)(x - rect.x) + 0.5) / rect.w;
         double v = ((double)(y - rect.y) + 0.5) / rect.h;
@@ -2137,22 +2211,27 @@ static void compose_rect_band(int32_t by0, int32_t by1, void *opaque)
             rgb[c] = (float)((a * (1.0 - fy) + b * fy) / 255.0);
             p[c] = (uint8_t)(!ctx->enhanced_gfx && scanlines && (y & 1) ? value * 217u / 256u : value);
         }
-        if (ctx->enhanced_gfx) {
+        if (grade_menu) {
             for (int c = 0; c < 3; ++c)
-                rgb[c] += 0.10f * (rgb[c] * rgb[c] * (3.0f - 2.0f * rgb[c]) - rgb[c]);
+                rgb[c] += 0.22f * (rgb[c] * rgb[c] * (3.0f - 2.0f * rgb[c]) - rgb[c]);
             float luma = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
-            rgb[0] *= 1.0f + 0.03f * luma;
-            rgb[1] *= 1.0f + 0.005f * luma;
-            rgb[2] *= 1.0f - 0.035f * luma;
+            float chroma = fmaxf(rgb[0], fmaxf(rgb[1], rgb[2])) - fminf(rgb[0], fminf(rgb[1], rgb[2]));
+            float vibrance = 0.16f * (1.0f - chroma);
             float ex = fabsf(2.0f * (float)u - 1.0f), ey = fabsf(2.0f * (float)v - 1.0f);
             float d = sqrtf(ex * ex + ey * ey);
             float t = fminf(1.0f, fmaxf(0.0f, (d - 0.45f) / 0.55f));
             t = t * t * (3.0f - 2.0f * t);
-            float vig = 1.0f - 0.09f * t;
-            float scan = 1.0f - 0.16f * (0.5f - 0.5f * cosf((float)v * (float)ctx->scan_height * 6.2831853f));
+            float vig = 1.0f - 0.18f * t;
+            for (int c = 0; c < 3; ++c)
+                rgb[c] = (rgb[c] + vibrance * (rgb[c] - luma)) * vig;
+        }
+        if (grade_menu || (ctx->enhanced_gfx && scanlines)) {
+            float scan = scanlines
+                ? 1.0f - 0.16f * (0.5f - 0.5f * cosf((float)v * (float)ctx->scan_height * 6.2831853f))
+                : 1.0f;
             int phase = (int)((x - rect.x) % 3);
             for (int c = 0; c < 3; ++c) {
-                float value = rgb[c] * vig;
+                float value = rgb[c];
                 if (scanlines) value *= 1.06f * scan * (phase == c ? 1.035f : 0.965f);
                 p[c] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, value)) * 255.0f + 0.5f);
             }
@@ -2163,7 +2242,8 @@ static void compose_rect_band(int32_t by0, int32_t by1, void *opaque)
 
 static void compose_rect(uint8_t *dst, int32_t dw, int32_t dh, struct inq_rect_i32 rect,
                          const uint8_t *src, int32_t sw, int32_t sh, bool linear,
-                         bool curve, bool scanlines, bool sharp, bool enhanced_gfx, int32_t scan_height)
+                         bool curve, bool scanlines, bool sharp, bool enhanced_gfx,
+                         uint8_t gfx_biome, int32_t scan_height)
 {
     if (!src || sw <= 0 || sh <= 0 || !rect.w || !rect.h) return;
     int64_t x0 = rect.x < 0 ? 0 : rect.x, y0 = rect.y < 0 ? 0 : rect.y;
@@ -2171,7 +2251,10 @@ static void compose_rect(uint8_t *dst, int32_t dw, int32_t dh, struct inq_rect_i
     if (x1 > dw) x1 = dw;
     if (y1 > dh) y1 = dh;
     if (x0 >= x1 || y0 >= y1) return;
-    struct compose_rect_job ctx = {dst, dw, sw, sh, scan_height, rect, src, linear, curve, scanlines, sharp, enhanced_gfx, x0, x1, y0};
+    struct compose_rect_job ctx = {
+        dst, dw, sw, sh, scan_height, rect, src, linear, curve, scanlines, sharp,
+        enhanced_gfx, gfx_biome, x0, x1, y0
+    };
     if (y1 - y0 >= 128)
         inq_band_pool_run((int32_t)(y1 - y0), 64, compose_rect_band, &ctx);
     else
@@ -2187,8 +2270,12 @@ static bool compose_presented_rgba(struct inq_renderer *ren, int32_t out_w, int3
     memset(ren->cpu_out, 0, pixels * 4u);
     for (size_t i = 0; i < pixels; ++i) ren->cpu_out[i * 4u + 3u] = 255u;
     if (layout->borders_visible && ren->borders_visible) {
-        compose_rect(ren->cpu_out, out_w, out_h, layout->left, ren->border_px[0], ren->border_w[0], ren->border_h[0], true, false, false, false, false, 0);
-        compose_rect(ren->cpu_out, out_w, out_h, layout->right, ren->border_px[1], ren->border_w[1], ren->border_h[1], true, false, false, false, false, 0);
+        compose_rect(ren->cpu_out, out_w, out_h, layout->left, ren->border_px[0],
+                     ren->border_w[0], ren->border_h[0], true, false, false, false,
+                     false, INQ_BIOME_NONE, 0);
+        compose_rect(ren->cpu_out, out_w, out_h, layout->right, ren->border_px[1],
+                     ren->border_w[1], ren->border_h[1], true, false, false, false,
+                     false, INQ_BIOME_NONE, 0);
     }
     const uint8_t *src = ren->fb.rgba;
     int32_t w = (int32_t)ren->fb.w, h = (int32_t)ren->fb.h;
@@ -2203,7 +2290,8 @@ static bool compose_presented_rgba(struct inq_renderer *ren, int32_t out_w, int3
                   ren->display_opts.filter == INQ_FILTER_HD;
     compose_rect(ren->cpu_out, out_w, out_h, layout->game, src, w, h, linear,
                  ren->display_opts.curved_screen, ren->display_opts.crt_scanlines,
-                 ren->display_opts.filter == INQ_FILTER_HD, ren->display_opts.enhanced_gfx, (int32_t)ren->fb.h);
+                 ren->display_opts.filter == INQ_FILTER_HD, ren->display_opts.enhanced_gfx,
+                 ren->last_gfx_biome, (int32_t)ren->fb.h);
     *out_buf = ren->cpu_out;
     return true;
 }

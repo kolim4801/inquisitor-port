@@ -15,7 +15,7 @@ size_t inq_gl_scene_preupload_sprites(struct inq_gl_scene *gs,
 bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
                          int32_t gw, int32_t gh, uint32_t *out_tex);
 bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq_scene *scene,
-                                      int32_t gw, int32_t gh, uint32_t *out_world_tex,
+                                      int32_t gw, int32_t gh, bool allow_subpan, uint32_t *out_world_tex,
                                       int32_t *out_world_w, int32_t *out_world_h,
                                       uint32_t *out_hud_tex, bool *out_has_hud);
 #endif

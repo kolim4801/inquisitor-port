@@ -64,6 +64,14 @@ enum inq_blend_mode {
     INQ_BLEND_LIGHTMAP_ADD = 10
 };
 
+enum inq_gfx_biome {
+    INQ_BIOME_NONE = 0,
+    INQ_BIOME_DUNGEON = 1,
+    INQ_BIOME_FOREST = 2,
+    INQ_BIOME_RAIN = 3,
+    INQ_BIOME_ASH = 4
+};
+
 struct inq_draw_cmd {
     enum inq_draw_kind kind;
     enum inq_blend_mode blend;
@@ -92,6 +100,8 @@ struct inq_scene {
     uint32_t overflow_count;
     bool use_lightmap;
     bool lightmap_warm_tint;
+    uint8_t gfx_biome;
+    float gfx_time;
     uint8_t lightmap_ambient;
     bool has_player_light;
     int32_t player_light_x;
