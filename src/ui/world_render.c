@@ -8,7 +8,6 @@
 #include "render/render.h"
 #include "sim/world.h"
 #include "vfs/vfs.h"
-#include "video/video.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -6645,9 +6644,13 @@ static void push_cutscene_panel(struct inq_scene *scene, struct inq_world *world
         return;
 
     const char *movie = world->active_movie[0] ? world->active_movie : "(none)";
-    const char *status = inq_video_decoder_supported()
-        ? "Cutscene asset unavailable"
-        : "Cutscene decoder unavailable in static build";
+#if INQ_HAVE_FFMPEG
+    const char *status = "Cutscene asset unavailable";
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    const char *status = "Cutscene unavailable (asset / system ffmpeg / TMPDIR)";
+#else
+    const char *status = "Cutscene decoder unavailable in this build";
+#endif
     push_modal_line(text, scale_ui_rect((const int32_t[4]){ 224, 288, 576, 38 }, vw, vh),
                     "CUTSCENE", panel_gold);
     push_modal_line(text, scale_ui_rect((const int32_t[4]){ 224, 332, 576, 44 }, vw, vh),

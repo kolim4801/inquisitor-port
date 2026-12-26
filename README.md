@@ -1,4 +1,4 @@
-# Inquisitor Port v1.0.0 (Stable)
+# Inquisitor Port v1.0.1 (Stable)
 
 ## Clean-Room & Legal Notice
 
@@ -7,6 +7,8 @@ Inquisitor Port is an independent, clean-room, pure C11 / SDL2 re-implementation
 [Source repository](https://github.com/kolim4801/inquisitor-port) · [Project website](https://goodoldgames.dev/en/page/inquisitor)
 
 ## Overview & Game Features
+
+v1.0.1 maintains Classic FMT-8 played-state interchange with an optional sorted `inq_played.dat` DRPK entry for elapsed `tick`, 30 Hz XML `<misGameTime>`/`<aiActTime>` timer advance, `level_deltas` kinds `0..4`, dead NPC death-delta reconciliation, inactive alternative weapon sets, and a five-slot `quick_belt`. It preserves all original Classic fields and the unplayed three-entry `save.dpk` layout. Static Linux x86_64 and AArch64 builds (`INQ_STATIC_LINK=ON`, zero static LGPL linkage, `NEEDED=0`) play movies through a separate system `ffmpeg` child process launched with an empty environment, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_FSIZE=0`, `RLIMIT_CORE=0`, `RLIMIT_CPU` and `RLIMIT_AS` caps, and best-effort network namespace isolation (`CLONE_NEWNET`). The runtime fallback requires Landlock filesystem confinement (Linux 6.2+ / Landlock ABI v3+, `LANDLOCK_ACCESS_FS_EXECUTE` limited to the validated `ffmpeg` binary and its validated ELF `PT_INTERP` dynamic linker; root-owned standard FHS library directories (`/lib*`, `/usr/lib*`, `/usr/local/lib*`) and `/etc/ld.so.*` configuration paths are read-only) and default-deny seccomp-BPF syscall allowlist constraining `execveat` to `dirfd=6` and `AT_EMPTY_PATH`, with one-shot `SECCOMP_RET_USER_NOTIF` revocation after launch and permitting read-only, memory, pipe and thread operations, read-only self `prlimit64`, and thread-only `clone`, and allowing `newfstatat` only with `AT_EMPTY_PATH` (which also permits nonempty paths), and denying all other syscalls including sockets, signals and filesystem mutation, `ptrace`, `io_uring`, and child process creation, plus `-protocol_whitelist pipe`, `-threads 1`, `-max_pixels 4194304`, and `-f asf`. This requires a root-owned, non-group/world-writable system `ffmpeg` on `PATH` in a root-owned directory hierarchy, and either `memfd_create` support or a writable non-tmpfs `TMPDIR` outside `/tmp`. The fallback uses memfd/pipe I/O and pure-C11 ASF header validation; `inq_video_advance_av` also fixes the cutscene audio-EOF A/V clock hang.
 
 Classic Mode targets 1:1 parity with the original single-player, three-act campaign in Hillbrandt, Glatzburg, and Alvaron, with three classes and seven magic schools. Mouse and keyboard are the reference controls; touch and controllers are also supported across menus and gameplay.
 

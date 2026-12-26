@@ -23,6 +23,7 @@ struct inq_vfs;
 
 const char *inq_video_name(void);
 unsigned int inq_video_api_version(void);
+/* Reports full Inquisitor cutscene corpus support: ASF, WMV2/WMV3 and WMAv2/WMAPro decoded to 44.1 kHz stereo PCM. */
 bool inq_video_decoder_supported(void);
 struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len);
 struct inq_video_player *inq_video_open_vfs(const struct inq_vfs *vfs, const char *movie_name,

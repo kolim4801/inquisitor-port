@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "video/video.h"
 #include "core/core.h"
 
@@ -14,29 +17,36 @@
     } \
 } while (0)
 
-#if INQ_HAVE_FFMPEG
 static void put_le32(uint8_t *dst, uint32_t value)
 {
     for (unsigned int i = 0u; i < 4u; ++i)
         dst[i] = (uint8_t)(value >> (8u * i));
 }
 
-static struct inq_video_player *open_oversize_asf(void)
+static struct inq_video_player *open_synthetic_asf(bool oversize)
 {
     enum {
         FILE_PROPS = 30,
         STREAM_PROPS = FILE_PROPS + 104,
         VIDEO_DATA = STREAM_PROPS + 78,
         BITMAP_INFO = VIDEO_DATA + 11,
-        DATA = BITMAP_INFO + 40,
-        ASF_SIZE = DATA + 50
+        HEADER_EXT = BITMAP_INFO + 44,
+        EXT_STREAM = HEADER_EXT + 46,
+        DATA = EXT_STREAM + 88,
+        PACKET = DATA + 50,
+        PACKET_SIZE = 1024,
+        PIXELS = PACKET + 28,
+        PIXEL_BYTES = 10,
+        PADDING_BYTES = PACKET_SIZE - (PIXELS - PACKET) - PIXEL_BYTES,
+        FRAME_TIME = 400000, /* 40 ms in 100 ns units */
+        ASF_SIZE = PACKET + PACKET_SIZE
     };
     /* GUIDs use ASF's little-endian wire order. Omitted fields are zero. */
     uint8_t asf[ASF_SIZE] = {
         /* Header Object */
         0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
         0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
-        [24] = 2, [28] = 1, [29] = 2,
+        [24] = 3, [28] = 1, [29] = 2,
         /* File Properties Object and a synthetic File ID */
         [FILE_PROPS] = 0xa1, 0xdc, 0xab, 0x8c, 0x47, 0xa9, 0xcf, 0x11,
         0x8e, 0xe4, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65,
@@ -50,30 +60,64 @@ static struct inq_video_player *open_oversize_asf(void)
         0x00, 0x57, 0xfb, 0x20, 0x55, 0x5b, 0xcf, 0x11,
         0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b,
         [STREAM_PROPS + 72] = 1, /* Stream number */
-        [VIDEO_DATA + 8] = 2, [VIDEO_DATA + 9] = 40,
+        [VIDEO_DATA + 8] = 2, [VIDEO_DATA + 9] = 44,
         [BITMAP_INFO + 12] = 1, [BITMAP_INFO + 14] = 24,
-        [BITMAP_INFO + 16] = 'W', 'M', 'V', '2',
-        /* Data Object with the same File ID and zero packets */
+        [BITMAP_INFO + 40] = 0xc8, 0xc3, 0xb4, 0x80,
+        /* Header Extension, reserved GUID, and Extended Stream Properties */
+        [HEADER_EXT] = 0xb5, 0x03, 0xbf, 0x5f, 0x2e, 0xa9, 0xcf, 0x11,
+        0x8e, 0xe3, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65,
+        [HEADER_EXT + 24] = 0x11, 0xd2, 0xd3, 0xab, 0xba, 0xa9, 0xcf, 0x11,
+        0x8e, 0xe6, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65,
+        [HEADER_EXT + 40] = 6,
+        [EXT_STREAM] = 0xcb, 0xa5, 0xe6, 0x14, 0x72, 0xc6, 0x32, 0x43,
+        0x83, 0x99, 0xa9, 0x69, 0x52, 0x06, 0x5b, 0x5a,
+        [EXT_STREAM + 72] = 1,
+        /* Data Object with the same File ID */
         [DATA] = 0x36, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
         0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
         [DATA + 24] = 1, [DATA + 48] = 1, [DATA + 49] = 1,
+        /* Error correction, single payload, and a two-byte padding length */
+        [PACKET] = 0x82, 0, 0, 0x10, 0x5d,
+        PADDING_BYTES & 0xff, PADDING_BYTES >> 8,
+        [PACKET + 11] = 40, /* Packet duration in milliseconds */
+        /* Key frame on stream 1, object 1, offset 0, eight replicated bytes */
+        [PACKET + 13] = 0x81, 1, 0, 0, 0, 0, 8,
+        [PACKET + 20] = PIXEL_BYTES, /* Object size, then presentation time 0 */
     };
+    size_t len = oversize ? PACKET : sizeof asf;
+    uint32_t w = oversize ? 4096u : 16u;
+    uint32_t h = oversize ? 2048u : 16u;
     put_le32(asf + 16, DATA);
     put_le32(asf + FILE_PROPS + 16, STREAM_PROPS - FILE_PROPS);
-    put_le32(asf + FILE_PROPS + 40, ASF_SIZE);
-    put_le32(asf + FILE_PROPS + 92, 1024u);
-    put_le32(asf + FILE_PROPS + 96, 1024u);
-    put_le32(asf + STREAM_PROPS + 16, DATA - STREAM_PROPS);
-    put_le32(asf + STREAM_PROPS + 64, DATA - VIDEO_DATA);
-    put_le32(asf + VIDEO_DATA, 4096u);
-    put_le32(asf + VIDEO_DATA + 4, 2048u);
-    put_le32(asf + BITMAP_INFO, DATA - BITMAP_INFO);
-    put_le32(asf + BITMAP_INFO + 4, 4096u);
-    put_le32(asf + BITMAP_INFO + 8, 2048u);
-    put_le32(asf + DATA + 16, ASF_SIZE - DATA);
-    return inq_video_open_memory(asf, sizeof asf);
+    put_le32(asf + FILE_PROPS + 40, (uint32_t)len);
+    put_le32(asf + FILE_PROPS + 56, oversize ? 0u : 1u);
+    put_le32(asf + FILE_PROPS + 64, FRAME_TIME);
+    put_le32(asf + FILE_PROPS + 72, FRAME_TIME);
+    put_le32(asf + FILE_PROPS + 92, PACKET_SIZE);
+    put_le32(asf + FILE_PROPS + 96, PACKET_SIZE);
+    put_le32(asf + STREAM_PROPS + 16, HEADER_EXT - STREAM_PROPS);
+    put_le32(asf + STREAM_PROPS + 64, HEADER_EXT - VIDEO_DATA);
+    put_le32(asf + VIDEO_DATA, w);
+    put_le32(asf + VIDEO_DATA + 4, h);
+    put_le32(asf + BITMAP_INFO, HEADER_EXT - BITMAP_INFO);
+    put_le32(asf + BITMAP_INFO + 4, w);
+    put_le32(asf + BITMAP_INFO + 8, h);
+    put_le32(asf + BITMAP_INFO + 16, 0x32564d57u);
+    put_le32(asf + HEADER_EXT + 16, DATA - HEADER_EXT);
+    put_le32(asf + HEADER_EXT + 42, DATA - EXT_STREAM);
+    put_le32(asf + EXT_STREAM + 16, DATA - EXT_STREAM);
+    put_le32(asf + EXT_STREAM + 76, FRAME_TIME);
+    put_le32(asf + DATA + 16, (uint32_t)(len - DATA));
+    if (!oversize) {
+        static const uint8_t frame[PIXEL_BYTES] = {
+            0x00u, 0x10u, 0x63u, 0x3fu, 0xabu,
+            0x1eu, 0xc9u, 0x31u, 0x9du, 0xccu
+        };
+        asf[DATA + 40] = 1;
+        memcpy(asf + PIXELS, frame, sizeof frame);
+    }
+    return inq_video_open_memory(asf, len);
 }
-#endif
 
 static bool frame_has_pixel_content(const struct inq_video_frame *vf)
 {
@@ -105,7 +149,25 @@ int main(void)
     struct inq_video_frame vf;
     int result = 1;
 
-    CHECK(inq_video_decoder_supported() == (INQ_HAVE_FFMPEG != 0));
+#if INQ_HAVE_FFMPEG
+    CHECK(inq_video_decoder_supported());
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    const char *expect_decoder = getenv("INQ_EXPECT_VIDEO_DECODER");
+    const char *path = getenv("PATH");
+    char *saved_path = path ? strdup(path) : NULL;
+    CHECK(!path || saved_path);
+    int path_set = setenv("PATH", "/nonexistent", 1);
+    bool supported_without_path = inq_video_decoder_supported();
+    int path_restored = saved_path ? setenv("PATH", saved_path, 1) : unsetenv("PATH");
+    free(saved_path);
+    CHECK(path_set == 0);
+    CHECK(path_restored == 0);
+    CHECK(!supported_without_path);
+    if (expect_decoder && strcmp(expect_decoder, "1") == 0)
+        CHECK(inq_video_decoder_supported());
+#else
+    CHECK(!inq_video_decoder_supported());
+#endif
     p = inq_video_open_memory(NULL, 0u);
     CHECK(p == NULL);
     p = inq_video_open_memory(corrupt, 0u);
@@ -122,12 +184,27 @@ int main(void)
     CHECK(p == NULL);
     CHECK(inq_video_pending_audio(NULL) == 0u);
 
-#if INQ_HAVE_FFMPEG
-    p = open_oversize_asf();
+    p = open_synthetic_asf(true);
     CHECK(p == NULL);
-#endif
 
-    if (!gd || !*gd || !inq_video_decoder_supported())
+    bool decoder_supported = inq_video_decoder_supported();
+    if (decoder_supported) {
+        p = open_synthetic_asf(false);
+        CHECK(p != NULL);
+        if (p != NULL) {
+            CHECK(inq_video_has_frame(p));
+            CHECK(inq_video_current_frame(p, &vf));
+            CHECK(vf.w == 16u && vf.h == 16u && frame_has_pixel_content(&vf));
+            for (unsigned int step = 0u; step < 60u && !inq_video_finished(p); ++step)
+                inq_video_advance(p, 100000000u);
+            CHECK(inq_video_finished(p));
+            CHECK(inq_video_has_frame(p));
+            CHECK(inq_video_frame_seq(p) == 1u);
+            inq_video_destroy(p);
+            p = NULL;
+        }
+    }
+    if (!gd || !*gd || !decoder_supported)
         return 0;
 
     p = inq_video_open_gamedata(gd, "movie00.wmv");

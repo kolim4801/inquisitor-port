@@ -7,7 +7,7 @@ if(_inq_in_tree)
     message(FATAL_ERROR "Build directory must be outside the source tree (for example, /srv/storage/tmp/inquisitor-build); in-tree builds fail the clean-room gate.")
 endif()
 
-project(inquisitorport VERSION 1.0.0 LANGUAGES C)
+project(inquisitorport VERSION 1.0.1 LANGUAGES C)
 
 include(GNUInstallDirs)
 

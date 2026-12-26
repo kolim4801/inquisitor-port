@@ -11,7 +11,22 @@
 | `Shaders/xbr/xbr-lv2-noblend` | Hyllian xBR Lv2 No Blend shader | MIT | GLES3/GL procedures loaded dynamically with `SDL_GL_GetProcAddress`; zero compile-time GL linkage | Same dynamic procedure loading |
 | `Threads::Threads` | POSIX pthreads for threaded rendering | POSIX platform threads | Linked through the static toolchain | Platform thread linkage |
 | `vorbisfile` / `vorbis` / `ogg` (optional) | Vorbis audio stream decode in `01_audio_*.dat` | BSD-3-Clause | Optional static archive when present | Optional dynamic library |
-| `FFmpeg` (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`) (optional) | WMV/ASF cutscene decoding from `01_video.dat` | LGPL-2.1+ | **Disabled** (`if(NOT INQ_STATIC_LINK)` in `CMakeLists.txt`; zero static LGPL linkage) | Optional dynamic system or bundled LGPL-2.1+ shared libraries; minimal VIM1S `asf` + `wmv2/wmv3/wmav2/wmapro` build is `3.2 MiB` with only `libc.so.6` / `libm.so.6` dependencies |
+| `FFmpeg` (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`) (optional) | WMV/ASF cutscene decoding from `01_video.dat` | LGPL-2.1+ | Zero static LGPL linkage; runtime system `ffmpeg` subprocess when available | Optional dynamic system or bundled LGPL-2.1+ shared libraries; minimal VIM1S `asf` + `wmv2/wmv3/wmav2/wmapro` build is `3.2 MiB` with only `libc.so.6` / `libm.so.6` dependencies |
+
+Static Linux x86_64 and AArch64 builds (`INQ_STATIC_LINK=ON`, `INQ_HAVE_FFMPEG=0`) play WMV/ASF
+cutscenes with a root-owned, non-group/world-writable system `ffmpeg` on `PATH`
+in a root-owned directory hierarchy, and either `memfd_create` support or a
+writable non-tmpfs `TMPDIR` outside `/tmp`, using a separate `ffmpeg` child
+process launched with an empty environment, `PR_SET_NO_NEW_PRIVS`,
+`RLIMIT_FSIZE=0`, `RLIMIT_CORE=0`, `RLIMIT_CPU` and `RLIMIT_AS` caps,
+best-effort network namespace isolation (`CLONE_NEWNET`), required Landlock
+filesystem confinement (Linux 6.2+ / Landlock ABI v3+, `LANDLOCK_ACCESS_FS_EXECUTE` limited to the validated
+`ffmpeg` binary and its validated ELF `PT_INTERP` dynamic linker; root-owned
+standard FHS library directories (`/lib*`, `/usr/lib*`, `/usr/local/lib*`) and
+`/etc/ld.so.*` configuration paths are read-only),
+and required default-deny seccomp-BPF syscall allowlist constraining `execveat` to `dirfd=6` and `AT_EMPTY_PATH`, with one-shot `SECCOMP_RET_USER_NOTIF` revocation after launch and permitting read-only, memory, pipe and thread operations, read-only self `prlimit64`, and thread-only `clone`, and allowing `newfstatat` only with `AT_EMPTY_PATH` (which also permits nonempty paths), and denying all other syscalls including sockets, signals and filesystem mutation, `ptrace`, `io_uring`, and child process creation, plus `-protocol_whitelist pipe`, `-threads 1`,
+`-max_pixels 4194304`, and `-f asf`. It uses memfd/pipe I/O and pure-C11 ASF
+header validation.
 
 ### VIM1S Static Binary Audit
 
@@ -74,3 +89,8 @@ Presentation additions include `INQ_FILTER_HD` (sharp-bilinear and five-tap CAS)
 - **Toolchain and release QA:** `x86_64` Release CTests passed `54/54`, including `check_clean`, `no_cxx`, `cli_version` (`inquisitorport 1.0.0`), and `cmake --install`. `x86_64` ASan+UBSan passed `15/15`, with zero leaks or undefined behavior. The stripped static VIM1S `aarch64-musl` executable is `3,112,968 B` (`2.97 MiB`, `NEEDED=0`), within the `<= 8 MiB` budget.
 - **GOG installer and visual QA:** All four official GOG v1.10.18 (16215) installers (EN, CZ, FR, ES) were verified inside `Install Dir With Spaces`; the digest was `0x1fd94d97b55fe6a3`. Classic rendering verified bit-exact `RENDER_DIGEST=0x530fb1027def8ac2`; `--ticks 30` produced `digest=0x064e16cd43e773a8`.
 - **Live VIM1S Panfrost benchmark:** Physical Khadas VIM1S, `aarch64-gnu` Wayland/Panfrost Mali-G31 GLES2, `rcat1`, `1280x720`, `90` ticks, `--no-vsync`; zero GL errors, `digest=0x11aeb7fd7037e97a`, `MMCBLK1_RO=1`. Results: `linear_classic` 136 frames (+64% vs v0.2.5's 83), `sharp_crt_art` 66 (+53% vs 43), `hd_enh` 59 (+111% / 2.11x vs 28), `hd_crt_art` 50 (+100% / 2.00x vs 25), `xbr_enh` 30 (+20% vs 25). A 600-tick `hd_enh` soak delivered 454 frames with zero GL errors and `digest=0x0d9fc41bd46e6121`.
+
+## v1.0.1
+
+- Classic `FMT-8` played-state interchange preserves original fields and the unplayed three-entry `save.dpk` layout, with an optional sorted `inq_played.dat` entry for elapsed ticks, 30 Hz XML timer advance, level deltas, dead NPC reconciliation, inactive weapon sets, and the five-slot quick belt.
+- Static Linux x86_64 and AArch64 builds use the separate runtime system `ffmpeg` child process described above for cutscene decoding, with zero static LGPL linkage and `NEEDED=0`. `inq_video_advance_av` fixes the audio-EOF A/V clock hang.
