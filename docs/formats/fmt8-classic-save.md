@@ -23,6 +23,12 @@ The calendar fields are `wYear`, `wMonth`, `wDayOfWeek`, `wDay`, `wHour`, `wMinu
 - `level_.sta`
 - `level_<level>[_<suffix>].sta`, where brackets indicate an optional suffix
 
+The adapter writes three entries for unplayed saves, in order `being_0.stt`,
+`level_.sta`, and `main_save_data.dat`. It adds `inq_played.dat` (INQP v1)
+between `being_0.stt` and `level_.sta` whenever any played-state extension is
+present: `tick != 0`, level deltas, any captured NPC snapshot roster
+(`npc_count != 0`), inactive weapon sets, or quick-belt assignments.
+
 ## `main_save_data.dat`
 
 The document is UTF-16LE XML with the byte-order mark `FF FE`. A permissive importer may also accept BOM-less UTF-8. Use standard XML entity escaping (`&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;`) as appropriate for element text and attributes.
@@ -65,7 +71,7 @@ A sequential tag stream follows the profile. The one-byte sentinel `0xFF` termin
 | `0x23` | `i32` current Mana. |
 | `0x24` | `i32` current Stamina. |
 | `0x17` | 4-byte `u32` position mode followed by the position payload containing `x` and `y`. Mode `1` has an 8-byte payload and mode `2` has a 16-byte payload. |
-| `0x03` | `u32` stance/facing. Import skips it and export writes `2`. |
+| `0x03` | `u32` stance/facing, preserved via `$cl_meta` with a default of `2`. |
 | `0x22` | `u32 blen` followed by `blen` bytes of inventory data. |
 | `0x26` | `i32` alignment, clamped to `0..100` on import. Defaults to `50`. |
 | `0x27` | `i32` gold, clamped to a minimum of `0`. Defaults to `0`. |
@@ -121,7 +127,7 @@ The `$ms` keys for indices `0..6` are `divine`, `true_faith`, `miracles`, `inqui
 
 Classic import matches backpack item IDs case-insensitively and requires a uniform `max_dur` for each ID. Within each identification group, an exact `(q, q+1)` durability pool records the count of worn items at each durability and stays synchronized with the native `$inv_*` metadata flags. Import fails closed on invalid durability bounds, conflicting `max_dur` values for the same ID, or a worn durability spread greater than `1` within an identification group.
 
-Classic import maps an identified item in slot `2` directly to `INQ_EQUIP_RING2`, but spills an unidentified item in that slot into backpack inventory for compatibility. Import rejects unidentified items in the other directly mapped equipment slots. Import and export preserve equipment durability through native `$eq_max` (maximum durability) and `$eq_dur` (current durability encoded as `dur + 1`) metadata flags. Export fails closed on orphaned or mismatched `$eq_*` flags or a worn `$eq_dur` without `$eq_max`.
+Classic import maps an identified item in slot `2` directly to `INQ_EQUIP_RING2`, but spills an unidentified item in that slot into backpack inventory for compatibility. Import rejects unidentified items in the other directly mapped equipment slots. Import and export preserve equipment durability through native `$eq_max` (maximum durability) and `$eq_dur` (current durability encoded as `dur + 1`) metadata flags. Export fails closed on orphaned or mismatched `$eq_*` flags or a worn `$eq_dur` without a valid maximum from `$eq_max` or the active weapon set.
 
 Import and export preserve all five `(mod, val)` pairs for mapped equipment via `$eq_mt0..4` and `$eq_mv0..4`, and for backpack items via `$inv_mt0..4` and `$inv_mv0..4`. An unused modifier slot has `mod == 0xff` and `val == 0`. `Lektvar*` potions default to subtype modifiers `0xf5..0xf7` with `val == 1`.
 
@@ -129,8 +135,88 @@ Classic import matches potion IDs case-insensitively and normalizes them to `Lek
 
 Import fails closed if an unused modifier slot has a nonzero value or items in a merged stack have conflicting modifiers. Export fails closed on unpaired, duplicate, out-of-range, orphaned, or subtype-mismatched modifier flags.
 
-The native fixed-tick clock uses `tick`. Because Classic `<misGameTime>` and `<aiActTime>` use timer units that differ from native ticks, Classic import sets native `tick` to `0` and preserves each nonzero 64-bit Classic counter losslessly as four 16-bit words (`0..65535`) under `$cl_time` (`mis0..3` and `ai0..3`, respectively). Export fails closed if native `tick != 0` or if either `$cl_time` word group is partial or contains an out-of-range value. Otherwise, export re-emits the preserved counters to `<misGameTime>` and `<aiActTime>`. The 62-byte quickbar and 80-byte profile spell flags are preserved as nonzero little-endian 16-bit words in `$cl_qb` (`q0..q30`) and `$cl_sp` (`s0..s39`); omitted words default to zero. Tag `0x03` is preserved as `$cl_meta` `stance` when non-default, with a default of 2. Export rejects invalid, duplicate, or out-of-range keys and values; non-default stance values above `INT32_MAX` cannot be imported. The detailed equipment encodings and internal `.sta` layouts remain unspecified.
+Without `inq_played.dat`, Classic import starts native `tick` at zero and
+preserves each nonzero 64-bit XML timer as four 16-bit words (`0..65535`) under
+`$cl_time` (`mis0..3` and `ai0..3`, respectively). These words hold the base
+counter values. Export treats an omitted group as zero and rejects partial,
+duplicate, or out-of-range words.
 
-Under `D-013`, the FMT-8 adapter and native Classic snapshots belong to the Classic save namespace. Classic import requires an explicit `<gameType>0</gameType>` in `main_save_data.dat` and requires `game_type == 0` when `info.dat` is present. Classic export accepts the scoped `script_flags` described above and rejects unsupported scopes and malformed inventory pools. Export also rejects `INQ_SAVE_MODE_ETERNAL` and fails closed if native state has `level_delta_count > 0`, dead NPCs, more than 88 expanded backpack items (the 8x11 bag; import still accepts up to 256), or non-derived custom resource caps. Eternal Inquisition Mode uses its isolated namespace for saves, stash, grail, and martyrs.
+The 62-byte quickbar and 80-byte profile spell flags are preserved as nonzero
+little-endian 16-bit words in `$cl_qb` (`q0..q30`) and `$cl_sp` (`s0..s39`).
+Omitted words default to zero. Tag `0x03` is preserved as `$cl_meta` `stance`
+when it differs from the default of 2. Export rejects invalid, duplicate, or
+out-of-range keys and values. Stance values above `INT32_MAX` cannot be imported.
+The purpose of original `being_0.stt` slots 0 and 11–15, the meaning of the
+original quickbar bytes, and the internal `.sta` layouts remain unspecified.
+
+## `inq_played.dat`
+
+This port-defined entry is emitted for a nonzero elapsed `tick`, level deltas,
+an NPC snapshot roster, populated inactive weapon sets, or any of the five native
+`quick_belt` assignments. All multibyte fields are little-endian. Strings
+start with a one-byte length (0–63), followed by that many non-NUL bytes.
+Weapon-set and quick-belt item IDs are empty or contain only printable non-space
+ASCII (`0x21..0x7e`) and form safe asset segments, with a maximum length of 63
+bytes. On world restore, IDs must exist in the mounted `item.itm`; weapon sets
+must also satisfy equipment slot and two-handed compatibility rules.
+
+| Field | Encoding |
+| --- | --- |
+| Header | Four bytes `INQP`, then `u32` version 1. |
+| Clock | Three `u64` fields for elapsed `tick`, base `misGameTime`, and base `aiActTime`. |
+| Weapon sets | Three pairs of entries in set order, weapon then shield. Each contains an item ID string, `i32 dur`, and `i32 max_dur`. Both entries for the active set are empty with zero durability fields. |
+| Quick belt | Five item ID strings in slot order. An empty string represents an unassigned slot. |
+| Level deltas | `u32` count, then records with a lowercase level name string, `u8 kind`, `u8 val`, and `u32 map_index`. |
+| NPC snapshots | `u32 npc_count`, followed by the records below in roster order. |
+
+Each NPC record contains these fields in order:
+
+| Fields | Encoding |
+| --- | --- |
+| Position and home | `x`, `y`, `home_x`, `home_y`: four `i32`. |
+| Movement and combat | `dir`, `moving`, `combat_state`, `hostile`, `dead`: five `u8`; booleans are 0 or 1. |
+| Animation and AI | `anim_tick`, `wait_ticks`, `ai_flags`: three `u32`. |
+| Attributes | `chr_index`, `level`, `alignment`, `hp`, `max_hp`, `attack_min`, `attack_max`, `armor`, `exp_gain`, `min_money`, `max_money`, `vis_range`: twelve `i32`. |
+| Combat timers | `state_ticks`, `attack_cd`: two `u16`. |
+| Fixed-point position | `x_q16`, `y_q16`: two `i64`. |
+| Indices | `wp_index`, `map_index`: two `u64`; `UINT64_MAX` represents `SIZE_MAX`. |
+| Names | `id`, `vis_name`, `dialogue`: length-prefixed non-NUL byte strings, with maximum lengths 40, 63, and 40 respectively. |
+
+Export writes each XML timer as its base plus `tick * 1000 / 30` milliseconds
+using integer division and saturation at `UINT64_MAX` for both elapsed time
+and addition. Import requires both XML timers to match those computed values,
+then restores elapsed `tick` and the base timers as `$cl_time` so exporting
+again does not advance the timers a second time.
+
+The active weapon and shield and their durability come from `being_0.stt`.
+Any populated active-set IDs in the export snapshot must agree with the
+equipped IDs, and active durability must agree with any corresponding
+`$eq_*` metadata. Weapon set durability must satisfy `0 <= dur <= max_dur`
+with both values zero for empty hands. The native quick belt has its own
+assignments independent of the preserved Classic quickbar bytes.
+
+Delta kinds range from 0 to 4, with kind 4 recording NPC deaths and requiring
+a nonzero value. Each (level name, kind, map index) key must be unique. Export
+adds a kind 4 delta with value 1 for each dead NPC on the current level that
+lacks a corresponding death delta. It rejects dead NPCs with nonzero HP,
+movement, pending state ticks, a combat state other than dead, or an invalid
+map index. A live NPC on the current level cannot share a death delta for its
+map index. Non-sentinel map indices must be in range and unique in the roster.
+The snapshots preserve surviving and dead NPCs, including HP, position, home,
+patrol and movement, and combat state. World restore also applies imported
+death deltas to NPCs by map index when loading their level.
+
+Under `D-013`, the FMT-8 adapter and native Classic snapshots belong to the
+Classic save namespace. Classic import requires an explicit
+`<gameType>0</gameType>` in `main_save_data.dat` and requires `game_type == 0`
+when `info.dat` is present. Classic export fails closed on unsupported script
+flag scopes, malformed inventory pools, invalid or contradictory deltas, NPC
+state or weapon sets, more than 88 expanded backpack items in the 8×11 bag,
+and non-derived resource caps. Import accepts up to 256 backpack records.
+Classic export also rejects transient mid-action state absent from FMT-8:
+in-flight projectiles, active timed combat buffs and cooldowns, and in-progress
+walking or pending interactions, rather than silently dropping it.
+Eternal Inquisition Mode uses its isolated namespace for saves, stash, grail,
+and martyrs. The Classic exporter rejects `INQ_SAVE_MODE_ETERNAL`.
 
 Slot directory export stages `info.dat` and `save.dpk` together and commits the directory atomically with `renameat2`, using `RENAME_NOREPLACE` for a new slot or `RENAME_EXCHANGE` to replace an existing slot. Export refuses target directories containing unexpected entries. After `RENAME_EXCHANGE`, export pins and verifies the exchanged old directory descriptor before unlinking `info.dat` and `save.dpk`, and rolls back the exchange if it finds unexpected entries. A partial failure or crash cannot mix save generations.

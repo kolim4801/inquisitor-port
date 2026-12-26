@@ -25,6 +25,7 @@ enum world_asset { ASSET_GFX, ASSET_MAP, ASSET_MPS, ASSET_FONT, ASSET_CHR };
 
 static int32_t get_script_var(const struct inq_world *w, const char *scope, const char *name);
 static bool has_script_var(const struct inq_world *w, const char *scope, const char *name);
+static void remove_script_var(struct inq_world *w, const char *scope, const char *name);
 static bool reserve_script_vars(struct inq_world *w, size_t extra);
 static void set_script_var(struct inq_world *w, const char *scope, const char *name,
                            int32_t value);
@@ -3628,13 +3629,28 @@ bool inq_world_set_equip_durability(struct inq_world *w, enum inq_equip_slot slo
 {
     if (!w || (unsigned)slot >= INQ_EQUIP_COUNT)
         return false;
+    if (!w->equip[slot][0] && max_durability > 0)
+        return false;
     char slot_key[2] = { (char)('0' + (int)slot), '\0' };
+    bool need_dur = max_durability > 0 && durability < max_durability &&
+                    !has_script_var(w, "$eq_dur", slot_key);
+    bool need_max = max_durability > 0 && !has_script_var(w, "$eq_max", slot_key);
+    size_t need = (size_t)need_dur + (size_t)need_max;
+    if (need > 0u && !reserve_script_vars(w, need))
+        return false;
     if (max_durability <= 0 || durability >= max_durability) {
         if (has_script_var(w, "$eq_dur", slot_key))
             set_script_var(w, "$eq_dur", slot_key, 0);
+        if (max_durability > 0) {
+            if (!write_dlg_var(w, "$eq_max", slot_key, max_durability))
+                return false;
+        } else
+            remove_script_var(w, "$eq_max", slot_key);
     } else {
         durability = clamp_coord(durability, 0, max_durability - 1);
         if (!write_dlg_var(w, "$eq_dur", slot_key, durability + 1))
+            return false;
+        if (!write_dlg_var(w, "$eq_max", slot_key, max_durability))
             return false;
     }
     if (slot == INQ_EQUIP_WEAPON || slot == INQ_EQUIP_SHIELD) {
@@ -3654,7 +3670,15 @@ bool inq_world_set_weapon_set(struct inq_world *w, uint8_t set_idx)
     uint8_t previous = w->active_weapon_set;
     if (set_idx == previous)
         return true;
-    if (!reserve_script_vars(w, 2u))
+    size_t need = 0u;
+    for (size_t hand = 0u; hand < 2u; ++hand) {
+        char slot_key[2] = { (char)('0' + INQ_EQUIP_WEAPON + (int)hand), '\0' };
+        int32_t max_dur = w->weapon_set_max_dur[set_idx][hand];
+        need += (size_t)(max_dur > 0 && w->weapon_set_dur[set_idx][hand] < max_dur &&
+                         !has_script_var(w, "$eq_dur", slot_key));
+        need += (size_t)(max_dur > 0 && !has_script_var(w, "$eq_max", slot_key));
+    }
+    if (need > 0u && !reserve_script_vars(w, need))
         return false;
 
     sync_active_weapon_set(w);
@@ -8780,6 +8804,19 @@ static bool has_script_var(const struct inq_world *w, const char *scope, const c
     return find_script_var_const(w, scope, name) != NULL;
 }
 
+static void remove_script_var(struct inq_world *w, const char *scope, const char *name)
+{
+    for (size_t i = 0u; i < w->script_flag_count; ++i) {
+        if (strcmp(w->script_flags[i].scope, scope) == 0 &&
+            strcmp(w->script_flags[i].name, name) == 0) {
+            memmove(&w->script_flags[i], &w->script_flags[i + 1u],
+                    (w->script_flag_count - i - 1u) * sizeof(*w->script_flags));
+            --w->script_flag_count;
+            return;
+        }
+    }
+}
+
 static bool reserve_script_vars(struct inq_world *w, size_t extra)
 {
     if (extra <= w->script_flag_cap - w->script_flag_count)
@@ -11271,15 +11308,24 @@ static bool valid_saved_records(const struct inq_world *w, const struct inq_worl
     for (size_t s = 0; s < 3u; ++s) {
         for (size_t h = 0; h < 2u; ++h) {
             if (!has_nul(save->weapon_set_equip[s][h], sizeof save->weapon_set_equip[s][h]) ||
+                !inq_world_combat_valid_equip_slot(w, (enum inq_equip_slot)(INQ_EQUIP_WEAPON + h),
+                                                   save->weapon_set_equip[s][h]) ||
                 save->weapon_set_dur[s][h] < 0 || save->weapon_set_max_dur[s][h] < 0 ||
                 save->weapon_set_dur[s][h] > save->weapon_set_max_dur[s][h] ||
                 (save->weapon_set_equip[s][h][0] == '\0' &&
                  (save->weapon_set_dur[s][h] != 0 || save->weapon_set_max_dur[s][h] != 0)))
                 return false;
         }
+        if (w->has_itm_db && save->weapon_set_equip[s][0][0] &&
+            save->weapon_set_equip[s][1][0] &&
+            inq_itm_find(&w->itm_db, save->weapon_set_equip[s][0])->two_handed)
+            return false;
     }
     for (size_t i = 0; i < 5u; ++i) {
-        if (!has_nul(save->quick_belt[i], sizeof save->quick_belt[i]))
+        if (!has_nul(save->quick_belt[i], sizeof save->quick_belt[i]) ||
+            (save->quick_belt[i][0] &&
+             (!inq_world_combat_valid_asset_segment(save->quick_belt[i]) ||
+              (w->has_itm_db && !inq_itm_find(&w->itm_db, save->quick_belt[i])))))
             return false;
     }
     for (size_t i = 0; i < INQ_WORLD_MAX_PROJS; ++i) {
@@ -11494,6 +11540,18 @@ bool inq_world_save_capture(const struct inq_world *w, struct inq_world_save *ou
     memcpy(snap.weapon_set_equip, w->weapon_set_equip, sizeof snap.weapon_set_equip);
     memcpy(snap.weapon_set_dur, w->weapon_set_dur, sizeof snap.weapon_set_dur);
     memcpy(snap.weapon_set_max_dur, w->weapon_set_max_dur, sizeof snap.weapon_set_max_dur);
+    if (snap.active_weapon_set < 3u) {
+        size_t set = snap.active_weapon_set;
+        for (size_t hand = 0; hand < 2u; ++hand) {
+            enum inq_equip_slot slot = (enum inq_equip_slot)(INQ_EQUIP_WEAPON + hand);
+            int32_t dur = 0, max_dur = 0;
+            if (!inq_world_get_equip_durability(w, slot, &dur, &max_dur))
+                dur = max_dur = 0;
+            snap.weapon_set_dur[set][hand] = dur;
+            snap.weapon_set_max_dur[set][hand] = max_dur;
+            memcpy(snap.weapon_set_equip[set][hand], w->equip[slot], sizeof w->equip[slot]);
+        }
+    }
     memcpy(snap.quick_belt, w->quick_belt, sizeof snap.quick_belt);
     snap.gold = w->gold;
     snap.exp = w->exp;

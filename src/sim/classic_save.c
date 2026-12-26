@@ -9,6 +9,7 @@
 #endif
 
 #include "sim/classic_save.h"
+#include "sim/sim.h"
 #include "vfs/vfs.h"
 #include "core/core.h"
 
@@ -52,6 +53,24 @@ static uint32_t read_le(const uint8_t *p, size_t width, uint8_t mask)
 static uint32_t u32le(const uint8_t *p)
 {
     return read_le(p, 4u, 0u);
+}
+
+static uint64_t u64le(const uint8_t *p)
+{
+    return (uint64_t)u32le(p) | ((uint64_t)u32le(p + 4u) << 32u);
+}
+
+static uint64_t sat_add(uint64_t a, uint64_t b)
+{
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
+static uint64_t classic_elapsed_ms(uint64_t tick)
+{
+    uint64_t seconds = tick / INQ_SIM_HZ;
+    if (seconds > UINT64_MAX / 1000u)
+        return UINT64_MAX;
+    return sat_add(seconds * 1000u, (tick % INQ_SIM_HZ) * 1000u / INQ_SIM_HZ);
 }
 
 static int32_t i32le(const uint8_t *p)
@@ -229,6 +248,12 @@ static void bytes_le(struct bytes *b, uint32_t value, size_t width)
         put_le(dst, value, width);
 }
 
+static void bytes_u64(struct bytes *b, uint64_t value)
+{
+    bytes_le(b, (uint32_t)value, 4u);
+    bytes_le(b, (uint32_t)(value >> 32u), 4u);
+}
+
 struct drpk_record {
     size_t offset, packed, unpacked;
 };
@@ -344,18 +369,21 @@ static bool valid_classic_sta_entry(const uint8_t *dpk_buf, size_t dpk_len,
     return ok;
 }
 
-static void drpk_write(struct bytes *dpk, const struct bytes *xml, const struct bytes *being)
+static void drpk_write(struct bytes *dpk, const struct bytes *xml, const struct bytes *being,
+                       const struct bytes *played)
 {
     uint8_t state[274] = {0};
     put_le(state, 1u, 2u);
     put_le(state + 0x22u, 216u, 4u);
-    const char *names[] = {"being_0.stt", "level_.sta", "main_save_data.dat"};
-    const uint8_t *data[] = {being->data, state, xml->data};
-    size_t sizes[] = {being->len, sizeof state, xml->len};
-    uint8_t entries[3][DRPK_ENTRY] = {{0}};
-    size_t name_size = 0u, max_size = 0u;
+    const char *names[] = {"being_0.stt", "inq_played.dat", "level_.sta", "main_save_data.dat"};
+    const uint8_t *data[] = {being->data, played->data, state, xml->data};
+    size_t sizes[] = {being->len, played->len, sizeof state, xml->len};
+    uint8_t entries[4][DRPK_ENTRY] = {{0}};
+    size_t count = 0u, name_size = 0u, max_size = 0u;
     bytes_add(dpk, drpk_magic, sizeof drpk_magic);
-    for (size_t i = 0u; i < 3u; ++i) {
+    for (size_t i = 0u; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        if (sizes[i] == 0u)
+            continue;
         size_t start = dpk->len;
         for (size_t pos = 0u; pos < sizes[i];) {
             size_t chunk = sizes[i] - pos;
@@ -369,20 +397,23 @@ static void drpk_write(struct bytes *dpk, const struct bytes *xml, const struct 
         bytes_le(dpk, 0u, 2u);
         if (dpk->failed)
             return;
-        put_le(entries[i], UINT32_MAX, 4u);
-        put_le(entries[i] + 4u, (uint32_t)name_size, 4u);
-        put_le(entries[i] + 8u, (uint32_t)sizes[i], 4u);
-        put_le(entries[i] + 12u, (uint32_t)(dpk->len - start), 4u);
-        put_le(entries[i] + 16u, (uint32_t)start, 4u);
-        put_le(entries[i] + 20u, read_le(dpk->data + start, 2u, 0u), 2u);
+        uint8_t *entry = entries[count++];
+        put_le(entry, UINT32_MAX, 4u);
+        put_le(entry + 4u, (uint32_t)name_size, 4u);
+        put_le(entry + 8u, (uint32_t)sizes[i], 4u);
+        put_le(entry + 12u, (uint32_t)(dpk->len - start), 4u);
+        put_le(entry + 16u, (uint32_t)start, 4u);
+        put_le(entry + 20u, read_le(dpk->data + start, 2u, 0u), 2u);
         name_size += strlen(names[i]) + 1u;
         if (sizes[i] > max_size)
             max_size = sizes[i];
     }
-    bytes_add(dpk, entries, sizeof entries);
-    for (size_t i = 0u; i < 3u; ++i)
-        bytes_add(dpk, names[i], strlen(names[i]) + 1u);
-    bytes_le(dpk, 3u, 4u);
+    bytes_add(dpk, entries, count * DRPK_ENTRY);
+    for (size_t i = 0u; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        if (sizes[i] != 0u)
+            bytes_add(dpk, names[i], strlen(names[i]) + 1u);
+    }
+    bytes_le(dpk, (uint32_t)count, 4u);
     bytes_le(dpk, 0u, 4u);
     bytes_le(dpk, (uint32_t)name_size, 4u);
     bytes_le(dpk, (uint32_t)max_size, 4u);
@@ -970,7 +1001,19 @@ static bool xml_read_u64_hex(struct xml_span span, uint64_t *out)
     return true;
 }
 
-static bool xml_decode(const uint8_t *raw, size_t raw_len, struct classic_xml_data *out)
+static bool xml_read_unique_u64_hex(struct xml_span parent, const char *name,
+                                    bool required, uint64_t *out)
+{
+    struct xml_element field, dup;
+    if (!xml_find(parent, name, &field))
+        return !required;
+    if (required && xml_find((struct xml_span){field.next, parent.end}, name, &dup))
+        return false;
+    return xml_read_u64_hex(field.body, out);
+}
+
+static bool xml_decode(const uint8_t *raw, size_t raw_len, bool require_timers,
+                       struct classic_xml_data *out)
 {
     if (!raw || !out)
         return false;
@@ -1002,10 +1045,9 @@ static bool xml_decode(const uint8_t *raw, size_t raw_len, struct classic_xml_da
     }
     if (xml_find(main, "gameShare_Fame", &field) && !xml_i32(field.body, &x.reputation))
         goto done;
-    if ((xml_find(main, "misGameTime", &field) &&
-         !xml_read_u64_hex(field.body, &x.mis_game_time)) ||
-        (xml_find(main, "aiActTime", &field) &&
-         !xml_read_u64_hex(field.body, &x.ai_act_time)))
+    if (!xml_read_unique_u64_hex(main, "misGameTime", require_timers, &x.mis_game_time))
+        goto done;
+    if (!xml_read_unique_u64_hex(main, "aiActTime", require_timers, &x.ai_act_time))
         goto done;
     ok = xml_read_journal(main, &x, false) && xml_read_journal(main, &x, true) &&
          xml_read_flags(main, &x) && xml_read_position(main, &x);
@@ -1937,18 +1979,294 @@ static bool append_classic_being_flags(struct classic_xml_data *x,
     return true;
 }
 
+enum {
+    PLAYED_DELTA_MAX_BYTES = 1u + 63u + 6u,
+    PLAYED_MAX_BYTES = 32u + 6u * (1u + 63u + 8u) + 5u * (1u + 63u) + 4u +
+                       INQ_WORLD_SAVE_MAX_RECORDS * PLAYED_DELTA_MAX_BYTES + 4u +
+                       INQ_WORLD_MAX_NPCS * (124u + 40u + 63u + 40u)
+};
+
+static bool valid_played_q16(int64_t q, int32_t px)
+{
+    if (q < INT64_MIN + 32768LL || q > INT64_MAX - 32768LL)
+        return false;
+    int64_t rounded = q >= 0 ? (q + 32768LL) / 65536LL : (q - 32768LL) / 65536LL;
+    return rounded == (int64_t)px;
+}
+
+static bool valid_played_npc(const struct inq_world_npc *n)
+{
+    return memchr(n->id, 0, sizeof n->id) && memchr(n->vis_name, 0, sizeof n->vis_name) &&
+           memchr(n->dialogue, 0, sizeof n->dialogue) && n->combat_state <= INQ_NPC_DEAD &&
+           valid_played_q16(n->x_q16, n->x) && valid_played_q16(n->y_q16, n->y) &&
+           n->dir < 8u && n->max_hp >= 0 && n->hp >= 0 && n->hp <= n->max_hp &&
+           n->chr_index >= -1 && n->level >= 0 && n->level <= 99 &&
+           n->attack_min >= 0 && n->attack_max >= n->attack_min &&
+           n->min_money >= 0 && n->max_money >= n->min_money &&
+           n->armor >= 0 && n->exp_gain >= 0 && n->vis_range >= 0 &&
+           (n->map_index == SIZE_MAX || n->map_index < INQ_FMT_MAP_MAX_RECORDS) &&
+           (n->dead ? (n->map_index != SIZE_MAX && n->hp == 0 &&
+                       n->combat_state == INQ_NPC_DEAD && !n->moving && n->state_ticks == 0u) :
+                      (n->combat_state != INQ_NPC_DEAD && !(n->max_hp > 0 && n->hp == 0)));
+}
+
+static bool played_npc_consistent(const struct inq_world_save *save, size_t count,
+                                  const char *level)
+{
+    uint8_t deaths[(INQ_FMT_MAP_MAX_RECORDS + 7u) / 8u] = {0};
+    uint8_t seen[(INQ_FMT_MAP_MAX_RECORDS + 7u) / 8u] = {0};
+    for (size_t i = 0u; i < save->level_delta_count; ++i) {
+        const struct inq_world_level_delta *d = &save->level_deltas[i];
+        if (d->kind == 4u && strcmp(d->level_name, level) == 0)
+            deaths[d->map_index / 8u] |= (uint8_t)(1u << (d->map_index % 8u));
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const struct inq_world_npc *n = &save->npcs[i];
+        if (!valid_played_npc(n))
+            return false;
+        if (n->map_index == SIZE_MAX)
+            continue;
+        size_t byte = n->map_index / 8u;
+        uint8_t bit = (uint8_t)(1u << (n->map_index % 8u));
+        if ((seen[byte] & bit) || ((deaths[byte] & bit) != 0u) != n->dead)
+            return false;
+        seen[byte] |= bit;
+    }
+    return true;
+}
+
+static bool valid_delta_fields(const struct inq_world_level_delta *d)
+{
+    return d->kind <= 4u && (d->kind != 4u || d->val != 0u) &&
+           d->map_index < INQ_FMT_MAP_MAX_RECORDS;
+}
+
+/* Both codecs validate level names in lowercase before comparing keys. */
+static int compare_delta(const struct inq_world_level_delta *a,
+                         const struct inq_world_level_delta *b)
+{
+    int level = strcmp(a->level_name, b->level_name);
+    if (level != 0)
+        return level;
+    if (a->kind != b->kind)
+        return (int)a->kind - (int)b->kind;
+    return (a->map_index > b->map_index) - (a->map_index < b->map_index);
+}
+
+static void sift_delta_indices(const struct inq_world_level_delta *deltas,
+                               size_t *indices, size_t root, size_t end)
+{
+    size_t index = indices[root];
+    while (root < end / 2u) {
+        size_t child = 2u * root + 1u;
+        if (child + 1u < end &&
+            compare_delta(&deltas[indices[child]], &deltas[indices[child + 1u]]) < 0)
+            ++child;
+        if (compare_delta(&deltas[index], &deltas[indices[child]]) >= 0)
+            break;
+        indices[root] = indices[child];
+        root = child;
+    }
+    indices[root] = index;
+}
+
+static bool unique_deltas(const struct inq_world_level_delta *deltas, size_t count)
+{
+    if (count < 2u)
+        return true;
+    size_t *indices = malloc(count * sizeof *indices);
+    if (!indices)
+        return false;
+    for (size_t i = 0u; i < count; ++i)
+        indices[i] = i;
+    for (size_t i = count / 2u; i > 0u; --i)
+        sift_delta_indices(deltas, indices, i - 1u, count);
+    bool unique = true;
+    for (size_t end = count - 1u; end > 0u; --end) {
+        size_t largest = indices[0];
+        indices[0] = indices[end];
+        sift_delta_indices(deltas, indices, 0u, end);
+        if (compare_delta(&deltas[largest], &deltas[indices[0]]) == 0) {
+            unique = false;
+            break;
+        }
+    }
+    free(indices);
+    return unique;
+}
+
+static bool valid_played_item_id(const char *id)
+{
+    for (size_t i = 0u; i < 64u; ++i) {
+        unsigned char c = (unsigned char)id[i];
+        if (c == 0u)
+            return i == 0u || inq_world_combat_valid_asset_segment(id);
+        if (c < 0x21u || c > 0x7eu)
+            return false;
+    }
+    return false;
+}
+
+static bool valid_weapon_durability(const char *id, int32_t dur, int32_t max_dur)
+{
+    return dur >= 0 && dur <= max_dur && (id[0] || max_dur == 0);
+}
+
+static bool played_read_string(const uint8_t **pos, const uint8_t *end, char out[64])
+{
+    const uint8_t *p = *pos;
+    if (p == end)
+        return false;
+    size_t len = *p++;
+    if (len >= 64u || len > (size_t)(end - p) || memchr(p, 0, len))
+        return false;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    *pos = p + len;
+    return true;
+}
+
+static bool played_read_npc_string(const uint8_t **pos, const uint8_t *end,
+                                   char *out, size_t capacity)
+{
+    if (*pos == end)
+        return false;
+    size_t len = *(*pos)++;
+    if (len >= capacity || len > (size_t)(end - *pos) || memchr(*pos, 0, len))
+        return false;
+    memcpy(out, *pos, len);
+    out[len] = '\0';
+    *pos += len;
+    return true;
+}
+
+static bool played_decode(const uint8_t *buf, size_t len, struct classic_xml_data *xml,
+                          struct inq_world_save *save)
+{
+    if (len < 32u || memcmp(buf, "INQP", 4u) != 0 || u32le(buf + 4u) != 1u)
+        return false;
+    uint64_t tick = u64le(buf + 8u), elapsed_ms = classic_elapsed_ms(tick);
+    uint64_t base_mis = u64le(buf + 16u), base_ai = u64le(buf + 24u);
+    if (xml->mis_game_time != sat_add(base_mis, elapsed_ms) ||
+        xml->ai_act_time != sat_add(base_ai, elapsed_ms))
+        return false;
+
+    /* Offline has no item.itm: check safe segments and durability; world restore checks
+     * mounted item.itm membership and slot/two-handed compatibility. */
+    const uint8_t *p = buf + 32u, *end = buf + len;
+    for (size_t s = 0u; s < 3u; ++s) {
+        for (size_t h = 0u; h < 2u; ++h) {
+            char id[64] = {0};
+            if (!played_read_string(&p, end, id) || end - p < 8)
+                return false;
+            int32_t dur = i32le(p), max_dur = i32le(p + 4u);
+            p += 8u;
+            if (!valid_played_item_id(id) || !valid_weapon_durability(id, dur, max_dur))
+                return false;
+            if (s == save->active_weapon_set) {
+                if (id[0] || max_dur != 0)
+                    return false;
+                continue;
+            }
+            memcpy(save->weapon_set_equip[s][h], id, sizeof id);
+            save->weapon_set_dur[s][h] = dur;
+            save->weapon_set_max_dur[s][h] = max_dur;
+        }
+    }
+    for (size_t i = 0u; i < 5u; ++i) {
+        if (!played_read_string(&p, end, save->quick_belt[i]) ||
+            !valid_played_item_id(save->quick_belt[i]))
+            return false;
+    }
+    if (end - p < 4)
+        return false;
+    size_t count = u32le(p);
+    p += 4u;
+    if (count > INQ_WORLD_SAVE_MAX_RECORDS || count > (size_t)(end - p) / 8u)
+        return false;
+    if (count != 0u) {
+        save->level_deltas = calloc(count, sizeof *save->level_deltas);
+        if (!save->level_deltas)
+            return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        struct inq_world_level_delta *d = &save->level_deltas[i];
+        char level[64];
+        if (!played_read_string(&p, end, level) || !level[0] || end - p < 6 ||
+            !lower_level(d->level_name, sizeof d->level_name, level, strlen(level)) ||
+            strcmp(level, d->level_name) != 0)
+            return false;
+        d->kind = p[0];
+        d->val = p[1];
+        d->map_index = u32le(p + 2u);
+        p += 6u;
+        if (!valid_delta_fields(d))
+            return false;
+    }
+    if (!unique_deltas(save->level_deltas, count) || end - p < 4)
+        return false;
+    save->level_delta_count = count;
+    size_t npc_count = u32le(p);
+    p += 4u;
+    if (npc_count > INQ_WORLD_MAX_NPCS || npc_count > (size_t)(end - p) / 120u)
+        return false;
+    if (npc_count && !(save->npcs = calloc(npc_count, sizeof *save->npcs)))
+        return false;
+    for (size_t i = 0u; i < npc_count; ++i) {
+        struct inq_world_npc *n = &save->npcs[i];
+        if (end - p < 120)
+            return false;
+#define NPC_I32(field) do { n->field = i32le(p); p += 4u; } while (0)
+#define NPC_U32(field) do { n->field = u32le(p); p += 4u; } while (0)
+        NPC_I32(x); NPC_I32(y); NPC_I32(home_x); NPC_I32(home_y);
+        n->dir = *p++;
+        if (p[0] > 1u || p[2] > 1u || p[3] > 1u)
+            return false;
+        n->moving = *p++ != 0u; n->combat_state = *p++;
+        n->hostile = *p++ != 0u; n->dead = *p++ != 0u;
+        NPC_U32(anim_tick); NPC_U32(wait_ticks); NPC_U32(ai_flags);
+        NPC_I32(chr_index); NPC_I32(level); NPC_I32(alignment); NPC_I32(hp);
+        NPC_I32(max_hp); NPC_I32(attack_min); NPC_I32(attack_max); NPC_I32(armor);
+        NPC_I32(exp_gain); NPC_I32(min_money); NPC_I32(max_money); NPC_I32(vis_range);
+#undef NPC_I32
+#undef NPC_U32
+        n->state_ticks = (uint16_t)(p[0] | (uint16_t)p[1] << 8u);
+        n->attack_cd = (uint16_t)(p[2] | (uint16_t)p[3] << 8u); p += 4u;
+        uint64_t x = u64le(p), y = u64le(p + 8u);
+        memcpy(&n->x_q16, &x, sizeof x); memcpy(&n->y_q16, &y, sizeof y); p += 16u;
+        uint64_t wp = u64le(p), map = u64le(p + 8u); p += 16u;
+        if ((wp != UINT64_MAX && wp >= (uint64_t)SIZE_MAX) ||
+            (map != UINT64_MAX && map >= INQ_FMT_MAP_MAX_RECORDS))
+            return false;
+        n->wp_index = wp == UINT64_MAX ? SIZE_MAX : (size_t)wp;
+        n->map_index = map == UINT64_MAX ? SIZE_MAX : (size_t)map;
+        if (!played_read_npc_string(&p, end, n->id, sizeof n->id) ||
+            !played_read_npc_string(&p, end, n->vis_name, sizeof n->vis_name) ||
+            !played_read_npc_string(&p, end, n->dialogue, sizeof n->dialogue) ||
+            !valid_played_npc(n))
+            return false;
+    }
+    if (p != end)
+        return false;
+    save->npc_count = npc_count;
+    save->tick = tick;
+    xml->mis_game_time = base_mis;
+    xml->ai_act_time = base_ai;
+    return true;
+}
+
 bool inq_classic_save_import_buf(const uint8_t *dpk_buf, size_t dpk_len,
                                  const uint8_t *info_buf, size_t info_len,
                                  struct inq_world_save *out_save, struct inq_save_meta *out_meta)
 {
     struct inq_classic_info info = {0};
-    const char *const targets[] = {"main_save_data.dat", "being_0.stt"};
-    struct drpk_record rec[2];
+    const char *const targets[] = {"main_save_data.dat", "being_0.stt", "inq_played.dat"};
+    struct drpk_record rec[3];
     if (!dpk_buf || !out_save ||
         (info_buf ? !inq_classic_info_decode(info_buf, info_len, &info) : info_len != 0u) ||
-        !drpk_lookup(dpk_buf, dpk_len, targets, 2u, rec) ||
+        !drpk_lookup(dpk_buf, dpk_len, targets, 3u, rec) ||
         rec[0].offset == 0u || rec[0].unpacked == 0u ||
-        rec[1].offset == 0u || rec[1].unpacked == 0u)
+        rec[1].offset == 0u || rec[1].unpacked == 0u || rec[2].unpacked > PLAYED_MAX_BYTES)
         return false;
 
     struct classic_xml_data xml = {0};
@@ -1959,16 +2277,22 @@ bool inq_classic_save_import_buf(const uint8_t *dpk_buf, size_t dpk_len,
     uint8_t *xml_buf = drpk_unpack(dpk_buf, &rec[0]);
     uint8_t *being_buf = drpk_unpack(dpk_buf, &rec[1]);
     bool ok = xml_buf && being_buf &&
-              xml_decode(xml_buf, rec[0].unpacked, &xml) &&
+              xml_decode(xml_buf, rec[0].unpacked, rec[2].offset != 0u, &xml) &&
               being_decode(being_buf, rec[1].unpacked, &tmp, xml.has_pos, equip_meta, inv_mods,
                            &extra);
     free(xml_buf);
     free(being_buf);
+    if (ok && rec[2].offset != 0u) {
+        uint8_t *played = drpk_unpack(dpk_buf, &rec[2]);
+        ok = played && played_decode(played, rec[2].unpacked, &xml, &tmp);
+        free(played);
+    }
 
     const char *level = xml.level_name[0] ? xml.level_name : info.level_name;
     ok = ok && level[0] &&
          lower_level(tmp.level_name, sizeof tmp.level_name, level, strlen(level)) &&
-         inq_world_valid_level_name(tmp.level_name, sizeof tmp.level_name);
+         inq_world_valid_level_name(tmp.level_name, sizeof tmp.level_name) &&
+         played_npc_consistent(&tmp, tmp.npc_count, tmp.level_name);
     if (ok) {
         char level_sta[sizeof "level_.sta" + sizeof tmp.level_name];
         char primary_sta[sizeof "level__pri.sta" + sizeof tmp.level_name];
@@ -1996,7 +2320,6 @@ bool inq_classic_save_import_buf(const uint8_t *dpk_buf, size_t dpk_len,
 
     tmp.difficulty = xml.difficulty;
     tmp.reputation = xml.reputation;
-    tmp.tick = 0u;
     if (xml.has_pos) {
         tmp.player_x = xml.pos_x;
         tmp.player_y = xml.pos_y;
@@ -2114,6 +2437,35 @@ static bool parse_classic_equip_meta(const struct inq_world_save *save,
                 return false;
             seen_max[slot] = true;
             raw_max[slot] = flag->value;
+        }
+    }
+
+    size_t aset = save->active_weapon_set;
+    for (size_t hand = 0u; hand < 2u; ++hand) {
+        size_t slot = INQ_EQUIP_WEAPON + hand;
+        int32_t ws_max = save->weapon_set_max_dur[aset][hand];
+        int32_t ws_dur = save->weapon_set_dur[aset][hand];
+        if (!save->equip[slot][0] || !save->weapon_set_equip[aset][hand][0] ||
+            strcmp(save->equip[slot], save->weapon_set_equip[aset][hand]) != 0)
+            continue;
+        if (seen_max[slot]) {
+            if (raw_max[slot] != ws_max)
+                return false;
+        } else {
+            if (ws_max > 0)
+                raw_max[slot] = ws_max;
+            else if (seen_dur[slot] && raw_dur[slot] > 0)
+                return false;
+        }
+        if (seen_dur[slot]) {
+            if (ws_max == 0) {
+                if (raw_dur[slot] != 0)
+                    return false;
+            } else if ((raw_dur[slot] > 0 ? raw_dur[slot] - 1 : ws_max) != ws_dur) {
+                return false;
+            }
+        } else if (ws_max > 0 && ws_dur < ws_max) {
+            raw_dur[slot] = ws_dur + 1;
         }
     }
 
@@ -2313,18 +2665,173 @@ static bool parse_classic_time_flags(const struct inq_world_save *save,
     return true;
 }
 
+static bool merge_played_deltas(const struct inq_world_save *save, const char *level,
+                                struct inq_world_level_delta *deltas, size_t *out_count)
+{
+    uint8_t deaths[(INQ_FMT_MAP_MAX_RECORDS + 7u) / 8u] = {0};
+    uint8_t seen_npcs[(INQ_FMT_MAP_MAX_RECORDS + 7u) / 8u] = {0};
+    size_t count = save->level_delta_count;
+    for (size_t i = 0u; i < count; ++i) {
+        const struct inq_world_level_delta *src = &save->level_deltas[i];
+        struct inq_world_level_delta *d = &deltas[i];
+        const char *nul = memchr(src->level_name, 0, sizeof src->level_name);
+        *d = *src;
+        if (!nul || nul == src->level_name || !valid_delta_fields(d) ||
+            !lower_level(d->level_name, sizeof d->level_name, src->level_name,
+                         (size_t)(nul - src->level_name)))
+            return false;
+        if (d->kind == 4u && strcmp(d->level_name, level) == 0)
+            deaths[d->map_index / 8u] |= (uint8_t)(1u << (d->map_index % 8u));
+    }
+    if (!unique_deltas(deltas, count))
+        return false;
+
+    for (size_t i = 0u; i < save->npc_count; ++i) {
+        const struct inq_world_npc *npc = &save->npcs[i];
+        size_t mi = npc->map_index;
+        if (!valid_played_npc(npc))
+            return false;
+        if (mi == SIZE_MAX)
+            continue;
+        uint8_t bit = (uint8_t)(1u << (mi % 8u));
+        if (seen_npcs[mi / 8u] & bit)
+            return false;
+        seen_npcs[mi / 8u] |= bit;
+        if (!npc->dead)
+            continue;
+        if (deaths[mi / 8u] & bit)
+            continue;
+        if (count == INQ_WORLD_SAVE_MAX_RECORDS)
+            return false;
+        deaths[mi / 8u] |= bit;
+        deltas[count] = (struct inq_world_level_delta){.kind = 4u, .map_index = mi, .val = 1u};
+        memcpy(deltas[count].level_name, level, strlen(level) + 1u);
+        ++count;
+    }
+    /* save->npcs is the active snapshot roster, not the full map table; death deltas
+       are range-checked against INQ_FMT_MAP_MAX_RECORDS and matched on world restore. */
+    for (size_t i = 0u; i < save->npc_count; ++i) {
+        const struct inq_world_npc *npc = &save->npcs[i];
+        size_t mi = npc->map_index;
+        if (!npc->dead && mi < INQ_FMT_MAP_MAX_RECORDS &&
+            (deaths[mi / 8u] & (1u << (mi % 8u))))
+            return false;
+    }
+    *out_count = count;
+    return true;
+}
+
+static void played_write_string(struct bytes *out, const char *id)
+{
+    size_t len = strlen(id);
+    bytes_le(out, (uint32_t)len, 1u);
+    bytes_add(out, id, len);
+}
+
+static bool played_encode(const struct inq_world_save *save, const char *level,
+                          uint64_t base_mis, uint64_t base_ai, struct bytes *out)
+{
+    bool present = save->tick != 0u || save->npc_count != 0u;
+    for (size_t s = 0u; s < 3u; ++s) {
+        for (size_t h = 0u; h < 2u; ++h) {
+            const char *id = save->weapon_set_equip[s][h];
+            if (!valid_played_item_id(id) ||
+                !valid_weapon_durability(id, save->weapon_set_dur[s][h],
+                                         save->weapon_set_max_dur[s][h]))
+                return false;
+            if (!id[0])
+                continue;
+            if (s != save->active_weapon_set)
+                present = true;
+            else if (strcmp(id, save->equip[INQ_EQUIP_WEAPON + h]) != 0)
+                return false;
+        }
+    }
+    for (size_t i = 0u; i < 5u; ++i) {
+        if (!valid_played_item_id(save->quick_belt[i]))
+            return false;
+        present = present || save->quick_belt[i][0];
+    }
+
+    size_t cap = save->level_delta_count + save->npc_count;
+    if (cap > INQ_WORLD_SAVE_MAX_RECORDS)
+        cap = INQ_WORLD_SAVE_MAX_RECORDS;
+    struct inq_world_level_delta *deltas = cap ? malloc(cap * sizeof *deltas) : NULL;
+    size_t count = 0u;
+    if ((cap && !deltas) || !merge_played_deltas(save, level, deltas, &count)) {
+        free(deltas);
+        return false;
+    }
+    if (!present && count == 0u) {
+        free(deltas);
+        return true;
+    }
+
+    bytes_add(out, "INQP", 4u);
+    bytes_le(out, 1u, 4u);
+    bytes_u64(out, save->tick);
+    bytes_u64(out, base_mis);
+    bytes_u64(out, base_ai);
+    for (size_t s = 0u; s < 3u; ++s) {
+        for (size_t h = 0u; h < 2u; ++h) {
+            if (s == save->active_weapon_set) {
+                bytes_add(out, NULL, 9u);
+                continue;
+            }
+            played_write_string(out, save->weapon_set_equip[s][h]);
+            bytes_le(out, (uint32_t)save->weapon_set_dur[s][h], 4u);
+            bytes_le(out, (uint32_t)save->weapon_set_max_dur[s][h], 4u);
+        }
+    }
+    for (size_t i = 0u; i < 5u; ++i)
+        played_write_string(out, save->quick_belt[i]);
+    bytes_le(out, (uint32_t)count, 4u);
+    for (size_t i = 0u; i < count; ++i) {
+        const struct inq_world_level_delta *d = &deltas[i];
+        played_write_string(out, d->level_name);
+        bytes_le(out, d->kind, 1u);
+        bytes_le(out, d->val, 1u);
+        bytes_le(out, (uint32_t)d->map_index, 4u);
+    }
+    bytes_le(out, (uint32_t)save->npc_count, 4u);
+    for (size_t i = 0u; i < save->npc_count; ++i) {
+        const struct inq_world_npc *n = &save->npcs[i];
+#define NPC_WRITE32(field) bytes_le(out, (uint32_t)n->field, 4u)
+        NPC_WRITE32(x); NPC_WRITE32(y); NPC_WRITE32(home_x); NPC_WRITE32(home_y);
+        bytes_le(out, n->dir, 1u); bytes_le(out, n->moving ? 1u : 0u, 1u);
+        bytes_le(out, n->combat_state, 1u); bytes_le(out, n->hostile ? 1u : 0u, 1u);
+        bytes_le(out, n->dead ? 1u : 0u, 1u);
+        NPC_WRITE32(anim_tick); NPC_WRITE32(wait_ticks); NPC_WRITE32(ai_flags);
+        NPC_WRITE32(chr_index); NPC_WRITE32(level); NPC_WRITE32(alignment); NPC_WRITE32(hp);
+        NPC_WRITE32(max_hp); NPC_WRITE32(attack_min); NPC_WRITE32(attack_max); NPC_WRITE32(armor);
+        NPC_WRITE32(exp_gain); NPC_WRITE32(min_money); NPC_WRITE32(max_money); NPC_WRITE32(vis_range);
+#undef NPC_WRITE32
+        bytes_le(out, n->state_ticks, 2u); bytes_le(out, n->attack_cd, 2u);
+        bytes_u64(out, (uint64_t)n->x_q16); bytes_u64(out, (uint64_t)n->y_q16);
+        bytes_u64(out, n->wp_index == SIZE_MAX ? UINT64_MAX : (uint64_t)n->wp_index);
+        bytes_u64(out, n->map_index == SIZE_MAX ? UINT64_MAX : (uint64_t)n->map_index);
+        played_write_string(out, n->id); played_write_string(out, n->vis_name);
+        played_write_string(out, n->dialogue);
+    }
+    free(deltas);
+    return !out->failed;
+}
+
 bool inq_classic_save_export_buf(const struct inq_world_save *save,
                                  const struct inq_save_meta *meta, uint8_t **out_dpk_buf,
                                  size_t *out_dpk_len, uint8_t out_info[INQ_CLASSIC_INFO_SIZE])
 {
-    if (!save || !out_dpk_buf || !out_dpk_len || !out_info || save->tick != 0u ||
+    if (!save || !out_dpk_buf || !out_dpk_len || !out_info ||
         (meta && (meta->mode != INQ_SAVE_MODE_CLASSIC || meta->player_class != save->player_class)) ||
         save->player_class >= INQ_CLASS_COUNT || save->difficulty > 2u ||
         save->level < 1 || save->level > 99 ||
         save->hp < 0 || save->stamina < 0 || save->mana < 0 ||
         save->max_hp < save->hp || save->max_stamina < save->stamina ||
         save->max_mana < save->mana ||
-        save->level_delta_count > 0u || (save->npc_count > 0u && !save->npcs) ||
+        save->active_weapon_set >= 3u ||
+        save->level_delta_count > INQ_WORLD_SAVE_MAX_RECORDS ||
+        (save->level_delta_count > 0u && !save->level_deltas) ||
+        save->npc_count > INQ_WORLD_MAX_NPCS || (save->npc_count > 0u && !save->npcs) ||
         save->inventory_count > INQ_WORLD_MAX_INVENTORY ||
         (save->quest_count > 0u && !save->quests) ||
         save->quest_count > INQ_WORLD_SAVE_MAX_RECORDS ||
@@ -2336,17 +2843,13 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
         !inq_world_valid_player_name(save->player_name, sizeof save->player_name))
         return false;
 
-    for (size_t s = 0u; s < 3u; ++s) {
-        if (s == save->active_weapon_set)
-            continue;
-        for (size_t h = 0u; h < 2u; ++h) {
-            if (save->weapon_set_equip[s][h][0] || save->weapon_set_dur[s][h] ||
-                save->weapon_set_max_dur[s][h])
-                return false;
-        }
-    }
-    for (size_t i = 0u; i < 5u; ++i) {
-        if (save->quick_belt[i][0])
+    if (save->attack_cd != 0 || save->hit_ticks != 0 ||
+        save->buff_bless_ticks != 0u || save->buff_shield_ticks != 0u ||
+        save->buff_fire_ticks != 0u || save->player_moving || save->has_target ||
+        save->path_count != 0u || save->pending_kind != INQ_INTERACT_NONE)
+        return false;
+    for (size_t i = 0u; i < INQ_WORLD_MAX_PROJS; ++i) {
+        if (save->projs[i].active)
             return false;
     }
 
@@ -2358,10 +2861,6 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
         save->max_stamina != (save->stamina > drv_sta ? save->stamina : drv_sta) ||
         save->max_mana != (save->mana > drv_mana ? save->mana : drv_mana))
         return false;
-    for (size_t i = 0u; i < save->npc_count; ++i) {
-        if (save->npcs[i].dead)
-            return false;
-    }
     for (size_t i = 0u; i < INQ_EQUIP_COUNT; ++i) {
         if (!memchr(save->equip[i], 0, sizeof save->equip[i]))
             return false;
@@ -2442,8 +2941,7 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
     uint64_t mis_game_time, ai_act_time;
     uint8_t quickbar[QUICKBAR_SIZE], spells[80];
     uint32_t stance;
-    if (!parse_classic_equip_meta(save, eq) || !parse_classic_item_mods(save, eq, inv_mods) ||
-        !parse_classic_time_flags(save, &mis_game_time, &ai_act_time) ||
+    if (!parse_classic_time_flags(save, &mis_game_time, &ai_act_time) ||
         !parse_classic_binary_flags(save, quickbar, spells, &stance))
         return false;
 
@@ -2455,11 +2953,16 @@ bool inq_classic_save_export_buf(const struct inq_world_save *save,
         !inq_classic_info_encode(&info, encoded_info))
         return false;
 
-    struct bytes xml = {0}, being = {0}, dpk = {0};
-    bool ok = xml_encode(save, mis_game_time, ai_act_time, &xml) &&
+    struct bytes xml = {0}, being = {0}, dpk = {0}, played = {0};
+    uint64_t elapsed_ms = classic_elapsed_ms(save->tick);
+    bool ok = played_encode(save, info.level_name, mis_game_time, ai_act_time, &played) &&
+              parse_classic_equip_meta(save, eq) && parse_classic_item_mods(save, eq, inv_mods) &&
+              xml_encode(save, sat_add(mis_game_time, elapsed_ms),
+                         sat_add(ai_act_time, elapsed_ms), &xml) &&
               being_encode(save, eq, inv_mods, quickbar, spells, stance, &being);
     if (ok)
-        drpk_write(&dpk, &xml, &being);
+        drpk_write(&dpk, &xml, &being, &played);
+    free(played.data);
     free(xml.data);
     free(being.data);
     if (!ok || dpk.failed) {
