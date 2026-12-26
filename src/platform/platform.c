@@ -14,6 +14,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1382,12 +1383,32 @@ void inq_sleep_until_ns(uint64_t deadline_ns)
         inq_sleep_ns(rem);
         return;
     }
-    struct timespec ts = { .tv_sec = (time_t)secs,
-                           .tv_nsec = (long)(deadline_ns % UINT64_C(1000000000)) };
+    uint64_t sleep_deadline_ns = deadline_ns;
+    if (rem > UINT64_C(300000))
+        sleep_deadline_ns -= UINT64_C(300000);
+    struct timespec ts = { .tv_sec = (time_t)(sleep_deadline_ns / UINT64_C(1000000000)),
+                           .tv_nsec = (long)(sleep_deadline_ns % UINT64_C(1000000000)) };
     int rc;
     while ((rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL)) == EINTR) {}
+    if (rem > UINT64_C(300000)) {
+        now = inq_monotonic_ns();
+        while (now < deadline_ns) {
+            (void)sched_yield();
+            now = inq_monotonic_ns();
+        }
+    }
 #else
-    inq_sleep_ns(deadline_ns - now);
+    uint64_t rem = deadline_ns - now;
+    if (rem > UINT64_C(300000)) {
+        inq_sleep_ns(rem - UINT64_C(300000));
+        now = inq_monotonic_ns();
+        while (now < deadline_ns) {
+            (void)sched_yield();
+            now = inq_monotonic_ns();
+        }
+    } else {
+        inq_sleep_ns(rem);
+    }
 #endif
 }
 
@@ -1520,7 +1541,7 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
     if (!g_plat_init || !g_sdl_init || width == 0u || height == 0u ||
         width > (uint32_t)INT_MAX || height > (uint32_t)INT_MAX)
         return NULL;
-    Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
                    (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
     const char *drv = SDL_GetCurrentVideoDriver();
     bool dummy = drv && strcmp(drv, "dummy") == 0;
@@ -1536,7 +1557,7 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
             SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
             sw = SDL_CreateWindow(title ? title : "Inquisitor", SDL_WINDOWPOS_CENTERED,
                                   SDL_WINDOWPOS_CENTERED, (int)width, (int)height,
-                                  flags | SDL_WINDOW_OPENGL);
+                                  flags | SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
             if (sw) {
                 SDL_GLContext ctx = SDL_GL_CreateContext(sw);
                 if (ctx) SDL_GL_DeleteContext(ctx);
@@ -1548,7 +1569,8 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
     if (!sw) {
         SDL_GL_ResetAttributes();
         sw = SDL_CreateWindow(title ? title : "Inquisitor", SDL_WINDOWPOS_CENTERED,
-                              SDL_WINDOWPOS_CENTERED, (int)width, (int)height, flags);
+                              SDL_WINDOWPOS_CENTERED, (int)width, (int)height,
+                              flags | SDL_WINDOW_SHOWN);
     }
     if (!sw) return NULL;
     if (!fullscreen) SDL_SetWindowMinimumSize(sw, 640, 480);
@@ -1565,6 +1587,7 @@ struct inq_window *inq_window_create(const char *title, uint32_t width,
     win->linked = true;
     if (g_win_head) g_win_head->prev = win;
     g_win_head = win;
+    if (has_gl) SDL_ShowWindow(sw);
     return win;
 }
 
@@ -1733,6 +1756,7 @@ static void handle_sdl_event(const SDL_Event *ev, bool *any_damaged)
     case SDL_WINDOWEVENT_EXPOSED:
     case SDL_WINDOWEVENT_RESIZED:
     case SDL_WINDOWEVENT_SIZE_CHANGED:
+    case SDL_WINDOWEVENT_DISPLAY_CHANGED:
     case SDL_WINDOWEVENT_RESTORED:
     case SDL_WINDOWEVENT_SHOWN:
         for (struct inq_window *w = g_win_head; w; w = w->next) {

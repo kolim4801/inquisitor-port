@@ -96,6 +96,8 @@ struct inq_bfi_font {
     float text_scale_x, text_scale_y;
     struct inq_bfi_glyph *glyphs;
     size_t glyph_count;
+    const struct inq_bfi_glyph *ascii_lut[128];
+    bool has_ascii_lut;
 };
 
 enum inq_fmt_err inq_bfi_parse(const uint8_t *buf, size_t len,

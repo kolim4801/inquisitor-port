@@ -52,6 +52,8 @@ struct inq_xbr_gl {
 #undef DECLARE
     GLuint program, vbo;
     GLint sampler, size, mvp;
+    int32_t last_w, last_h;
+    bool last_mvp_identity, has_uniform_cache;
 };
 
 static bool load_proc(void *dest, size_t dest_size, const char *name)
@@ -134,8 +136,12 @@ static GLuint create_program(const struct inq_xbr_gl *gl, const char *version)
 
     GLint linked = 0;
     gl->glGetProgramiv(program, GL_LINK_STATUS, &linked);
-    if (linked)
+    if (linked) {
+        gl->glUseProgram(program);
+        GLint sampler = gl->glGetUniformLocation(program, "decal");
+        gl->glUniform1i(sampler, 0);
         return program;
+    }
     GLchar log[1024] = {0};
     gl->glGetProgramInfoLog(program, sizeof log - 1, NULL, log);
     SDL_Log("xBR program link: %s", log);
@@ -202,9 +208,18 @@ void inq_xbr_gl_draw(const struct inq_xbr_gl *gl, int32_t src_w, int32_t src_h,
     if (!gl || src_w <= 0 || src_h <= 0)
         return;
     gl->glUseProgram(gl->program);
-    gl->glUniform1i(gl->sampler, 0);
-    gl->glUniform2f(gl->size, (float)src_w, (float)src_h);
-    gl->glUniformMatrix4fv(gl->mvp, 1, GL_FALSE, transform ? transform : identity);
+    struct inq_xbr_gl *mutable_gl = (struct inq_xbr_gl *)gl;
+    bool is_identity = transform == NULL;
+    if (!gl->has_uniform_cache || gl->last_w != src_w || gl->last_h != src_h) {
+        gl->glUniform2f(gl->size, (float)src_w, (float)src_h);
+        mutable_gl->last_w = src_w;
+        mutable_gl->last_h = src_h;
+    }
+    if (!gl->has_uniform_cache || gl->last_mvp_identity != is_identity || !is_identity) {
+        gl->glUniformMatrix4fv(gl->mvp, 1, GL_FALSE, transform ? transform : identity);
+        mutable_gl->last_mvp_identity = is_identity;
+    }
+    mutable_gl->has_uniform_cache = true;
     gl->glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
     gl->glEnableVertexAttribArray(0);
     gl->glEnableVertexAttribArray(1);

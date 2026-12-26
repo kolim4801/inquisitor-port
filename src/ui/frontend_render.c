@@ -549,7 +549,7 @@ static struct inq_rect_i32 fe_center_text_rect(const struct inq_frontend *fe,
                         true, &atlas))
         font = NULL;
 
-    int64_t width = font ? 0 : 2;
+    int64_t width = font ? 0 : 0;
     for (const char *p = text; *p && width < rect.w;) {
         uint32_t cp = fe_utf8_next_cp(&p);
         if (font) {
@@ -557,7 +557,10 @@ static struct inq_rect_i32 fe_center_text_rect(const struct inq_frontend *fe,
             int64_t advance = glyph ? (int64_t)glyph->width_a + glyph->width_b + glyph->width_c : 0;
             width += advance > 0 ? advance : font->font_size ? font->font_size / 3u + 2u : 6u;
         } else {
-            width += (rect.h >= 22u ? 8u : 4u) * fe_fallback_cp_glyphs(cp);
+            uint32_t scale = rect.h >= 22u ? 2u : 1u;
+            unsigned char folded = fe_fallback_fold_cp(cp);
+            size_t glyph_count = folded ? 1u : strlen(cp <= 0xFFFFu ? "U+0000" : "U+000000");
+            width += (int64_t)(4u * scale * glyph_count);
         }
     }
     if (width < rect.w) {
@@ -1029,7 +1032,7 @@ static void fe_render_options_audio(struct inq_scene *scene, const struct inq_fr
 static void fe_render_options_controls(struct inq_scene *scene, const struct inq_frontend *fe,
                                         struct inq_rect_i32 fit)
 {
-    static const struct { const char *action; const char *key; } fallback_controls[FE_OPT_CONTROLS_COUNT] = {
+    static const struct { const char *action; const char *key; } fallback_controls[] = {
         {"Primary action", "LMB"},
         {"Attack in place", "Shift + LMB"},
         {"Cast spell", "RMB"},
@@ -1051,14 +1054,15 @@ static void fe_render_options_controls(struct inq_scene *scene, const struct inq
         {"Party follow", "F"},
         {"Party guard", "G"},
         {"Party hold", "Z"},
-        {"Pause game", "Space"},
+        {"Tactical Pause", "Space"},
         {"Main menu", "Esc"},
         {"Quick save", "F5"},
         {"Quick load", "F9"},
         {"Zoom camera", "Wheel"},
         {"Center camera", "Home"},
         {"Toggle minimap", "Tab"},
-        {"Skip cutscene", "Space"}
+        {"Graphics", "F8"},
+        {"Fullscreen / Filter", "F11"}
     };
 
     fe_render_options_chrome(scene, fe, fe->has_gfx_opt_controls ? &fe->gfx_opt_controls : NULL,

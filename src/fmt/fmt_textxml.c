@@ -94,6 +94,13 @@ static enum inq_fmt_err convert_utf16le(const uint8_t *buf, size_t len,
     return INQ_FMT_OK;
 }
 
+static enum inq_fmt_err convert_windows_text(const uint8_t *buf, size_t len,
+                                              enum inq_lang lang,
+                                              char **out_utf8, size_t *out_len);
+static bool valid_nul_free_utf8(const uint8_t *buf, size_t len);
+static enum inq_fmt_err copy_utf8(const uint8_t *buf, size_t len,
+                                  char **out_utf8, size_t *out_len);
+
 enum inq_fmt_err inq_textxml_to_utf8(const uint8_t *buf, size_t len,
                                      char **out_utf8, size_t *out_len)
 {
@@ -110,22 +117,10 @@ enum inq_fmt_err inq_textxml_to_utf8(const uint8_t *buf, size_t len,
     if (len >= 2u && buf[0] == 0xFFu && buf[1] == 0xFEu) {
         return convert_utf16le(buf, len, out_utf8, out_len);
     }
-    for (size_t i = 0u; i < len; ++i) {
-        if (buf[i] == 0u || buf[i] >= 0x80u) {
-            return INQ_FMT_ERR_BAD_DATA;
-        }
-    }
-    char *result = malloc(len + 1u);
-    if (!result) {
-        return INQ_FMT_ERR_OOM;
-    }
-    memcpy(result, buf, len);
-    result[len] = '\0';
-    *out_utf8 = result;
-    if (out_len) {
-        *out_len = len;
-    }
-    return INQ_FMT_OK;
+    for (size_t i = 0u; i < len; ++i)
+        if (buf[i] == 0u) return INQ_FMT_ERR_BAD_DATA;
+    if (valid_nul_free_utf8(buf, len)) return copy_utf8(buf, len, out_utf8, out_len);
+    return INQ_FMT_ERR_BAD_DATA;
 }
 
 static bool ascii_space(char ch)

@@ -124,6 +124,12 @@ void inq_vfs_destroy(struct inq_vfs *vfs);
 /** Mount a single archive atomically with later mounts overriding identical paths. */
 enum inq_vfs_error inq_vfs_mount_archive(struct inq_vfs *vfs, const char *path);
 
+/** Mount all *.dat archives in dir, optionally selecting a language archive set. */
+enum inq_vfs_error inq_vfs_mount_dir_lang(struct inq_vfs *vfs, const char *dir,
+                                          const char *lang_code);
+/** Mount all *.dat archives in dir without language filtering. */
+enum inq_vfs_error inq_vfs_mount_dir(struct inq_vfs *vfs, const char *dir);
+
 /** Selectively scan gamedata_dir for *.dat archives in overlay precedence order. */
 enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamedata_dir,
                                           const struct inq_vfs_mount_opts *opts);

@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+static uint8_t *left_bg_rgba;
+static int bg_panel_w, bg_panel_h;
+static uint64_t bg_hash;
+static uint64_t rendered_static_hash;
+
 /* Five columns, least significant bit at the top. */
 static const uint8_t font[][5] = {
  {126,17,17,17,126},{127,73,73,73,54},{62,65,65,65,34},{127,65,65,34,28},
@@ -114,7 +119,7 @@ static void stick_draw(struct inq_side_borders *s) {
     circle(p,w,600,kx,ky,12,210,165,83);
 }
 void inq_side_borders_init(struct inq_side_borders *s){if(s){memset(s,0,sizeof *s);s->pressed_side=s->pressed_idx=-1;}}
-void inq_side_borders_destroy(struct inq_side_borders *s){if(s){free(s->left_rgba);free(s->right_rgba);inq_side_borders_init(s);}}
+void inq_side_borders_destroy(struct inq_side_borders *s){if(s){free(s->left_rgba);free(s->right_rgba);free(left_bg_rgba);left_bg_rgba=NULL;bg_panel_w=bg_panel_h=0;bg_hash=rendered_static_hash=0;inq_side_borders_init(s);}}
 size_t inq_side_borders_button_count(const struct inq_side_borders *s,enum inq_display_region r){return s&&(r==INQ_REGION_LEFT||r==INQ_REGION_RIGHT)?s->button_counts[r==INQ_REGION_RIGHT]:0;}
 const struct inq_border_button *inq_side_borders_button_at(const struct inq_side_borders *s,enum inq_display_region r,size_t i){return i<inq_side_borders_button_count(s,r)?&s->buttons[r==INQ_REGION_RIGHT][i]:NULL;}
 bool inq_side_borders_update(struct inq_side_borders *s,const struct inq_border_state *st) {
@@ -127,14 +132,53 @@ bool inq_side_borders_update(struct inq_side_borders *s,const struct inq_border_
 #define H(v) inq_hash64_i64_le(&hash,(int64_t)(v))
     H(st->context);H(st->mode);H(st->display_opts.filter);H(st->display_opts.crt_scanlines);H(st->display_opts.curved_screen);H(st->display_opts.stretch_fill);H(st->display_opts.borders);H(st->display_opts.enhanced_gfx);
     H(st->paused);H(st->running);H(st->stealth);H(st->tap_rmb);H(st->video_paused);H(st->fe_can_back);H(st->eternal_mode);H(st->player_class);H(st->combat_stance);H(st->party_stance);H(st->active_source);
-    H(st->hp);H(st->hp_max);H(st->mp);H(st->mp_max);H(st->ui_screen);H(st->fe_screen);H(st->game_w);H(st->game_h);H(st->border_px_w);H(st->border_px_h);H(w);H(s->pressed_side);H(s->pressed_idx);H((int)(s->stick_nx*64));H((int)(s->stick_ny*64));
+    H(st->hp);H(st->hp_max);H(st->mp);H(st->mp_max);H(st->ui_screen);H(st->fe_screen);H(st->game_w);H(st->game_h);H(st->border_px_w);H(st->border_px_h);H(w);H(s->pressed_side);H(s->pressed_idx);
 #undef H
-    hv=inq_hash64_finish(&hash);if(s->panel_w==w&&s->panel_h==600&&s->left_rgba&&s->right_rgba&&s->state_hash==hv)return true;
+    hv=inq_hash64_finish(&hash);
+    { struct inq_hash64 full_hash = hash; uint64_t full_hv;
+      inq_hash64_i64_le(&full_hash, (int64_t)(s->stick_nx * 64));
+      inq_hash64_i64_le(&full_hash, (int64_t)(s->stick_ny * 64));
+      full_hv = inq_hash64_finish(&full_hash);
+      if(s->panel_w==w&&s->panel_h==600&&s->left_rgba&&s->right_rgba&&s->state_hash==full_hv)return true;
+      if (s->panel_w == w && s->panel_h == 600 && s->left_rgba && s->right_rgba &&
+          left_bg_rgba && s->stick_radius > 0 && st->mode == INQ_BORDERS_TOUCH &&
+          st->context == INQ_BORDER_CTX_GAMEPLAY && rendered_static_hash == hv && s->state_hash != 0 &&
+          s->stick_radius == (w - 28 < 128 ? w - 28 : 128) / 2) {
+          int r = s->stick_radius + 16;
+          int x0 = s->stick_cx - r, y0 = s->stick_cy - r;
+          int x1 = s->stick_cx + r, y1 = s->stick_cy + r;
+          int x, y;
+          for (y = y0; y <= y1; ++y) {
+              if (y < 0 || y >= s->panel_h) continue;
+              for (x = x0; x <= x1; ++x) {
+                  if (x >= 0 && x < s->panel_w) {
+                      size_t off = ((size_t)y * (size_t)s->panel_w + (size_t)x) * 4;
+                      memcpy(s->left_rgba + off, left_bg_rgba + off, 4);
+                  }
+              }
+          }
+          stick_draw(s);
+          s->state_hash = full_hv;
+          s->generation++;
+          return true;
+      }
+    }
     if(s->panel_w!=w||s->panel_h!=600||!s->left_rgba||!s->right_rgba){size_t n=(size_t)w*600*4;uint8_t *l=malloc(n),*r=malloc(n);if(!l||!r){free(l);free(r);return false;}free(s->left_rgba);free(s->right_rgba);s->left_rgba=l;s->right_rgba=r;s->panel_w=w;s->panel_h=600;}
+    if (!left_bg_rgba || bg_panel_w != w || bg_panel_h != 600 ||
+        bg_hash != (uint64_t)st->display_opts.enhanced_gfx) {
+        uint8_t *new_bg = malloc((size_t)w * 600 * 4);
+        if (!new_bg) return false;
+        background(new_bg, w, 600, st->display_opts.enhanced_gfx);
+        free(left_bg_rgba);
+        left_bg_rgba = new_bg;
+        bg_panel_w = w;
+        bg_panel_h = 600;
+        bg_hash = (uint64_t)st->display_opts.enhanced_gfx;
+    }
     s->button_counts[0]=s->button_counts[1]=0;s->stick_radius=0;half=(w-30)/2;
 #define FULL(side,y,h,act,label,sub,lit) add(s,side,12,y,w-24,h,act,label,sub,lit)
 #define PAIR(side,col,y,act,label,sub,lit) add(s,side,12+(col)*(half+6),y,half,34,act,label,sub,lit)
-    background(s->left_rgba,w,600,st->display_opts.enhanced_gfx);background(s->right_rgba,w,600,st->display_opts.enhanced_gfx);
+    memcpy(s->left_rgba,left_bg_rgba,(size_t)w*600*4);background(s->right_rgba,w,600,st->display_opts.enhanced_gfx);
     if(st->mode==INQ_BORDERS_ART){FULL(0,548,30,INQ_BORDER_ACT_CYCLE_STYLE,"STYLE","",false);for(side=0;side<2;side++){uint8_t *p=side?s->right_rgba:s->left_rgba;line(p,w,600,22,510,22,180,83,68,46);line(p,w,600,22,180,w/2,115,83,68,46);line(p,w,600,w/2,115,w-22,180,83,68,46);line(p,w,600,w-22,180,w-22,510,83,68,46);}}
     else if(st->context==INQ_BORDER_CTX_GAMEPLAY){
         FULL(0,82,34,INQ_BORDER_ACT_TOGGLE_PAUSE,"PAUSE","",st->paused);
@@ -159,7 +203,11 @@ bool inq_side_borders_update(struct inq_side_borders *s,const struct inq_border_
     if(st->mode==INQ_BORDERS_TOUCH&&st->context==INQ_BORDER_CTX_GAMEPLAY){int bar=w-36;int hp=st->hp_max>0?(int)((double)st->hp/st->hp_max*bar):0,mp=st->mp_max>0?(int)((double)st->mp/st->mp_max*bar):0;if(hp<0)hp=0;if(hp>bar)hp=bar;if(mp<0)mp=0;if(mp>bar)mp=bar;rect(s->right_rgba,w,600,18,70,bar,5,45,20,20);rect(s->right_rgba,w,600,18,70,hp,5,160,29,30);rect(s->right_rgba,w,600,18,79,bar,5,20,20,45);rect(s->right_rgba,w,600,18,79,mp,5,37,74,164);stick_draw(s);}
     if(st->mode==INQ_BORDERS_TOUCH&&st->context==INQ_BORDER_CTX_FRONTEND){const char *legend[]={"S+F11 STYLE","C+F11 FILL","A+F11 BRDR","F11 FULL","F12 SHOT"};text(s->left_rgba,w,600,w/2,88,st->active_source==1?"TOUCH":st->active_source==2?"PAD":"KBM",1,183,157,101);snprintf(a,sizeof a,"%dX%d",st->game_w,st->game_h);text(s->right_rgba,w,600,w/2,88,a,1,183,157,101);for(i=0;i<5;i++)text(s->right_rgba,w,600,w/2,130+(int)i*22,legend[i],1,183,157,101);}
     for(side=0;side<2;side++)for(i=0;i<s->button_counts[side];i++)button_draw(s,side,i);
-    s->state_hash=hv;s->generation++;return true;
+    { struct inq_hash64 full_hash = hash;
+      inq_hash64_i64_le(&full_hash, (int64_t)(s->stick_nx * 64));
+      inq_hash64_i64_le(&full_hash, (int64_t)(s->stick_ny * 64));
+      s->state_hash = inq_hash64_finish(&full_hash); }
+    rendered_static_hash=hv;s->generation++;return true;
 }
 
 static bool button_contains(const struct inq_border_button *b, double x, double y)
@@ -187,10 +235,26 @@ static void stick_set(struct inq_side_borders *s, double x, double y, bool relea
     }
     s->stick_nx = (float)rx;
     s->stick_ny = (float)ry;
-    s->stick_dx = mag >= 0.22 && fabs(rx) >= 0.382683432365 * mag
-                      ? (rx < 0.0 ? -1 : 1) : 0;
-    s->stick_dy = mag >= 0.22 && fabs(ry) >= 0.382683432365 * mag
-                      ? (ry < 0.0 ? -1 : 1) : 0;
+    {
+        double deadzone = (old_dx || old_dy) ? 0.16 : 0.22;
+        double ax = fabs(rx), ay = fabs(ry), major = ax > ay ? ax : ay;
+        double minor = ax > ay ? ay : ax;
+        bool was_diagonal = old_dx != 0 && old_dy != 0;
+        double diagonal_threshold = was_diagonal ? 0.35 : 0.41;
+
+        s->stick_dx = 0;
+        s->stick_dy = 0;
+        if (mag >= deadzone) {
+            if (major > 0.0 && minor / major >= diagonal_threshold) {
+                s->stick_dx = rx < 0.0 ? -1 : 1;
+                s->stick_dy = ry < 0.0 ? -1 : 1;
+            } else if (ax >= ay) {
+                s->stick_dx = rx < 0.0 ? -1 : 1;
+            } else {
+                s->stick_dy = ry < 0.0 ? -1 : 1;
+            }
+        }
+    }
     if (changed) *changed = s->stick_dx != old_dx || s->stick_dy != old_dy;
     if (dx) *dx = s->stick_dx;
     if (dy) *dy = s->stick_dy;

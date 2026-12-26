@@ -64,6 +64,8 @@ struct inq_vfs {
     size_t archive_cap;
     struct inq_vfs_entry *index;
     size_t index_cap;
+    uint32_t *hash_slots;
+    size_t hash_mask;
     size_t unique_count;
     size_t override_count;
     size_t total_entries;
@@ -251,8 +253,14 @@ static enum inq_vfs_error drpk_decode_chunk(const uint8_t *chunk, size_t chunk_l
                         return INQ_VFS_ERR_SIZE_MISMATCH;
                     if (used_cross_chunk_dist && dist > (out_pos - chunk_out_start))
                         *used_cross_chunk_dist = true;
-                    for (size_t m = 0u; m < mlen; ++m)
-                        dst[out_pos + m] = dst[out_pos + m - dist];
+                    if (dist >= mlen) {
+                        memcpy(dst + out_pos, dst + out_pos - dist, mlen);
+                    } else if (dist == 1u) {
+                        memset(dst + out_pos, dst[out_pos - 1u], mlen);
+                    } else {
+                        for (size_t m = 0u; m < mlen; ++m)
+                            dst[out_pos + m] = dst[out_pos + m - dist];
+                    }
                     out_pos += mlen;
                 }
             }
@@ -296,7 +304,15 @@ enum inq_vfs_error inq_drpk_decompress_stream(const uint8_t *src, size_t src_len
 
 static void xor_decode_buf(uint8_t *buf, size_t len)
 {
-    for (size_t i = 0u; i < len; ++i) buf[i] ^= INQ_DRPK_XOR_KEY;
+    const uint64_t key = (uint64_t)(uint8_t)INQ_DRPK_XOR_KEY * UINT64_C(0x0101010101010101);
+    size_t i = 0u;
+    for (; len - i >= sizeof key; i += sizeof key) {
+        uint64_t word = 0u;
+        memcpy(&word, buf + i, sizeof word);
+        word ^= key;
+        memcpy(buf + i, &word, sizeof word);
+    }
+    for (; i < len; ++i) buf[i] ^= INQ_DRPK_XOR_KEY;
 }
 
 static enum inq_vfs_error join_and_normalize_entry(const char *dir, const char *name,
@@ -698,22 +714,24 @@ enum inq_vfs_error inq_drpk_read_entry(const struct inq_drpk *arc, size_t index,
 
     if (clen < 2u) return INQ_VFS_ERR_BAD_CHUNK;
     size_t io_cap = (clen < 131072u) ? clen : 131072u;
-    uint8_t *io_buf = malloc(io_cap);
+    uint8_t stack_io[16384];
+    bool io_heap = io_cap > sizeof stack_io;
+    uint8_t *io_buf = io_heap ? malloc(io_cap) : stack_io;
     if (!io_buf) return INQ_VFS_ERR_NOMEM;
 
     if (!pread_all(arc->fd, io_buf, io_cap, (uint64_t)e->data_offset)) {
-        free(io_buf);
+        if (io_heap) free(io_buf);
         return INQ_VFS_ERR_IO;
     }
     xor_decode_buf(io_buf, io_cap);
 
     uint16_t first_clen = read_u16_le(io_buf);
     if (first_clen != e->first_chunk_len) {
-        free(io_buf);
+        if (io_heap) free(io_buf);
         return INQ_VFS_ERR_BAD_CHUNK;
     }
     if (first_clen == 0u) {
-        free(io_buf);
+        if (io_heap) free(io_buf);
         if (clen != 2u) return INQ_VFS_ERR_BAD_CHUNK;
         if (ulen != 0u) return INQ_VFS_ERR_SIZE_MISMATCH;
         uint8_t *dst = malloc(1u);
@@ -724,32 +742,32 @@ enum inq_vfs_error inq_drpk_read_entry(const struct inq_drpk *arc, size_t index,
         return INQ_VFS_OK;
     }
     if ((size_t)first_clen > clen - 2u) {
-        free(io_buf);
+        if (io_heap) free(io_buf);
         return INQ_VFS_ERR_BAD_CHUNK;
     }
     uint8_t first_flag = io_buf[2];
     if (first_flag == INQ_DRPK_CHUNK_RAW) {
         if (first_clen < 2u) {
-            free(io_buf);
+            if (io_heap) free(io_buf);
             return INQ_VFS_ERR_BAD_CHUNK;
         }
         if ((size_t)first_clen - 1u > ulen) {
-            free(io_buf);
+            if (io_heap) free(io_buf);
             return INQ_VFS_ERR_SIZE_MISMATCH;
         }
     } else if (first_flag == INQ_DRPK_CHUNK_LZSS) {
         if (first_clen < 4u) {
-            free(io_buf);
+            if (io_heap) free(io_buf);
             return INQ_VFS_ERR_BAD_CHUNK;
         }
     } else {
-        free(io_buf);
+        if (io_heap) free(io_buf);
         return INQ_VFS_ERR_BAD_CHUNK;
     }
 
     uint8_t *dst = malloc(ulen > 0u ? ulen : 1u);
     if (!dst) {
-        free(io_buf);
+        if (io_heap) free(io_buf);
         return INQ_VFS_ERR_NOMEM;
     }
     if (ulen == 0u) dst[0] = 0u;
@@ -779,7 +797,7 @@ enum inq_vfs_error inq_drpk_read_entry(const struct inq_drpk *arc, size_t index,
         buf_pos += (size_t)chunk_len;
         if (err != INQ_VFS_OK) break;
     }
-    free(io_buf);
+    if (io_heap) free(io_buf);
 
     if (err == INQ_VFS_OK && out_pos != ulen) err = INQ_VFS_ERR_SIZE_MISMATCH;
     if (err != INQ_VFS_OK) {
@@ -862,30 +880,23 @@ static void vfs_mergesort_entries(struct inq_vfs_entry *arr,
 static const struct inq_vfs_entry *vfs_lookup_entry(const struct inq_vfs *vfs,
                                                     const char *norm)
 {
-    if (!vfs || vfs->unique_count == 0u || !vfs->index) return NULL;
+    if (!vfs || vfs->unique_count == 0u || !vfs->index || !vfs->hash_slots)
+        return NULL;
     uint64_t h = vfs_hash_path(norm, strlen(norm));
-    size_t lo = 0u;
-    size_t hi = vfs->unique_count;
     char tmp[INQ_VFS_PATH_MAX];
-
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2u;
-        const struct inq_vfs_entry *e = &vfs->index[mid];
-        int cmp = 0;
-        if (h != e->hash) {
-            cmp = (h < e->hash) ? -1 : 1;
-        } else {
+    size_t slot = (size_t)h & vfs->hash_mask;
+    for (;;) {
+        uint32_t idx = vfs->hash_slots[slot];
+        if (idx == UINT32_MAX) return NULL;
+        const struct inq_vfs_entry *e = &vfs->index[idx];
+        if (h == e->hash) {
             if (inq_drpk_entry_path(vfs->archives[e->archive_index],
-                                    (size_t)e->entry_index, tmp, sizeof tmp) != INQ_VFS_OK) {
+                                    (size_t)e->entry_index, tmp, sizeof tmp) != INQ_VFS_OK)
                 return NULL;
-            }
-            cmp = strcmp(norm, tmp);
+            if (strcmp(norm, tmp) == 0) return e;
         }
-        if (cmp == 0) return e;
-        if (cmp < 0) hi = mid;
-        else lo = mid + 1u;
+        slot = (slot + 1u) & vfs->hash_mask;
     }
-    return NULL;
 }
 
 static enum inq_vfs_error vfs_reserve_archives(struct inq_vfs *vfs, size_t add_count)
@@ -1046,10 +1057,42 @@ static enum inq_vfs_error vfs_attach_batch(struct inq_vfs *vfs,
         }
     }
 
+    size_t hash_cap = 0u;
+    uint32_t *hash_slots = NULL;
+    if (unique > 0u) {
+        hash_cap = 2u;
+        while (hash_cap < unique * 2u) {
+            if (hash_cap > SIZE_MAX / 2u) {
+                free(merged);
+                return INQ_VFS_ERR_TOO_LARGE;
+            }
+            hash_cap *= 2u;
+        }
+        if (hash_cap > SIZE_MAX / sizeof *hash_slots) {
+            free(merged);
+            return INQ_VFS_ERR_TOO_LARGE;
+        }
+        hash_slots = malloc(hash_cap * sizeof *hash_slots);
+        if (!hash_slots) {
+            free(merged);
+            return INQ_VFS_ERR_NOMEM;
+        }
+        for (size_t i = 0u; i < hash_cap; ++i) hash_slots[i] = UINT32_MAX;
+        for (size_t i = 0u; i < unique; ++i) {
+            size_t slot = (size_t)merged[i].hash & (hash_cap - 1u);
+            while (hash_slots[slot] != UINT32_MAX)
+                slot = (slot + 1u) & (hash_cap - 1u);
+            hash_slots[slot] = (uint32_t)i;
+        }
+    }
+
     for (size_t k = 0u; k < count; ++k)
         vfs->archives[vfs->archive_count++] = arcs[k];
     free(vfs->index);
+    free(vfs->hash_slots);
     vfs->index = merged;
+    vfs->hash_slots = hash_slots;
+    vfs->hash_mask = hash_cap ? hash_cap - 1u : 0u;
     vfs->index_cap = merged_alloc_cap;
     vfs->unique_count = unique;
     vfs->override_count += batch_overrides;
@@ -1067,6 +1110,27 @@ static bool vfs_is_dat_filename(const char *name)
 {
     size_t n = strlen(name);
     return n > 4u && ascii_strcasecmp_vfs(name + n - 4u, ".dat") == 0;
+}
+
+static bool vfs_language_selected(const char *name, const char *lang_code)
+{
+    if (!lang_code || !*lang_code) return true;
+    if (ascii_lower_byte((unsigned char)name[0]) != '0' ||
+        ascii_lower_byte((unsigned char)name[1]) != '3' || name[2] != '_')
+        return true;
+    static const char *const codes[] = {"en", "cz", "fr", "es"};
+    const char *archive_code = NULL;
+    for (size_t i = 0u; i < sizeof codes / sizeof codes[0]; ++i) {
+        if (ascii_lower_byte((unsigned char)name[3]) == codes[i][0] &&
+            ascii_lower_byte((unsigned char)name[4]) == codes[i][1]) {
+            archive_code = codes[i];
+            break;
+        }
+    }
+    if (!archive_code) return true;
+    return ascii_lower_byte((unsigned char)lang_code[0]) == archive_code[0] &&
+           ascii_lower_byte((unsigned char)lang_code[1]) == archive_code[1] &&
+           lang_code[2] == '\0';
 }
 
 static bool vfs_archive_selected(const char *name, const struct inq_vfs_mount_opts *opts)
@@ -1146,6 +1210,7 @@ void inq_vfs_destroy(struct inq_vfs *vfs)
         inq_drpk_close(vfs->archives[i]);
     free(vfs->archives);
     free(vfs->index);
+    free(vfs->hash_slots);
     free(vfs);
 }
 
@@ -1324,6 +1389,62 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
     }
     free(arcs);
     return err;
+}
+
+enum inq_vfs_error inq_vfs_mount_dir_lang(struct inq_vfs *vfs, const char *dir,
+                                          const char *lang_code)
+{
+    if (!vfs || !dir || !*dir) return INQ_VFS_ERR_INVALID_ARG;
+    int dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir_fd < 0) return INQ_VFS_ERR_IO;
+    int scan_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
+    if (scan_fd < 0) { close(dir_fd); return INQ_VFS_ERR_IO; }
+    DIR *scan = fdopendir(scan_fd);
+    if (!scan) { close(scan_fd); close(dir_fd); return INQ_VFS_ERR_IO; }
+    size_t dlen = strlen(dir);
+    bool slash = dir[dlen - 1u] != '/';
+    struct vfs_cand *cands = NULL;
+    size_t count = 0u, cap = 0u;
+    enum inq_vfs_error err = INQ_VFS_OK;
+    struct dirent *ent;
+    for (errno = 0; (ent = readdir(scan)) != NULL; errno = 0) {
+        if (!vfs_is_dat_filename(ent->d_name) ||
+            !vfs_language_selected(ent->d_name, lang_code)) continue;
+        struct stat st;
+        if (fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) {
+            err = INQ_VFS_ERR_IO; break;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        size_t nlen = strlen(ent->d_name), flen = dlen + (slash ? 1u : 0u) + nlen + 1u;
+        char *full = malloc(flen), *name = strdup(ent->d_name);
+        if (!full || !name) { free(full); free(name); err = INQ_VFS_ERR_NOMEM; break; }
+        memcpy(full, dir, dlen); size_t off = dlen;
+        if (slash) full[off++] = '/';
+        memcpy(full + off, ent->d_name, nlen + 1u);
+        if (count == cap) {
+            size_t next = cap ? cap * 2u : 16u;
+            struct vfs_cand *grown = realloc(cands, next * sizeof *cands);
+            if (!grown) { free(full); free(name); err = INQ_VFS_ERR_NOMEM; break; }
+            cands = grown; cap = next;
+        }
+        cands[count++] = (struct vfs_cand){name, full};
+    }
+    if (errno != 0 && err == INQ_VFS_OK) err = INQ_VFS_ERR_IO;
+    closedir(scan); close(dir_fd);
+    if (err == INQ_VFS_OK) {
+        qsort(cands, count, sizeof *cands, cmp_cand_ptr);
+        for (size_t i = 0u; i < count; ++i) {
+            err = inq_vfs_mount_archive(vfs, cands[i].full_path);
+            if (err != INQ_VFS_OK) break;
+        }
+    }
+    free_cands(cands, count);
+    return err;
+}
+
+enum inq_vfs_error inq_vfs_mount_dir(struct inq_vfs *vfs, const char *dir)
+{
+    return inq_vfs_mount_dir_lang(vfs, dir, NULL);
 }
 
 size_t inq_vfs_archive_count(const struct inq_vfs *vfs)

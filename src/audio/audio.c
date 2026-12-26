@@ -5,12 +5,14 @@
 #include "vfs/vfs.h"
 
 #include <SDL.h>
+#include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MIX_FRAMES 512u
-#define RING_FRAMES 32768u
+#define RING_FRAMES 65536u
 #define PREFILL_FRAMES 4096u
 #define INQ_AUDIO_MAX_ZONE_LOOPS 8u
 #define INQ_AUDIO_MAX_MUSIC_BYTES (18u * 1024u * 1024u)
@@ -160,9 +162,8 @@ struct inq_audio {
     struct inq_rng rng;
     SDL_AudioDeviceID dev;
     SDL_mutex *refill_mutex;
-    SDL_cond *refill_cond;
+    SDL_sem *refill_sem;
     SDL_Thread *refill_thread;
-    bool refill_wake;
     bool refill_stop;
     struct async_sfx_req sfx_reqs[ASYNC_SFX_MAX];
     size_t sfx_req_count;
@@ -203,6 +204,17 @@ struct inq_audio {
     uint32_t cat_vol[INQ_AUDIO_CAT_COUNT];
     struct audio_voice voices[INQ_AUDIO_MAX_VOICES];
     struct audio_loop music;
+    struct audio_loop retiring_music;
+    uint64_t music_fade_frame;
+    bool music_fade_in;
+    bool music_fade_out;
+    uint32_t combat_exit_ms;
+    char combat_exit_track[256];
+    bool retiring_music_done;
+    int32_t declick_l;
+    int32_t declick_r;
+    _Atomic bool refill_needed;
+    _Atomic bool refill_sem_posted;
     struct audio_loop zone_loops[INQ_AUDIO_MAX_ZONE_LOOPS];
     struct audio_clip *cache;
     uint8_t *sfx_pool;
@@ -329,7 +341,8 @@ static size_t zone_loop_budget_available(const struct inq_audio *audio)
 static size_t music_loop_budget_available(const struct inq_audio *audio)
 {
     lock_audio(audio);
-    size_t used = audio->retiring_music_bytes + loop_retained_bytes(&audio->music);
+    size_t used = audio->retiring_music_bytes + loop_retained_bytes(&audio->music) +
+                  loop_retained_bytes(&audio->retiring_music);
     unlock_audio(audio);
     size_t room = used < INQ_AUDIO_MAX_MUSIC_BYTES ? INQ_AUDIO_MAX_MUSIC_BYTES - used : 0u;
     return room < INQ_AUDIO_MAX_MUSIC_TRACK_BYTES ? room : INQ_AUDIO_MAX_MUSIC_TRACK_BYTES;
@@ -787,15 +800,21 @@ static void mark_loop_key_failed(struct inq_audio *audio, const char *key)
     memcpy(audio->failed_loop_keys[index], key, len + 1u);
 }
 
-/* Release refill_mutex before taking the device lock or decoding. */
+static void signal_refill_worker(struct inq_audio *audio)
+{
+    if (!audio->refill_sem)
+        return;
+    if (!atomic_exchange_explicit(&audio->refill_sem_posted, true, memory_order_seq_cst))
+        (void)SDL_SemPost(audio->refill_sem);
+}
+
+/* Lock-free RT-safe wakeup for the audio refill worker (zero lost wakeups). */
 static void wake_refill(struct inq_audio *audio)
 {
-    if (!audio->refill_mutex)
+    if (!audio->refill_sem)
         return;
-    SDL_LockMutex(audio->refill_mutex);
-    audio->refill_wake = true;
-    SDL_CondSignal(audio->refill_cond);
-    SDL_UnlockMutex(audio->refill_mutex);
+    atomic_store_explicit(&audio->refill_needed, true, memory_order_seq_cst);
+    signal_refill_worker(audio);
 }
 
 static bool refill_stopping(struct inq_audio *audio)
@@ -882,6 +901,7 @@ static void top_up_stream(struct inq_audio *audio, struct audio_loop *slot)
 static void refill_all_streams(struct inq_audio *audio)
 {
     top_up_stream(audio, &audio->music);
+    top_up_stream(audio, &audio->retiring_music);
     for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS; ++i)
         top_up_stream(audio, &audio->zone_loops[i]);
 }
@@ -1186,19 +1206,27 @@ static int SDLCALL refill_worker_main(void *userdata)
 {
     struct inq_audio *audio = userdata;
     for (;;) {
-        SDL_LockMutex(audio->refill_mutex);
-        while (!audio->refill_wake && !audio->refill_stop &&
-               !(audio->music_req_pending && !audio->music_done_ready) &&
-               !(audio->zone_req_pending && !audio->zone_done_ready) &&
-               (audio->sfx_wait_drain ||
-                ((audio->sfx_req_count == 0u || audio->sfx_done_count >= ASYNC_SFX_MAX) &&
-                 audio->val_req_count == 0u)))
-            SDL_CondWait(audio->refill_cond, audio->refill_mutex);
-        bool stop = audio->refill_stop;
-        audio->refill_wake = false;
-        SDL_UnlockMutex(audio->refill_mutex);
-        if (stop)
-            break;
+        for (;;) {
+            (void)SDL_SemTryWait(audio->refill_sem);
+            atomic_store_explicit(&audio->refill_sem_posted, false, memory_order_seq_cst);
+            SDL_LockMutex(audio->refill_mutex);
+            bool stop = audio->refill_stop;
+            bool has_work = stop ||
+                            atomic_load_explicit(&audio->refill_needed, memory_order_seq_cst) ||
+                            (audio->music_req_pending && !audio->music_done_ready) ||
+                            (audio->zone_req_pending && !audio->zone_done_ready) ||
+                            (!audio->sfx_wait_drain &&
+                             ((audio->sfx_req_count > 0u && audio->sfx_done_count < ASYNC_SFX_MAX) ||
+                              audio->val_req_count > 0u));
+            if (has_work)
+                atomic_store_explicit(&audio->refill_needed, false, memory_order_release);
+            SDL_UnlockMutex(audio->refill_mutex);
+            if (stop)
+                return 0;
+            if (has_work)
+                break;
+            (void)SDL_SemWait(audio->refill_sem);
+        }
 
         refill_all_streams(audio);
         process_async_loop(audio, true);
@@ -1400,8 +1428,43 @@ static bool try_load_loop_into(struct inq_audio *audio, const char *name,
 static void install_loop(struct inq_audio *audio, struct audio_loop *slot,
                          const struct audio_loop *next)
 {
+    struct audio_loop old_retiring = {0};
     lock_audio(audio);
     struct audio_loop old = *slot;
+    if (slot == &audio->music) {
+        if (!loop_loaded(next)) {
+            old_retiring = audio->retiring_music;
+            audio->retiring_music = (struct audio_loop){0};
+            audio->retiring_music_done = false;
+            audio->music_fade_frame = 0u;
+            audio->music_fade_in = false;
+            audio->music_fade_out = false;
+        } else if (loop_loaded(&old) && !same_name(old.name, next->name)) {
+            /* Replace any in-flight retiring track so interrupted crossfades restart cleanly. */
+            old_retiring = audio->retiring_music;
+            audio->retiring_music = (struct audio_loop){0};
+            audio->retiring_music_done = false;
+            audio->music_fade_frame = 0u;
+            if (!old.decoding) {
+                audio->retiring_music = old;
+                audio->music_fade_out = true;
+                audio->music_fade_in = true;
+                old = (struct audio_loop){0};
+            } else {
+                audio->music_fade_out = false;
+                audio->music_fade_in = true;
+            }
+        } else if (!loop_loaded(&old)) {
+            old_retiring = audio->retiring_music;
+            audio->retiring_music = (struct audio_loop){0};
+            audio->retiring_music_done = false;
+            audio->music_fade_frame = 0u;
+            audio->music_fade_in = false;
+            audio->music_fade_out = false;
+        }
+        if (old_retiring.decoding && old_retiring.ogg)
+            audio->retiring_music_bytes += inq_audio_ogg_mem_bytes(old_retiring.ogg);
+    }
     if (old.decoding && old.ogg) {
         size_t *bytes = slot == &audio->music ? &audio->retiring_music_bytes :
                                                &audio->retiring_zone_bytes;
@@ -1411,6 +1474,9 @@ static void install_loop(struct inq_audio *audio, struct audio_loop *slot,
     ++audio->loop_gen;
     unlock_audio(audio);
     /* A refill holds the decoder until it sees the replacement. */
+    if (old_retiring.decoding)
+        old_retiring.ogg = NULL;
+    free_loop(&old_retiring);
     if (old.decoding)
         old.ogg = NULL;
     free_loop(&old);
@@ -1524,9 +1590,11 @@ static void drain_async_loops(struct inq_audio *audio)
         zone = audio->zone_done;
         audio->zone_done_ready = false;
     }
-    if ((have_music && audio->music_req_pending) || (have_zone && audio->zone_req_pending))
-        SDL_CondSignal(audio->refill_cond);
+    bool signal_worker = (have_music && audio->music_req_pending) ||
+                         (have_zone && audio->zone_req_pending);
     SDL_UnlockMutex(audio->refill_mutex);
+    if (signal_worker)
+        signal_refill_worker(audio);
 
     if (have_music) {
         record_loop_failures(audio, music.req.directory, music.req.name,
@@ -1649,8 +1717,8 @@ static bool set_loop_ex(struct inq_audio *audio, struct audio_loop *slot, const 
         req.want_gen = ++audio->music_want_gen;
         audio->music_req = req;
         audio->music_req_pending = true;
-        SDL_CondSignal(audio->refill_cond);
         SDL_UnlockMutex(audio->refill_mutex);
+        signal_refill_worker(audio);
         return true;
     }
 
@@ -1700,8 +1768,23 @@ static bool set_loop(struct inq_audio *audio, struct audio_loop *slot, const cha
 static void mix_samples_cat(int32_t *mix, const int16_t *samples, size_t frames,
                              int64_t scale_num, int64_t scale_denom)
 {
-    for (size_t i = 0u; i < frames * INQ_AUDIO_CHANNELS; ++i)
-        mix[i] += (int32_t)(((int64_t)samples[i] * scale_num) / scale_denom);
+    if (scale_num <= 0 || frames == 0u)
+        return;
+    if (scale_num == scale_denom) {
+        for (size_t i = 0u; i < frames * INQ_AUDIO_CHANNELS; ++i)
+            mix[i] += samples[i];
+        return;
+    }
+    double ratio = (double)scale_num / (double)scale_denom;
+    int64_t gain_q24 = ratio >= 1.0 ? (INT64_C(1) << 24) :
+                      (int64_t)(ratio * 16777216.0 + 0.5);
+    for (size_t i = 0u; i < frames * INQ_AUDIO_CHANNELS; ++i) {
+        int64_t p = (int64_t)samples[i] * gain_q24;
+        int32_t scaled = (int32_t)(p >= 0
+            ? (p + (INT64_C(1) << 23)) / (INT64_C(1) << 24)
+            : (p - (INT64_C(1) << 23)) / (INT64_C(1) << 24));
+        mix[i] += scaled;
+    }
 }
 
 static void mix_loop(struct audio_loop *loop, int32_t *mix, size_t frames,
@@ -1729,12 +1812,51 @@ static void mix_loop(struct audio_loop *loop, int32_t *mix, size_t frames,
         if (count > frames - done)
             count = frames - done;
 
-        mix_samples_cat(mix + done * INQ_AUDIO_CHANNELS,
-                        loop->pcm.samples + loop->offset * INQ_AUDIO_CHANNELS,
-                        count, scale_num, scale_denom);
+        const size_t loop_frames = loop->pcm.frame_count;
+        const size_t fade_frames = loop_frames >= 64u ? 32u : 0u;
+        size_t fade_start = loop_frames - fade_frames;
+        size_t chunk_done = 0u;
+        while (chunk_done < count) {
+            size_t pos = loop->offset + chunk_done;
+            size_t part = count - chunk_done;
+            if (pos < fade_start && pos + part > fade_start) {
+                part = fade_start - pos;
+                mix_samples_cat(mix + (done + chunk_done) * INQ_AUDIO_CHANNELS,
+                                loop->pcm.samples + pos * INQ_AUDIO_CHANNELS,
+                                part, scale_num, scale_denom);
+            } else if (pos >= fade_start && fade_frames > 0u && pos < loop_frames) {
+                size_t seam_left = loop_frames - pos;
+                if (part > seam_left)
+                    part = seam_left;
+                for (size_t j = 0u; j < part; ++j) {
+                    size_t fade_pos = pos + j - fade_start;
+                    int32_t tail_w = (int32_t)(fade_frames - fade_pos);
+                    int32_t head_w = (int32_t)(fade_pos + 1u);
+                    for (size_t ch = 0u; ch < INQ_AUDIO_CHANNELS; ++ch) {
+                        int32_t tail = loop->pcm.samples[(pos + j) * INQ_AUDIO_CHANNELS + ch];
+                        int32_t head = loop->pcm.samples[fade_pos * INQ_AUDIO_CHANNELS + ch];
+                        int32_t blended = (tail * tail_w + head * head_w) / (int32_t)(fade_frames + 1u);
+                        double ratio = (double)scale_num / (double)scale_denom;
+                        if (ratio > 1.0)
+                            ratio = 1.0;
+                        int64_t gain_q24 = (int64_t)(ratio * 16777216.0 + 0.5);
+                        int64_t scaled = scale_num == scale_denom ? blended :
+                            (int64_t)blended * gain_q24 >> 24;
+                        mix[(done + chunk_done + j) * INQ_AUDIO_CHANNELS + ch] += (int32_t)scaled;
+                    }
+                }
+            } else {
+                if (part > loop_frames - pos)
+                    part = loop_frames - pos;
+                mix_samples_cat(mix + (done + chunk_done) * INQ_AUDIO_CHANNELS,
+                                loop->pcm.samples + pos * INQ_AUDIO_CHANNELS,
+                                part, scale_num, scale_denom);
+            }
+            chunk_done += part;
+        }
         loop->offset += count;
         if (loop->offset == loop->pcm.frame_count)
-            loop->offset = 0u;
+            loop->offset = fade_frames > 0u ? fade_frames : 0u;
         done += count;
     }
 }
@@ -1783,8 +1905,41 @@ static void mix_frames_locked(struct inq_audio *audio, int16_t *dst_stereo, size
             frames = MIX_FRAMES;
 
         int32_t mix[MIX_FRAMES * INQ_AUDIO_CHANNELS] = {0};
-        mix_loop(&audio->music, mix, frames, (int64_t)music_gain * audio->music.volume,
-                 1000000);
+        if (audio->music_fade_in || audio->music_fade_out) {
+            uint64_t fade_frames = (uint64_t)INQ_AUDIO_SAMPLE_RATE * 8u / 10u;
+            for (size_t f = 0u; f < frames; ++f) {
+                uint64_t pos = audio->music_fade_frame;
+                uint64_t in_gain = audio->music_fade_in ? (pos >= fade_frames ? 1000000u : pos * 1000000u / fade_frames) : 1000000u;
+                uint64_t out_gain = audio->music_fade_out ? (pos >= fade_frames ? 0u : (fade_frames - pos) * 1000000u / fade_frames) : 0u;
+                int32_t one_mix[INQ_AUDIO_CHANNELS] = {0};
+                mix_loop(&audio->music, one_mix, 1u,
+                         (int64_t)music_gain * audio->music.volume * (int64_t)in_gain, 1000000000000LL);
+                mix_loop(&audio->retiring_music, one_mix, 1u,
+                         (int64_t)music_gain * audio->retiring_music.volume * (int64_t)out_gain, 1000000000000LL);
+                mix[f * INQ_AUDIO_CHANNELS] += one_mix[0];
+                mix[f * INQ_AUDIO_CHANNELS + 1u] += one_mix[1];
+                ++audio->music_fade_frame;
+            }
+            if (audio->music_fade_frame >= fade_frames) {
+                audio->music_fade_in = false;
+                if (audio->music_fade_out) {
+                    audio->retiring_music_done = true;
+                    audio->music_fade_out = false;
+                }
+            }
+        } else {
+            mix_loop(&audio->music, mix, frames, (int64_t)music_gain * audio->music.volume,
+                     1000000);
+        }
+
+        if (audio->declick_l != 0 || audio->declick_r != 0) {
+            for (size_t f = 0u; f < frames; ++f) {
+                mix[f * 2u] += audio->declick_l;
+                mix[f * 2u + 1u] += audio->declick_r;
+                audio->declick_l = (int32_t)(((int64_t)audio->declick_l * 63) / 64);
+                audio->declick_r = (int32_t)(((int64_t)audio->declick_r * 63) / 64);
+            }
+        }
         for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS; ++i) {
             struct audio_loop *loop = &audio->zone_loops[i];
             enum inq_audio_category cat = loop->loop_kind == INQ_AMB_LOOP_OGG
@@ -1835,11 +1990,13 @@ static void mix_frames_locked(struct inq_audio *audio, int16_t *dst_stereo, size
         done += frames;
     }
 
-    bool needs_refill = stream_needs_refill(&audio->music);
+    bool needs_refill = stream_needs_refill(&audio->music) || stream_needs_refill(&audio->retiring_music);
     for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS && !needs_refill; ++i)
         needs_refill = stream_needs_refill(&audio->zone_loops[i]);
     if (needs_refill)
-        wake_refill(audio);
+        atomic_store_explicit(&audio->refill_needed, true, memory_order_seq_cst);
+    if (atomic_load_explicit(&audio->refill_needed, memory_order_seq_cst))
+        signal_refill_worker(audio);
 }
 
 void inq_audio_mix_frames(struct inq_audio *audio, int16_t *dst_stereo, size_t frame_count)
@@ -1946,6 +2103,8 @@ struct inq_audio *inq_audio_create(const char *gamedata_dir, uint32_t master_vol
     struct inq_audio *audio = calloc(1u, sizeof(*audio));
     if (!audio)
         return NULL;
+    atomic_init(&audio->refill_needed, false);
+    atomic_init(&audio->refill_sem_posted, false);
 
     audio->hour = 12u;
     audio->loop_gen = 1u;
@@ -1974,11 +2133,11 @@ struct inq_audio *inq_audio_create(const char *gamedata_dir, uint32_t master_vol
             return NULL;
         }
         audio->refill_mutex = SDL_CreateMutex();
-        audio->refill_cond = SDL_CreateCond();
+        audio->refill_sem = SDL_CreateSemaphore(0u);
         bool has_gamedata = gamedata_dir && *gamedata_dir;
         if (has_gamedata)
             audio->worker_vfs = mount_audio_vfs(gamedata_dir);
-        if (audio->refill_mutex && audio->refill_cond &&
+        if (audio->refill_mutex && audio->refill_sem &&
             (!has_gamedata || audio->worker_vfs != NULL))
             audio->refill_thread = SDL_CreateThread(refill_worker_main, "inq_audio", audio);
         if (!audio->refill_thread) {
@@ -2000,7 +2159,7 @@ void inq_audio_destroy(struct inq_audio *audio)
     if (audio->refill_thread) {
         SDL_LockMutex(audio->refill_mutex);
         audio->refill_stop = true;
-        SDL_CondSignal(audio->refill_cond);
+        signal_refill_worker(audio);
         SDL_UnlockMutex(audio->refill_mutex);
         SDL_WaitThread(audio->refill_thread, NULL);
         if (audio->music_done_ready) {
@@ -2018,8 +2177,8 @@ void inq_audio_destroy(struct inq_audio *audio)
     inq_vfs_destroy(audio->worker_vfs);
     if (audio->dev != 0u)
         SDL_CloseAudioDevice(audio->dev);
-    if (audio->refill_cond)
-        SDL_DestroyCond(audio->refill_cond);
+    if (audio->refill_sem)
+        SDL_DestroySemaphore(audio->refill_sem);
     if (audio->refill_mutex)
         SDL_DestroyMutex(audio->refill_mutex);
 
@@ -2027,6 +2186,7 @@ void inq_audio_destroy(struct inq_audio *audio)
         drop_clip_ref(audio, audio->voices[i].clip);
 
     free_loop(&audio->music);
+    free_loop(&audio->retiring_music);
     for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS; ++i)
         free_loop(&audio->zone_loops[i]);
     while (audio->cache)
@@ -2141,14 +2301,24 @@ void inq_audio_reset_session(struct inq_audio *audio)
     struct audio_loop old_zones[INQ_AUDIO_MAX_ZONE_LOOPS];
 
     lock_audio(audio);
+    audio->declick_l = 0;
+    audio->declick_r = 0;
     for (size_t i = 0u; i < INQ_AUDIO_MAX_VOICES; ++i) {
         if (audio->voices[i].clip)
             retired[retired_count++] = audio->voices[i].clip;
         audio->voices[i] = (struct audio_voice){0};
     }
     struct audio_loop old_music = audio->music;
+    struct audio_loop old_retiring_music = audio->retiring_music;
+    audio->retiring_music = (struct audio_loop){0};
+    audio->retiring_music_done = false;
+    audio->music_fade_frame = 0u;
+    audio->music_fade_in = false;
+    audio->music_fade_out = false;
     if (old_music.decoding && old_music.ogg)
         audio->retiring_music_bytes += inq_audio_ogg_mem_bytes(old_music.ogg);
+    if (old_retiring_music.decoding && old_retiring_music.ogg)
+        audio->retiring_music_bytes += inq_audio_ogg_mem_bytes(old_retiring_music.ogg);
     audio->music = (struct audio_loop){0};
     memcpy(old_zones, audio->zone_loops, sizeof(old_zones));
     for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS; ++i) {
@@ -2167,6 +2337,9 @@ void inq_audio_reset_session(struct inq_audio *audio)
     if (old_music.decoding)
         old_music.ogg = NULL;
     free_loop(&old_music);
+    if (old_retiring_music.decoding)
+        old_retiring_music.ogg = NULL;
+    free_loop(&old_retiring_music);
     for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS; ++i) {
         if (old_zones[i].decoding)
             old_zones[i].ogg = NULL;
@@ -2177,6 +2350,8 @@ void inq_audio_reset_session(struct inq_audio *audio)
     audio->overlay_zone = (struct audio_zone_state){.zone_gen = ++audio->next_zone_gen};
     audio->in_combat = false;
     audio->combat_track = 0u;
+    audio->combat_exit_ms = 0u;
+    audio->combat_exit_track[0] = '\0';
     audio->zone_loops_dirty = true;
     audio->zone_loops_ok = true;
     sync_device_pause(audio);
@@ -2190,8 +2365,25 @@ bool inq_audio_play_music(struct inq_audio *audio, const char *track_name)
 
 void inq_audio_stop_music(struct inq_audio *audio)
 {
-    if (audio)
-        (void)inq_audio_play_music(audio, "");
+    if (!audio)
+        return;
+    (void)inq_audio_play_music(audio, "");
+    struct audio_loop old_retiring = {0};
+    lock_audio(audio);
+    old_retiring = audio->retiring_music;
+    audio->retiring_music = (struct audio_loop){0};
+    audio->retiring_music_done = false;
+    audio->music_fade_frame = 0u;
+    audio->music_fade_in = false;
+    audio->music_fade_out = false;
+    audio->combat_exit_ms = 0u;
+    audio->combat_exit_track[0] = '\0';
+    if (old_retiring.decoding && old_retiring.ogg)
+        audio->retiring_music_bytes += inq_audio_ogg_mem_bytes(old_retiring.ogg);
+    unlock_audio(audio);
+    if (old_retiring.decoding)
+        old_retiring.ogg = NULL;
+    free_loop(&old_retiring);
 }
 
 static bool sfx_playback_muted(struct inq_audio *audio, uint8_t volume_pct,
@@ -2245,6 +2437,21 @@ static bool start_voice(struct inq_audio *audio, struct audio_clip *clip, uint8_
         }
     }
     struct audio_clip *displaced = selected->clip;
+    if (selected->active && displaced && selected->offset > 0u &&
+        selected->offset < displaced->pcm.frame_count) {
+        size_t last = selected->offset < displaced->pcm.frame_count ? selected->offset : displaced->pcm.frame_count - 1u;
+        int64_t gain = (int64_t)audio->master_vol * audio->sfx_vol *
+                       audio->cat_vol[(unsigned)selected->cat < INQ_AUDIO_CAT_COUNT ? selected->cat : INQ_AUDIO_CAT_OTHER] *
+                       selected->volume;
+        int64_t left = ((int64_t)displaced->pcm.samples[last * 2u] * gain) / 100000000LL;
+        int64_t right = ((int64_t)displaced->pcm.samples[last * 2u + 1u] * gain) / 100000000LL;
+        int64_t sum_l = (int64_t)audio->declick_l + left;
+        int64_t sum_r = (int64_t)audio->declick_r + right;
+        if (sum_l > 65536) sum_l = 65536; else if (sum_l < -65536) sum_l = -65536;
+        if (sum_r > 65536) sum_r = 65536; else if (sum_r < -65536) sum_r = -65536;
+        audio->declick_l = (int32_t)sum_l;
+        audio->declick_r = (int32_t)sum_r;
+    }
     ++clip->refcount;
     *selected = (struct audio_voice){
         .clip = clip, .seq = ++audio->voice_seq,
@@ -2296,9 +2503,9 @@ static void drain_async_sfx(struct inq_audio *audio)
     audio->sfx_wait_drain = false;
     audio->sfx_done_count = 0u;
     audio->sfx_done_bytes = 0u;
-    if (wake)
-        SDL_CondSignal(audio->refill_cond);
     SDL_UnlockMutex(audio->refill_mutex);
+    if (wake)
+        signal_refill_worker(audio);
 
     for (size_t i = 0u; i < count; ++i) {
         if (ready[i].session_gen != cur_gen) {
@@ -2486,8 +2693,8 @@ static bool queue_async_sfx(struct inq_audio *audio, const char *key, bool named
     req->oneshot_zone_gen = oneshot_zone_gen;
     if (out_queued)
         *out_queued = true;
-    SDL_CondSignal(audio->refill_cond);
     SDL_UnlockMutex(audio->refill_mutex);
+    signal_refill_worker(audio);
     return true;
 }
 
@@ -2646,6 +2853,27 @@ bool inq_audio_play_sfx_path_cat_pan(struct inq_audio *audio, const char *vpath,
 bool inq_audio_play_sfx_path(struct inq_audio *audio, const char *vpath, uint8_t volume_pct)
 {
     return inq_audio_play_sfx_path_cat(audio, vpath, volume_pct, INQ_AUDIO_CAT_OTHER);
+}
+
+bool inq_audio_play_sfx_spatial(struct inq_audio *audio, const char *path, float pan,
+                                float gain_scale)
+{
+    if (!isfinite(pan))
+        pan = 0.0f;
+    if (!isfinite(gain_scale))
+        gain_scale = 0.0f;
+    if (pan < -1.0f)
+        pan = -1.0f;
+    else if (pan > 1.0f)
+        pan = 1.0f;
+    if (gain_scale < 0.0f)
+        gain_scale = 0.0f;
+    else if (gain_scale > 1.0f)
+        gain_scale = 1.0f;
+    int8_t pan_pct = (int8_t)(pan * 100.0f);
+    uint8_t volume_pct = (uint8_t)(gain_scale * 100.0f);
+    return audio && path && play_sfx_path_ex(audio, path, volume_pct,
+                                             INQ_AUDIO_CAT_OTHER, pan_pct, NULL);
 }
 
 static bool play_named_sfx_in_dirs_ex(struct inq_audio *audio, const char *short_name,
@@ -3016,8 +3244,8 @@ static void enqueue_zone_req(struct inq_audio *audio, const char *name,
     req.want_gen = audio->zone_want_gen;
     audio->zone_req = req;
     audio->zone_req_pending = true;
-    SDL_CondSignal(audio->refill_cond);
     SDL_UnlockMutex(audio->refill_mutex);
+    signal_refill_worker(audio);
 }
 
 static void record_zone_budget_block(struct inq_audio *audio, size_t desired_idx,
@@ -3559,11 +3787,22 @@ static bool sync_zones_impl(struct inq_audio *audio, bool update_hour, uint8_t h
             audio->combat_track = audio->combat_track % 5u + 1u;
         track = combat_music[audio->combat_track - 1u];
     }
+    if (was_combat && !in_combat) {
+        (void)snprintf(audio->combat_exit_track, sizeof(audio->combat_exit_track), "%s", track);
+        audio->combat_exit_ms = 6000u;
+        track = combat_music[audio->combat_track - 1u];
+    } else if (in_combat) {
+        audio->combat_exit_ms = 0u;
+        audio->combat_exit_track[0] = '\0';
+    } else if (audio->combat_exit_ms > 0u) {
+        (void)snprintf(audio->combat_exit_track, sizeof(audio->combat_exit_track), "%s", track);
+    }
     audio->in_combat = in_combat;
+    bool effective_in_combat = in_combat || audio->combat_exit_ms > 0u;
+    if (effective_in_combat)
+        track = combat_music[audio->combat_track - 1u];
     bool music_ok = set_loop_ex(audio, &audio->music, track, "audio/music/", true, false,
-                                100u, was_combat && !in_combat);
-    if (was_combat && !in_combat && !music_ok && !(audio->refill_thread && audio->worker_vfs))
-        inq_audio_stop_music(audio);
+                                100u, false);
 
     bool loops_ok = sync_zone_loops(audio);
     return music_ok && loops_ok;
@@ -3664,6 +3903,30 @@ void inq_audio_update(struct inq_audio *audio, uint32_t elapsed_ms)
     reclaim_finished_voices(audio);
     drain_async_sfx(audio);
     drain_async_loops(audio);
+    struct audio_loop done = {0};
+    lock_audio(audio);
+    if (audio->retiring_music_done && !audio->retiring_music.decoding) {
+        done = audio->retiring_music;
+        audio->retiring_music = (struct audio_loop){0};
+        audio->retiring_music_done = false;
+    }
+    unlock_audio(audio);
+    free_loop(&done);
+    if (audio->combat_exit_ms > 0u) {
+        if (elapsed_ms >= audio->combat_exit_ms) {
+            char exit_track[256];
+            memcpy(exit_track, audio->combat_exit_track, sizeof(exit_track));
+            audio->combat_exit_ms = 0u;
+            audio->combat_exit_track[0] = '\0';
+            if (exit_track[0])
+                (void)set_loop(audio, &audio->music, exit_track,
+                               "audio/music/", true, false, 100u);
+            else
+                inq_audio_stop_music(audio);
+        } else {
+            audio->combat_exit_ms -= elapsed_ms;
+        }
+    }
     bool music_retry_due = audio->music_retry_ms > 0u && audio->music_retry_ms <= elapsed_ms;
     bool zone_retry_due = audio->zone_retry_ms > 0u && audio->zone_retry_ms <= elapsed_ms;
     audio->music_retry_ms = audio->music_retry_ms > elapsed_ms ?

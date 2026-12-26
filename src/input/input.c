@@ -2,6 +2,7 @@
 #include "input.h"
 
 #include <SDL.h>
+#include <math.h>
 #include <string.h>
 
 const char *inq_input_name(void)
@@ -338,6 +339,10 @@ static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_ev
         kind = INQ_CMD_QUICK_BELT;
         param = ev->code - (uint32_t)INQ_KEY_F1;
         break;
+    case INQ_KEY_F6:
+        kind = INQ_CMD_QUICK_BELT;
+        param = 5u;
+        break;
     case INQ_KEY_F: kind = INQ_CMD_PARTY_FOLLOW; break;
     case INQ_KEY_G: kind = INQ_CMD_PARTY_GUARD; break;
     case INQ_KEY_Z: kind = INQ_CMD_PARTY_HOLD; break;
@@ -352,7 +357,7 @@ static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_ev
     case INQ_KEY_R: kind = INQ_CMD_REPAIR; break;
     case INQ_KEY_D: kind = INQ_CMD_IDENTIFY; break;
     case INQ_KEY_C: kind = INQ_CMD_SCREEN_CHARACTER; break;
-    case INQ_KEY_B: kind = INQ_CMD_SCREEN_SPELLS; break;
+    case INQ_KEY_B: case INQ_KEY_S: kind = INQ_CMD_SCREEN_SPELLS; break;
     case INQ_KEY_K: kind = INQ_CMD_SCREEN_SKILLS; break;
     case INQ_KEY_H: kind = INQ_CMD_STEALTH_TOGGLE; break;
     case INQ_KEY_E: kind = INQ_CMD_STEAL_TOGGLE; break;
@@ -366,6 +371,15 @@ static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_ev
     case INQ_KEY_RIGHT: kind = INQ_CMD_MENU_NAV; dx = 1; break;
     case INQ_KEY_F5: kind = INQ_CMD_QUICKSAVE; break;
     case INQ_KEY_F9: kind = INQ_CMD_QUICKLOAD; break;
+    case INQ_KEY_HOME: kind = INQ_CMD_CENTER_CAMERA; break;
+    case INQ_KEY_PAGEUP:
+        if (r->ui_mode) { kind = INQ_CMD_SCROLL; dy = 3; }
+        else return true;
+        break;
+    case INQ_KEY_PAGEDOWN:
+        if (r->ui_mode) { kind = INQ_CMD_SCROLL; dy = -3; }
+        else return true;
+        break;
     default: return true;
     }
     bool ok = emit_cmd(r, ev->tick, INQ_INPUT_KBM, kind, r->cursor_x, r->cursor_y, dx, dy, param);
@@ -424,6 +438,7 @@ static bool handle_mouse_event(struct inq_input_router *r, const struct inq_raw_
                                                  r->left_down_x, r->left_down_y, 0, 0,
                                                  r->left_down_shift ? 2u : 0u)) {
                         r->left_drag_active = true;
+                        r->next_drag_update_ms = ev->now_ms + 66u;
                         r->left_cur_x = r->left_down_x;
                         r->left_cur_y = r->left_down_y;
                         if (emit_cmd(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_MOVE,
@@ -476,6 +491,7 @@ static bool handle_mouse_event(struct inq_input_router *r, const struct inq_raw_
         r->left_down_shift = false;
         r->left_down = false;
         r->left_drag_active = false;
+        r->next_drag_update_ms = 0u;
         r->left_drag_suppressed = false;
         if (was_drag) {
             return emit_cmd_end_lifecycle(r, ev->tick, INQ_INPUT_KBM, INQ_CMD_DRAG_END,
@@ -517,6 +533,29 @@ static int8_t axis_dir(int16_t v)
     return 0;
 }
 
+static void filter_stick_radial(int16_t *x, int16_t *y, int16_t deadzone)
+{
+    float fx = (float)*x / 32767.0f;
+    float fy = (float)*y / 32767.0f;
+    float norm = sqrtf(fx * fx + fy * fy);
+    float dz = (deadzone > 0) ? (float)deadzone / 32767.0f : 0.0f;
+    if (norm <= dz) {
+        *x = 0;
+        *y = 0;
+        return;
+    }
+    float curved = 0.35f * norm + 0.65f * norm * norm;
+    float factor = curved / norm;
+    float out_x = fx * factor * 32767.0f;
+    float out_y = fy * factor * 32767.0f;
+    if (out_x > 32767.0f) out_x = 32767.0f;
+    if (out_x < -32767.0f) out_x = -32767.0f;
+    if (out_y > 32767.0f) out_y = 32767.0f;
+    if (out_y < -32767.0f) out_y = -32767.0f;
+    *x = (int16_t)out_x;
+    *y = (int16_t)out_y;
+}
+
 static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_event *ev)
 {
     if (ev->kind == INQ_RAW_PAD_REMOVED) {
@@ -526,6 +565,8 @@ static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_ev
         r->active_pad_id = 0;
         r->pad_lx = 0;
         r->pad_ly = 0;
+        r->pad_raw_rx = 0;
+        r->pad_raw_ry = 0;
         r->pad_rx = 0;
         r->pad_ry = 0;
         r->pad_repeat_armed = false;
@@ -675,14 +716,24 @@ static bool handle_pad_event(struct inq_input_router *r, const struct inq_raw_ev
         case INQ_PAD_AXIS_RX:
         case INQ_PAD_AXIS_RY: {
             bool was_active = (r->pad_rx != 0 || r->pad_ry != 0);
-            if (ev->code == INQ_PAD_AXIS_RX) r->pad_rx = fv; else r->pad_ry = fv;
+            if (ev->code == INQ_PAD_AXIS_RX) r->pad_raw_rx = ev->axis_val;
+            else r->pad_raw_ry = ev->axis_val;
+            int16_t raw_x = r->pad_raw_rx;
+            int16_t raw_y = r->pad_raw_ry;
+            filter_stick_radial(&raw_x, &raw_y, r->pad_deadzone);
+            r->pad_rx = raw_x;
+            r->pad_ry = raw_y;
             bool now_active = (r->pad_rx != 0 || r->pad_ry != 0);
             if (!was_active && now_active) {
                 r->pad_repeat_armed = true;
                 r->next_pad_update_ms = ev->now_ms;
+                r->pad_cursor_rem_x = 0.0f;
+                r->pad_cursor_rem_y = 0.0f;
             } else if (!now_active) {
                 r->pad_repeat_armed = false;
                 r->next_pad_update_ms = 0u;
+                r->pad_cursor_rem_x = 0.0f;
+                r->pad_cursor_rem_y = 0.0f;
             }
             return true;
         }
@@ -759,6 +810,8 @@ bool inq_input_push_raw(struct inq_input_router *r, const struct inq_raw_event *
         r->two_finger_moved = false;
         r->pad_lx = 0;
         r->pad_ly = 0;
+        r->pad_raw_rx = 0;
+        r->pad_raw_ry = 0;
         r->pad_rx = 0;
         r->pad_ry = 0;
         r->pad_repeat_armed = false;
@@ -1099,13 +1152,20 @@ static bool pad_repeat_would_emit(const struct inq_input_router *r)
     if (r->ui_mode) {
         return ((int32_t)r->pad_rx / 4096) != 0 || ((int32_t)r->pad_ry / 4096) != 0;
     }
-    int32_t sx = (int32_t)r->pad_rx / 2048;
-    int32_t sy = (int32_t)r->pad_ry / 2048;
+    float sx_f = (float)r->pad_rx / 32767.0f * 15.0f;
+    float sy_f = (float)r->pad_ry / 32767.0f * 15.0f;
+    int32_t sx = (int32_t)(sx_f + r->pad_cursor_rem_x);
+    int32_t sy = (int32_t)(sy_f + r->pad_cursor_rem_y);
     int32_t max_x = viewport_cursor_max(r->viewport.logical_w);
     int32_t max_y = viewport_cursor_max(r->viewport.logical_h);
     int32_t nx = clamp_i32((int64_t)r->cursor_x + sx, 0, max_x);
     int32_t ny = clamp_i32((int64_t)r->cursor_y + sy, 0, max_y);
     return nx != r->cursor_x || ny != r->cursor_y;
+}
+
+static bool drag_repeat_would_emit(const struct inq_input_router *r)
+{
+    return r && r->left_down && !r->ui_mode && r->left_drag_active;
 }
 
 static void input_update_impl(struct inq_input_router *r, uint64_t tick, uint64_t now_ms,
@@ -1152,14 +1212,20 @@ static void input_update_impl(struct inq_input_router *r, uint64_t tick, uint64_
                     emitted = emit_cmd(r, tick, INQ_INPUT_CONTROLLER, INQ_CMD_SCROLL,
                                        r->cursor_x, r->cursor_y, sdx, sdy, 0u);
             } else {
-                int32_t sx = (int32_t)r->pad_rx / 2048;
-                int32_t sy = (int32_t)r->pad_ry / 2048;
+                float sx_f = (float)r->pad_rx / 32767.0f * 15.0f;
+                float sy_f = (float)r->pad_ry / 32767.0f * 15.0f;
+                float total_x = sx_f + r->pad_cursor_rem_x;
+                float total_y = sy_f + r->pad_cursor_rem_y;
+                int32_t sx = (int32_t)total_x;
+                int32_t sy = (int32_t)total_y;
                 int32_t max_x = viewport_cursor_max(r->viewport.logical_w);
                 int32_t max_y = viewport_cursor_max(r->viewport.logical_h);
                 int32_t nx = clamp_i32((int64_t)r->cursor_x + sx, 0, max_x);
                 int32_t ny = clamp_i32((int64_t)r->cursor_y + sy, 0, max_y);
                 int32_t dx = nx - r->cursor_x;
                 int32_t dy = ny - r->cursor_y;
+                r->pad_cursor_rem_x = total_x - (float)sx;
+                r->pad_cursor_rem_y = total_y - (float)sy;
                 if (dx != 0 || dy != 0) {
                     if (emit_cmd(r, tick, INQ_INPUT_CONTROLLER, INQ_CMD_CURSOR_MOVE,
                                  nx, ny, dx, dy, 0u)) {
@@ -1195,6 +1261,16 @@ static void input_update_impl(struct inq_input_router *r, uint64_t tick, uint64_
     } else {
         r->pad_repeat_armed = false;
         r->next_pad_update_ms = 0u;
+    }
+    if (drag_repeat_would_emit(r) &&
+        (r->next_drag_update_ms == 0u || now_ms >= r->next_drag_update_ms)) {
+        if (emit_cmd(r, tick, INQ_INPUT_KBM, INQ_CMD_DRAG_MOVE,
+                     r->left_cur_x, r->left_cur_y, 0, 0,
+                     r->left_down_shift ? 2u : 0u)) {
+            uint64_t next_ms = UINT64_MAX;
+            (void)inq_add_u64(now_ms, 66u, &next_ms);
+            r->next_drag_update_ms = next_ms;
+        }
     }
 }
 
@@ -1236,6 +1312,20 @@ uint64_t inq_input_next_timer_ns(const struct inq_input_router *r, uint64_t now_
         }
         if (pad_ns < best) best = pad_ns;
     }
+    if (drag_repeat_would_emit(r)) {
+        uint64_t drag_ns = now_ns;
+        if (r->next_drag_update_ms != 0u)
+            drag_ns = (r->next_drag_update_ms <= UINT64_MAX / UINT64_C(1000000))
+                      ? r->next_drag_update_ms * UINT64_C(1000000) : UINT64_MAX;
+        if (drag_ns < best) best = drag_ns;
+    }
+    if (drag_repeat_would_emit(r)) {
+        uint64_t drag_ns = now_ns;
+        if (r->next_drag_update_ms != 0u)
+            drag_ns = (r->next_drag_update_ms <= UINT64_MAX / UINT64_C(1000000))
+                      ? r->next_drag_update_ms * UINT64_C(1000000) : UINT64_MAX;
+        if (drag_ns < best) best = drag_ns;
+    }
     return best;
 }
 
@@ -1260,6 +1350,7 @@ static enum inq_key_code map_sdl_key(SDL_Keycode sym)
     case SDLK_v: return INQ_KEY_V;
     case SDLK_q: return INQ_KEY_Q;
     case SDLK_w: return INQ_KEY_W;
+    case SDLK_s: return INQ_KEY_S;
     case SDLK_u: return INQ_KEY_U;
     case SDLK_F1: return INQ_KEY_F1; case SDLK_F2: return INQ_KEY_F2;
     case SDLK_F3: return INQ_KEY_F3; case SDLK_F4: return INQ_KEY_F4;
@@ -1274,7 +1365,11 @@ static enum inq_key_code map_sdl_key(SDL_Keycode sym)
     case SDLK_LEFT: return INQ_KEY_LEFT;
     case SDLK_RIGHT: return INQ_KEY_RIGHT;
     case SDLK_F5: return INQ_KEY_F5;
+    case SDLK_F6: return INQ_KEY_F6;
     case SDLK_F9: return INQ_KEY_F9;
+    case SDLK_HOME: return INQ_KEY_HOME;
+    case SDLK_PAGEUP: return INQ_KEY_PAGEUP;
+    case SDLK_PAGEDOWN: return INQ_KEY_PAGEDOWN;
     case SDLK_BACKSPACE: return INQ_KEY_BACKSPACE;
     case SDLK_DELETE: return INQ_KEY_DELETE;
     default: return INQ_KEY_UNKNOWN;
@@ -1395,7 +1490,8 @@ bool inq_input_feed_sdl_event(struct inq_input_router *r, const void *sdl_event_
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
         raw.kind = (ev->type == SDL_MOUSEBUTTONDOWN) ? INQ_RAW_MOUSE_DOWN : INQ_RAW_MOUSE_UP;
-        raw.mods = (SDL_GetModState() & KMOD_SHIFT) ? INQ_MOD_SHIFT : 0u;
+        raw.mods = ((SDL_GetModState() & KMOD_SHIFT) ? INQ_MOD_SHIFT : 0u) |
+                   ((SDL_GetModState() & KMOD_CTRL) ? INQ_MOD_CTRL : 0u);
         raw.is_synthetic_touch_mouse = (ev->button.which == SDL_TOUCH_MOUSEID);
         raw.x = ev->button.x;
         raw.y = ev->button.y;

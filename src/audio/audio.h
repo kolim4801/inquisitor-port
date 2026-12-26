@@ -122,6 +122,8 @@ bool inq_audio_sync_zones_at_hour(struct inq_audio *audio, uint8_t hour,
 bool inq_audio_play_music(struct inq_audio *audio, const char *track_name);
 void inq_audio_stop_music(struct inq_audio *audio);
 bool inq_audio_play_sfx_path(struct inq_audio *audio, const char *vpath, uint8_t volume_pct);
+bool inq_audio_play_sfx_spatial(struct inq_audio *audio, const char *path, float pan,
+                                float gain_scale);
 bool inq_audio_play_named_sfx(struct inq_audio *audio, const char *short_name,
                               uint8_t volume_pct);
 bool inq_audio_play_pcm_copy(struct inq_audio *audio, const struct inq_audio_pcm *pcm,

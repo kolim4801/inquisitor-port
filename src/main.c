@@ -269,6 +269,10 @@ struct interactive_ctx {
     bool settings_load_failed;
     bool can_save_settings;
     uint32_t settings_dirty_mask;
+    uint64_t settings_save_due_ns;
+    int32_t drag_replan_x, drag_replan_y;
+    uint64_t drag_replan_tick;
+    bool drag_replan_valid;
     char settings_path[768];
     struct inq_input_router *router;
     bool cursor_visible;
@@ -366,7 +370,8 @@ static void sync_world_presentation(struct interactive_ctx *ctx)
         ctx->world->corner_minimap_open = visual_qol && ctx->cfg->corner_minimap;
     }
     ctx->world->world_subpan_enabled = inq_renderer_is_gpu_scene_active(ctx->ren) &&
-        ctx->cfg->display_filter == INQ_FILTER_LINEAR &&
+        (ctx->cfg->display_filter == INQ_FILTER_LINEAR ||
+         ctx->cfg->display_filter == INQ_FILTER_HD) &&
         !ctx->dump_frame_path && !ctx->dump_presented_path;
 }
 
@@ -1950,15 +1955,19 @@ static void pump_cutscene_audio(struct interactive_ctx *ctx)
     if (!ctx || !ctx->audio || !ctx->video_player)
         return;
     int16_t buf[2048u * 2u];
+    size_t queued = inq_audio_cutscene_queued_frames(ctx->audio);
+    size_t budget = queued < 8192u ? 8192u - queued : 0u;
     for (;;) {
         size_t space = inq_audio_cutscene_free_frames(ctx->audio);
-        if (space == 0u)
+        if (space == 0u || budget == 0u)
             break;
         size_t want = space < 2048u ? space : 2048u;
+        if (want > budget) want = budget;
         size_t n = inq_video_pop_audio(ctx->video_player, buf, want);
         if (n == 0u)
             break;
         size_t pushed = inq_audio_push_cutscene_pcm(ctx->audio, buf, n);
+        budget -= pushed;
         if (pushed < n)
             break;
     }
@@ -3380,10 +3389,11 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             break;
         }
         if (ctx->ui_screen == 6 && ctx->world && ctx->world->dlg.active) {
-            scroll_dialogue(ctx, -d);
+            scroll_dialogue(ctx, d);
             break;
         }
         if (ctx->world && ctx->ui_screen == 2) {
+            d = -d;
             scroll_world_journal(ctx, d, d * INT64_C(8));
             break;
         }
@@ -3398,6 +3408,9 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             break;
         }
         bool modal_list = (ctx->ui_screen == 7 || ctx->ui_screen == 9);
+        if (ctx->world && (ctx->ui_screen == 1 || ctx->ui_screen == 4 ||
+            ctx->ui_screen == 5 || ctx->ui_screen == 7 || ctx->ui_screen == 9 ||
+            ctx->ui_screen == 10 || ctx->ui_screen == 11)) d = -d;
         int64_t next = (int64_t)ctx->scroll_offset + d * (modal_list ? 1 : 8);
         int32_t min_scroll = modal_list || (ctx->world &&
             (ctx->ui_screen == 1 || ctx->ui_screen == 2 ||
@@ -3487,6 +3500,15 @@ static void apply_ui_view_cmd(struct interactive_ctx *ctx, const struct inq_inpu
             !ctx->manual_paused && !ctx->static_menu_mode) {
             if ((cmd->param & 2u) != 0u)
                 break;
+            uint64_t drag_tick = w->tick;
+            if (ctx->drag_replan_valid && ctx->drag_replan_tick == drag_tick &&
+                llabs((int64_t)cmd->x - ctx->drag_replan_x) < 6 &&
+                llabs((int64_t)cmd->y - ctx->drag_replan_y) < 6)
+                break;
+            ctx->drag_replan_valid = true;
+            ctx->drag_replan_tick = drag_tick;
+            ctx->drag_replan_x = cmd->x;
+            ctx->drag_replan_y = cmd->y;
             struct inq_input_cmd mcmd = *cmd;
             mcmd.kind = INQ_CMD_MOVE_TO;
             (void)apply_live_world_cmd(ctx, &mcmd);
@@ -4592,6 +4614,12 @@ static void persist_interactive_settings(struct interactive_ctx *ctx)
     }
 }
 
+static void debounce_interactive_settings(struct interactive_ctx *ctx)
+{
+    if (ctx->settings_dirty_mask != 0u)
+        ctx->settings_save_due_ns = inq_monotonic_ns() + UINT64_C(500000000);
+}
+
 static void apply_display_opts_and_save(struct interactive_ctx *ctx, uint32_t mask)
 {
     const struct inq_settings *cfg = ctx->cfg;
@@ -4602,11 +4630,11 @@ static void apply_display_opts_and_save(struct interactive_ctx *ctx, uint32_t ma
     sync_frontend_options(ctx);
     sync_input_viewport(ctx);
     update_side_borders(ctx);
-    ctx->have_rendered = false;
+    if (!inq_renderer_is_gpu_scene_active(ctx->ren)) ctx->have_rendered = false;
     inq_pacer_mark_dirty(&ctx->pacer);
     if (ctx->can_save_settings && mask != 0u) {
         ctx->settings_dirty_mask |= mask;
-        persist_interactive_settings(ctx);
+        debounce_interactive_settings(ctx);
     }
 }
 
@@ -4732,7 +4760,7 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
         ctx->world->loot_labels_toggle = visual_qol && cfg->loot_labels;
         ctx->world->corner_minimap_open = visual_qol && cfg->corner_minimap;
     }
-    persist_interactive_settings(ctx);
+    debounce_interactive_settings(ctx);
 }
 
 static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd,
@@ -5487,6 +5515,14 @@ static void on_interactive_event(const void *ev_ptr, void *opaque)
     if (ev_ns < ctx->last_event_ns) ev_ns = ctx->last_event_ns;
     uint64_t tick = ctx->world ? ctx->world->tick : ctx->sim.tick;
     const SDL_Event *sdl_ev = ev_ptr;
+    if (sdl_ev->type == SDL_WINDOWEVENT &&
+        (sdl_ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+         sdl_ev->window.event == SDL_WINDOWEVENT_RESIZED ||
+         sdl_ev->window.event == SDL_WINDOWEVENT_EXPOSED ||
+         sdl_ev->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED)) {
+        sync_input_viewport(ctx);
+        update_side_borders(ctx);
+    }
     if (inq_platform_keydown_fkey(sdl_ev) == 8 && !(sdl_ev->key.keysym.mod & KMOD_SHIFT)) {
         ctx->cfg->enhanced_gfx = !ctx->cfg->enhanced_gfx;
         apply_display_opts_and_save(ctx, INQ_SETTINGS_FIELD_ENHANCED_GFX);
@@ -6213,7 +6249,9 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     inq_eternal_hub_init(&ctx->eternal_hub_ui);
     uint64_t frames = 0u;
     bool cursor_overlay_active = false;
+    bool os_cursor_hidden = false;
     uint64_t last_present_ns = 0u;
+    uint64_t next_present_ns = 0u;
     ctx->save_mode = (iopts && iopts->eternal_enabled)
         ? INQ_SAVE_MODE_ETERNAL : INQ_SAVE_MODE_CLASSIC;
     ctx->eternal_enabled = iopts && iopts->eternal_enabled;
@@ -6241,7 +6279,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     }
     if (iopts && iopts->has_cli_vsync)
         inq_renderer_set_vsync_hint(iopts->cli_vsync);
-    else if (iopts && iopts->has_d3dparams)
+    else if (iopts && iopts->d3dparams_path != NULL && iopts->has_d3dparams)
         inq_renderer_set_vsync_hint(inq_d3dparams_wants_vsync(&ctx->d3dparams));
     else
         inq_renderer_set_vsync_hint(active_cfg.vsync);
@@ -6258,9 +6296,22 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         active_cfg.display_filter, active_cfg.crt_scanlines, active_cfg.curved_screen,
         active_cfg.stretch_fill, active_cfg.borders, active_cfg.enhanced_gfx });
     bool deterministic_dump = (ctx->dump_frame_path != NULL || ctx->dump_presented_path != NULL);
+    if (!deterministic_dump) {
+        SDL_ShowCursor(SDL_DISABLE);
+        os_cursor_hidden = true;
+    }
     inq_renderer_set_gpu_scene(ren, ctx->dump_frame_path == NULL);
     uint32_t display_hz = inq_window_refresh_hz(win);
-    if (display_hz == 0u) display_hz = 60u;
+    if (display_hz == 0u || display_hz > 60u) display_hz = 60u;
+    const char *fps_cap_env = getenv("INQ_FPS_CAP");
+    if (fps_cap_env && *fps_cap_env) {
+        char *fps_end = NULL;
+        errno = 0;
+        unsigned long fps_value = strtoul(fps_cap_env, &fps_end, 10);
+        if (errno == 0 && fps_end != fps_cap_env && *fps_end == '\0' &&
+            fps_value > 0u && fps_value <= 1000u)
+            display_hz = (uint32_t)fps_value;
+    }
     uint64_t frame_ns = UINT64_C(1000000000) / display_hz;
     ctx->cfg = &active_cfg;
     ctx->win = win;
@@ -6548,6 +6599,12 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 goto cleanup;
             }
             last_present_ns = inq_monotonic_ns();
+            if (next_present_ns == 0u) next_present_ns = last_present_ns + frame_ns;
+            else {
+                next_present_ns += frame_ns;
+                if (last_present_ns > next_present_ns + frame_ns)
+                    next_present_ns = last_present_ns + frame_ns;
+            }
             ctx->last_visual = vis;
             ctx->have_rendered = true;
             inq_pacer_note_rendered(&ctx->pacer);
@@ -6615,10 +6672,13 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                              inq_world_has_interpolated_motion(ctx->world);
         uint64_t next_interp_ns = UINT64_MAX;
         if (interp_motion) {
-            next_interp_ns = (last_present_ns && last_present_ns <= UINT64_MAX - frame_ns)
-                ? last_present_ns + frame_ns : now_ns;
+            next_interp_ns = next_present_ns != 0u ? next_present_ns : now_ns;
             if (next_interp_ns < next_timer_ns)
                 next_timer_ns = next_interp_ns;
+        }
+        if (ctx->settings_dirty_mask != 0u && ctx->settings_save_due_ns != 0u &&
+            ctx->settings_save_due_ns < next_timer_ns) {
+            next_timer_ns = ctx->settings_save_due_ns;
         }
         int32_t timeout_ms = inq_pacer_next_timeout_ms(&ctx->pacer, now_ns, next_timer_ns);
         uint64_t earliest_ns = next_timer_ns;
@@ -6678,7 +6738,9 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 uint64_t dt_ns = step_now > ctx->video_last_ns ? step_now - ctx->video_last_ns : 0u;
                 ctx->video_last_ns = step_now;
                 ctx->has_pending_visual = false;
-                (void)inq_video_advance(ctx->video_player, dt_ns);
+                uint64_t queued_frames = ctx->audio ?
+                    (uint64_t)inq_audio_cutscene_queued_frames(ctx->audio) : 0u;
+                (void)inq_video_advance_av(ctx->video_player, dt_ns, queued_frames);
                 pump_cutscene_audio(ctx);
                 ctx->video_frame_seq = inq_video_frame_seq(ctx->video_player);
                 if (inq_video_finished(ctx->video_player) && !cutscene_audio_draining(ctx)) {
@@ -6689,6 +6751,11 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
             } else {
                 ctx->video_last_ns = step_now;
             }
+        }
+        if (ctx->settings_dirty_mask != 0u && ctx->settings_save_due_ns != 0u &&
+            step_now >= ctx->settings_save_due_ns) {
+            persist_interactive_settings(ctx);
+            ctx->settings_save_due_ns = 0u;
         }
         sync_world_audio(ctx, step_now);
         confirming = ctx->frontend && inq_frontend_has_confirm(ctx->frontend);
@@ -6716,6 +6783,9 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     rc = 0;
 
 cleanup:
+    if (os_cursor_hidden)
+        SDL_ShowCursor(SDL_ENABLE);
+    if (ctx->settings_dirty_mask != 0u) persist_interactive_settings(ctx);
     free(ctx->quicksave_eternal_vault);
     inq_world_save_scan_destroy(ctx->slot_scan);
     ctx->slot_scan = NULL;
@@ -6828,12 +6898,12 @@ int main(int argc, char *argv[])
         (void)inq_platform_api_version();
         (void)inq_sim_name();
         (void)inq_sim_api_version();
-        puts("inquisitorport 0.2.5");
+        puts("inquisitorport 1.0.0");
         return 0;
     }
     if (argc == 2) {
         if (strcmp(argv[1], "--version") == 0) {
-            puts("inquisitorport 0.2.5");
+            puts("inquisitorport 1.0.0");
             return 0;
         }
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {

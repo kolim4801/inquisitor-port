@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 #define INQ_BAND_MAX_THREADS 8
@@ -22,11 +23,12 @@ static unsigned long g_initial_generation[INQ_BAND_MAX_THREADS - 1];
 static int32_t g_threads = 1;
 static int32_t g_worker_count;
 static unsigned long g_generation;
-static int32_t g_pending;
-static int32_t g_bands;
-static int32_t g_rows;
 static inq_band_fn g_fn;
 static void *g_ctx;
+static int32_t g_bands;
+static int32_t g_rows;
+_Alignas(64) static int32_t g_pending;
+_Alignas(64) static _Atomic int32_t g_next_row;
 static bool g_stop;
 static uint8_t *g_scratch;
 static size_t g_scratch_cap;
@@ -41,7 +43,11 @@ static int32_t auto_threads(void)
     n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n < 1) n = 1;
     if (n > 4) n = 4;
+#if defined(__aarch64__) || defined(__arm__)
+    return (int32_t)(n >= 4 ? n - 1 : n);
+#else
     return (int32_t)n;
+#endif
 }
 
 static void *worker_main(void *arg)
@@ -55,13 +61,19 @@ static void *worker_main(void *arg)
         if (g_stop) break;
         seen = g_generation;
         if (id < g_bands) {
-            int32_t y0 = (int32_t)((int64_t)g_rows * id / g_bands);
-            int32_t y1 = (int32_t)((int64_t)g_rows * (id + 1) / g_bands);
             inq_band_fn fn = g_fn;
             void *ctx = g_ctx;
             pthread_mutex_unlock(&g_mutex);
             g_in_dispatch = true;
-            fn(y0, y1, ctx);
+            for (;;) {
+                int32_t y0 = atomic_fetch_add_explicit(&g_next_row, 32,
+                                                       memory_order_relaxed);
+                int32_t y1;
+                if (y0 >= g_rows) break;
+                y1 = y0 + 32;
+                if (y1 > g_rows) y1 = g_rows;
+                fn(y0, y1, ctx);
+            }
             g_in_dispatch = false;
             pthread_mutex_lock(&g_mutex);
             if (--g_pending == 0) pthread_cond_signal(&g_done);
@@ -169,6 +181,8 @@ void inq_band_pool_run(int32_t total_rows, int32_t min_rows_per_band,
         g_rows = total_rows;
         g_fn = fn;
         g_ctx = ctx;
+        atomic_store_explicit(&g_next_row, total_rows / bands,
+                              memory_order_relaxed);
         g_pending = bands - 1;
         ++g_generation;
         pthread_cond_broadcast(&g_start);

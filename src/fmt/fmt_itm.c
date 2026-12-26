@@ -549,8 +549,36 @@ void inq_itm_free(struct inq_itm_db *db)
             free(db->items[i].desc);
         }
         free(db->items);
+        free(db->buckets);
         *db = (struct inq_itm_db){0};
     }
+}
+
+static void itm_build_index(struct inq_itm_db *db)
+{
+    if (!db || !db->count || db->count > UINT32_MAX)
+        return;
+    size_t cap = 8u;
+    while (cap / 2u < db->count) {
+        if (cap > SIZE_MAX / 2u)
+            return;
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / sizeof *db->buckets)
+        return;
+    uint32_t *buckets = malloc(cap * sizeof *buckets);
+    if (!buckets)
+        return;
+    for (size_t i = 0; i < cap; ++i)
+        buckets[i] = UINT32_MAX;
+    for (size_t i = 0; i < db->count; ++i) {
+        size_t slot = (size_t)hash_name(db->items[i].name) & (cap - 1u);
+        while (buckets[slot] != UINT32_MAX)
+            slot = (slot + 1u) & (cap - 1u);
+        buckets[slot] = (uint32_t)i;
+    }
+    db->buckets = buckets;
+    db->bucket_mask = cap - 1u;
 }
 
 void inq_proj_details_free(struct inq_proj_db *db)
@@ -582,6 +610,7 @@ static enum inq_fmt_err itm_parse_impl(const uint8_t *buf, size_t len, struct in
     enum inq_fmt_err err = parse(&p, buf, len, use_lang, lang);
     if (err == INQ_FMT_OK) {
         *out = p.items;
+        itm_build_index(out);
     } else {
         inq_itm_free(&p.items);
     }
@@ -654,6 +683,18 @@ enum inq_fmt_err inq_spell_names_parse_lang(const uint8_t *buf, size_t len, enum
 
 const struct inq_item_def *inq_itm_find(const struct inq_itm_db *db, const char *name)
 {
+    if (db && name && db->buckets) {
+        size_t slot = (size_t)hash_name(name) & db->bucket_mask;
+        for (size_t probes = 0; probes <= db->bucket_mask; ++probes) {
+            uint32_t index = db->buckets[slot];
+            if (index == UINT32_MAX)
+                return NULL;
+            if ((size_t)index < db->count && name_equals(db->items[index].name, name))
+                return &db->items[index];
+            slot = (slot + 1u) & db->bucket_mask;
+        }
+        return NULL;
+    }
     for (size_t i = 0; db && name && i < db->count; ++i) {
         if (name_equals(db->items[i].name, name)) {
             return &db->items[i];

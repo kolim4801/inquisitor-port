@@ -6,6 +6,86 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MPS_GRID_SIDE 32u
+#define MPS_GRID_CELLS (MPS_GRID_SIDE * MPS_GRID_SIDE)
+
+static bool build_grid(struct inq_mps *mesh)
+{
+    if (mesh->poly_count > UINT32_MAX) return false;
+    if (mesh->poly_count == 0u)
+        return true;
+    int32_t min_x = mesh->polys[0].min_x, max_x = mesh->polys[0].max_x;
+    int32_t min_y = mesh->polys[0].min_y, max_y = mesh->polys[0].max_y;
+    for (size_t i = 1u; i < mesh->poly_count; ++i) {
+        const struct inq_mps_poly *p = &mesh->polys[i];
+        if (p->min_x < min_x) min_x = p->min_x;
+        if (p->max_x > max_x) max_x = p->max_x;
+        if (p->min_y < min_y) min_y = p->min_y;
+        if (p->max_y > max_y) max_y = p->max_y;
+    }
+    mesh->grid_min_x = min_x;
+    mesh->grid_min_y = min_y;
+    mesh->grid_cell_w = (int32_t)(((int64_t)max_x - min_x) / MPS_GRID_SIDE + 1);
+    mesh->grid_cell_h = (int32_t)(((int64_t)max_y - min_y) / MPS_GRID_SIDE + 1);
+    uint32_t counts[MPS_GRID_CELLS] = {0};
+    for (size_t i = 0u; i < mesh->poly_count; ++i) {
+        const struct inq_mps_poly *p = &mesh->polys[i];
+        uint32_t x0 = (uint32_t)(((int64_t)p->min_x - min_x) / mesh->grid_cell_w);
+        uint32_t x1 = (uint32_t)(((int64_t)p->max_x - min_x) / mesh->grid_cell_w);
+        uint32_t y0 = (uint32_t)(((int64_t)p->min_y - min_y) / mesh->grid_cell_h);
+        uint32_t y1 = (uint32_t)(((int64_t)p->max_y - min_y) / mesh->grid_cell_h);
+        if (x0 >= MPS_GRID_SIDE) x0 = MPS_GRID_SIDE - 1u;
+        if (x1 >= MPS_GRID_SIDE) x1 = MPS_GRID_SIDE - 1u;
+        if (y0 >= MPS_GRID_SIDE) y0 = MPS_GRID_SIDE - 1u;
+        if (y1 >= MPS_GRID_SIDE) y1 = MPS_GRID_SIDE - 1u;
+        for (uint32_t y = y0; y <= y1; ++y)
+            for (uint32_t x = x0; x <= x1; ++x)
+            {
+                uint32_t c = y * MPS_GRID_SIDE + x;
+                if (counts[c] == UINT32_MAX) return false;
+                ++counts[c];
+            }
+    }
+    uint64_t total_refs = 0u;
+    for (size_t c = 0u; c < MPS_GRID_CELLS; ++c) {
+        if (total_refs > (uint64_t)UINT32_MAX - counts[c]) return false;
+        total_refs += counts[c];
+    }
+    if (total_refs > SIZE_MAX / sizeof *mesh->cell_polys) return false;
+    mesh->cell_off = calloc(MPS_GRID_CELLS + 1u, sizeof *mesh->cell_off);
+    if (!mesh->cell_off) return false;
+    mesh->cell_off[0] = 0u;
+    for (size_t c = 1u; c <= MPS_GRID_CELLS; ++c)
+        mesh->cell_off[c] = mesh->cell_off[c - 1u] + counts[c - 1u];
+    if (total_refs > 0u) {
+        mesh->cell_polys = malloc((size_t)total_refs * sizeof *mesh->cell_polys);
+        if (!mesh->cell_polys) {
+            free(mesh->cell_off);
+            mesh->cell_off = NULL;
+            return false;
+        }
+    }
+    uint32_t cursor[MPS_GRID_CELLS];
+    memcpy(cursor, mesh->cell_off, sizeof cursor);
+    for (size_t i = 0u; i < mesh->poly_count; ++i) {
+        const struct inq_mps_poly *p = &mesh->polys[i];
+        uint32_t x0 = (uint32_t)(((int64_t)p->min_x - min_x) / mesh->grid_cell_w);
+        uint32_t x1 = (uint32_t)(((int64_t)p->max_x - min_x) / mesh->grid_cell_w);
+        uint32_t y0 = (uint32_t)(((int64_t)p->min_y - min_y) / mesh->grid_cell_h);
+        uint32_t y1 = (uint32_t)(((int64_t)p->max_y - min_y) / mesh->grid_cell_h);
+        if (x0 >= MPS_GRID_SIDE) x0 = MPS_GRID_SIDE - 1u;
+        if (x1 >= MPS_GRID_SIDE) x1 = MPS_GRID_SIDE - 1u;
+        if (y0 >= MPS_GRID_SIDE) y0 = MPS_GRID_SIDE - 1u;
+        if (y1 >= MPS_GRID_SIDE) y1 = MPS_GRID_SIDE - 1u;
+        for (uint32_t y = y0; y <= y1; ++y)
+            for (uint32_t x = x0; x <= x1; ++x) {
+                uint32_t c = y * MPS_GRID_SIDE + x;
+                mesh->cell_polys[cursor[c]++] = (uint32_t)i;
+            }
+    }
+    return true;
+}
+
 enum inq_fmt_err inq_mps_parse(const uint8_t *buf, size_t len,
                               struct inq_mps *out)
 {
@@ -104,6 +184,10 @@ enum inq_fmt_err inq_mps_parse(const uint8_t *buf, size_t len,
         pos += inq_u16le(record);
     }
 
+    if (!build_grid(&mesh)) {
+        inq_mps_free(&mesh);
+        return INQ_FMT_ERR_OOM;
+    }
     *out = mesh;
     return INQ_FMT_OK;
 }
@@ -114,6 +198,8 @@ void inq_mps_free(struct inq_mps *mps)
         return;
     free(mps->polys);
     free(mps->verts);
+    free(mps->cell_off);
+    free(mps->cell_polys);
     *mps = (struct inq_mps){0};
 }
 
@@ -123,7 +209,7 @@ static uint64_t delta_magnitude(int64_t delta)
     return (uint64_t)(delta < 0 ? -delta : delta);
 }
 
-static int cross_sign(int64_t ax, int64_t ay, int64_t bx, int64_t by)
+static inline int cross_sign(int64_t ax, int64_t ay, int64_t bx, int64_t by)
 {
     /* Compare signed products by sign and magnitude without subtracting. */
     const uint64_t left = delta_magnitude(ax) * delta_magnitude(by);
@@ -159,8 +245,15 @@ bool inq_mps_point_in_poly(const struct inq_mps *mps, size_t poly_idx,
         const struct inq_mps_vert *b = &ring[i];
         const int64_t dx = (int64_t)b->x - a->x;
         const int64_t dy = (int64_t)b->y - a->y;
-        const int sign = cross_sign(dx, dy, (int64_t)x - a->x,
-                                    (int64_t)y - a->y);
+        int sign = 0;
+        const bool ray_cross = (a->y > y) != (b->y > y);
+        const bool in_box = x >= (a->x < b->x ? a->x : b->x) &&
+                            x <= (a->x > b->x ? a->x : b->x) &&
+                            y >= (a->y < b->y ? a->y : b->y) &&
+                            y <= (a->y > b->y ? a->y : b->y);
+        if (ray_cross || in_box)
+            sign = cross_sign(dx, dy, (int64_t)x - a->x,
+                              (int64_t)y - a->y);
 
         if (sign == 0 &&
             ((a->x <= x && x <= b->x) || (b->x <= x && x <= a->x)) &&
@@ -182,7 +275,17 @@ bool inq_mps_point_walkable(const struct inq_mps *mps, int32_t x, int32_t y,
     if (mps == NULL || mps->polys == NULL)
         return false;
 
-    for (size_t i = 0; i < mps->poly_count; ++i) {
+    size_t begin = 0u, end = mps->poly_count;
+    if (mps->cell_off != NULL) {
+        int64_t gx = ((int64_t)x - mps->grid_min_x) / mps->grid_cell_w;
+        int64_t gy = ((int64_t)y - mps->grid_min_y) / mps->grid_cell_h;
+        if (x < mps->grid_min_x || y < mps->grid_min_y || gx < 0 || gy < 0 ||
+            gx >= MPS_GRID_SIDE || gy >= MPS_GRID_SIDE) return false;
+        uint32_t cell = (uint32_t)gy * MPS_GRID_SIDE + (uint32_t)gx;
+        begin = mps->cell_off[cell]; end = mps->cell_off[cell + 1u];
+    }
+    for (size_t j = begin; j < end; ++j) {
+        size_t i = mps->cell_off ? mps->cell_polys[j] : j;
         if (inq_mps_point_in_poly(mps, i, x, y)) {
             if (out_poly != NULL)
                 *out_poly = i;

@@ -19,11 +19,14 @@ struct inq_video_frame {
 };
 
 struct inq_video_player;
+struct inq_vfs;
 
 const char *inq_video_name(void);
 unsigned int inq_video_api_version(void);
 bool inq_video_decoder_supported(void);
 struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len);
+struct inq_video_player *inq_video_open_vfs(const struct inq_vfs *vfs, const char *movie_name,
+                                           enum inq_lang lang);
 struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, const char *movie_name,
                                                       enum inq_lang lang);
 struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const char *movie_name);
@@ -35,6 +38,7 @@ bool inq_video_finished(const struct inq_video_player *p);
 bool inq_video_is_paused(const struct inq_video_player *p);
 void inq_video_set_paused(struct inq_video_player *p, bool paused);
 bool inq_video_advance(struct inq_video_player *p, uint64_t dt_ns);
+bool inq_video_advance_av(struct inq_video_player *p, uint64_t dt_ns, uint64_t queued_audio_frames);
 uint64_t inq_video_next_deadline_ns(const struct inq_video_player *p, uint64_t now_ns);
 size_t inq_video_pop_audio(struct inq_video_player *p, int16_t *dst_stereo, size_t max_frames);
 size_t inq_video_pending_audio(const struct inq_video_player *p);

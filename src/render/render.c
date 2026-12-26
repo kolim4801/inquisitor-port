@@ -359,20 +359,39 @@ static bool cmd_index_leq(const struct inq_scene *s, uint16_t ia, uint16_t ib)
 static void build_sorted_order(const struct inq_scene *s, uint16_t *order)
 {
     uint16_t tmp[INQ_SCENE_MAX_CMDS];
-    uint32_t n = s->count;
-    for (uint32_t i = 0u; i < n; ++i) order[i] = (uint16_t)i;
-    for (uint32_t width = 1u; width < n; width *= 2u) {
-        for (uint32_t i = 0u; i < n; i += 2u * width) {
-            uint32_t mid = (i + width < n) ? (i + width) : n;
-            uint32_t end = (i + 2u * width < n) ? (i + 2u * width) : n;
-            uint32_t l = i, r = mid, k = i;
-            while (l < mid && r < end) {
-                tmp[k++] = cmd_index_leq(s, order[l], order[r]) ? order[l++] : order[r++];
+    uint32_t count[4] = {0u, 0u, 0u, 0u}, offset[5] = {0u}, next[4];
+    bool sorted[4] = {true, true, true, true};
+    for (uint32_t i = 0u; i < s->count; ++i) {
+        uint32_t b = s->cmds[i].layer < 3u ? s->cmds[i].layer : 3u;
+        ++count[b];
+    }
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        offset[b + 1u] = offset[b] + count[b];
+        next[b] = offset[b];
+    }
+    for (uint32_t i = 0u; i < s->count; ++i) {
+        uint32_t b = s->cmds[i].layer < 3u ? s->cmds[i].layer : 3u;
+        if (next[b] > offset[b] &&
+            !cmd_index_leq(s, order[next[b] - 1u], (uint16_t)i))
+            sorted[b] = false;
+        order[next[b]++] = (uint16_t)i;
+    }
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        if (sorted[b]) continue;
+        uint32_t end = offset[b + 1u];
+        for (uint32_t width = 1u; width < count[b]; width *= 2u) {
+            for (uint32_t i = offset[b]; i < end; i += 2u * width) {
+                uint32_t mid = (i + width < end) ? (i + width) : end;
+                uint32_t stop = (i + 2u * width < end) ? (i + 2u * width) : end;
+                uint32_t l = i, r = mid, k = i;
+                while (l < mid && r < stop) {
+                    tmp[k++] = cmd_index_leq(s, order[l], order[r]) ? order[l++] : order[r++];
+                }
+                while (l < mid) tmp[k++] = order[l++];
+                while (r < stop) tmp[k++] = order[r++];
             }
-            while (l < mid) tmp[k++] = order[l++];
-            while (r < end) tmp[k++] = order[r++];
+            memcpy(order + offset[b], tmp + offset[b], (size_t)count[b] * sizeof order[0]);
         }
-        memcpy(order, tmp, (size_t)n * sizeof order[0]);
     }
 }
 
@@ -434,7 +453,7 @@ static inline uint32_t div255_round(uint32_t t)
     return (u + (u >> 8)) >> 8;
 }
 
-static void blend_pixel(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa)
+static inline void blend_pixel(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa)
 {
     if (sa == 0u) return;
     if (sa == 255u) {
@@ -1514,13 +1533,40 @@ static void render_scene_band(int32_t by0, int32_t by1, void *opaque)
         int64_t y0 = (int64_t)cmd->dst.y;
 
         if (cmd->kind == INQ_DRAW_RECT) {
-            static const uint8_t white_px[4] = {255u, 255u, 255u, 255u};
-            for (int64_t py = cy0; py < cy1; ++py) {
-                uint8_t *row = fb->rgba + (size_t)py * fb_stride + (size_t)cx0 * 4u;
-                for (int64_t px = cx0; px < cx1; ++px) {
-                    modulate_and_blend(row, white_px, cmd->color.r, cmd->color.g,
-                                       cmd->color.b, cmd->color.a, cmd->blend);
-                    row += 4u;
+            uint8_t *row = fb->rgba + (size_t)cy0 * fb_stride + (size_t)cx0 * 4u;
+            size_t pixels = (size_t)(cx1 - cx0);
+            if (cmd->blend == INQ_BLEND_ALPHA && cmd->color.a == 255u) {
+                const uint8_t px[4] = { cmd->color.r, cmd->color.g, cmd->color.b, 255u };
+                uint32_t word = 0u;
+                memcpy(&word, px, 4u);
+                for (int64_t py = cy0; py < cy1; ++py) {
+                    for (size_t x = 0u; x < pixels; ++x)
+                        memcpy(row + x * 4u, &word, 4u);
+                    row += fb_stride;
+                }
+            } else if (cmd->blend == INQ_BLEND_ALPHA && cmd->color.a > 0u) {
+                uint32_t sa = cmd->color.a, inv = 255u - sa;
+                uint32_t sr = (uint32_t)cmd->color.r * sa;
+                uint32_t sg = (uint32_t)cmd->color.g * sa;
+                uint32_t sb = (uint32_t)cmd->color.b * sa;
+                for (int64_t py = cy0; py < cy1; ++py) {
+                    uint8_t *dst = row;
+                    for (size_t px = 0u; px < pixels; ++px, dst += 4u) {
+                        dst[0] = (uint8_t)div255_round(sr + (uint32_t)dst[0] * inv);
+                        dst[1] = (uint8_t)div255_round(sg + (uint32_t)dst[1] * inv);
+                        dst[2] = (uint8_t)div255_round(sb + (uint32_t)dst[2] * inv);
+                        dst[3] = (uint8_t)(sa + div255_round((uint32_t)dst[3] * inv));
+                    }
+                    row += fb_stride;
+                }
+            } else {
+                static const uint8_t white_px[4] = {255u, 255u, 255u, 255u};
+                for (int64_t py = cy0; py < cy1; ++py) {
+                    uint8_t *dst = row;
+                    for (size_t px = 0u; px < pixels; ++px, dst += 4u)
+                        modulate_and_blend(dst, white_px, cmd->color.r, cmd->color.g,
+                                           cmd->color.b, cmd->color.a, cmd->blend);
+                    row += fb_stride;
                 }
             }
         } else if (cmd->kind == INQ_DRAW_SPRITE) {
@@ -1618,6 +1664,8 @@ struct inq_bg_cache {
     size_t cap;
     uint32_t w, h;
     uint64_t sig;
+    uint64_t prev_sig;
+    uint8_t sig_streak;
     bool valid;
 };
 
@@ -1647,7 +1695,7 @@ static bool sw_fb_render_scene_cached(struct inq_sw_fb *fb, const struct inq_sce
     if (fb->size_bytes < req) return false;
     uint16_t order[INQ_SCENE_MAX_CMDS];
     build_sorted_order(scene, order);
-    struct cmd_bounds bounds[INQ_SCENE_MAX_CMDS] = {0};
+    struct cmd_bounds bounds[INQ_SCENE_MAX_CMDS];
     for (uint32_t k = 0u; k < scene->count; ++k) {
         const struct inq_draw_cmd *cmd = &scene->cmds[order[k]];
         struct cmd_bounds *cb = &bounds[k];
@@ -1724,10 +1772,16 @@ static bool sw_fb_render_scene_cached(struct inq_sw_fb *fb, const struct inq_sce
                 hash_color(&hash, cmd->corner_color[i]);
         }
         sig = inq_hash64_finish(&hash);
+        if (sig == cache->prev_sig) {
+            if (cache->sig_streak < 2u) ++cache->sig_streak;
+        } else {
+            cache->prev_sig = sig;
+            cache->sig_streak = 1u;
+        }
         if (eligible && cache->valid && cache->w == fb->w && cache->h == fb->h &&
             cache->sig == sig) {
             job.bg_cache_rgba = cache->rgba;
-        } else if (eligible && reserve_pixels(&cache->rgba, &cache->cap,
+        } else if (eligible && cache->sig_streak >= 2u && reserve_pixels(&cache->rgba, &cache->cap,
                                                (int32_t)fb->w, (int32_t)fb->h)) {
             cache->valid = false;
             job.bg_save_rgba = cache->rgba;

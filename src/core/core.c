@@ -267,6 +267,7 @@ void inq_settings_defaults(struct inq_settings *out)
     if (!out) return;
     out->width = 800u;
     out->height = 600u;
+    out->brightness = 100u;
     out->fullscreen = true;
     out->vsync = true;
     out->smooth_camera = true;
@@ -301,6 +302,7 @@ bool inq_settings_validate(const struct inq_settings *cfg, char *err_buf, size_t
     if (!cfg) msg = "missing settings";
     else if (cfg->width < 640u || cfg->width > 7680u) msg = "invalid video width";
     else if (cfg->height < 480u || cfg->height > 4320u) msg = "invalid video height";
+    else if (cfg->brightness < 50u || cfg->brightness > 150u) msg = "invalid video brightness";
     else if ((unsigned int)cfg->display_filter > INQ_FILTER_HD) msg = "invalid display filter";
     else if ((unsigned int)cfg->borders > INQ_BORDERS_OFF) msg = "invalid border mode";
     else if ((unsigned int)cfg->lang > INQ_LANG_ES) msg = "invalid language code";
@@ -332,7 +334,7 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
     if (!inq_settings_validate(cfg, err_buf, err_cap)) return false;
     int n = snprintf(buf, cap,
                      "[video]\nwidth=%" PRIu32 "\nheight=%" PRIu32 "\n"
-                     "fullscreen=%s\nvsync=%s\nsmooth_camera=%s\nrenderer=%s\n"
+                     "fullscreen=%s\nvsync=%s\nsmooth_camera=%s\nrenderer=%s\nbrightness=%u\n"
                      "display_filter=%s\nenhanced_gfx=%s\ncrt_scanlines=%s\ncurved_screen=%s\n"
                      "stretch_fill=%s\nborders=%s\n"
                      "[qol]\ncamera_lookahead=%s\nfloating_combat_text=%s\n"
@@ -344,7 +346,8 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
                      "npc_volume=%" PRIu32 "\nother_volume=%" PRIu32 "\nui_volume=%" PRIu32 "\n",
                      cfg->width, cfg->height, cfg->fullscreen ? "true" : "false",
                      cfg->vsync ? "true" : "false", cfg->smooth_camera ? "true" : "false",
-                     renderer_names[cfg->renderer], display_filter_names[cfg->display_filter],
+                     renderer_names[cfg->renderer], (unsigned int)cfg->brightness,
+                     display_filter_names[cfg->display_filter],
                      cfg->enhanced_gfx ? "true" : "false",
                      cfg->crt_scanlines ? "true" : "false", cfg->curved_screen ? "true" : "false",
                      cfg->stretch_fill ? "true" : "false", border_mode_names[cfg->borders],
@@ -372,6 +375,7 @@ void inq_settings_merge_fields(struct inq_settings *dst,
     if (!dst || !src) return;
     if (field_mask & INQ_SETTINGS_FIELD_WIDTH) dst->width = src->width;
     if (field_mask & INQ_SETTINGS_FIELD_HEIGHT) dst->height = src->height;
+    if (field_mask & INQ_SETTINGS_FIELD_BRIGHTNESS) dst->brightness = src->brightness;
     if (field_mask & INQ_SETTINGS_FIELD_FULLSCREEN) dst->fullscreen = src->fullscreen;
     if (field_mask & INQ_SETTINGS_FIELD_VSYNC) dst->vsync = src->vsync;
     if (field_mask & INQ_SETTINGS_FIELD_SMOOTH_CAMERA) dst->smooth_camera = src->smooth_camera;
@@ -417,7 +421,7 @@ enum {
                               INQ_SETTINGS_FIELD_CRT_SCANLINES | INQ_SETTINGS_FIELD_CURVED_SCREEN |
                               INQ_SETTINGS_FIELD_STRETCH_FILL | INQ_SETTINGS_FIELD_BORDERS |
                               INQ_SETTINGS_FIELD_VSYNC | INQ_SETTINGS_FIELD_SMOOTH_CAMERA |
-                              INQ_SETTINGS_FIELD_ENHANCED_GFX,
+                              INQ_SETTINGS_FIELD_ENHANCED_GFX | INQ_SETTINGS_FIELD_BRIGHTNESS,
     INQ_SETTINGS_QOL_MASK = INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD | INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT |
                             INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX | INQ_SETTINGS_FIELD_LOOT_LABELS |
                             INQ_SETTINGS_FIELD_CORNER_MINIMAP,
@@ -435,6 +439,7 @@ static const struct settings_field {
 } settings_fields[] = {
     { INQ_SETTINGS_FIELD_WIDTH,       "width",              offsetof(struct inq_settings, width) },
     { INQ_SETTINGS_FIELD_HEIGHT,      "height",             offsetof(struct inq_settings, height) },
+    { INQ_SETTINGS_FIELD_BRIGHTNESS,  "brightness",         offsetof(struct inq_settings, brightness) },
     { INQ_SETTINGS_FIELD_FULLSCREEN,  "fullscreen",         offsetof(struct inq_settings, fullscreen) },
     { INQ_SETTINGS_FIELD_VSYNC,        "vsync",              offsetof(struct inq_settings, vsync) },
     { INQ_SETTINGS_FIELD_SMOOTH_CAMERA, "smooth_camera",     offsetof(struct inq_settings, smooth_camera) },
@@ -497,6 +502,10 @@ static const char *settings_field_value(const struct inq_settings *src,
                                         char *number, size_t number_cap)
 {
     switch (field->bit) {
+    case INQ_SETTINGS_FIELD_BRIGHTNESS: {
+        snprintf(number, number_cap, "%u", (unsigned int)src->brightness);
+        return number;
+    }
     case INQ_SETTINGS_FIELD_FULLSCREEN:
     case INQ_SETTINGS_FIELD_VSYNC:
     case INQ_SETTINGS_FIELD_SMOOTH_CAMERA:
@@ -747,6 +756,12 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                         if (!parse_u32_range(val, vl, 480u, 4320u, &tmp.height)) {
                             set_err(err_buf, err_cap, "invalid video height"); return false;
                         }
+                    } else if (ascii_ieq(key, kl, "brightness")) {
+                        uint32_t brightness;
+                        if (!parse_u32_range(val, vl, 50u, 150u, &brightness)) {
+                            set_err(err_buf, err_cap, "invalid video brightness"); return false;
+                        }
+                        tmp.brightness = (uint8_t)brightness;
                     } else if (ascii_ieq(key, kl, "fullscreen")) {
                         if (!parse_bool_val(val, vl, &tmp.fullscreen)) {
                             set_err(err_buf, err_cap, "invalid fullscreen flag"); return false;
@@ -792,7 +807,7 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                             set_err(err_buf, err_cap, "invalid border mode"); return false;
                         }
                         tmp.borders = (enum inq_border_mode)borders;
-                    } else { set_err(err_buf, err_cap, "unknown video setting"); return false; }
+                    }
                 } else if (sec == SEC_LOCALE) {
                     if (ascii_ieq(key, kl, "language")) {
                         if (ascii_ieq(val, vl, "en")) tmp.lang = INQ_LANG_EN;
@@ -800,7 +815,7 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                         else if (ascii_ieq(val, vl, "fr")) tmp.lang = INQ_LANG_FR;
                         else if (ascii_ieq(val, vl, "es")) tmp.lang = INQ_LANG_ES;
                         else { set_err(err_buf, err_cap, "invalid language code"); return false; }
-                    } else { set_err(err_buf, err_cap, "unknown locale setting"); return false; }
+                    }
                 } else {
                     uint32_t *dst = ascii_ieq(key, kl, "master_volume") ? &tmp.master_volume
                                   : ascii_ieq(key, kl, "music_volume")  ? &tmp.music_volume
@@ -812,8 +827,7 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                                   : ascii_ieq(key, kl, "other_volume") ? &tmp.other_volume
                                   : ascii_ieq(key, kl, "ui_volume") ? &tmp.ui_volume
                                   : NULL;
-                    if (!dst) { set_err(err_buf, err_cap, "unknown audio setting"); return false; }
-                    if (!parse_u32_range(val, vl, 0u, 100u, dst)) {
+                    if (dst && !parse_u32_range(val, vl, 0u, 100u, dst)) {
                         set_err(err_buf, err_cap, "invalid audio volume"); return false;
                     }
                 }

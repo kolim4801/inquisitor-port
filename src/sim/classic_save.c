@@ -826,11 +826,13 @@ static bool xml_read_journal(struct xml_span main, struct classic_xml_data *x, b
     while (xml_find(rest, quests ? "quest" : "note", &record)) {
         rest.start = record.next;
         bool completed = quests && xml_time_written(record.body, "questTimeCompleted");
-        if (!completed && !xml_time_written(record.body, quests ? "questTimeWritten" : "noteTimeWritten"))
+        bool failed = quests && xml_time_written(record.body, "questTimeFailed");
+        if (!completed && !failed &&
+            !xml_time_written(record.body, quests ? "questTimeWritten" : "noteTimeWritten"))
             continue;
 
         struct xml_span id = xml_attr(record.attrs, "id");
-        struct inq_world_quest quest = {.state = completed ? 2u : 1u};
+        struct inq_world_quest quest = {.state = completed ? 2u : failed ? 3u : 1u};
         struct inq_world_note note = {0};
         char *key = quests ? quest.id : note.id;
         size_t cap = quests ? sizeof quest.id : sizeof note.id;
@@ -842,7 +844,7 @@ static bool xml_read_journal(struct xml_span main, struct classic_xml_data *x, b
             while (i < x->quest_count && strcmp(x->quests[i].id, key) != 0)
                 ++i;
             if (i < x->quest_count) {
-                if (completed)
+                if (completed || failed)
                     x->quests[i].state = quest.state;
                 continue;
             }
@@ -1071,8 +1073,10 @@ static bool xml_encode(const struct inq_world_save *save, uint64_t mis_game_time
         xml_append_utf16(out, "\"><questTimeWritten>0100000000000000</questTimeWritten>"
                               "<questTimeCompleted>");
         xml_append_utf16(out, save->quests[i].state == 2u ? "0100000000000000" : "0000000000000000");
-        xml_append_utf16(out, "</questTimeCompleted><questTimeFailed>0000000000000000"
-                              "</questTimeFailed></quest>\n");
+        xml_append_utf16(out, "</questTimeCompleted><questTimeFailed>");
+        xml_append_utf16(out, save->quests[i].state == 3u ? "0100000000000000" :
+                                                        "0000000000000000");
+        xml_append_utf16(out, "</questTimeFailed></quest>\n");
     }
     xml_append_utf16(out, "</quests>\n<globalVars>\n");
     for (size_t i = 0u; i < save->script_flag_count && !out->failed; ++i) {
@@ -1089,7 +1093,10 @@ static bool xml_encode(const struct inq_world_save *save, uint64_t mis_game_time
     xml_append_escaped(out, save->level_name);
     xml_append_utf16(out, "\" levelfile=\"");
     xml_append_escaped(out, save->level_name);
-    xml_append_utf16(out, "_pri\">\n");
+    size_t level_len = strlen(save->level_name);
+    if (level_len < 4u || strcmp(save->level_name + level_len - 4u, "_pri") != 0)
+        xml_append_utf16(out, "_pri");
+    xml_append_utf16(out, "\">\n");
     xml_append_i32(out, "pcPosX", save->player_x);
     xml_append_i32(out, "pcPosY", save->player_y);
     xml_append_i32(out, "pcPosDir", save->player_dir & 7u);

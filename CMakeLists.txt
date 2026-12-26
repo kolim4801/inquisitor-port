@@ -7,7 +7,9 @@ if(_inq_in_tree)
     message(FATAL_ERROR "Build directory must be outside the source tree (for example, /srv/storage/tmp/inquisitor-build); in-tree builds fail the clean-room gate.")
 endif()
 
-project(inquisitorport VERSION 0.2.5 LANGUAGES C)
+project(inquisitorport VERSION 1.0.0 LANGUAGES C)
+
+include(GNUInstallDirs)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "RelWithDebInfo" CACHE STRING "Build type" FORCE)
@@ -18,11 +20,22 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(INQ_SANITIZE "ASan+UBSan" OFF)
+option(INQ_LTO "Enable link-time optimization" OFF)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wpedantic)
     if(INQ_SANITIZE)
         add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
         add_link_options(-fsanitize=address,undefined)
+    else()
+        add_compile_options(-ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math)
+        if(APPLE)
+            add_link_options(-Wl,-dead_strip)
+        else()
+            add_link_options(-Wl,--gc-sections)
+        endif()
+        if(INQ_LTO)
+            set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+        endif()
     endif()
 endif()
 
@@ -193,6 +206,7 @@ else()
 endif()
 
 add_executable(inquisitorport src/main.c)
+install(TARGETS inquisitorport RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 target_link_libraries(inquisitorport PRIVATE
     inq_core inq_platform inq_input inq_vfs inq_fmt inq_text inq_sim
     inq_ai inq_render inq_ui inq_audio inq_video inq_endgame m

@@ -275,6 +275,7 @@ struct inq_spell_info {
 struct inq_world_npc {
     int32_t x;
     int32_t y;
+    int32_t home_x, home_y;
     uint8_t dir;
     uint32_t anim_tick;
     char id[41];
@@ -386,6 +387,15 @@ struct inq_world_item {
     size_t map_index;
 };
 
+struct inq_world_floor_trap {
+    int32_t x1, y1, x2, y2;
+    uint32_t kind, flags;
+    bool triggered, detected;
+    size_t map_index;
+};
+
+struct inq_world_muc_timer { char level[64]; uint32_t ticks; uint8_t device; };
+
 struct inq_world_level_delta {
     char level_name[64];
     uint8_t kind; /* 0=item, 1=door, 2=container, 3=script_obj, 4=dead_npc */
@@ -480,6 +490,13 @@ enum {
     INQ_AUTOMAP_FOG_W = 32u,
     INQ_AUTOMAP_FOG_H = 24u,
     INQ_AUTOMAP_FOG_BYTES = (INQ_AUTOMAP_FOG_W * INQ_AUTOMAP_FOG_H) / 8u
+};
+
+struct inq_world_fog_cache_entry {
+    char level[64];
+    uint8_t fog[INQ_AUTOMAP_FOG_BYTES];
+    uint64_t used;
+    bool valid;
 };
 
 struct inq_player_sprite_entry {
@@ -613,11 +630,18 @@ struct inq_world {
     struct inq_world_item *ground_items;
     size_t ground_item_count;
     size_t ground_item_cap;
+    struct inq_world_floor_trap floor_traps[64];
+    size_t floor_trap_count;
     struct inq_world_inv_item inventory[INQ_WORLD_MAX_INVENTORY];
     size_t inventory_count;
     struct inq_world_script_var *script_flags;
     size_t script_flag_count;
     size_t script_flag_cap;
+    uint32_t *script_flag_hash;
+    size_t script_flag_hash_cap;
+    size_t script_flag_hash_count;
+    bool script_flag_hash_dirty;
+    uint32_t active_pot_buff_hint;
     struct inq_world_level_delta *level_deltas;
     size_t level_delta_count;
     size_t level_delta_cap;
@@ -686,6 +710,12 @@ struct inq_world {
     int32_t prev_npc_x[INQ_WORLD_MAX_NPCS], prev_npc_y[INQ_WORLD_MAX_NPCS];
     int32_t prev_proj_x[INQ_WORLD_MAX_PROJS], prev_proj_y[INQ_WORLD_MAX_PROJS];
     bool prev_proj_active[INQ_WORLD_MAX_PROJS];
+    uint32_t proj_gen[INQ_WORLD_MAX_PROJS];
+    uint32_t prev_proj_gen[INQ_WORLD_MAX_PROJS];
+    uint8_t queued_action_kind;
+    size_t queued_npc_idx;
+    int32_t queued_x, queued_y;
+    uint8_t queued_action_ticks;
     bool interp_valid;
     uint32_t render_alpha_q16;
     bool smooth_camera_enabled;
@@ -744,11 +774,15 @@ struct inq_world {
     uint16_t buff_regen_ticks;
     uint16_t debuff_poison_ticks, debuff_disease_ticks, debuff_curse_ticks;
     uint16_t debuff_slow_ticks;
+    uint16_t debuff_bleed_ticks, debuff_blind_ticks, debuff_stun_ticks;
+    uint16_t buff_invis_ticks, spell_cd, player_potion_cd;
+    uint16_t in_combat_ticks;
     char holy_ground_level[64];
     int32_t holy_ground_x, holy_ground_y;
     char muc_timer_level[64];
     uint32_t muc_timer_ticks;
     uint8_t muc_timer_device;
+    struct inq_world_muc_timer muc_timers[8];
     uint16_t muc_anim_ticks;
     uint8_t muc_anim_device;
     uint8_t muc_anim_kind;
@@ -759,6 +793,8 @@ struct inq_world {
     int32_t map_w1x, map_w1y, map_m1x, map_m1y;
     int32_t map_w2x, map_w2y, map_m2x, map_m2y;
     uint8_t automap_fog[INQ_AUTOMAP_FOG_BYTES];
+    struct inq_world_fog_cache_entry fog_cache[8];
+    uint64_t fog_cache_clock;
     uint8_t map_mode; /* 0=local automap, 1=Ultherst world map */
     struct inq_lgfx worldmap_gfx;
     bool has_worldmap_gfx;
@@ -770,6 +806,7 @@ struct inq_world {
     bool automap_ui_gfx_tried;
     uint8_t act_banner; /* 0=none, 1..3=Act I..III chapter banner */
     bool act_banner_pending;
+    bool request_credits;
     int32_t act_scroll;
     struct inq_lgfx act_gfx;
     uint8_t act_gfx_act;
@@ -989,6 +1026,7 @@ bool inq_world_trade_can_identify(const struct inq_world *w);
 int64_t inq_world_trade_repair_cost(const struct inq_world *w, size_t inv_idx);
 int64_t inq_world_trade_identify_cost(const struct inq_world *w, size_t inv_idx);
 bool inq_world_trade_repair(struct inq_world *w, size_t inv_idx);
+bool inq_world_trade_repair_equip(struct inq_world *w, size_t slot);
 bool inq_world_trade_identify(struct inq_world *w, size_t inv_idx);
 bool inq_world_set_inv_durability(struct inq_world *w, size_t inv_idx, int32_t durability);
 uint32_t inq_world_inv_worn_count(const struct inq_world_inv_item *item);
@@ -1083,6 +1121,10 @@ int32_t inq_world_ambush_skill(const struct inq_world *w);
 int32_t inq_world_stealth_skill(const struct inq_world *w);
 int32_t inq_world_stealing_skill(const struct inq_world *w);
 int32_t inq_world_perception_skill(const struct inq_world *w);
+int32_t inq_world_eloquence_skill(const struct inq_world *w);
+int32_t inq_world_authority_skill(const struct inq_world *w);
+int32_t inq_world_mana_restore_skill(const struct inq_world *w);
+int32_t inq_world_insight_skill(const struct inq_world *w);
 bool inq_world_is_stealth_active(const struct inq_world *w);
 bool inq_world_toggle_stealth(struct inq_world *w);
 void inq_world_break_stealth(struct inq_world *w, bool detected);
@@ -1101,6 +1143,7 @@ size_t inq_world_find_resurrect_target(const struct inq_world *w,
 bool inq_world_npc_is_summon(const struct inq_world *w, size_t npc_index);
 bool inq_world_is_party_member(const struct inq_world *w, size_t npc_index);
 size_t inq_world_party_count(const struct inq_world *w);
+bool inq_world_player_is_dead(const struct inq_world *w);
 size_t inq_world_summon_count(const struct inq_world *w);
 bool inq_world_party_join_npc(struct inq_world *w, size_t npc_index);
 bool inq_world_party_unjoin_npc(struct inq_world *w, const char *npc_id);
@@ -1208,6 +1251,9 @@ bool inq_world_travel_to_target(struct inq_world *w, const char *level_name,
 bool inq_world_swap_inventory(struct inq_world *w, size_t a, size_t b);
 int32_t inq_world_inv_cell_of(const struct inq_world *w, size_t inv_idx);
 bool inq_world_move_inventory_cell(struct inq_world *w, size_t inv_idx, int32_t target_cell);
+bool inq_world_drop_inventory_item(struct inq_world *w, size_t inv_idx);
+bool inq_world_split_inventory_stack(struct inq_world *w, size_t inv_idx);
+bool inq_world_fail_quest(struct inq_world *w, const char *id);
 bool inq_world_set_weapon_set(struct inq_world *w, uint8_t set_idx);
 bool inq_world_cycle_weapon_set(struct inq_world *w);
 bool inq_world_quick_belt_assign(struct inq_world *w, size_t belt_slot, size_t inv_idx);

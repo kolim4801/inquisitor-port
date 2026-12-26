@@ -680,6 +680,11 @@ static void dispel_magic(struct inq_world *w, int32_t radius)
         struct inq_world_npc *npc = &w->npcs[i];
         if (distance_in_range(npc->x, npc->y, w->player_x, w->player_y, radius) == INT64_MAX)
             continue;
+        if (npc->hostile && !inq_world_is_party_member(w, i)) {
+            npc->buff_armor_ticks = 0u;
+            npc->buff_reflect_ticks = 0u;
+            continue;
+        }
         npc->debuff_blind_ticks = npc->debuff_curse_ticks = npc->debuff_slow_ticks = 0u;
         npc->debuff_fear_ticks = npc->debuff_frenzy_ticks = npc->dot_ticks = 0u;
         npc->dot_dmg = 0;
@@ -750,8 +755,7 @@ static bool apply_catalog_utility(struct inq_world *w, const struct inq_spell_in
     case 23:
         return inq_world_script_var_set(w, "$magic", "light_ticks", power);
     case 27:
-        w->stealth_active = true;
-        w->stealth_ticks = 300u;
+        w->buff_invis_ticks = 300u;
         break;
     case 35:
         dispel_magic(w, info->radius);
@@ -796,6 +800,27 @@ static bool apply_catalog_utility(struct inq_world *w, const struct inq_spell_in
     }
     default: break;
     }
+
+    if (info->id == 31u || info->id == 32u || info->id == 43u || info->id == 57u) {
+        for (size_t i = 0; i < w->npc_count; ++i) {
+            struct inq_world_npc *npc = &w->npcs[i];
+            if (npc->dead || npc->hp <= 0 || !inq_world_is_party_member(w, i) ||
+                distance_in_range(npc->x, npc->y, w->player_x, w->player_y, 180) == INT64_MAX)
+                continue;
+            if (info->id == 43u || info->id == 57u)
+                inq_world_combat_restore_vital(&npc->hp, npc->max_hp, power);
+            if (info->id == 31u || info->id == 32u)
+                npc->dot_ticks = 0u;
+            if (info->id == 31u || info->id == 32u)
+                npc->dot_dmg = 0;
+            if (info->id == 32u) {
+                npc->debuff_blind_ticks = 0u;
+                npc->debuff_curse_ticks = 0u;
+                npc->debuff_slow_ticks = 0u;
+                npc->debuff_fear_ticks = 0u;
+            }
+        }
+    }
     return true;
 }
 
@@ -836,6 +861,7 @@ bool inq_world_magic_cast_catalog_spell(struct inq_world *w, uint32_t spell_id,
 
     const int32_t power = clamp_power((int64_t)aligned_power(w, info) +
                                       inq_world_magic_school_rank(w, info->school) +
+                                      inq_world_insight_skill(w) / 2 +
                                       (w->intel > 0 ? w->intel / 4 : 0));
     const int32_t cost = inq_world_spell_catalog_cost(w, spell_id);
     if (w->mana < cost)
@@ -853,7 +879,8 @@ bool inq_world_magic_cast_catalog_spell(struct inq_world *w, uint32_t spell_id,
         return false;
     }
 
-    const int32_t pen = (w->buff_bless_ticks ? 10 : 0) + (w->buff_insight_ticks ? 10 : 0) +
+    const int32_t pen = inq_world_insight_skill(w) / 2 +
+                        (w->buff_bless_ticks ? 10 : 0) + (w->buff_insight_ticks ? 10 : 0) +
                         (w->buff_archangel_ticks ? 20 : 0);
     const struct magic_attack *atk = &attacks[spell_id];
     if (info->target_kind == INQ_SPELL_TGT_AOE && info->radius > 0) {
@@ -1047,6 +1074,16 @@ void inq_world_magic_tick(struct inq_world *w)
             inq_world_combat_restore_vital(&w->hp, w->max_hp, 3);
             inq_world_combat_restore_vital(&w->stamina, w->max_stamina, 2);
             inq_world_combat_maybe_clear_exhaustion(w);
+        }
+        if (w->buff_halo_ticks > 0u) {
+            const int32_t damage = 4 + (int32_t)(w->level / 3u);
+            for (size_t i = 0; i < w->npc_count; ++i) {
+                if (magic_hostile(w, i) &&
+                    distance_in_range(w->npcs[i].x, w->npcs[i].y,
+                                      w->player_x, w->player_y, 96) != INT64_MAX)
+                    (void)inq_world_combat_apply_npc_damage_typed(
+                        w, i, damage, INQ_DMG_MAGIC, false);
+            }
         }
         if (w->debuff_poison_ticks > 0u)
             (void)inq_world_combat_damage_player(w, 4, INQ_DMG_POISON, false, 0u);

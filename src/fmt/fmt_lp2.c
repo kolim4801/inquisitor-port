@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const uint8_t lut5to8[32] = {
+    0, 8, 16, 25, 33, 41, 49, 58, 66, 74, 82, 90, 99, 107, 115, 123,
+    132, 140, 148, 156, 165, 173, 181, 189, 197, 206, 214, 222, 230, 239, 247, 255
+};
+
 void inq_lp2_free(struct inq_lp2 *lp2)
 {
     if (!lp2)
@@ -43,9 +48,9 @@ static enum inq_fmt_err walk_rle(const uint8_t *buf, size_t len, size_t unit,
                 for (size_t i = 0; i < run; ++i) {
                     uint16_t px = inq_u16le(buf + pos + i * 2);
                     uint8_t *rgba = dst + (count + i) * 4;
-                    rgba[0] = (uint8_t)((((px >> 10) & 31u) * 255u + 15u) / 31u);
-                    rgba[1] = (uint8_t)((((px >> 5) & 31u) * 255u + 15u) / 31u);
-                    rgba[2] = (uint8_t)(((px & 31u) * 255u + 15u) / 31u);
+                    rgba[0] = lut5to8[(px >> 10) & 31u];
+                    rgba[1] = lut5to8[(px >> 5) & 31u];
+                    rgba[2] = lut5to8[px & 31u];
                     rgba[3] = (uint8_t)((px & 0x8000u) ? 255u : 0u);
                 }
             }

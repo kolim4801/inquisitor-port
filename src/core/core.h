@@ -6,6 +6,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define INQ_LIKELY(x)   (__builtin_expect(!!(x), 1))
+#define INQ_UNLIKELY(x) (__builtin_expect(!!(x), 0))
+#else
+#define INQ_LIKELY(x)   (!!(x))
+#define INQ_UNLIKELY(x) (!!(x))
+#endif
+
 /** Return the core name. */
 const char *inq_core_name(void);
 
@@ -124,6 +132,7 @@ struct inq_display_opts {
 struct inq_settings {
     uint32_t width;
     uint32_t height;
+    uint8_t brightness;
     bool fullscreen;
     bool vsync;
     bool smooth_camera;
@@ -183,7 +192,8 @@ enum {
     INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX = 1u << 21,
     INQ_SETTINGS_FIELD_LOOT_LABELS = 1u << 22,
     INQ_SETTINGS_FIELD_CORNER_MINIMAP = 1u << 23,
-    INQ_SETTINGS_FIELD_ENHANCED_GFX = 1u << 24
+    INQ_SETTINGS_FIELD_ENHANCED_GFX = 1u << 24,
+    INQ_SETTINGS_FIELD_BRIGHTNESS = 1u << 25
 };
 
 void inq_settings_merge_fields(struct inq_settings *dst,

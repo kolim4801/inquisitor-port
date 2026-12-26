@@ -53,6 +53,7 @@ struct inq_video_player {
     int16_t *audio_ring;
     size_t audio_read, audio_fill;
     uint64_t audio_out_frames;
+    uint64_t audio_played_frames;
     int64_t first_audio_pts_ns;
     bool has_first_audio_pts;
     uint64_t frame_dur_ns, frame_seq, play_ns, next_due_ns, cur_pts_ns;
@@ -210,11 +211,11 @@ static void convert_audio(struct inq_video_player *p, const AVFrame *frame)
         size_t skip = drop_frames < (size_t)converted ? drop_frames : (size_t)converted;
         drop_frames -= skip;
         size_t write = (p->audio_read + p->audio_fill) % INQ_VIDEO_AUDIO_RING_FRAMES;
+        p->audio_out_frames += (uint64_t)converted;
         for (size_t i = skip; i < (size_t)converted && p->audio_fill < INQ_VIDEO_AUDIO_RING_FRAMES; ++i) {
             memcpy(p->audio_ring + write * 2u, samples + i * 2u, 2u * sizeof(*samples));
             write = (write + 1u) % INQ_VIDEO_AUDIO_RING_FRAMES;
             ++p->audio_fill;
-            ++p->audio_out_frames;
         }
         in = NULL;
         count = 0;
@@ -485,6 +486,25 @@ struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len)
     return open_owned_buffer(raw, len);
 }
 
+struct inq_video_player *inq_video_open_vfs(const struct inq_vfs *vfs, const char *movie_name,
+                                           enum inq_lang lang)
+{
+    if (!vfs || (unsigned)lang > INQ_LANG_ES || !movie_name || !*movie_name ||
+        strlen(movie_name) >= 64u || strchr(movie_name, '/') || strchr(movie_name, '\\') ||
+        strstr(movie_name, ".."))
+        return NULL;
+    char vpath[64u + sizeof("video/") - 1u];
+    (void)snprintf(vpath, sizeof vpath, "video/%s", movie_name);
+    uint8_t *raw = NULL;
+    size_t len = 0u;
+    if (inq_vfs_read_alloc(vfs, vpath, &raw, &len) != INQ_VFS_OK || !raw || !len ||
+        len > INQ_VFS_MAX_SINGLE_READ) {
+        free(raw);
+        return NULL;
+    }
+    return open_owned_buffer(raw, len);
+}
+
 struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, const char *movie_name,
                                                       enum inq_lang lang)
 {
@@ -526,19 +546,9 @@ struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, 
         }
     }
 
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    if (err == INQ_VFS_OK) {
-        char vpath[64u + sizeof("video/") - 1u];
-        snprintf(vpath, sizeof(vpath), "video/%s", movie_name);
-        err = inq_vfs_read_alloc(vfs, vpath, &raw, &len);
-    }
+    struct inq_video_player *player = err == INQ_VFS_OK ? inq_video_open_vfs(vfs, movie_name, lang) : NULL;
     inq_vfs_destroy(vfs);
-    if (err != INQ_VFS_OK || !raw || !len || len > INQ_VFS_MAX_SINGLE_READ) {
-        free(raw);
-        return NULL;
-    }
-    return open_owned_buffer(raw, len);
+    return player;
 }
 
 struct inq_video_player *inq_video_open_gamedata(const char *gamedata_dir, const char *movie_name)
@@ -588,13 +598,46 @@ void inq_video_set_paused(struct inq_video_player *p, bool paused)
         p->paused = paused;
 }
 
-bool inq_video_advance(struct inq_video_player *p, uint64_t dt_ns)
+bool inq_video_advance_av(struct inq_video_player *p, uint64_t dt_ns, uint64_t queued_audio_frames)
 {
     if (!p || p->paused || p->eof)
         return false;
     if (dt_ns > 250000000u)
         dt_ns = 250000000u;
-    p->play_ns = add_ns(p->play_ns, dt_ns);
+    if (p->actx) {
+        uint64_t consumed_frames = p->audio_played_frames > queued_audio_frames ?
+            p->audio_played_frames - queued_audio_frames : 0u;
+        if (consumed_frames > 0u) {
+            uint64_t audio_clock_ns = (consumed_frames / INQ_VIDEO_AUDIO_RATE) * 1000000000ULL +
+                ((consumed_frames % INQ_VIDEO_AUDIO_RATE) * 1000000000ULL) / INQ_VIDEO_AUDIO_RATE;
+            if (audio_clock_ns > p->play_ns) {
+                uint64_t drift = audio_clock_ns - p->play_ns;
+                if (drift > 150000000u)
+                    p->play_ns = audio_clock_ns;
+                else {
+                    uint64_t nudge = dt_ns / 4u;
+                    if (nudge > drift)
+                        nudge = drift;
+                    p->play_ns = add_ns(p->play_ns, add_ns(dt_ns, nudge));
+                }
+            } else {
+                uint64_t drift = p->play_ns - audio_clock_ns;
+                if (drift > 150000000u)
+                    p->play_ns = audio_clock_ns;
+                else {
+                    uint64_t nudge = dt_ns / 4u;
+                    if (nudge > drift)
+                        nudge = drift;
+                    uint64_t advance = dt_ns > nudge ? dt_ns - nudge : 0u;
+                    p->play_ns = add_ns(p->play_ns, advance);
+                }
+            }
+        } else {
+            p->play_ns = add_ns(p->play_ns, dt_ns);
+        }
+    } else {
+        p->play_ns = add_ns(p->play_ns, dt_ns);
+    }
     uint64_t previous_seq = p->frame_seq;
     while (!p->eof && p->play_ns >= p->next_due_ns) {
         if (!p->has_next_frame) {
@@ -612,6 +655,11 @@ bool inq_video_advance(struct inq_video_player *p, uint64_t dt_ns)
         queue_next_frame(p);
     }
     return p->frame_seq != previous_seq || p->eof;
+}
+
+bool inq_video_advance(struct inq_video_player *p, uint64_t dt_ns)
+{
+    return inq_video_advance_av(p, dt_ns, 0u);
 }
 
 uint64_t inq_video_next_deadline_ns(const struct inq_video_player *p, uint64_t now_ns)
@@ -634,6 +682,7 @@ size_t inq_video_pop_audio(struct inq_video_player *p, int16_t *dst_stereo, size
         p->audio_read = (p->audio_read + 1u) % INQ_VIDEO_AUDIO_RING_FRAMES;
     }
     p->audio_fill -= count;
+    p->audio_played_frames += count;
     return count;
 }
 
@@ -649,6 +698,15 @@ struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len)
 {
     (void)buf;
     (void)len;
+    return NULL;
+}
+
+struct inq_video_player *inq_video_open_vfs(const struct inq_vfs *vfs, const char *movie_name,
+                                           enum inq_lang lang)
+{
+    (void)vfs;
+    (void)movie_name;
+    (void)lang;
     return NULL;
 }
 
@@ -685,11 +743,17 @@ void inq_video_set_paused(struct inq_video_player *p, bool paused)
     (void)paused;
 }
 
-bool inq_video_advance(struct inq_video_player *p, uint64_t dt_ns)
+bool inq_video_advance_av(struct inq_video_player *p, uint64_t dt_ns, uint64_t queued_audio_frames)
 {
     (void)p;
     (void)dt_ns;
+    (void)queued_audio_frames;
     return false;
+}
+
+bool inq_video_advance(struct inq_video_player *p, uint64_t dt_ns)
+{
+    return inq_video_advance_av(p, dt_ns, 0u);
 }
 
 uint64_t inq_video_next_deadline_ns(const struct inq_video_player *p, uint64_t now_ns)

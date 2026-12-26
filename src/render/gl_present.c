@@ -13,6 +13,7 @@
 #include <SDL_opengles2.h>
 #endif
 #include <SDL.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -57,14 +58,24 @@ struct inq_gl_presenter {
     struct inq_xbr_gl *xbr; bool xbr_tried, curve_active, fbo_available, fbo_failed;
     struct inq_gl_scene *gl_scene;
     bool gl_scene_tried, last_scene_gpu;
-    GLuint prog, vbo, game_tex[2], border_tex[2], fbo, fbo_tex;
+    GLuint prog, blit_prog, blit_plain_prog, vbo, game_tex[2], border_tex[2], fbo, fbo_tex;
+    struct { uint16_t key; bool used; GLuint prog; GLint tex, dst, src, crt, scan_rect;
+        GLint enhance, src_size, scale, bloom_tex, biome; } variants[32];
+    size_t variant_evict_idx;
     GLint u_tex, u_dst, u_src, u_crt, u_scan_rect, u_alpha;
     GLint u_enhance, u_src_size, u_scale, u_bloom_tex, u_biome;
+    GLint bl_tex, bl_dst, bl_src, bl_crt, bl_scan_rect, bl_alpha;
+    GLint bp_tex, bp_dst, bp_src, bp_alpha;
     int32_t fbo_w, fbo_h;
     uint8_t last_gfx_biome; float last_gfx_time;
     GLuint bloom_prog_extract, bloom_prog_blur, bloom_fbo[2], bloom_tex[2];
     int32_t bloom_w, bloom_h; bool bloom_failed;
-    GLint be_tex, be_rect, be_thresh, bb_tex, bb_step;
+    GLint be_tex, be_rect, be_thresh, be_step, bb_tex, bb_step;
+    GLint be_dst, be_src, bb_dst, bb_src;
+    uint64_t bloom_rev;
+    GLuint bloom_src_tex;
+    uint8_t bloom_biome;
+    float bloom_x, bloom_y, bloom_w_uv, bloom_h_uv;
     GLuint xbr_fbo, xbr_tex;
     int32_t xbr_w, xbr_h;
     GLuint xbr_src_tex;
@@ -76,6 +87,9 @@ struct inq_gl_presenter {
     GLint tex_filter[2];
     GLuint last_src_tex;
     GLuint last_hud_tex;
+    GLint hud_tex_filter;
+    GLuint hud_tex_id;
+    int32_t hud_tex_w, hud_tex_h;
     int32_t last_world_w, last_world_h;
     bool last_subpan, last_world_subpan_active;
     float last_subpan_x, last_subpan_y;
@@ -105,106 +119,192 @@ static bool load_proc(void *dst, size_t sz, const char *name)
 
 #define FRAME_VARYING \
     "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n" \
-    "varying highp vec2 v_uv;\n#else\nvarying mediump vec2 v_uv;\n#endif\n" \
-    "#else\nvarying vec2 v_uv;\n#endif\n"
+    "#define UV_PREC highp\n#else\n#define UV_PREC mediump\n#endif\n" \
+    "#else\n#define UV_PREC\n#endif\n" \
+    "varying UV_PREC vec2 v_uv;\n"
+
+#define FRAME_FRAGMENT \
+    "#ifdef GL_ES\nprecision mediump float;\n#endif\n" \
+    FRAME_VARYING
+
+#define FRAME_CRT \
+    "uniform UV_PREC vec4 u_crt;\n" \
+    "UV_PREC vec2 curve_uv(out float screen) {\n" \
+    " screen = 1.0;\n" \
+    " if (u_crt.z <= 0.0) return v_uv;\n" \
+    " UV_PREC vec2 p = v_uv * 2.0 - 1.0;\n" \
+    " UV_PREC vec2 q = p * (1.0 + u_crt.z * p.yx * p.yx);\n" \
+    " UV_PREC vec2 edge = 1.0 - abs(q);\n" \
+    " screen = smoothstep(0.0, u_crt.w, min(edge.x, edge.y));\n" \
+    " return q * 0.5 + 0.5;\n" \
+    "}\n" \
+    "float scanline(UV_PREC float v) {\n" \
+    " UV_PREC float y = (v - u_scan_rect.y) / u_scan_rect.w;\n" \
+    " return 1.0 - u_crt.x * (0.5 - 0.5 * cos(y * u_crt.y * 6.2831853));\n" \
+    "}\n"
 
 static const char kVs[] =
     FRAME_VARYING
     "attribute vec2 a_p; uniform vec4 u_dst; uniform vec4 u_src;\n"
     "void main() { v_uv = u_src.xy + a_p * u_src.zw; gl_Position = vec4(u_dst.xy + a_p * u_dst.zw, 0.0, 1.0); }\n";
 static const char *const kFsFrame[] = {
-    "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#endif\n"
-    FRAME_VARYING
-    "uniform sampler2D u_tex; uniform vec4 u_crt; uniform vec4 u_scan_rect; uniform int u_alpha;\n"
-    "uniform vec4 u_enhance; uniform vec2 u_src_size; uniform vec2 u_scale;\n"
+    FRAME_FRAGMENT
+    "#ifndef OPT_BIOME\n#define OPT_BIOME 0\n#endif\n"
+    "#if defined(OPT_CURVE) || defined(OPT_CRT) || defined(OPT_CAS) || defined(OPT_ATMO) || defined(OPT_BLOOM) || OPT_BIOME > 0\n"
+    "uniform UV_PREC vec4 u_scan_rect;\n"
+    "#endif\n"
+    "#if defined(OPT_CURVE) || defined(OPT_CRT)\n" FRAME_CRT "#endif\n"
+    "uniform sampler2D u_tex;\n"
+    "#if defined(OPT_CAS) || defined(OPT_ATMO)\n"
+    "uniform UV_PREC vec4 u_enhance;\n"
+    "#endif\n"
+    "#ifdef OPT_CAS\n"
+    "uniform UV_PREC vec2 u_src_size, u_scale;\n"
+    "#endif\n"
+    "#if defined(OPT_ATMO) || defined(OPT_BLOOM) || OPT_BIOME > 0\n"
     "uniform sampler2D u_bloom_tex; uniform vec4 u_biome;\n"
-    "vec4 sharpen(vec2 uv, vec2 low, vec2 high) {\n"
-    " vec2 texel = uv * u_src_size;\n"
-    " vec2 f = fract(texel);\n"
-    " vec2 blend = min(f * u_scale, 0.5) + max((f - 1.0) * u_scale + 0.5, 0.0);\n"
-    " vec2 step_uv = u_enhance.zw;\n"
+    "#endif\n"
+    "#ifdef OPT_CAS\n"
+    "vec4 sharpen(UV_PREC vec2 uv, UV_PREC vec2 low, UV_PREC vec2 high) {\n"
+    " UV_PREC vec2 texel = uv * u_src_size;\n"
+    " UV_PREC vec2 f = fract(texel);\n"
+    " UV_PREC vec2 blend = min(f * u_scale, 0.5) + max((f - 1.0) * u_scale + 0.5, 0.0);\n"
+    " UV_PREC vec2 step_uv = u_enhance.zw;\n"
     " uv = clamp((floor(texel) + blend) * step_uv, low, high);\n"
     " vec4 center = texture2D(u_tex, uv);\n"
-    " vec2 dx = vec2(step_uv.x, 0.0), dy = vec2(0.0, step_uv.y);\n"
+    " UV_PREC vec2 dx = vec2(step_uv.x, 0.0), dy = vec2(0.0, step_uv.y);\n"
     " vec3 l = texture2D(u_tex, clamp(uv - dx, low, high)).rgb;\n"
     " vec3 r = texture2D(u_tex, clamp(uv + dx, low, high)).rgb;\n"
     " vec3 d = texture2D(u_tex, clamp(uv - dy, low, high)).rgb;\n"
     " vec3 u = texture2D(u_tex, clamp(uv + dy, low, high)).rgb;\n"
     " vec3 lo = min(center.rgb, min(min(l, r), min(d, u)));\n"
     " vec3 hi = max(center.rgb, max(max(l, r), max(d, u)));\n"
-    " vec3 headroom = min(lo, 1.0 - hi);\n"
-    " vec3 weight = -0.25 * u_enhance.x * sqrt(clamp(headroom / max(hi, 0.001), 0.0, 1.0));\n"
-    " return vec4(clamp((center.rgb + weight * (l + r + d + u)) / (1.0 + 4.0 * weight),"
-    " lo, hi), center.a);\n"
+    " float headroom = min(min(lo.r, min(lo.g, lo.b)), 1.0 - max(hi.r, max(hi.g, hi.b)));\n"
+    " float peak = max(max(hi.r, hi.g), hi.b);\n"
+    " float wb = clamp(headroom / max(peak, 0.05), 0.0, 1.0);\n"
+    " float uw = u_enhance.x * wb * (1.5 - 0.5 * wb);\n"
+    " float k = (0.25 * uw) / (1.0 - uw);\n"
+    " return vec4(clamp(center.rgb + k * (4.0 * center.rgb - (l + r + d + u)), lo, hi), center.a);\n"
     "}\n"
+    "#endif\n",
     "void main() {\n"
-    " vec2 sample_uv = v_uv; float screen = 1.0;\n"
-    " if (u_crt.z > 0.0) { vec2 p = v_uv * 2.0 - 1.0; vec2 q = p * (1.0 + u_crt.z * p.yx * p.yx);"
-    " sample_uv = q * 0.5 + 0.5; vec2 edge = 1.0 - abs(q); screen = smoothstep(0.0, u_crt.w, min(edge.x, edge.y)); }\n"
-    " vec2 low = u_scan_rect.xy, high = low + u_scan_rect.zw;\n"
+    "#if !defined(OPT_CURVE) && !defined(OPT_CRT) && !defined(OPT_CAS) && !defined(OPT_ATMO) && !defined(OPT_BLOOM) && OPT_BIOME == 0\n"
+    " gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);\n"
+    "#else\n"
+    "#ifdef OPT_CURVE\n"
+    " float screen; UV_PREC vec2 sample_uv = curve_uv(screen);\n"
+    "#else\n"
+    " float screen = 1.0; UV_PREC vec2 sample_uv = v_uv;\n"
+    "#endif\n"
+    "#if defined(OPT_CURVE) || defined(OPT_CRT) || defined(OPT_CAS) || defined(OPT_ATMO) || defined(OPT_BLOOM) || OPT_BIOME > 0\n"
+    "#if defined(OPT_CURVE) || defined(OPT_CRT) || defined(OPT_CAS) || defined(OPT_ATMO)\n"
+    " UV_PREC vec2 low = u_scan_rect.xy, high = low + u_scan_rect.zw;\n"
+    "#else\n"
+    " UV_PREC vec2 low = vec2(0.0), high = vec2(1.0);\n"
+    "#endif\n"
+    "#endif\n"
+    "#ifdef OPT_CAS\n"
     " bool inside = all(greaterThanEqual(sample_uv, low)) && all(lessThanEqual(sample_uv, high));\n"
     " vec4 color;\n"
     " if (inside && u_enhance.x > 0.0) color = sharpen(sample_uv, low, high);\n"
     " else color = texture2D(u_tex, sample_uv);\n"
+    "#else\n"
+    " vec4 color = texture2D(u_tex, sample_uv);\n"
+    " bool inside = all(greaterThanEqual(sample_uv, low)) && all(lessThanEqual(sample_uv, high));\n"
+    "#endif\n"
     " vec3 rgb = color.rgb;\n"
-    " if (inside && u_enhance.y > 0.0) {\n"
-    "rgb = mix(rgb, rgb * rgb * (3.0 - 2.0 * rgb), (u_biome.x == 4.0 ? 0.28 : 0.22) * u_enhance.y);\n"
+    "#ifdef OPT_ATMO\n"
+    " float atmosphere = u_enhance.y;\n"
+    " if (inside && atmosphere > 0.0) {\n"
+    "rgb = mix(rgb, rgb * rgb * (3.0 - 2.0 * rgb), (u_biome.x == 4.0 ? 0.28 : 0.22) * atmosphere);\n"
     "float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
     "rgb = clamp(mix(vec3(luma), rgb, 1.18), 0.0, 1.0);\n"
-    "vec2 norm_uv = (sample_uv - low) / u_scan_rect.zw;\n"
+    "UV_PREC vec2 norm_uv = (sample_uv - low) / u_scan_rect.zw;\n"
+    "#ifdef OPT_BLOOM\n"
     "if (u_biome.z > 0.0) {\n"
     "  vec3 bl = texture2D(u_bloom_tex, clamp(norm_uv, 0.0, 1.0)).rgb;\n"
     "  rgb = 1.0 - (1.0 - rgb) * (1.0 - clamp(bl * u_biome.z, 0.0, 0.92));\n"
-    "}\n",
+    "}\n"
+    "#endif\n"
+    "#if OPT_BIOME > 0\n"
     "if (u_biome.w > 0.5) {\n"
-    "  vec2 nuv = norm_uv; float top_v = u_biome.w > 1.5 ? 1.0 - nuv.y : nuv.y;\n"
+    "  UV_PREC vec2 nuv = norm_uv; UV_PREC float top_v = nuv.y;\n"
+    "#ifdef OPT_FLIP_TOP_V\n  top_v = 1.0 - nuv.y;\n#endif\n"
     "  float vignette = 0.12;\n"
-    "  if (u_biome.x == 1.0) {\n"
+    "#if OPT_BIOME == 1\n"
     "    rgb *= mix(vec3(0.86, 0.94, 1.18), vec3(1.16, 1.02, 0.82), smoothstep(0.16, 0.76, luma));\n"
     "    rgb = mix(rgb, vec3(0.10, 0.14, 0.28), smoothstep(0.58, 1.0, top_v) * 0.12); vignette = 0.22;\n"
-    "  } else if (u_biome.x == 2.0) {\n"
+    "#elif OPT_BIOME == 2\n"
     "    float sun = clamp(1.0 - length(nuv - vec2(0.08, 0.04)) * 0.95, 0.0, 1.0);\n"
     "    float proj = nuv.x * 0.78 + top_v * 0.48;\n"
-    "    float rays = pow(0.5 + 0.5 * sin(proj * 16.0 + u_biome.y * 0.35), 2.2) * (1.0 - smoothstep(0.0, 0.92, top_v)) * (1.0 - smoothstep(0.0, 0.92, nuv.x));\n"
+    "    float s = 0.5 + 0.5 * sin(proj * 16.0 + u_biome.y * 0.35);\n"
+    "    float rays = s * s * (0.768 + 0.232 * s) * (1.0 - smoothstep(0.0, 0.92, top_v)) * (1.0 - smoothstep(0.0, 0.92, nuv.x));\n"
     "    rgb *= vec3(1.05, 1.08, 0.90);\n"
     "    rgb += vec3(0.18, 0.125, 0.035) * sun + vec3(1.0, 0.88, 0.52) * rays * 0.26; vignette = 0.18;\n"
-    "  } else if (u_biome.x == 3.0) {\n"
+    "#elif OPT_BIOME == 3\n"
     "    rgb *= mix(vec3(0.68, 0.83, 1.18), vec3(0.92, 1.02, 1.14), smoothstep(0.18, 0.82, luma));\n"
     "    rgb = mix(rgb, vec3(0.28, 0.38, 0.52), (1.0 - smoothstep(0.0, 0.54, top_v)) * 0.24); vignette = 0.22;\n"
-    "  } else if (u_biome.x == 4.0) {\n"
+    "#elif OPT_BIOME == 4\n"
     "    rgb = mix(rgb, vec3(0.76, 0.22, 0.08), (1.0 - smoothstep(0.0, 0.58, top_v)) * 0.28);\n"
     "    rgb *= mix(vec3(0.82, 0.76, 0.78), vec3(1.20, 1.00, 0.82), smoothstep(0.16, 0.76, luma)); vignette = 0.24;\n"
-    "  } else rgb *= mix(vec3(1.0), vec3(1.03, 1.005, 0.965), luma);\n"
+    "#endif\n"
     "  rgb *= 1.0 - vignette * smoothstep(0.45, 1.0, length(abs(2.0 * norm_uv - 1.0)));\n"
     "}\n"
+    "#endif\n"
     "rgb = clamp(rgb, 0.0, 1.0);\n"
     " }\n"
+    "#endif\n",
+    "#ifdef OPT_CRT\n"
     " if (inside && u_crt.x > 0.0) {\n"
-    "   float y = (sample_uv.y - low.y) / u_scan_rect.w;\n"
-    "   float scan = 1.0 - u_crt.x * (0.5 - 0.5 * cos(y * u_crt.y * 6.2831853));\n"
-    "   if (u_enhance.y > 0.0) {\n"
-    "   float phase = mod(gl_FragCoord.x, 3.0);\n"
-    "   vec3 phosphor = vec3(phase < 1.0 ? 1.035 : 0.965,"
-    "     phase >= 1.0 && phase < 2.0 ? 1.035 : 0.965, phase >= 2.0 ? 1.035 : 0.965);\n"
+    "   float scan = scanline(sample_uv.y);\n"
+    "#ifdef OPT_ATMO\n"
+    "   if (atmosphere > 0.0) {\n"
+    "   float p = fract(gl_FragCoord.x * 0.3333333);\n"
+    "   vec3 phosphor = mix(vec3(0.965), vec3(1.035), vec3(step(p, 0.333), step(0.333, p) * step(p, 0.666), step(0.666, p)));\n"
     "   rgb = clamp(rgb * (1.06 * scan) * phosphor, 0.0, 1.0);\n"
     "   } else rgb *= scan;\n"
+    "#else\n"
+    "   rgb *= scan;\n"
+    "#endif\n"
     " }\n"
-    " gl_FragColor = vec4(rgb * screen, u_alpha != 0 ? color.a : 1.0); }\n" };
+    "#endif\n"
+    " gl_FragColor = vec4(rgb * screen, 1.0);\n"
+    "#endif\n"
+    "}\n" };
+
+static const char kFsBlit[] =
+    FRAME_FRAGMENT
+    "uniform UV_PREC vec4 u_scan_rect;\n"
+    FRAME_CRT
+    "uniform sampler2D u_tex; uniform int u_alpha;\n"
+    "void main() {\n"
+    " float screen; UV_PREC vec2 sample_uv = curve_uv(screen);\n"
+    " vec4 color = texture2D(u_tex, sample_uv);\n"
+    " if (u_crt.x > 0.0 && all(greaterThanEqual(sample_uv, u_scan_rect.xy)) &&\n"
+    "     all(lessThanEqual(sample_uv, u_scan_rect.xy + u_scan_rect.zw)))\n"
+    "   color.rgb *= scanline(sample_uv.y);\n"
+    " gl_FragColor = vec4(color.rgb * screen, u_alpha != 0 ? color.a : 1.0); }\n";
+
+static const char kFsBlitPlain[] =
+    FRAME_FRAGMENT
+    "uniform sampler2D u_tex; uniform int u_alpha; void main() { vec4 c = texture2D(u_tex, v_uv); gl_FragColor = vec4(c.rgb, u_alpha != 0 ? c.a : 1.0); }\n";
 
 static const char kFsBloomExtract[] =
-    "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#endif\n"
-    FRAME_VARYING
-    "uniform sampler2D u_tex; uniform vec4 u_rect; uniform vec4 u_thresh;\n"
-    "void main() { vec3 c = texture2D(u_tex, clamp(v_uv, u_rect.xy, u_rect.xy + u_rect.zw)).rgb;\n"
+    FRAME_FRAGMENT
+    "uniform sampler2D u_tex; uniform UV_PREC vec4 u_rect; uniform vec4 u_thresh; uniform UV_PREC vec2 u_step;\n"
+    "void main() { UV_PREC vec2 uv = clamp(v_uv, u_rect.xy, u_rect.xy + u_rect.zw);\n"
+    " vec3 c = (texture2D(u_tex, clamp(uv + vec2(-u_step.x, -u_step.y), u_rect.xy, u_rect.xy + u_rect.zw)).rgb +\n"
+    " texture2D(u_tex, clamp(uv + vec2(u_step.x, -u_step.y), u_rect.xy, u_rect.xy + u_rect.zw)).rgb +\n"
+    " texture2D(u_tex, clamp(uv + vec2(-u_step.x, u_step.y), u_rect.xy, u_rect.xy + u_rect.zw)).rgb +\n"
+    " texture2D(u_tex, clamp(uv + vec2(u_step.x, u_step.y), u_rect.xy, u_rect.xy + u_rect.zw)).rgb) * 0.25;\n"
     " float em = max(max(c.r, c.g), c.b) * 0.45 + dot(c, vec3(0.2126, 0.7152, 0.0722)) * 0.55;\n"
     " float k = smoothstep(u_thresh.x, u_thresh.x + 0.35, em); gl_FragColor = vec4(c * k, 1.0); }\n";
 static const char kFsBloomBlur[] =
-    "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#endif\n"
-    FRAME_VARYING
-    "uniform sampler2D u_tex; uniform vec2 u_step;\n"
-    "void main() { vec3 c = texture2D(u_tex, v_uv).rgb * 0.227027;\n"
-    " c += (texture2D(u_tex, v_uv + u_step * 1.384615).rgb + texture2D(u_tex, v_uv - u_step * 1.384615).rgb) * 0.316216;\n"
-    " c += (texture2D(u_tex, v_uv + u_step * 3.230769).rgb + texture2D(u_tex, v_uv - u_step * 3.230769).rgb) * 0.070270;\n"
+    FRAME_FRAGMENT
+    "uniform sampler2D u_tex; uniform UV_PREC vec2 u_step;\n"
+    "void main() { vec3 c = texture2D(u_tex, v_uv).rgb * 0.20;\n"
+    " c += (texture2D(u_tex, v_uv + u_step).rgb + texture2D(u_tex, v_uv - u_step).rgb +\n"
+    " texture2D(u_tex, v_uv + vec2(u_step.x, -u_step.y)).rgb + texture2D(u_tex, v_uv + vec2(-u_step.x, u_step.y)).rgb) * 0.20;\n"
     " gl_FragColor = vec4(c, 1.0); }\n";
 
 static GLuint shader_parts(struct gl_api *g, GLenum type, GLsizei count, const char *const *source)
@@ -216,9 +316,85 @@ static GLuint shader_parts(struct gl_api *g, GLenum type, GLsizei count, const c
     if (!ok) { char log[1024]; GLsizei n = 0; g->GetShaderInfoLog(s, sizeof log - 1, &n, log); log[n >= 0 && n < (GLsizei)sizeof log ? n : 0] = '\0'; fprintf(stderr, "GL shader: %s\n", log); g->DeleteShader(s); return 0; }
     return s;
 }
+
 static GLuint shader(struct gl_api *g, GLenum type, const char *source)
 {
     return shader_parts(g, type, 1, &source);
+}
+static bool frame_variant(struct inq_gl_presenter *p, uint16_t key, GLuint *program,
+                          GLint *tex, GLint *dst, GLint *src, GLint *crt, GLint *scan_rect,
+                          GLint *enhance, GLint *src_size, GLint *scale, GLint *bloom_tex,
+                          GLint *biome)
+{
+    char defs[160]; const char *parts[4]; int n; GLint ok = 0;
+    GLuint vs = 0, fs = 0; struct gl_api *g = &p->gl;
+    size_t slot = sizeof p->variants / sizeof p->variants[0];
+    size_t i;
+    for (i = 0; i < sizeof p->variants / sizeof p->variants[0]; ++i) {
+        if (p->variants[i].used && p->variants[i].key == key) {
+            slot = i;
+            goto cached;
+        }
+        if (!p->variants[i].used && slot == sizeof p->variants / sizeof p->variants[0])
+            slot = i;
+    }
+    if (slot == sizeof p->variants / sizeof p->variants[0]) {
+        slot = p->variant_evict_idx;
+        g->DeleteProgram(p->variants[slot].prog);
+        p->variants[slot].prog = 0;
+        p->variants[slot].used = false;
+        p->variant_evict_idx = (slot + 1u) % 32u;
+    }
+    n = snprintf(defs, sizeof defs,
+        "#define OPT_BIOME %u\n%s%s%s%s%s%s",
+        (unsigned)((key >> 5) & 7u), (key & 1u) ? "#define OPT_CAS\n" : "",
+        (key & 2u) ? "#define OPT_ATMO\n" : "", (key & 4u) ? "#define OPT_BLOOM\n" : "",
+        (key & 8u) ? "#define OPT_CRT\n" : "", (key & 16u) ? "#define OPT_CURVE\n" : "",
+        (key & 256u) ? "#define OPT_FLIP_TOP_V\n" : "");
+    if (n <= 0 || (size_t)n >= sizeof defs) return false;
+    parts[0] = defs;
+    parts[1] = kFsFrame[0];
+    parts[2] = kFsFrame[1];
+    parts[3] = kFsFrame[2];
+    vs = shader(g, GL_VERTEX_SHADER, kVs);
+    fs = shader_parts(g, GL_FRAGMENT_SHADER, 4, parts);
+    if (!vs || !fs) goto fail;
+    p->variants[slot].prog = g->CreateProgram();
+    if (!p->variants[slot].prog) goto fail;
+    g->AttachShader(p->variants[slot].prog, vs); g->AttachShader(p->variants[slot].prog, fs);
+    g->BindAttribLocation(p->variants[slot].prog, 0, "a_p"); g->LinkProgram(p->variants[slot].prog);
+    p->variants[slot].tex = g->GetUniformLocation(p->variants[slot].prog, "u_tex");
+    p->variants[slot].bloom_tex = g->GetUniformLocation(p->variants[slot].prog, "u_bloom_tex");
+    g->UseProgram(p->variants[slot].prog);
+    if (p->variants[slot].tex >= 0) g->Uniform1i(p->variants[slot].tex, 0);
+    if (p->variants[slot].bloom_tex >= 0) g->Uniform1i(p->variants[slot].bloom_tex, 1);
+    g->GetProgramiv(p->variants[slot].prog, GL_LINK_STATUS, &ok);
+    g->DeleteShader(vs); vs = 0;
+    g->DeleteShader(fs); fs = 0;
+    if (!ok) { g->DeleteProgram(p->variants[slot].prog); p->variants[slot].prog = 0; return false; }
+    p->variants[slot].used = true; p->variants[slot].key = key;
+    p->variants[slot].dst = g->GetUniformLocation(p->variants[slot].prog, "u_dst");
+    p->variants[slot].src = g->GetUniformLocation(p->variants[slot].prog, "u_src");
+    p->variants[slot].crt = g->GetUniformLocation(p->variants[slot].prog, "u_crt");
+    p->variants[slot].scan_rect = g->GetUniformLocation(p->variants[slot].prog, "u_scan_rect");
+    p->variants[slot].enhance = g->GetUniformLocation(p->variants[slot].prog, "u_enhance");
+    p->variants[slot].src_size = g->GetUniformLocation(p->variants[slot].prog, "u_src_size");
+    p->variants[slot].scale = g->GetUniformLocation(p->variants[slot].prog, "u_scale");
+    p->variants[slot].biome = g->GetUniformLocation(p->variants[slot].prog, "u_biome");
+cached:
+    *program = p->variants[slot].prog; *tex = p->variants[slot].tex;
+    *dst = p->variants[slot].dst; *src = p->variants[slot].src;
+    *crt = p->variants[slot].crt; *scan_rect = p->variants[slot].scan_rect;
+    *enhance = p->variants[slot].enhance; *src_size = p->variants[slot].src_size;
+    *scale = p->variants[slot].scale; *bloom_tex = p->variants[slot].bloom_tex;
+    *biome = p->variants[slot].biome;
+    g->UseProgram(*program);
+    return true;
+fail:
+    if (vs) g->DeleteShader(vs);
+    if (fs) g->DeleteShader(fs);
+    if (p->variants[slot].prog) { g->DeleteProgram(p->variants[slot].prog); p->variants[slot].prog = 0; }
+    return false;
 }
 static void texture_params(struct gl_api *g, GLint filter)
 {
@@ -257,7 +433,7 @@ struct inq_gl_presenter *inq_gl_present_create(SDL_Window *win, const struct inq
 #define LOAD_FBO(ret, name, args) if (!load_proc(&p->gl.name, sizeof p->gl.name, "gl" #name) && !load_proc(&p->gl.name, sizeof p->gl.name, "gl" #name "EXT")) p->fbo_available = false;
     FBO_PROCS(LOAD_FBO)
 #undef LOAD_FBO
-    vs = shader(&p->gl, GL_VERTEX_SHADER, kVs); fs = shader_parts(&p->gl, GL_FRAGMENT_SHADER, 2, kFsFrame);
+    vs = shader(&p->gl, GL_VERTEX_SHADER, kVs); fs = shader_parts(&p->gl, GL_FRAGMENT_SHADER, (GLsizei)(sizeof kFsFrame / sizeof kFsFrame[0]), kFsFrame);
     if (!vs || !fs) goto fail;
     p->prog = p->gl.CreateProgram(); if (!p->prog) goto fail;
     p->gl.AttachShader(p->prog, vs); p->gl.AttachShader(p->prog, fs);
@@ -270,12 +446,45 @@ struct inq_gl_presenter *inq_gl_present_create(SDL_Window *win, const struct inq
     p->u_src = p->gl.GetUniformLocation(p->prog, "u_src");
     p->u_crt = p->gl.GetUniformLocation(p->prog, "u_crt");
     p->u_scan_rect = p->gl.GetUniformLocation(p->prog, "u_scan_rect");
-    p->u_alpha = p->gl.GetUniformLocation(p->prog, "u_alpha");
     p->u_enhance = p->gl.GetUniformLocation(p->prog, "u_enhance");
     p->u_src_size = p->gl.GetUniformLocation(p->prog, "u_src_size");
     p->u_scale = p->gl.GetUniformLocation(p->prog, "u_scale");
     p->u_bloom_tex = p->gl.GetUniformLocation(p->prog, "u_bloom_tex");
     p->u_biome = p->gl.GetUniformLocation(p->prog, "u_biome");
+    p->gl.UseProgram(p->prog);
+    p->gl.Uniform1i(p->u_tex, 0);
+    p->gl.Uniform1i(p->u_bloom_tex, 1);
+    vs = shader(&p->gl, GL_VERTEX_SHADER, kVs); fs = shader(&p->gl, GL_FRAGMENT_SHADER, kFsBlit);
+    if (!vs || !fs) goto fail;
+    p->blit_prog = p->gl.CreateProgram(); if (!p->blit_prog) goto fail;
+    p->gl.AttachShader(p->blit_prog, vs); p->gl.AttachShader(p->blit_prog, fs);
+    p->gl.BindAttribLocation(p->blit_prog, 0, "a_p"); p->gl.LinkProgram(p->blit_prog);
+    p->gl.GetProgramiv(p->blit_prog, GL_LINK_STATUS, &ok);
+    p->gl.DeleteShader(vs); vs = 0; p->gl.DeleteShader(fs); fs = 0;
+    if (!ok) goto fail;
+    p->bl_tex = p->gl.GetUniformLocation(p->blit_prog, "u_tex");
+    p->bl_dst = p->gl.GetUniformLocation(p->blit_prog, "u_dst");
+    p->bl_src = p->gl.GetUniformLocation(p->blit_prog, "u_src");
+    p->bl_crt = p->gl.GetUniformLocation(p->blit_prog, "u_crt");
+    p->bl_scan_rect = p->gl.GetUniformLocation(p->blit_prog, "u_scan_rect");
+    p->bl_alpha = p->gl.GetUniformLocation(p->blit_prog, "u_alpha");
+    p->gl.UseProgram(p->blit_prog);
+    p->gl.Uniform1i(p->bl_tex, 0);
+    vs = shader(&p->gl, GL_VERTEX_SHADER, kVs); fs = shader(&p->gl, GL_FRAGMENT_SHADER, kFsBlitPlain);
+    if (!vs || !fs) goto fail;
+    p->blit_plain_prog = p->gl.CreateProgram(); if (!p->blit_plain_prog) goto fail;
+    p->gl.AttachShader(p->blit_plain_prog, vs); p->gl.AttachShader(p->blit_plain_prog, fs);
+    p->gl.BindAttribLocation(p->blit_plain_prog, 0, "a_p"); p->gl.LinkProgram(p->blit_plain_prog);
+    p->gl.GetProgramiv(p->blit_plain_prog, GL_LINK_STATUS, &ok);
+    p->gl.DeleteShader(vs); vs = 0; p->gl.DeleteShader(fs); fs = 0;
+    if (!ok) goto fail;
+    p->bp_tex = p->gl.GetUniformLocation(p->blit_plain_prog, "u_tex");
+    p->bp_dst = p->gl.GetUniformLocation(p->blit_plain_prog, "u_dst");
+    p->bp_src = p->gl.GetUniformLocation(p->blit_plain_prog, "u_src");
+    p->bp_alpha = p->gl.GetUniformLocation(p->blit_plain_prog, "u_alpha");
+    p->gl.UseProgram(p->blit_plain_prog);
+    p->gl.Uniform1i(p->bp_tex, 0);
+    p->gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
     p->gl.GenBuffers(1, &p->vbo); p->gl.BindBuffer(GL_ARRAY_BUFFER, p->vbo);
     p->gl.BufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
     p->gl.GenTextures(2, p->game_tex); p->gl.GenTextures(2, p->border_tex);
@@ -295,6 +504,7 @@ fail:
 }
 void inq_gl_present_destroy(struct inq_gl_presenter *p)
 {
+    size_t i;
     if (!p) return;
     inq_gl_scene_destroy(p->gl_scene);
     if (p->ctx && SDL_GL_MakeCurrent(p->win, p->ctx) == 0) {
@@ -313,7 +523,14 @@ void inq_gl_present_destroy(struct inq_gl_presenter *p)
         if (p->vbo && p->gl.DeleteBuffers) p->gl.DeleteBuffers(1, &p->vbo);
         if (p->bloom_prog_extract && p->gl.DeleteProgram) p->gl.DeleteProgram(p->bloom_prog_extract);
         if (p->bloom_prog_blur && p->gl.DeleteProgram) p->gl.DeleteProgram(p->bloom_prog_blur);
+        if (p->blit_prog && p->gl.DeleteProgram) p->gl.DeleteProgram(p->blit_prog);
+        if (p->blit_plain_prog && p->gl.DeleteProgram) p->gl.DeleteProgram(p->blit_plain_prog);
         if (p->prog && p->gl.DeleteProgram) p->gl.DeleteProgram(p->prog);
+        if (p->gl.DeleteProgram) {
+            for (i = 0; i < sizeof p->variants / sizeof p->variants[0]; ++i) {
+                if (p->variants[i].prog) p->gl.DeleteProgram(p->variants[i].prog);
+            }
+        }
     }
     if (p->ctx) SDL_GL_DeleteContext(p->ctx);
     free(p->scaled_buf);
@@ -413,7 +630,10 @@ static bool render_bloom(struct inq_gl_presenter *p, GLuint src, float x, float 
 {
     struct gl_api *g = &p->gl;
     int32_t bw = gw / 4 > 64 ? gw / 4 : 64, bh = gh / 4 > 48 ? gh / 4 : 48;
-    int i; bool ok = false;
+    int32_t bw2 = bw / 2 > 32 ? bw / 2 : 32, bh2 = bh / 2 > 24 ? bh / 2 : 24;
+    int i; bool ok = false, resized = p->bloom_w != bw || p->bloom_h != bh;
+    float rx = w < 0.0f ? x + w : x, ry = h < 0.0f ? y + h : y;
+    float rw = fabsf(w), rh = fabsf(h);
     if (!p->bloom_prog_extract) {
         p->bloom_prog_extract = bloom_program(g, kFsBloomExtract);
         p->bloom_prog_blur = bloom_program(g, kFsBloomBlur);
@@ -421,39 +641,54 @@ static bool render_bloom(struct inq_gl_presenter *p, GLuint src, float x, float 
         p->be_tex = g->GetUniformLocation(p->bloom_prog_extract, "u_tex");
         p->be_rect = g->GetUniformLocation(p->bloom_prog_extract, "u_rect");
         p->be_thresh = g->GetUniformLocation(p->bloom_prog_extract, "u_thresh");
+        p->be_step = g->GetUniformLocation(p->bloom_prog_extract, "u_step");
+        p->be_dst = g->GetUniformLocation(p->bloom_prog_extract, "u_dst");
+        p->be_src = g->GetUniformLocation(p->bloom_prog_extract, "u_src");
         p->bb_tex = g->GetUniformLocation(p->bloom_prog_blur, "u_tex");
         p->bb_step = g->GetUniformLocation(p->bloom_prog_blur, "u_step");
+        p->bb_dst = g->GetUniformLocation(p->bloom_prog_blur, "u_dst");
+        p->bb_src = g->GetUniformLocation(p->bloom_prog_blur, "u_src");
+        g->UseProgram(p->bloom_prog_extract); g->Uniform1i(p->be_tex, 0);
+        g->UseProgram(p->bloom_prog_blur); g->Uniform1i(p->bb_tex, 0);
         g->GenFramebuffers(2, p->bloom_fbo); g->GenTextures(2, p->bloom_tex);
     }
     if (!p->bloom_fbo[0] || !p->bloom_fbo[1] || !p->bloom_tex[0] || !p->bloom_tex[1]) goto done;
-    if (p->bloom_w != bw || p->bloom_h != bh) {
+    if (resized) {
         for (i = 0; i < 2; ++i) {
+            int32_t tw = i == 0 ? bw : bw2, th = i == 0 ? bh : bh2;
             g->BindTexture(GL_TEXTURE_2D, p->bloom_tex[i]); texture_params(g, GL_LINEAR);
-            g->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            g->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
             g->BindFramebuffer(GL_FRAMEBUFFER, p->bloom_fbo[i]);
             g->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p->bloom_tex[i], 0);
             if (g->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || g->GetError() != GL_NO_ERROR) goto done;
         }
         p->bloom_w = bw; p->bloom_h = bh;
     }
+    if (!resized && p->bloom_rev == p->scene_rev && p->bloom_src_tex == src &&
+        p->bloom_biome == biome && p->bloom_x == x && p->bloom_y == y &&
+        p->bloom_w_uv == w && p->bloom_h_uv == h) return true;
     g->Disable(GL_BLEND); g->Viewport(0, 0, bw, bh); bind_quad(p);
     g->BindFramebuffer(GL_FRAMEBUFFER, p->bloom_fbo[0]);
+    g->ClearColor(0, 0, 0, 1); g->Clear(GL_COLOR_BUFFER_BIT);
     g->UseProgram(p->bloom_prog_extract); g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, src);
-    g->Uniform1i(p->be_tex, 0); g->Uniform4f(p->be_rect, x, y, w, h);
+    g->Uniform4f(p->be_rect, rx, ry, rw, rh);
     g->Uniform4f(p->be_thresh, biome == 1 ? 0.48f : 0.58f, 0, 0, 0);
-    g->Uniform4f(g->GetUniformLocation(p->bloom_prog_extract, "u_dst"), -1, -1, 2, 2);
-    g->Uniform4f(g->GetUniformLocation(p->bloom_prog_extract, "u_src"), x, y, w, h);
+    g->Uniform2f(p->be_step, 1.0f / gw, 1.0f / gh);
+    g->Uniform4f(p->be_dst, -1, -1, 2, 2);
+    g->Uniform4f(p->be_src, x, y, w, h);
     g->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    g->UseProgram(p->bloom_prog_blur); g->Uniform1i(p->bb_tex, 0);
-    g->Uniform4f(g->GetUniformLocation(p->bloom_prog_blur, "u_dst"), -1, -1, 2, 2);
-    g->Uniform4f(g->GetUniformLocation(p->bloom_prog_blur, "u_src"), 0, 0, 1, 1);
-    for (i = 0; i < 2; ++i) {
-        g->BindFramebuffer(GL_FRAMEBUFFER, p->bloom_fbo[1 - i]);
-        g->BindTexture(GL_TEXTURE_2D, p->bloom_tex[i]);
-        g->Uniform2f(p->bb_step, i == 0 ? 1.0f / bw : 0, i == 1 ? 1.0f / bh : 0);
-        g->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    }
-    ok = g->GetError() == GL_NO_ERROR;
+    g->UseProgram(p->bloom_prog_blur);
+    g->Uniform4f(p->bb_dst, -1, -1, 2, 2);
+    g->Uniform4f(p->bb_src, 0, 0, 1, 1);
+    g->Viewport(0, 0, bw2, bh2);
+    g->BindFramebuffer(GL_FRAMEBUFFER, p->bloom_fbo[1]);
+    g->Clear(GL_COLOR_BUFFER_BIT);
+    g->BindTexture(GL_TEXTURE_2D, p->bloom_tex[0]);
+    g->Uniform2f(p->bb_step, 1.5f / bw, 1.5f / bh);
+    g->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    ok = true;
+    p->bloom_rev = p->scene_rev; p->bloom_src_tex = src; p->bloom_biome = biome;
+    p->bloom_x = x; p->bloom_y = y; p->bloom_w_uv = w; p->bloom_h_uv = h;
 done:
     if (!ok) p->bloom_failed = true;
     g->BindFramebuffer(GL_FRAMEBUFFER, target); g->ActiveTexture(GL_TEXTURE0);
@@ -479,7 +714,6 @@ static bool render_xbr_cached(struct inq_gl_presenter *p, GLuint src_tex, int32_
     g->Viewport(0, 0, out_w, out_h);
     g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, src_tex);
     inq_xbr_gl_draw(p->xbr, gw, gh, NULL);
-    if (g->GetError() != GL_NO_ERROR) goto fail;
     p->xbr_w = out_w; p->xbr_h = out_h;
     p->xbr_src_tex = src_tex; p->xbr_src_gw = gw; p->xbr_src_gh = gh;
     p->xbr_rev = p->scene_rev;
@@ -502,26 +736,46 @@ static void frame_uv(struct inq_gl_presenter *p, GLuint tex, float x, float y, f
                   float sx, float sy, float sw, float sh, const struct frame_enhance *enhance)
 {
     struct gl_api *g = &p->gl; GLuint prog = p->prog;
+    GLint tex_loc = p->u_tex, dst_loc = p->u_dst, src_loc = p->u_src;
+    GLint crt_loc = p->u_crt, scan_rect_loc = p->u_scan_rect;
+    GLint enhance_loc = p->u_enhance, src_size_loc = p->u_src_size;
+    GLint scale_loc = p->u_scale, bloom_tex_loc = p->u_bloom_tex;
+    GLint biome_loc = p->u_biome;
+    uint16_t key = (uint16_t)((enhance && enhance->cas > 0.0f ? 1u : 0u) |
+        (enhance && enhance->atmosphere > 0.0f ? 2u : 0u) |
+        (enhance && enhance->bloom > 0.0f ? 4u : 0u) |
+        (scan > 0.0f ? 8u : 0u) | (curve > 0.0f ? 16u : 0u) |
+        ((enhance && p->opts.enhanced_gfx ? (unsigned)p->last_gfx_biome & 7u : 0u) << 5) |
+        (enhance && enhance->flip_top_v ? 256u : 0u));
+    (void)alpha;
+    if (!frame_variant(p, key, &prog, &tex_loc, &dst_loc, &src_loc, &crt_loc,
+                       &scan_rect_loc, &enhance_loc, &src_size_loc, &scale_loc,
+                       &bloom_tex_loc, &biome_loc)) {
+        prog = p->prog;
+        tex_loc = p->u_tex; dst_loc = p->u_dst; src_loc = p->u_src;
+        crt_loc = p->u_crt; scan_rect_loc = p->u_scan_rect;
+        enhance_loc = p->u_enhance; src_size_loc = p->u_src_size;
+        scale_loc = p->u_scale; bloom_tex_loc = p->u_bloom_tex;
+        biome_loc = p->u_biome;
+    }
     g->UseProgram(prog); g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, tex);
-    g->Uniform1i(p->u_tex, 0);
-    g->ActiveTexture(GL_TEXTURE1); g->BindTexture(GL_TEXTURE_2D, enhance && enhance->bloom > 0.0f ? p->bloom_tex[0] : tex);
-    g->Uniform1i(p->u_bloom_tex, 1); g->ActiveTexture(GL_TEXTURE0);
-    g->Uniform4f(p->u_biome, enhance && p->opts.enhanced_gfx ? (float)p->last_gfx_biome : 0.0f,
+    g->ActiveTexture(GL_TEXTURE1); g->BindTexture(GL_TEXTURE_2D, enhance && enhance->bloom > 0.0f ? p->bloom_tex[1] : tex);
+    g->ActiveTexture(GL_TEXTURE0);
+    if (biome_loc >= 0) g->Uniform4f(biome_loc, enhance && p->opts.enhanced_gfx ? (float)p->last_gfx_biome : 0.0f,
                  enhance && p->opts.enhanced_gfx ? p->last_gfx_time : 0.0f,
                  enhance ? enhance->bloom : 0.0f,
                  (enhance && p->opts.enhanced_gfx) ? (enhance->flip_top_v ? 2.0f : 1.0f) : 0.0f);
-    g->Uniform1i(p->u_alpha, alpha);
-    g->Uniform4f(p->u_dst, x, y, w, h);
-    g->Uniform4f(p->u_src, ux, uy, uw, uh);
-    g->Uniform4f(p->u_crt, scan, lines, curve, 0.0040f);
-    g->Uniform4f(p->u_scan_rect, sx, sy, sw, sh);
+    if (dst_loc >= 0) g->Uniform4f(dst_loc, x, y, w, h);
+    if (src_loc >= 0) g->Uniform4f(src_loc, ux, uy, uw, uh);
+    if (crt_loc >= 0) g->Uniform4f(crt_loc, scan, lines, curve, 0.0040f);
+    if (scan_rect_loc >= 0) g->Uniform4f(scan_rect_loc, sx, sy, sw, sh);
     if (enhance && (enhance->cas > 0.0f || enhance->atmosphere > 0.0f)) {
-        g->Uniform4f(p->u_enhance, enhance->cas, enhance->atmosphere,
+        if (enhance_loc >= 0) g->Uniform4f(enhance_loc, enhance->cas, enhance->atmosphere,
                      1.0f / enhance->src_w, 1.0f / enhance->src_h);
-        g->Uniform2f(p->u_src_size, enhance->src_w, enhance->src_h);
-        g->Uniform2f(p->u_scale, enhance->scale_x, enhance->scale_y);
+        if (src_size_loc >= 0) g->Uniform2f(src_size_loc, enhance->src_w, enhance->src_h);
+        if (scale_loc >= 0) g->Uniform2f(scale_loc, enhance->scale_x, enhance->scale_y);
     } else {
-        g->Uniform4f(p->u_enhance, 0, 0, 0, 0);
+        if (enhance_loc >= 0) g->Uniform4f(enhance_loc, 0, 0, 0, 0);
     }
     g->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
@@ -529,8 +783,22 @@ static void frame(struct inq_gl_presenter *p, GLuint tex, float x, float y, floa
                   bool flip, int alpha, float scan, float lines, float curve,
                   float sx, float sy, float sw, float sh)
 {
-    frame_uv(p, tex, x, y, w, h, 0, flip ? 1.0f : 0.0f, 1, flip ? -1.0f : 1.0f,
-             alpha, scan, lines, curve, sx, sy, sw, sh, NULL);
+    struct gl_api *g = &p->gl;
+    bool plain = scan == 0.0f && curve == 0.0f;
+    g->UseProgram(plain ? p->blit_plain_prog : p->blit_prog);
+    g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, tex);
+    if (plain) {
+        g->Uniform1i(p->bp_tex, 0); g->Uniform1i(p->bp_alpha, alpha);
+        g->Uniform4f(p->bp_dst, x, y, w, h);
+        g->Uniform4f(p->bp_src, 0, flip ? 1.0f : 0.0f, 1, flip ? -1.0f : 1.0f);
+    } else {
+        g->Uniform1i(p->bl_tex, 0); g->Uniform1i(p->bl_alpha, alpha);
+        g->Uniform4f(p->bl_dst, x, y, w, h);
+        g->Uniform4f(p->bl_src, 0, flip ? 1.0f : 0.0f, 1, flip ? -1.0f : 1.0f);
+        g->Uniform4f(p->bl_crt, scan, lines, curve, 0.0040f);
+        g->Uniform4f(p->bl_scan_rect, sx, sy, sw, sh);
+    }
+    g->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 static bool prepare_frame(struct inq_gl_presenter *p, int32_t gw, int32_t gh,
                           const struct inq_display_layout *layout)
@@ -585,7 +853,7 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
                (p->last_scene_gpu || (p->tex_w[p->tex_idx] == gw && p->tex_h[p->tex_idx] == gh));
     GLint filter = desired_filter(p, gpu);
 
-    g->ActiveTexture(GL_TEXTURE0); g->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    g->ActiveTexture(GL_TEXTURE0);
     if (p->last_src_filter != filter || p->last_filtered_tex != src_tex ||
         p->last_filtered_w != gw || p->last_filtered_h != gh) {
         g->BindTexture(GL_TEXTURE_2D, src_tex);
@@ -643,7 +911,7 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
     }
     if (cached) {
         if (p->opts.enhanced_gfx && p->last_gfx_biome && p->fbo_available && !p->bloom_failed &&
-            render_bloom(p, p->xbr_tex, 0, 0, 1, 1, gw, gh, p->last_gfx_biome, use_fbo ? p->fbo : 0))
+            render_bloom(p, src_tex, 0, 1, 1, -1, gw, gh, p->last_gfx_biome, use_fbo ? p->fbo : 0))
             enhance.bloom = biome_bloom_strength(p->last_gfx_biome);
         g->Viewport(0, 0, dw, dh); bind_quad(p); g->ActiveTexture(GL_TEXTURE0);
         enhance.src_w = (float)p->xbr_w; enhance.src_h = (float)p->xbr_h;
@@ -680,7 +948,15 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
     if (p->last_subpan && p->last_hud_tex) {
         g->ActiveTexture(GL_TEXTURE0);
         g->BindTexture(GL_TEXTURE_2D, p->last_hud_tex);
-        texture_params(g, p->opts.filter == INQ_FILTER_XBR ? GL_LINEAR : filter);
+        GLint hf = p->opts.filter == INQ_FILTER_XBR ? GL_LINEAR : filter;
+        if (p->hud_tex_filter != hf || p->hud_tex_id != p->last_hud_tex ||
+            p->hud_tex_w != gw || p->hud_tex_h != gh) {
+            texture_params(g, hf);
+            p->hud_tex_filter = hf;
+            p->hud_tex_id = p->last_hud_tex;
+            p->hud_tex_w = gw;
+            p->hud_tex_h = gh;
+        }
         g->Enable(GL_BLEND); g->BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         frame(p, p->last_hud_tex, 2.0f * game->x / dw - 1.0f, 2.0f * vy / dh - 1.0f,
               2.0f * game->w / dw, 2.0f * game->h / dh, true, 2,
@@ -736,7 +1012,7 @@ static bool render(struct inq_gl_presenter *p, const uint8_t *rgba, int32_t gw, 
     p->tex_idx ^= 1;
     int i = p->tex_idx;
     GLint filter = desired_filter(p, gpu);
-    g->ActiveTexture(GL_TEXTURE0); g->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    g->ActiveTexture(GL_TEXTURE0);
     g->BindTexture(GL_TEXTURE_2D, p->game_tex[i]);
     if (p->tex_filter[i] != filter) game_filter(p, filter);
     if (p->tex_w[i] == tw && p->tex_h[i] == th)
@@ -784,6 +1060,8 @@ bool inq_gl_present_draw_scene(struct inq_gl_presenter *p, const struct inq_scen
         : inq_gl_scene_render(p->gl_scene, scene, gw, gh, &scene_tex);
     if (!rendered) {
         /* A failed render may have overwritten the cached scene texture. */
+        p->hud_tex_filter = 0;
+        p->hud_tex_id = 0;
         if (p->last_scene_gpu) {
             p->last_src_tex = 0;
             p->last_filtered_tex = 0;
@@ -791,7 +1069,8 @@ bool inq_gl_present_draw_scene(struct inq_gl_presenter *p, const struct inq_scen
         }
         return false;
     }
-    p->scene_rev++;
+    bool world_reused = inq_gl_scene_world_reused(p->gl_scene);
+    if (!world_reused || p->scene_rev == 0) p->scene_rev++;
     /* The scene renderer restores nearest filtering when it resizes its texture. */
     if (p->last_src_tex != scene_tex || p->last_gw != gw || p->last_gh != gh) {
         p->last_src_filter = GL_NEAREST;
@@ -809,7 +1088,7 @@ bool inq_gl_present_draw_scene(struct inq_gl_presenter *p, const struct inq_scen
     p->last_gw = gw;
     p->last_gh = gh;
     p->last_scene_gpu = true;
-    present_tex(p, p->last_src_tex, gw, gh, layout, true, false);
+    present_tex(p, p->last_src_tex, gw, gh, layout, true, world_reused);
     return true;
 }
 bool inq_gl_present_redraw_cached(struct inq_gl_presenter *p, const struct inq_display_layout *layout)

@@ -45,6 +45,16 @@ static int ascii_icmp(const char *a, const char *b)
     return (int)ascii_lower((unsigned char)*a) - (int)ascii_lower((unsigned char)*b);
 }
 
+static uint64_t id_hash(const char *id)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+    while (*id) {
+        hash ^= ascii_lower((unsigned char)*id++);
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
 static bool name_is(const char *name, size_t len, const char *lower)
 {
     if (len != strlen(lower)) {
@@ -352,7 +362,23 @@ static bool publish_entries(struct scan_context *ctx, struct inq_ui_strings *out
             *entry = (struct inq_ui_string_entry){0};
         }
     }
-    *out = (struct inq_ui_strings){ entries, count };
+    size_t slots = 1u;
+    while (slots < count * 2u) slots <<= 1u;
+    uint32_t *hash_slots = malloc(slots * sizeof *hash_slots);
+    if (!hash_slots) {
+        for (size_t i = 0u; i < count; ++i) {
+            free(entries[i].id); free(entries[i].text);
+        }
+        free(entries);
+        return false;
+    }
+    for (size_t i = 0u; i < slots; ++i) hash_slots[i] = UINT32_MAX;
+    for (size_t i = 0u; i < count; ++i) {
+        size_t slot = (size_t)id_hash(entries[i].id) & (slots - 1u);
+        while (hash_slots[slot] != UINT32_MAX) slot = (slot + 1u) & (slots - 1u);
+        hash_slots[slot] = (uint32_t)i;
+    }
+    *out = (struct inq_ui_strings){ entries, count, hash_slots, slots - 1u };
     return true;
 }
 
@@ -411,6 +437,7 @@ void inq_ui_strings_free(struct inq_ui_strings *tbl)
         free(tbl->entries[i].text);
     }
     free(tbl->entries);
+    free(tbl->hash_slots);
     *tbl = (struct inq_ui_strings){0};
 }
 
@@ -420,19 +447,23 @@ const char *inq_ui_strings_get(const struct inq_ui_strings *tbl, const char *id,
     if (!tbl || !id || !id[0] || tbl->count == 0u || !tbl->entries) {
         return fallback;
     }
-    size_t lo = 0u;
-    size_t hi = tbl->count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2u;
-        int cmp = ascii_icmp(id, tbl->entries[mid].id);
-        if (cmp == 0) {
-            return tbl->entries[mid].text;
+    if (!tbl->hash_slots) {
+        size_t lo = 0u, hi = tbl->count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2u;
+            int cmp = ascii_icmp(id, tbl->entries[mid].id);
+            if (cmp == 0) return tbl->entries[mid].text;
+            if (cmp < 0) hi = mid;
+            else lo = mid + 1u;
         }
-        if (cmp < 0) {
-            hi = mid;
-        } else {
-            lo = mid + 1u;
-        }
+        return fallback;
+    }
+    size_t slot = (size_t)id_hash(id) & tbl->hash_mask;
+    while (tbl->hash_slots[slot] != UINT32_MAX) {
+        uint32_t index = tbl->hash_slots[slot];
+        if (ascii_icmp(id, tbl->entries[index].id) == 0)
+            return tbl->entries[index].text;
+        slot = (slot + 1u) & tbl->hash_mask;
     }
     return fallback;
 }

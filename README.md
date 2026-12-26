@@ -1,4 +1,4 @@
-# Inquisitor Port v0.2.5
+# Inquisitor Port v1.0.0 (Stable)
 
 ## Clean-Room & Legal Notice
 
@@ -15,6 +15,8 @@ The opt-in L6 **Eternal Inquisition Mode** (`--eternal`) adds an endless endgame
 Inventory includes a second ring slot, three weapon sets (`U`), a spatial 8x11 bag grid, and a five-slot quick-belt (`F1`–`F4` for slots 1–4). V4 `.inqs` saves can load V1–V3 saves. The Classic `FMT-8` adapter supports round trips for representable save data.
 
 ## HD-2D Visual Overhaul & Display Styles (v0.2.5)
+
+The v1.0.0 engineering campaign completed 60 rounds: 20 Classic Parity rounds (P01–P20), 20 Smoothness rounds (S01–S20), and 20 Zero-Quality-Loss Performance rounds (F01–F20).
 
 HD-2D lighting and atmosphere can be selected with `--enhanced-gfx` and are enabled by default in interactive play. Headless runs default to Classic. Use `--classic-gfx` at launch or press `F8` anytime during interactive play to switch instantly to bit-exact Classic (`RENDER_DIGEST=0x530fb1027def8ac2`). Quarter-resolution multi-pass GLES2 Gaussian bloom isolates the world from the HUD across Linear, HD, Sharp, Integer, and xBR. The software fallback also isolates the HUD.
 
@@ -40,13 +42,13 @@ Display options include **Linear**, **Sharp Pixel**, **Integer Sharp**, **HD** (
 
 Interactive launches default to fullscreen (`fullscreen=true`). Use `--window <WxH>` to select a windowed size. Display and mode options include `--fullscreen`, `--window <WxH>`, `--display-style <linear|sharp|integer|xbr|hd|crt|crt-curved|xbr-curved>`, `--enhanced-gfx|--classic-gfx`, `--borders <touch|art|off>`, `--crt`, `--curved`, `--stretch`, `--dump-presented <path.ppm>`, `--dump-frame <path.ppm>`, and `--eternal`. Run `inquisitorport --help` for further options.
 
-## Performance & Multi-Arch Verification (v0.2.5)
+## Performance & Multi-Arch Verification (v1.0.0)
 
 The deterministic four-core band rasterizer ([band_pool.h](src/render/band_pool.h), [band_pool.c](src/render/band_pool.c)) uses `INQ_RENDER_THREADS` and exact `div255_round` arithmetic. ARM64 NEON provides eight-pixel Alpha, Colorkey, Shadow, and Premul sprite blitters and a NEON lightmap. The Panfrost GLES3 presenter ([gl_present.c](src/render/gl_present.c)) is designed for zero-stall presentation. Verification reports bit-exact parity across `x86_64`, `aarch64`, one thread, and four threads.
 
-The v0.2.5 stripped static VIM1S `aarch64-musl` binary is `3.01 MiB` (`3,153,864 B`, `NEEDED=0`). On a physical Khadas VIM1S, the live `aarch64-gnu` Wayland/Panfrost GLES2 build at `1280x720` rendered 83 frames in `linear_classic`, 43 in `sharp_crt_art`, 28 in `hd_enh`, 25 in `hd_crt_art`, and 25 in `xbr_enh`. Each `90`-tick `--no-vsync` run had zero GL errors, the same simulation digest `0x11aeb7fd7037e97a`, and `MMCBLK1_RO=1`.
+Release verification passed 54/54 `x86_64` Release CTests, including `check_clean`, `no_cxx`, `cli_version` (`inquisitorport 1.0.0`), and `cmake --install`; 15/15 `x86_64` ASan+UBSan checks reported zero leaks and undefined behavior. All four official GOG v1.10.18 (16215) installers (EN, CZ, FR, ES) were verified inside `Install Dir With Spaces` with `digest=0x1fd94d97b55fe6a3`. Classic rendering remains bit-exact at `RENDER_DIGEST=0x530fb1027def8ac2`; `--ticks 30` reports `digest=0x064e16cd43e773a8`.
 
-Earlier verification covered `x86_64`, ASan+UBSan, and `aarch64-musl` under `qemu-aarch64` and on a Khadas VIM1S Cortex-A35. The VIM1S measured a 0.74 s cold load, 0.39 ms four-thread NEON p99 frame raster versus 0.63 ms one-thread, 0.20% static-menu idle CPU, 79.2 MiB budget peak RSS, and 32.7 MiB RSS with a +0.4°C thermal change in a 600-tick live soak. Live VIM1S Wayland/Panfrost GLES2 verification measured five cold Act I runs at ~3.07 s and 127.2 MiB peak RSS, and 10-minute Classic Hillbrandt and Eternal Heretic p4 Hillbrandt soaks at ~129 MiB peak RSS and <= 46.8°C. MSI Claw verification covered `1920x1200` Wayland GLES3.
+The stripped static VIM1S `aarch64-musl` binary is `2.97 MiB` (`3,112,968 B`, `NEEDED=0`), well under the `<= 8 MiB` budget. On a physical Khadas VIM1S (`aarch64-gnu`, Wayland/Panfrost Mali-G31 GLES2), live `rcat1` at `1280x720` for `90` ticks with `--no-vsync` produced zero GL errors, `digest=0x11aeb7fd7037e97a`, and `MMCBLK1_RO=1`: `linear_classic` 136 frames (+64% vs v0.2.5's 83), `sharp_crt_art` 66 (+53% vs 43), `hd_enh` 59 (+111% / 2.11x vs 28), `hd_crt_art` 50 (+100% / 2.00x vs 25), and `xbr_enh` 30 (+20% vs 25). A 600-tick `hd_enh` soak produced 454 frames, zero GL errors, and `digest=0x0d9fc41bd46e6121`.
 
 ## Build & Run
 

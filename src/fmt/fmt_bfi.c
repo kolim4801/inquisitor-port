@@ -220,6 +220,11 @@ enum inq_fmt_err inq_bfi_parse(const uint8_t *buf, size_t len, struct inq_bfi_fo
         out->glyphs[i] = first;
         sift(out->glyphs, 0, i);
     }
+    for (size_t i = 0; i < out->glyph_count; ++i) {
+        uint32_t codepoint = out->glyphs[i].codepoint;
+        if (codepoint < 128u) out->ascii_lut[codepoint] = &out->glyphs[i];
+    }
+    out->has_ascii_lut = true;
     return INQ_FMT_OK;
 
 fail:
@@ -237,6 +242,12 @@ void inq_bfi_free(struct inq_bfi_font *font)
 const struct inq_bfi_glyph *inq_bfi_find_glyph(const struct inq_bfi_font *font, uint32_t codepoint)
 {
     if (!font) return NULL;
+    if (codepoint < 128u && font->has_ascii_lut) {
+        if (font->ascii_lut[codepoint]) return font->ascii_lut[codepoint];
+        if (codepoint == font->default_char) return NULL;
+        codepoint = font->default_char;
+        if (codepoint < 128u && font->ascii_lut[codepoint]) return font->ascii_lut[codepoint];
+    }
     for (;;) {
         size_t lo = 0, hi = font->glyph_count;
         while (lo < hi) {

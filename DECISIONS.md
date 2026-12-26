@@ -32,6 +32,7 @@
 - **D-003e** — Binding, owner-approved 2026-12-16: JA2-matching display styles Linear, Sharp Pixel, Integer Sharp, Hyllian xBR Lv2 No Blend, CRT Scanlines, and Curved CRT monitor curvature; Aspect Fit and Stretch Fill; fitted gothic 4:3 side borders with ergonomic zero-duplicate touch controls; and a public open-source GitHub release at `kolim4801/inquisitor-port`.
 - **D-003f** — Binding, owner-approved 2026-12-25: HD Sharp-Bilinear+CAS display filter and Enhanced Graphics atmosphere/lighting mode, enabled by default in interactive sessions with a Classic 1:1 override and explicit headless opt-in.
 - **D-003g** — Owner-approved v0.2.5 HD-2D gothic visual overhaul: quarter-resolution Gaussian bloom; cool-indigo and warm-amber dungeon lightmap with sconce firelight halos; Forest god-rays, Rain storm overcast and slanted rain, and Ash crimson horizon and embers; HUD isolation; and an instant `F8` Classic toggle preserving bit-exact `RENDER_DIGEST=0x530fb1027def8ac2`.
+- **D-003h** — v1.0.0 Stable milestone: complete 60 engineering rounds (20 Classic Parity P01–P20, 20 Smoothness S01–S20, and 20 Zero-Quality-Loss Performance F01–F20). Retain the pure C11 commitment over Ada or Pascal. Performance work uses specialized GLES2 shaders, two-pass Dual-Kawase bloom, scalar-green CAS, and O(1) VFS, item, script, and UI hash indices while preserving bit-exact Classic `RENDER_DIGEST=0x530fb1027def8ac2`.
 
 ## D-009 addendum
 

@@ -7,7 +7,9 @@ set(INQ_STATIC_LINK ON CACHE BOOL "Link target dependencies statically")
 
 option(INQ_TUNE_A35 "Tune for Cortex-A35" ON)
 if(INQ_TUNE_A35)
-    string(APPEND CMAKE_C_FLAGS_INIT " -mcpu=cortex-a35")
+    if(NOT CMAKE_C_FLAGS_INIT MATCHES "(^| )-mcpu=cortex-a35( |$)")
+        string(APPEND CMAKE_C_FLAGS_INIT " -mcpu=cortex-a35")
+    endif()
 endif()
 
 set(CMAKE_FIND_ROOT_PATH

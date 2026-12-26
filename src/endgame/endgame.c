@@ -2075,11 +2075,33 @@ static bool eternal_world_params_valid(const struct inq_world *w,
            memchr(w->level_name, '\0', sizeof w->level_name) != NULL;
 }
 
+static bool eternal_cached_heresy_zone(const struct inq_eternal_state *st,
+                                       struct inq_heresy_zone *out)
+{
+    static bool valid;
+    static uint64_t cached_seed, cached_epoch;
+    static int8_t cached_tier;
+    static bool cached_active;
+    static struct inq_heresy_zone cached_zone;
+    if (!valid || cached_seed != st->seed || cached_epoch != st->rotation_epoch ||
+        cached_tier != (int8_t)st->tier) {
+        cached_seed = st->seed;
+        cached_epoch = st->rotation_epoch;
+        cached_tier = (int8_t)st->tier;
+        cached_active = inq_eternal_active_heresy_zone(st->seed, st->rotation_epoch,
+                                                       st->tier, &cached_zone);
+        valid = true;
+    }
+    if (out)
+        *out = cached_zone;
+    return cached_active;
+}
+
 static bool eternal_world_is_heresy(const struct inq_world *w,
                                     const struct inq_eternal_state *st)
 {
     struct inq_heresy_zone zone;
-    return inq_eternal_active_heresy_zone(st->seed, st->rotation_epoch, st->tier, &zone) &&
+    return eternal_cached_heresy_zone(st, &zone) &&
            ascii_ci_eq(zone.level_name, w->level_name);
 }
 
@@ -2093,14 +2115,27 @@ static void sync_world_eternal_bonuses(struct inq_world *w, struct inq_eternal_s
     int64_t armor = 4 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_WARDING];
     int64_t health = (int64_t)hp + 12 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_VITALITY];
     int64_t find = (int64_t)mf + 5 * (int64_t)st->prestige_alloc[INQ_PRESTIGE_FORTUNE];
-    for (unsigned i = 0; i < INQ_SCHOOL_COUNT; ++i)
-        w->eternal_bonus_resists[i] = resists[i];
-    w->eternal_crucible_buff_mask = st->crucible_active ? st->crucible_buff_mask : 0u;
-    w->eternal_bonus_power = mul_pct_clamp_i32(p, (w->eternal_crucible_buff_mask & 1u) ? 125u : 100u);
-    w->eternal_bonus_armor = mul_pct_clamp_i32(armor, (w->eternal_crucible_buff_mask & 2u) ? 125u : 100u);
-    w->eternal_bonus_hp = mul_pct_clamp_i32(health, 100u);
+    uint32_t buff_mask = st->crucible_active ? st->crucible_buff_mask : 0u;
+    int32_t bonus_power = mul_pct_clamp_i32(p, (buff_mask & 1u) ? 125u : 100u);
+    int32_t bonus_armor = mul_pct_clamp_i32(armor, (buff_mask & 2u) ? 125u : 100u);
+    int32_t bonus_hp = mul_pct_clamp_i32(health, 100u);
+    bool bonus_changed = w->eternal_crucible_buff_mask != buff_mask ||
+        w->eternal_bonus_power != bonus_power || w->eternal_bonus_armor != bonus_armor ||
+        w->eternal_bonus_hp != bonus_hp;
+    for (unsigned i = 0; i < INQ_SCHOOL_COUNT; ++i) {
+        if (w->eternal_bonus_resists[i] != resists[i]) {
+            w->eternal_bonus_resists[i] = resists[i];
+            bonus_changed = true;
+        }
+    }
+    if (bonus_changed) {
+        w->eternal_crucible_buff_mask = buff_mask;
+        w->eternal_bonus_power = bonus_power;
+        w->eternal_bonus_armor = bonus_armor;
+        w->eternal_bonus_hp = bonus_hp;
+    }
     if (w->eternal_applied_hp != 0) st->saved_bonus_hp = 0;
-    if (w->eternal_bonus_hp != 0 || w->eternal_applied_hp != 0) {
+    if (bonus_changed && (w->eternal_bonus_hp != 0 || w->eternal_applied_hp != 0)) {
         int64_t max_hp = (int64_t)w->max_hp + w->eternal_bonus_hp - w->eternal_applied_hp;
         int32_t clamped_max = max_hp < 1 ? 1 : max_hp > INT32_MAX ? INT32_MAX : (int32_t)max_hp;
         int64_t applied = (int64_t)clamped_max - ((int64_t)w->max_hp - w->eternal_applied_hp);
@@ -2113,10 +2148,16 @@ static void sync_world_eternal_bonuses(struct inq_world *w, struct inq_eternal_s
         if (w->hp > w->max_hp) w->hp = w->max_hp;
         w->eternal_applied_hp = applied < 0 ? 0 : applied > INT32_MAX ? INT32_MAX : (int32_t)applied;
     }
-    w->eternal_bonus_mf_pct = find <= 0 ? 0u : (find > UINT32_MAX ? UINT32_MAX : (uint32_t)find);
-    w->eternal_heresy_active = eternal_world_is_heresy(w, st);
-    w->eternal_heresy_mutators = inq_eternal_active_heresy_zone(st->seed, st->rotation_epoch, st->tier, &zone)
-        ? zone.mutator_mask : 0u;
+    uint32_t bonus_mf = find <= 0 ? 0u : (find > UINT32_MAX ? UINT32_MAX : (uint32_t)find);
+    if (w->eternal_bonus_mf_pct != bonus_mf)
+        w->eternal_bonus_mf_pct = bonus_mf;
+    bool has_zone = eternal_cached_heresy_zone(st, &zone);
+    bool heresy = has_zone && ascii_ci_eq(zone.level_name, w->level_name);
+    if (w->eternal_heresy_active != heresy)
+        w->eternal_heresy_active = heresy;
+    uint8_t mutators = has_zone ? zone.mutator_mask : 0u;
+    if (w->eternal_heresy_mutators != mutators)
+        w->eternal_heresy_mutators = mutators;
 }
 
 static bool eternal_is_uber_boss(const struct inq_eternal_state *st, size_t index)

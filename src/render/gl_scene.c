@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "render/gl_scene.h"
+#include "core/core.h"
 
 #if defined(__APPLE__) || defined(_WIN32)
 #include <SDL_opengl.h>
@@ -104,6 +105,7 @@ struct cache_entry {
     size_t bytes;
     int8_t atlas_page;
     uint16_t atlas_x, atlas_y;
+    uint16_t lru_prev, lru_next;
 };
 
 struct atlas_page {
@@ -136,6 +138,13 @@ struct inq_gl_scene {
     SDL_GLContext ctx;
     SDL_Window *window;
     struct target scene_target, lightmap_target, world_target, hud_target;
+    uint64_t hud_cache_hash;
+    int32_t hud_cache_w, hud_cache_h;
+    bool hud_cache_valid;
+    uint64_t world_cache_hash;
+    uint32_t world_cache_cmd_count;
+    int32_t world_cache_w, world_cache_h;
+    bool world_cache_valid, world_cache_split, world_reused;
     GLuint scene_fast_prog, scene_special_prog, light_prog;
     GLuint vbos[SCENE_VBO_RING], white_tex, dynamic_tex;
     GLsizeiptr vbo_cap[SCENE_VBO_RING];
@@ -151,6 +160,7 @@ struct inq_gl_scene {
     uint16_t cache_hash[CACHE_BUCKETS];
     size_t cache_tombs;
     size_t cache_count, cache_bytes;
+    uint16_t lru_head, lru_tail;
     uint64_t cache_clock;
     struct atlas_page atlas[ATLAS_PAGES];
     uint32_t atlas_dim, atlas_max_sprite, atlas_page_limit;
@@ -170,7 +180,8 @@ struct blend_state {
 static const struct blend_state blends[] = {
     [INQ_BLEND_ALPHA]        = {0, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
     [INQ_BLEND_SHADOW_MUL]   = {1, GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE},
-    [INQ_BLEND_PREMUL]       = {3, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    /* Premultiplied 0x62 textures (including zero-alpha additive glow texels) match render.c. */
+    [INQ_BLEND_PREMUL]       = {0, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
     [INQ_BLEND_ADDITIVE]     = {0, GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE},
     [INQ_BLEND_ADD_ONE]      = {0, GL_ONE, GL_ONE, GL_ZERO, GL_ONE},
     [INQ_BLEND_LIGHT_MUL]    = {0, GL_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE},
@@ -234,15 +245,13 @@ static const char scene_special_fs[] =
     "    vec4 t = texture2D(u_tex, v_uv);\n"
     "    if (u_warm) {\n"
     "        float L = clamp(t.r, 0.0, 1.0);\n"
-    "        float Ld = max(pow(L, 0.96), 0.14);\n"
+        "        float Ld = max(0.008899 + L * (1.028947 - 0.038219 * L), 0.14);\n"
     "        float w = smoothstep(0.20, 0.82, L);\n"
     "        vec3 tint = mix(vec3(0.54, 0.70, 1.16), vec3(1.48, 1.08, 0.60), w) * Ld;\n"
     "        tint = tint / (1.0 + 0.18 * max(tint - 0.85, vec3(0.0)));\n"
     "        gl_FragColor = vec4(clamp(tint, 0.0, 1.0), 1.0);\n"
     "    } else if (u_mode == 1) {\n"
     "        gl_FragColor = vec4(t.rgb * v_color.rgb * t.a * v_color.a, 0.0);\n"
-    "    } else if (u_mode == 3) {\n"
-    "        gl_FragColor = vec4(t.rgb * v_color.rgb * v_color.a, t.a * v_color.a);\n"
     "    } else if (u_mode == 4) {\n"
     "        gl_FragColor = vec4(vec3((1.0 - t.a) * v_color.a), 1.0);\n"
     "    } else {\n"
@@ -344,6 +353,13 @@ static bool resize_target(struct gl_api *gl, struct target *target, GLsizei w, G
     return true;
 }
 
+static void hash_hud_command(struct inq_hash64 *hash, const struct inq_draw_cmd *cmd);
+
+bool inq_gl_scene_world_reused(const struct inq_gl_scene *gs)
+{
+    return gs && gs->world_reused;
+}
+
 struct inq_gl_scene *inq_gl_scene_create(void)
 {
     static const uint8_t white[] = {255, 255, 255, 255};
@@ -352,6 +368,7 @@ struct inq_gl_scene *inq_gl_scene_create(void)
 
     struct inq_gl_scene *gs = calloc(1, sizeof *gs);
     if (!gs) return NULL;
+    gs->lru_head = gs->lru_tail = UINT16_MAX;
     gs->active_warm = false;
     gs->ctx = ctx;
     gs->window = SDL_GL_GetCurrentWindow();
@@ -400,6 +417,10 @@ struct inq_gl_scene *inq_gl_scene_create(void)
         gs->special_tex < 0 || gs->special_mode < 0 || gs->u_warm < 0 ||
         gs->light_size < 0 || gs->light_center < 0 || gs->light_radius < 0 ||
         gs->light_peak < 0) goto fail;
+    gl->UseProgram(gs->scene_fast_prog);
+    gl->Uniform1i(gs->fast_tex, 0);
+    gl->UseProgram(gs->scene_special_prog);
+    gl->Uniform1i(gs->special_tex, 0);
 
     gl->GenBuffers(SCENE_VBO_RING, gs->vbos);
     GLsizeiptr init_bytes = (GLsizeiptr)(SCENE_VBO_INIT_VERTS * sizeof(struct vertex));
@@ -449,7 +470,6 @@ static void use_scene_program(struct inq_gl_scene *gs, GLuint prog, int32_t gw, 
     gl->UseProgram(prog);
     gl->Uniform2f(prog == gs->scene_fast_prog ? gs->fast_size : gs->special_size,
                   (float)gw, (float)gh);
-    gl->Uniform1i(prog == gs->scene_fast_prog ? gs->fast_tex : gs->special_tex, 0);
     gs->active_prog = prog;
     if (prog == gs->scene_special_prog) gs->active_mode = -1;
 }
@@ -596,9 +616,45 @@ static void cache_hash_erase(struct inq_gl_scene *gs, uint64_t id)
     }
 }
 
+static void cache_lru_unlink(struct inq_gl_scene *gs, uint16_t index)
+{
+    struct cache_entry *entry = &gs->cache[index];
+    if (entry->lru_prev != UINT16_MAX)
+        gs->cache[entry->lru_prev].lru_next = entry->lru_next;
+    else
+        gs->lru_head = entry->lru_next;
+    if (entry->lru_next != UINT16_MAX)
+        gs->cache[entry->lru_next].lru_prev = entry->lru_prev;
+    else
+        gs->lru_tail = entry->lru_prev;
+    entry->lru_prev = entry->lru_next = UINT16_MAX;
+}
+
+static void cache_lru_append(struct inq_gl_scene *gs, uint16_t index)
+{
+    struct cache_entry *entry = &gs->cache[index];
+    entry->lru_prev = gs->lru_tail;
+    entry->lru_next = UINT16_MAX;
+    if (gs->lru_tail != UINT16_MAX)
+        gs->cache[gs->lru_tail].lru_next = index;
+    else
+        gs->lru_head = index;
+    gs->lru_tail = index;
+}
+
+static void cache_lru_touch(struct inq_gl_scene *gs, uint16_t index)
+{
+    if (gs->lru_tail == index) return;
+    cache_lru_unlink(gs, index);
+    cache_lru_append(gs, index);
+}
+
 static void drop_cache_entry(struct inq_gl_scene *gs, struct batch *batch, size_t index)
 {
-    const struct cache_entry *entry = &gs->cache[index];
+    if (gs->cache_count == 0u || index >= gs->cache_count) return;
+    struct cache_entry *entry = &gs->cache[index];
+    uint16_t removed = (uint16_t)index;
+    cache_lru_unlink(gs, removed);
     if (entry->atlas_page < 0) {
         if (batch_uses_tex(gs, batch, entry->tex)) flush_runs(gs, batch);
         gs->gl.DeleteTextures(1, &entry->tex);
@@ -609,6 +665,14 @@ static void drop_cache_entry(struct inq_gl_scene *gs, struct batch *batch, size_
     if (index != gs->cache_count) {
         gs->cache[index] = gs->cache[gs->cache_count];
         *cache_hash_find(gs, gs->cache[index].id) = (uint16_t)index;
+        if (gs->cache[index].lru_prev != UINT16_MAX)
+            gs->cache[gs->cache[index].lru_prev].lru_next = (uint16_t)index;
+        else
+            gs->lru_head = (uint16_t)index;
+        if (gs->cache[index].lru_next != UINT16_MAX)
+            gs->cache[gs->cache[index].lru_next].lru_prev = (uint16_t)index;
+        else
+            gs->lru_tail = (uint16_t)index;
     }
 }
 
@@ -626,6 +690,8 @@ static bool atlas_alloc_page(struct inq_gl_scene *gs, size_t page_idx)
     }
     gl->BindTexture(GL_TEXTURE_2D, tex);
     texture_params(gl);
+    uint8_t white_tile[4u * 4u * 4u];
+    memset(white_tile, 255, sizeof white_tile);
     gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, gs->atlas_dim, gs->atlas_dim, 0,
                    GL_RGBA, GL_UNSIGNED_BYTE, zero);
     free(zero);
@@ -633,9 +699,10 @@ static bool atlas_alloc_page(struct inq_gl_scene *gs, size_t page_idx)
         gl->DeleteTextures(1, &tex);
         return false;
     }
+    gl->TexSubImage2D(GL_TEXTURE_2D, 0, 1, 1, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, white_tile);
 
     gs->atlas[page_idx] = (struct atlas_page){
-        .tex = tex, .shelf_x = ATLAS_PAD, .shelf_y = ATLAS_PAD, .allocated = true
+        .tex = tex, .shelf_x = 6u, .shelf_y = ATLAS_PAD, .shelf_h = 4u, .allocated = true
     };
     return true;
 }
@@ -688,15 +755,22 @@ static int8_t atlas_place(struct inq_gl_scene *gs, struct batch *batch, uint32_t
         else gs->cache[kept++] = *entry;
     }
     gs->cache_count = kept;
+    gs->lru_head = gs->lru_tail = UINT16_MAX;
+    for (size_t i = 0u; i < kept; ++i) {
+        gs->cache[i].lru_prev = gs->cache[i].lru_next = UINT16_MAX;
+        cache_lru_append(gs, (uint16_t)i);
+    }
     cache_hash_rebuild(gs);
-    page->shelf_x = page->shelf_y = ATLAS_PAD;
-    page->shelf_h = 0u;
+    page->shelf_x = 6u;
+    page->shelf_y = ATLAS_PAD;
+    page->shelf_h = 4u;
     return atlas_try_place(page, gs->atlas_dim, w, h, ox, oy) ? (int8_t)oldest : -1;
 }
 
 static struct tex_ref cache_touch(struct inq_gl_scene *gs, struct cache_entry *entry)
 {
     entry->used = ++gs->cache_clock;
+    cache_lru_touch(gs, (uint16_t)(entry - gs->cache));
     if (entry->atlas_page < 0)
         return (struct tex_ref){entry->tex, entry->w, entry->h, 0u, 0u};
 
@@ -752,9 +826,11 @@ static struct tex_ref sprite_texture(struct inq_gl_scene *gs, struct batch *batc
             gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0,
                            GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         }
-        if (gl->GetError() != GL_NO_ERROR) {
-            gs->dynamic_w = gs->dynamic_h = 0u;
-            return invalid;
+        if (gs->dynamic_w != w || gs->dynamic_h != h) {
+            if (gl->GetError() != GL_NO_ERROR) {
+                gs->dynamic_w = gs->dynamic_h = 0u;
+                return invalid;
+            }
         }
         gs->dynamic_w = w;
         gs->dynamic_h = h;
@@ -768,11 +844,8 @@ static struct tex_ref sprite_texture(struct inq_gl_scene *gs, struct batch *batc
     if (page_idx == -2) return invalid;
 
     while (gs->cache_bytes + bytes > CACHE_BYTES || gs->cache_count >= CACHE_ENTRIES) {
-        size_t oldest = 0u;
-        for (size_t i = 1u; i < gs->cache_count; ++i) {
-            if (gs->cache[i].used < gs->cache[oldest].used) oldest = i;
-        }
-        drop_cache_entry(gs, batch, oldest);
+        if (gs->cache_count == 0u || gs->lru_head == UINT16_MAX) break;
+        drop_cache_entry(gs, batch, gs->lru_head);
     }
     GLuint tex = 0;
     if (page_idx >= 0) {
@@ -780,7 +853,6 @@ static struct tex_ref sprite_texture(struct inq_gl_scene *gs, struct batch *batc
         gl->BindTexture(GL_TEXTURE_2D, tex);
         gl->TexSubImage2D(GL_TEXTURE_2D, 0, (GLint)ox, (GLint)oy, (GLsizei)w, (GLsizei)h,
                           GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        if (gl->GetError() != GL_NO_ERROR) return invalid;
     } else {
         gl->GenTextures(1, &tex);
         if (!tex) return invalid;
@@ -796,8 +868,10 @@ static struct tex_ref sprite_texture(struct inq_gl_scene *gs, struct batch *batc
     struct cache_entry *entry = &gs->cache[gs->cache_count];
     *entry = (struct cache_entry){
         .id = sprite->cache_id, .tex = tex, .w = w, .h = h, .bytes = bytes,
-        .atlas_page = page_idx, .atlas_x = ox, .atlas_y = oy
+        .atlas_page = page_idx, .atlas_x = ox, .atlas_y = oy,
+        .lru_prev = UINT16_MAX, .lru_next = UINT16_MAX
     };
+    cache_lru_append(gs, (uint16_t)gs->cache_count);
     cache_hash_insert(gs, entry->id, (uint16_t)gs->cache_count);
     ++gs->cache_count;
     gs->cache_bytes += bytes;
@@ -814,7 +888,6 @@ size_t inq_gl_scene_preupload_sprites(struct inq_gl_scene *gs,
     if (switched && SDL_GL_MakeCurrent(gs->window, gs->ctx) != 0) return 0u;
 
     gs->gl.ActiveTexture(GL_TEXTURE0);
-    gs->gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
     struct batch empty_batch = {0};
     size_t uploaded = 0u;
     for (size_t i = 0u; i < count; ++i) {
@@ -853,17 +926,17 @@ static void write_quad(struct vertex *dst, const struct vertex corners[4])
 
 static void emit_quad(struct inq_gl_scene *gs, struct batch *batch, GLuint tex,
                       enum inq_blend_mode blend, const struct inq_rect_i32 *clip,
-                      const struct vertex corners[4])
+                      bool warm_tint, const struct vertex corners[4])
 {
     if (batch->vert_count + 6u > FRAME_VERTS || batch->run_count == FRAME_RUNS)
         flush_runs(gs, batch);
 
     struct draw_run *run = batch->run_count ? &gs->runs[batch->run_count - 1u] : NULL;
-    if (!run || run->warm_tint != false || run->tex != tex || run->blend != blend || run->has_clip != (clip != NULL) ||
+    if (!run || run->warm_tint != warm_tint || run->tex != tex || run->blend != blend || run->has_clip != (clip != NULL) ||
         (clip && !same_rect(&run->clip, clip))) {
         run = &gs->runs[batch->run_count++];
         *run = (struct draw_run){
-            .tex = tex, .blend = blend, .has_clip = clip != NULL, .warm_tint = false, .first = batch->vert_count
+            .tex = tex, .blend = blend, .has_clip = clip != NULL, .warm_tint = warm_tint, .first = batch->vert_count
         };
         if (clip) run->clip = *clip;
     }
@@ -886,7 +959,13 @@ static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
     GLuint tex = gs->white_tex;
     switch (cmd->kind) {
     case INQ_DRAW_RECT:
-        rect_corners(corners, cmd->dst, 0.0f, 0.0f, 1.0f, 1.0f, cmd->color);
+        if (gs->atlas[0].allocated) {
+            tex = gs->atlas[0].tex;
+            float uv = 2.5f / (float)gs->atlas_dim;
+            rect_corners(corners, cmd->dst, uv, uv, uv, uv, cmd->color);
+        } else {
+            rect_corners(corners, cmd->dst, 0.0f, 0.0f, 1.0f, 1.0f, cmd->color);
+        }
         for (size_t i = 0u; i < 4u; ++i) { corners[i].x += cmd->sub_x; corners[i].y += cmd->sub_y; }
         break;
     case INQ_DRAW_SPRITE: {
@@ -936,7 +1015,15 @@ static bool emit_command(struct inq_gl_scene *gs, struct batch *batch,
     default:
         return false;
     }
-    emit_quad(gs, batch, tex, cmd->blend, cmd->has_clip ? &clip : NULL, corners);
+    if (cmd->blend == INQ_BLEND_PREMUL) {
+        /* Textures are already premultiplied; scale only vertex tint RGB, matching render.c's div255_round. */
+        for (size_t i = 0u; i < 4u; ++i) {
+            corners[i].r = (uint8_t)(((uint16_t)corners[i].r * corners[i].a + 127u) / 255u);
+            corners[i].g = (uint8_t)(((uint16_t)corners[i].g * corners[i].a + 127u) / 255u);
+            corners[i].b = (uint8_t)(((uint16_t)corners[i].b * corners[i].a + 127u) / 255u);
+        }
+    }
+    emit_quad(gs, batch, tex, cmd->blend, cmd->has_clip ? &clip : NULL, false, corners);
     return true;
 }
 
@@ -950,7 +1037,7 @@ static bool cmd_index_leq(const struct inq_scene *s, uint16_t ia, uint16_t ib)
     return ia <= ib;
 }
 
-static void build_sorted_order(const struct inq_scene *s, uint16_t *order)
+static void build_sorted_order(const struct inq_scene *s, uint16_t *order, uint32_t layer_off[5])
 {
     uint16_t tmp[INQ_SCENE_MAX_CMDS];
     uint32_t count[4] = {0}, offset[5] = {0}, next[4];
@@ -961,6 +1048,7 @@ static void build_sorted_order(const struct inq_scene *s, uint16_t *order)
         offset[b + 1] = offset[b] + count[b];
         next[b] = offset[b];
     }
+    memcpy(layer_off, offset, sizeof offset);
     for (uint32_t i = 0; i < s->count; ++i) {
         uint32_t b = s->cmds[i].layer < 3u ? s->cmds[i].layer : 3u;
         if (next[b] > offset[b] && !cmd_index_leq(s, order[next[b] - 1], (uint16_t)i))
@@ -1027,9 +1115,7 @@ static void apply_lightmap(struct inq_gl_scene *gs, struct batch *batch, int32_t
     struct vertex corners[4];
     rect_corners(corners, (struct inq_rect_i32){0, 0, (uint32_t)gw, (uint32_t)gh},
                  0.0f, 0.0f, 1.0f, 1.0f, (struct inq_rgba8){255, 255, 255, 255});
-    if (warm_tint) flush_runs(gs, batch);
-    emit_quad(gs, batch, gs->lightmap_target.tex, INQ_BLEND_MODULATE, NULL, corners);
-    if (batch->run_count > 0u) gs->runs[batch->run_count - 1u].warm_tint = warm_tint;
+    emit_quad(gs, batch, gs->lightmap_target.tex, INQ_BLEND_MODULATE, NULL, warm_tint, corners);
 }
 
 bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
@@ -1047,11 +1133,44 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
 
     struct gl_api *gl = &gs->gl;
     bool ok = false;
+    gs->world_reused = false;
     gl->ActiveTexture(GL_TEXTURE0);
+    bool scene_resized = gs->scene_target.w != gw || gs->scene_target.h != gh;
+    if (scene_resized) gs->world_cache_valid = false;
     if (!resize_target(gl, &gs->scene_target, gw, gh)) goto restore;
 
     uint16_t order[INQ_SCENE_MAX_CMDS];
-    build_sorted_order(scene, order);
+    uint32_t layer_off[5];
+    build_sorted_order(scene, order, layer_off);
+    struct inq_hash64 world_hash_state;
+    inq_hash64_init(&world_hash_state);
+    bool can_cache = true;
+    for (uint32_t i = layer_off[0]; i < layer_off[4]; ++i) {
+        const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+        if ((cmd->kind == INQ_DRAW_SPRITE || cmd->kind == INQ_DRAW_QUAD) && cmd->sprite.cache_id == 0u)
+            can_cache = false;
+        hash_hud_command(&world_hash_state, cmd);
+    }
+    inq_hash64_bytes(&world_hash_state, &scene->clear_color, sizeof scene->clear_color);
+    inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->use_lightmap);
+    inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->player_light_x);
+    inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->player_light_y);
+    inq_hash64_u32_le(&world_hash_state, scene->player_light_radius);
+    inq_hash64_u32_le(&world_hash_state, scene->player_light_peak);
+    inq_hash64_u32_le(&world_hash_state, scene->lightmap_ambient);
+    inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->lightmap_warm_tint);
+    inq_hash64_u32_le(&world_hash_state, 0u);
+    inq_hash64_bytes(&world_hash_state, &scene->world_subpan_x, sizeof scene->world_subpan_x);
+    inq_hash64_bytes(&world_hash_state, &scene->world_subpan_y, sizeof scene->world_subpan_y);
+    uint64_t world_hash = inq_hash64_finish(&world_hash_state);
+    if (can_cache && gs->world_cache_valid && !gs->world_cache_split &&
+        world_hash == gs->world_cache_hash &&
+        gw == gs->world_cache_w && gh == gs->world_cache_h) {
+        gs->world_reused = true;
+        ok = true;
+        goto cleanup;
+    }
+    gs->world_cache_valid = false;
     struct batch batch = {0};
     gs->cur_gw = gw;
     gs->cur_gh = gh;
@@ -1060,10 +1179,7 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
     gl->EnableVertexAttribArray(0);
     gl->EnableVertexAttribArray(1);
     gl->EnableVertexAttribArray(2);
-    gl->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
     gl->Viewport(0, 0, gw, gh);
-    gl->ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    gl->BlendEquation(GL_FUNC_ADD);
     gl->Enable(GL_BLEND);
     gl->Disable(GL_SCISSOR_TEST);
 
@@ -1076,7 +1192,7 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
         draw_player_light(gs, scene, gw, gh);
         gs->active_prog = 0;
         gs->active_mode = -1;
-        for (uint32_t i = 0u; i < scene->count; ++i) {
+        for (uint32_t i = layer_off[0]; i < layer_off[4]; ++i) {
             const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
             if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD &&
                 !emit_command(gs, &batch, cmd, gw, gh)) goto cleanup;
@@ -1093,7 +1209,7 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
     gs->active_mode = -1;
 
     bool lightmap_applied = false;
-    for (uint32_t i = 0u; i < scene->count; ++i) {
+    for (uint32_t i = layer_off[0]; i < layer_off[4]; ++i) {
         const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
         if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD) continue;
         if (scene->use_lightmap && !lightmap_applied && cmd->layer >= 2u) {
@@ -1105,10 +1221,15 @@ bool inq_gl_scene_render(struct inq_gl_scene *gs, const struct inq_scene *scene,
     if (scene->use_lightmap && !lightmap_applied)
         apply_lightmap(gs, &batch, gw, gh, scene->lightmap_warm_tint);
     flush_runs(gs, &batch);
+    gs->world_cache_valid = can_cache;
+    gs->world_cache_split = false;
+    gs->world_cache_hash = world_hash;
+    gs->world_cache_w = gw;
+    gs->world_cache_h = gh;
     ok = true;
-    if (gl->GetError() != GL_NO_ERROR) ok = false;
 
 cleanup:
+    if (!ok) gs->world_cache_valid = false;
     gl->Disable(GL_SCISSOR_TEST);
     gl->Disable(GL_BLEND);
     gl->DisableVertexAttribArray(2);
@@ -1126,6 +1247,41 @@ restore:
 static bool is_world(const struct inq_draw_cmd *cmd)
 {
     return cmd->layer < 2u || (cmd->layer == 2u && cmd->y_sort_key <= 0);
+}
+
+static void hash_hud_rect(struct inq_hash64 *hash, struct inq_rect_i32 rect)
+{
+    inq_hash64_u32_le(hash, (uint32_t)rect.x);
+    inq_hash64_u32_le(hash, (uint32_t)rect.y);
+    inq_hash64_u32_le(hash, rect.w);
+    inq_hash64_u32_le(hash, rect.h);
+}
+
+static void hash_hud_command(struct inq_hash64 *hash, const struct inq_draw_cmd *cmd)
+{
+    inq_hash64_u32_le(hash, (uint32_t)cmd->kind);
+    inq_hash64_u32_le(hash, cmd->layer);
+    inq_hash64_u32_le(hash, (uint32_t)cmd->y_sort_key);
+    inq_hash64_u32_le(hash, (uint32_t)cmd->blend);
+    inq_hash64_u32_le(hash, (uint32_t)cmd->flip_x);
+    hash_hud_rect(hash, cmd->dst);
+    hash_hud_rect(hash, cmd->src);
+    inq_hash64_bytes(hash, &cmd->color, sizeof cmd->color);
+    inq_hash64_u32_le(hash, (uint32_t)cmd->has_clip);
+    hash_hud_rect(hash, cmd->clip);
+    inq_hash64_bytes(hash, &cmd->sub_x, sizeof cmd->sub_x);
+    inq_hash64_bytes(hash, &cmd->sub_y, sizeof cmd->sub_y);
+    if (cmd->kind == INQ_DRAW_SPRITE || cmd->kind == INQ_DRAW_QUAD) {
+        inq_hash64_u64_le(hash, cmd->sprite.cache_id);
+        inq_hash64_u32_le(hash, cmd->sprite.w);
+        inq_hash64_u32_le(hash, cmd->sprite.h);
+    }
+    if (cmd->kind == INQ_DRAW_QUAD) {
+        for (size_t i = 0; i < 8u; ++i)
+            inq_hash64_u32_le(hash, (uint32_t)cmd->quad[i]);
+        for (size_t i = 0; i < 4u; ++i)
+            inq_hash64_bytes(hash, &cmd->corner_color[i], sizeof cmd->corner_color[i]);
+    }
 }
 
 static bool emit_world_command(struct inq_gl_scene *gs, struct batch *batch,
@@ -1150,8 +1306,10 @@ bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq
 {
     if (!gs || !scene || !out_world_tex || !out_world_w || !out_world_h ||
         !out_hud_tex || !out_has_hud) return false;
+    gs->world_reused = false;
     bool use_subpan = allow_subpan && scene->world_subpan_active;
     if (!use_subpan && scene->gfx_biome == INQ_BIOME_NONE) {
+        gs->hud_cache_valid = false;
         if (!inq_gl_scene_render(gs, scene, gw, gh, out_world_tex)) return false;
         *out_world_w = gw; *out_world_h = gh; *out_hud_tex = 0; *out_has_hud = false;
         return true;
@@ -1164,6 +1322,7 @@ bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq
     for (uint32_t i = 0; i < scene->count; ++i)
         if (!is_world(&scene->cmds[i]) && scene->cmds[i].blend != INQ_BLEND_LIGHTMAP_ADD)
             has_hud = true;
+    if (!has_hud) gs->hud_cache_valid = false;
     SDL_GLContext previous_ctx = SDL_GL_GetCurrentContext();
     SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
     bool switched = previous_ctx != gs->ctx || previous_window != gs->window;
@@ -1171,59 +1330,124 @@ bool inq_gl_scene_render_world_and_hud(struct inq_gl_scene *gs, const struct inq
     ++gs->frame_seq;
     struct gl_api *gl = &gs->gl;
     gl->ActiveTexture(GL_TEXTURE0);
+    bool hud_resized = gs->hud_target.w != gw || gs->hud_target.h != gh;
+    if (has_hud && hud_resized) gs->hud_cache_valid = false;
+    bool world_resized = gs->world_target.w != ww || gs->world_target.h != wh ||
+                         (scene->use_lightmap &&
+                          (gs->lightmap_target.w != ww || gs->lightmap_target.h != wh));
+    if (world_resized) gs->world_cache_valid = false;
     if (!resize_target(gl, &gs->world_target, ww, wh) ||
         (has_hud && !resize_target(gl, &gs->hud_target, gw, gh)) ||
         (scene->use_lightmap && !resize_target(gl, &gs->lightmap_target, ww, wh))) goto restore_split;
     uint16_t order[INQ_SCENE_MAX_CMDS];
-    build_sorted_order(scene, order);
+    uint32_t layer_off[5];
+    build_sorted_order(scene, order, layer_off);
+    struct inq_hash64 hash;
+    inq_hash64_init(&hash);
+    bool world_cacheable = true;
+    uint32_t world_cmd_count = layer_off[3] - layer_off[0];
+    uint64_t world_hash = 0;
+    if (world_cmd_count != gs->world_cache_cmd_count || world_cacheable) {
+        struct inq_hash64 world_hash_state;
+        inq_hash64_init(&world_hash_state);
+        for (uint32_t i = layer_off[0]; i < layer_off[4]; ++i) {
+            const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+            if (!is_world(cmd) && cmd->blend != INQ_BLEND_LIGHTMAP_ADD) continue;
+            if ((cmd->kind == INQ_DRAW_SPRITE || cmd->kind == INQ_DRAW_QUAD) && cmd->sprite.cache_id == 0u)
+                world_cacheable = false;
+            hash_hud_command(&world_hash_state, cmd);
+        }
+        inq_hash64_bytes(&world_hash_state, &scene->clear_color, sizeof scene->clear_color);
+        inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->use_lightmap);
+        inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->player_light_x);
+        inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->player_light_y);
+        inq_hash64_u32_le(&world_hash_state, scene->player_light_radius);
+        inq_hash64_u32_le(&world_hash_state, scene->player_light_peak);
+        inq_hash64_u32_le(&world_hash_state, scene->lightmap_ambient);
+        inq_hash64_u32_le(&world_hash_state, (uint32_t)scene->lightmap_warm_tint);
+        inq_hash64_u32_le(&world_hash_state, (uint32_t)pad);
+        inq_hash64_bytes(&world_hash_state, &scene->world_subpan_x, sizeof scene->world_subpan_x);
+        inq_hash64_bytes(&world_hash_state, &scene->world_subpan_y, sizeof scene->world_subpan_y);
+        world_hash = inq_hash64_finish(&world_hash_state);
+    }
+    bool world_matches = world_cacheable && gs->world_cache_valid && gs->world_cache_split &&
+                         gs->world_cache_hash == world_hash &&
+                         gs->world_cache_w == ww && gs->world_cache_h == wh;
+    gs->world_reused = world_matches;
+    bool hud_cacheable = true;
+    if (has_hud) {
+        for (uint32_t i = layer_off[0]; i < layer_off[4]; ++i) {
+            const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
+            if (is_world(cmd) || cmd->blend == INQ_BLEND_LIGHTMAP_ADD) continue;
+            if ((cmd->kind == INQ_DRAW_SPRITE || cmd->kind == INQ_DRAW_QUAD) &&
+                cmd->sprite.cache_id == 0u) hud_cacheable = false;
+            hash_hud_command(&hash, cmd);
+        }
+    }
+    uint64_t hud_hash = inq_hash64_finish(&hash);
     struct batch batch = {0};
     gs->cur_gw = ww; gs->cur_gh = wh; gs->active_prog = 0; gs->active_mode = -1;
     gl->EnableVertexAttribArray(0); gl->EnableVertexAttribArray(1); gl->EnableVertexAttribArray(2);
-    gl->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    gl->Viewport(0, 0, ww, wh); gl->ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    gl->BlendEquation(GL_FUNC_ADD); gl->Enable(GL_BLEND); gl->Disable(GL_SCISSOR_TEST);
-    if (scene->use_lightmap) {
+    gl->Viewport(0, 0, ww, wh); gl->Enable(GL_BLEND); gl->Disable(GL_SCISSOR_TEST);
+    if (!world_matches) gs->world_cache_valid = false;
+    if (!world_matches && scene->use_lightmap) {
         gl->BindFramebuffer(GL_FRAMEBUFFER, gs->lightmap_target.fbo);
         float ambient = scene->lightmap_ambient / 255.0f;
         gl->ClearColor(ambient, ambient, ambient, 1.0f); gl->Clear(GL_COLOR_BUFFER_BIT);
         draw_player_light_offset(gs, scene, ww, wh, pad, pad);
         gs->active_prog = 0; gs->active_mode = -1;
-        for (uint32_t i = 0; i < scene->count; ++i) {
+        for (uint32_t i = layer_off[0]; i < layer_off[4]; ++i) {
             const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
             if (cmd->blend == INQ_BLEND_LIGHTMAP_ADD &&
                 !emit_world_command(gs, &batch, cmd, ww, wh, pad)) goto cleanup_split;
         }
         flush_runs(gs, &batch);
     }
+    if (!world_matches) {
     gl->BindFramebuffer(GL_FRAMEBUFFER, gs->world_target.fbo); gl->Disable(GL_SCISSOR_TEST);
     struct inq_rgba8 clear = scene->clear_color;
     gl->ClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, clear.a / 255.0f);
     gl->Clear(GL_COLOR_BUFFER_BIT); gs->active_prog = 0; gs->active_mode = -1;
-    for (uint32_t i = 0; i < scene->count; ++i) {
+    for (uint32_t i = layer_off[0]; i < layer_off[2]; ++i) {
         const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
         if (cmd->layer < 2u && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
             !emit_world_command(gs, &batch, cmd, ww, wh, pad)) goto cleanup_split;
     }
     if (scene->use_lightmap) apply_lightmap(gs, &batch, ww, wh, scene->lightmap_warm_tint);
-    for (uint32_t i = 0u; i < scene->count; ++i) {
+    for (uint32_t i = layer_off[2]; i < layer_off[3]; ++i) {
         const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
         if (cmd->layer == 2u && is_world(cmd) && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
             !emit_world_command(gs, &batch, cmd, ww, wh, pad)) goto cleanup_split;
     }
     flush_runs(gs, &batch);
-    if (has_hud) {
+    gs->world_cache_valid = world_cacheable;
+    gs->world_cache_split = true;
+    gs->world_cache_hash = world_hash;
+    gs->world_cache_cmd_count = world_cmd_count;
+    gs->world_cache_w = ww;
+    gs->world_cache_h = wh;
+    }
+    if (has_hud && !(hud_cacheable && !hud_resized && gs->hud_cache_valid &&
+                     gs->hud_cache_w == gw && gs->hud_cache_h == gh &&
+                     gs->hud_cache_hash == hud_hash)) {
+        gs->hud_cache_valid = false;
         gl->BindFramebuffer(GL_FRAMEBUFFER, gs->hud_target.fbo); gl->Disable(GL_SCISSOR_TEST);
         gl->Viewport(0, 0, gw, gh); gl->ClearColor(0, 0, 0, 0); gl->Clear(GL_COLOR_BUFFER_BIT);
         gs->cur_gw = gw; gs->cur_gh = gh; gs->active_prog = 0; gs->active_mode = -1;
-        for (uint32_t i = 0; i < scene->count; ++i) {
+        for (uint32_t i = layer_off[0]; i < layer_off[4]; ++i) {
             const struct inq_draw_cmd *cmd = &scene->cmds[order[i]];
             if (!is_world(cmd) && cmd->blend != INQ_BLEND_LIGHTMAP_ADD &&
                 !emit_command(gs, &batch, cmd, gw, gh)) goto cleanup_split;
         }
         flush_runs(gs, &batch);
+        gs->hud_cache_valid = hud_cacheable;
+        gs->hud_cache_hash = hud_hash;
+        gs->hud_cache_w = gw;
+        gs->hud_cache_h = gh;
     }
-    ok = gl->GetError() == GL_NO_ERROR;
+    ok = true;
 cleanup_split:
+    if (!ok) { gs->hud_cache_valid = false; gs->world_cache_valid = false; }
     gl->Disable(GL_SCISSOR_TEST); gl->Disable(GL_BLEND);
     gl->DisableVertexAttribArray(2); gl->DisableVertexAttribArray(1); gl->DisableVertexAttribArray(0);
 restore_split:

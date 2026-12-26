@@ -80,10 +80,15 @@ static void xbr_luma_band(int32_t by0, int32_t by1, void *opaque)
     size_t width = job->width, pitch = job->pitch;
     for (size_t y = (size_t)by0; y < (size_t)by1; ++y) {
         const uint8_t *row = src + 4 * width * clamp_index((int64_t)y - 2, h);
-        for (size_t x = 0; x < pitch; ++x) {
-            const uint8_t *rgba = row + 4 * clamp_index((int64_t)x - 2, w);
-            luma[y * pitch + x] = (0.2126f * rgba[0] + 0.7152f * rgba[1] +
+        float *out = luma + y * pitch;
+        for (int32_t x = 0; x < w; ++x) {
+            const uint8_t *rgba = row + 4u * (size_t)x;
+            out[(size_t)x + 2u] = (0.2126f * rgba[0] + 0.7152f * rgba[1] +
                                    0.0722f * rgba[2]) / 255;
+        }
+        for (size_t x = 0u; x < 2u; ++x) {
+            out[x] = out[2u];
+            out[(size_t)w + 2u + x] = out[(size_t)w + 1u];
         }
     }
 }
@@ -105,10 +110,20 @@ static void xbr_scale_band(int32_t by0, int32_t by1, void *opaque)
             const float *p = luma + (y + 2) * pitch + x + 2;
             const uint8_t *center = src + 4 * (y * width + x);
             uint8_t *out = dst + y * scale * stride + x * scale * 4;
+            if (factor == 2) {
+                uint32_t pixel;
+                memcpy(&pixel, center, sizeof pixel);
+                memcpy(out, &pixel, 4u);
+                memcpy(out + 4u, &pixel, 4u);
+                memcpy(out + stride, &pixel, 4u);
+                memcpy(out + stride + 4u, &pixel, 4u);
+                /* Edge pixels can still be replaced below by the xBR rules. */
+            }
             const float e = p[0], r = p[1], l = p[-1];
             const float u = p[-(ptrdiff_t)pitch], d = p[pitch];
             if ((e == r || e == d) && (e == u || e == r) &&
                 (e == l || e == u) && (e == d || e == l)) {
+                if (factor == 2) continue;
                 for (int row = 0; row < factor; ++row)
                     for (int col = 0; col < factor; ++col)
                         memcpy(out + (size_t)row * stride + 4 * col, center, 4);
@@ -141,7 +156,13 @@ static void xbr_scale_band(int32_t by0, int32_t by1, void *opaque)
                 const uint8_t *color = center;
                 if (first >= 0)
                     color = colors[distances[first] <= distances[last] ? last : first];
-                memcpy(out + (size_t)(n / factor) * stride + 4 * (n % factor), color, 4);
+                if (factor == 2) {
+                    uint32_t pixel;
+                    memcpy(&pixel, color, sizeof pixel);
+                    memcpy(out + (size_t)(n / 2) * stride + 4u * (size_t)(n % 2), &pixel, 4u);
+                } else {
+                    memcpy(out + (size_t)(n / factor) * stride + 4 * (n % factor), color, 4);
+                }
             }
         }
     }

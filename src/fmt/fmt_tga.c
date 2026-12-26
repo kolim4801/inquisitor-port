@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const uint8_t lut5to8[32] = {
+    0, 8, 16, 25, 33, 41, 49, 58, 66, 74, 82, 90, 99, 107, 115, 123,
+    132, 140, 148, 156, 165, 173, 181, 189, 197, 206, 214, 222, 230, 239, 247, 255
+};
+
 const char *inq_fmt_err_str(enum inq_fmt_err err)
 {
     switch (err) {
@@ -54,9 +59,9 @@ static void write_pixel(uint8_t *dst, const uint8_t *src, size_t bypp)
 {
     if (bypp == 2u) {
         unsigned value = inq_u16le(src);
-        dst[0] = (((value >> 10) & 31u) * 255u + 15u) / 31u;
-        dst[1] = (((value >> 5) & 31u) * 255u + 15u) / 31u;
-        dst[2] = ((value & 31u) * 255u + 15u) / 31u;
+        dst[0] = lut5to8[(value >> 10) & 31u];
+        dst[1] = lut5to8[(value >> 5) & 31u];
+        dst[2] = lut5to8[value & 31u];
         dst[3] = (value & 0x8000u) ? 255u : 0u;
     } else {
         dst[0] = src[2];
@@ -77,6 +82,7 @@ enum inq_fmt_err inq_tga_decode_into(const uint8_t *buf, size_t len, uint8_t *ds
     if (!inq_mul_size(npx, 4u, &req) || req > dst_cap) return INQ_FMT_ERR_OVERFLOW;
     size_t off = 18u + (size_t)buf[0], bypp = tmp.bpp / 8u;
     bool right_to_left = (buf[17] & 0x10u) != 0;
+    size_t row = 0u, col = 0u;
     for (size_t got = 0; got < npx;) {
         size_t run = npx - got;
         bool repeat = false;
@@ -90,11 +96,11 @@ enum inq_fmt_err inq_tga_decode_into(const uint8_t *buf, size_t len, uint8_t *ds
         size_t payload = (repeat ? 1u : run) * bypp;
         if (payload > len - off) return INQ_FMT_ERR_TRUNCATED;
         for (size_t i = 0; i < run; ++i, ++got) {
-            size_t row = got / tmp.w, col = got % tmp.w;
-            if (!tmp.top_down) row = tmp.h - 1u - row;
-            if (right_to_left) col = tmp.w - 1u - col;
-            write_pixel(dst_rgba + (row * tmp.w + col) * 4u,
+            size_t dst_row = tmp.top_down ? row : tmp.h - 1u - row;
+            size_t dst_col = right_to_left ? tmp.w - 1u - col : col;
+            write_pixel(dst_rgba + (dst_row * tmp.w + dst_col) * 4u,
                         buf + off + (repeat ? 0u : i * bypp), bypp);
+            if (++col == tmp.w) { col = 0u; ++row; }
         }
         off += payload;
     }

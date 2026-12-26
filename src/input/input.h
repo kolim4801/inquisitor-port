@@ -16,6 +16,7 @@ unsigned int inq_input_api_version(void);
 
 #define INQ_INPUT_QUEUE_CAP 256u
 #define INQ_MOD_SHIFT 1u
+#define INQ_MOD_CTRL 2u
 #define INQ_MAX_TOUCH_FINGERS 8u
 #define INQ_TOUCH_DRAG_PX 12
 #define INQ_MOUSE_DRAG_PX 8
@@ -76,7 +77,8 @@ enum inq_cmd_kind {
     INQ_CMD_SKILL_STRIKE,
     INQ_CMD_MENU_ACTION,
     INQ_CMD_WEAPON_SET_CYCLE,
-    INQ_CMD_QUICK_BELT
+    INQ_CMD_QUICK_BELT,
+    INQ_CMD_CENTER_CAMERA
 };
 
 /** Tick-stamped logical command consumed by sim and UI. */
@@ -127,7 +129,8 @@ enum inq_key_code {
     INQ_KEY_V,
     INQ_KEY_Q,
     INQ_KEY_W, INQ_KEY_K,
-    INQ_KEY_U, INQ_KEY_F1, INQ_KEY_F2, INQ_KEY_F3, INQ_KEY_F4
+    INQ_KEY_U, INQ_KEY_F1, INQ_KEY_F2, INQ_KEY_F3, INQ_KEY_F4,
+    INQ_KEY_S, INQ_KEY_HOME, INQ_KEY_F6, INQ_KEY_PAGEUP, INQ_KEY_PAGEDOWN
 };
 
 enum inq_mouse_button {
@@ -215,6 +218,8 @@ struct inq_input_router {
     bool pad_move_dir_nonzero;
     int32_t cursor_x;
     int32_t cursor_y;
+    float pad_cursor_rem_x;
+    float pad_cursor_rem_y;
     int16_t pad_deadzone;
     uint32_t active_hotbar_slot;
     bool left_down;
@@ -231,6 +236,8 @@ struct inq_input_router {
     int16_t pad_ly;
     int16_t pad_emitted_lx;
     int16_t pad_emitted_ly;
+    int16_t pad_raw_rx;
+    int16_t pad_raw_ry;
     int16_t pad_rx;
     int16_t pad_ry;
     int8_t pad_ui_nav_x;
@@ -247,6 +254,7 @@ struct inq_input_router {
     uint64_t dropped_cmd_count;
     bool pad_repeat_armed;
     uint64_t next_pad_update_ms;
+    uint64_t next_drag_update_ms;
 };
 
 /** Initialize router state for logical_w x logical_h (defaults 800x600 if 0). */

@@ -29,6 +29,8 @@ struct inq_mps {
     size_t poly_count;
     struct inq_mps_vert *verts;
     size_t vert_count;
+    uint32_t *cell_off, *cell_polys;
+    int32_t grid_min_x, grid_min_y, grid_cell_w, grid_cell_h;
 };
 
 /* Parse a complete MPSC buffer into an owned mesh. */

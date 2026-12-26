@@ -33,15 +33,37 @@ enum inq_ai_spell_role inq_ai_classify_spell(uint32_t spell_id)
     }
 }
 
-int32_t inq_ai_pick_spell(uint64_t flags_lo, uint16_t flags_hi, enum inq_ai_spell_role role)
+static int32_t pick_spell_rotated(uint64_t flags_lo, uint16_t flags_hi,
+                                  enum inq_ai_spell_role role, uint64_t rotation)
 {
+    if ((flags_lo | flags_hi) == 0u)
+        return -1;
+    uint32_t count = 0u;
     for (uint32_t id = 0u; id < 70u; ++id) {
         bool enabled = id < 64u ? ((flags_lo >> id) & UINT64_C(1))
                                 : ((flags_hi >> (id - 64u)) & 1u);
         if (enabled && inq_ai_classify_spell(id) == role)
+            ++count;
+    }
+    if (count == 0u)
+        return -1;
+
+    uint32_t selected = (uint32_t)(rotation % count);
+    for (uint32_t id = 0u; id < 70u; ++id) {
+        bool enabled = id < 64u ? ((flags_lo >> id) & UINT64_C(1))
+                                : ((flags_hi >> (id - 64u)) & 1u);
+        if (!enabled || inq_ai_classify_spell(id) != role)
+            continue;
+        if (selected == 0u)
             return (int32_t)id;
+        --selected;
     }
     return -1;
+}
+
+int32_t inq_ai_pick_spell(uint64_t flags_lo, uint16_t flags_hi, enum inq_ai_spell_role role)
+{
+    return pick_spell_rotated(flags_lo, flags_hi, role, 0u);
 }
 
 int32_t inq_ai_scaled_speed(int32_t base_speed, uint16_t vis_speed_pct, bool slowed)
@@ -80,7 +102,8 @@ bool inq_ai_should_call_help(uint32_t ai_flags, bool already_alerted)
 
 static int32_t pick_npc_spell(const struct inq_ai_npc_view *view, enum inq_ai_spell_role role)
 {
-    return inq_ai_pick_spell(view->spell_flags_lo, view->spell_flags_hi, role);
+    return pick_spell_rotated(view->spell_flags_lo, view->spell_flags_hi, role,
+                              (uint64_t)(uint32_t)view->hp ^ (uint64_t)view->target_dist_sq);
 }
 
 struct inq_ai_decision inq_ai_decide(const struct inq_ai_npc_view *view)

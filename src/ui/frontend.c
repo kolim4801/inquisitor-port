@@ -776,6 +776,8 @@ void inq_frontend_open(struct inq_frontend *fe, enum inq_fe_screen screen,
 {
     if (!fe)
         return;
+    if (screen == INQ_FE_NONE && fe->img_cache)
+        inq_img_cache_clear(fe->img_cache);
     fe->screen = screen;
     fe->has_active_world = has_active_world;
     if (!has_active_world || screen == INQ_FE_NONE)
@@ -1774,6 +1776,11 @@ static void activate_options_sub_ctrl(struct inq_frontend *fe, int32_t ctrl,
             fe->opt_draft.curved_screen = defs.curved_screen;
             fe->opt_draft.stretch_fill = defs.stretch_fill;
             fe->opt_draft.borders = defs.borders;
+            fe->opt_draft.camera_lookahead = defs.camera_lookahead;
+            fe->opt_draft.floating_combat_text = defs.floating_combat_text;
+            fe->opt_draft.combat_feedback_fx = defs.combat_feedback_fx;
+            fe->opt_draft.loot_labels = defs.loot_labels;
+            fe->opt_draft.corner_minimap = defs.corner_minimap;
             fe->opt_selected = 0;
             fe->opt_scroll = 0;
         }

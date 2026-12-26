@@ -57,6 +57,8 @@ struct inq_ui_string_entry {
 struct inq_ui_strings {
     struct inq_ui_string_entry *entries;
     size_t count;
+    uint32_t *hash_slots;
+    size_t hash_mask;
 };
 
 /** Parse UTF-16LE/ASCII `<string id="...">text</string>` fragments into a sorted UI string table.

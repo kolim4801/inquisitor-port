@@ -27,6 +27,8 @@ struct inq_item_def {
 struct inq_itm_db {
     struct inq_item_def *items;
     size_t count;
+    uint32_t *buckets;
+    size_t bucket_mask;
 };
 
 struct inq_proj_detail {

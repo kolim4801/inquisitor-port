@@ -6,6 +6,8 @@
 #include <string.h>
 
 #define INQ_LRU_ALIGN (_Alignof(max_align_t))
+#define INQ_LRU_FREE_BIN_COUNT 8u
+#define INQ_LRU_FREE_BIN_EMPTY UINT32_MAX
 
 _Static_assert((INQ_LRU_ALIGN & (INQ_LRU_ALIGN - 1u)) == 0u, "pow2 align");
 _Static_assert(INQ_LRU_ALIGN >= sizeof(size_t), "align >= size_t");
@@ -15,11 +17,20 @@ struct inq_arena_blk {
     uint64_t key;
     size_t payload_len;
     uint32_t meta;
-    uint16_t live;
+    uint8_t live;
+    uint8_t bin_index;
     uint16_t pin_epoch;
     struct inq_arena_blk *hash_next;
-    struct inq_arena_blk *prev;
-    struct inq_arena_blk *next;
+    union {
+        struct {
+            struct inq_arena_blk *prev;
+            struct inq_arena_blk *next;
+        } lru;
+        struct {
+            struct inq_arena_blk *bin_prev;
+            struct inq_arena_blk *bin_next;
+        } bin;
+    } links;
 };
 
 struct inq_lru_cache {
@@ -31,15 +42,20 @@ struct inq_lru_cache {
     uint64_t hits;
     uint64_t misses;
     uint64_t evictions;
-    uint16_t busy;
-    uint16_t destroy_pending;
+    uint8_t busy;
+    uint8_t destroy_pending;
     uint16_t pin_epoch;
-    uint16_t pinning;
+    uint8_t pinning;
+    uint8_t use_free_bins;
+    uint8_t free_nonempty_mask;
     size_t bucket_count;
     size_t arena_cap;
     struct inq_arena_blk **buckets;
     uint8_t *arena;
-    struct inq_arena_blk *free_head;
+    union {
+        uint32_t *free_bins;
+        uint32_t single_head;
+    } free_bin_storage;
     struct inq_arena_blk *lru_head;
     struct inq_arena_blk *lru_tail;
 };
@@ -126,22 +142,85 @@ static struct inq_arena_blk *find_node(const struct inq_lru_cache *c,
 static void list_unlink(struct inq_arena_blk **head, struct inq_arena_blk **tail,
                         struct inq_arena_blk *n)
 {
-    if (n->prev) n->prev->next = n->next;
-    else if (head) *head = n->next;
-    if (n->next) n->next->prev = n->prev;
-    else if (tail) *tail = n->prev;
-    n->prev = NULL;
-    n->next = NULL;
+    if (n->links.lru.prev) n->links.lru.prev->links.lru.next = n->links.lru.next;
+    else if (head) *head = n->links.lru.next;
+    if (n->links.lru.next) n->links.lru.next->links.lru.prev = n->links.lru.prev;
+    else if (tail) *tail = n->links.lru.prev;
+    n->links.lru.prev = NULL;
+    n->links.lru.next = NULL;
 }
 
 static void list_push_front(struct inq_arena_blk **head, struct inq_arena_blk **tail,
                             struct inq_arena_blk *n)
 {
-    n->prev = NULL;
-    n->next = *head;
-    if (*head) (*head)->prev = n;
+    n->links.lru.prev = NULL;
+    n->links.lru.next = *head;
+    if (*head) (*head)->links.lru.prev = n;
     *head = n;
     if (tail && !*tail) *tail = n;
+}
+
+static unsigned free_bin_for(size_t size)
+{
+    unsigned bin = 0u;
+    size_t units = size / INQ_LRU_ALIGN;
+    while (units > 1u && bin < INQ_LRU_FREE_BIN_COUNT - 1u) {
+        units >>= 1;
+        ++bin;
+    }
+    return bin;
+}
+
+static unsigned cache_free_bin_for(const struct inq_lru_cache *c, size_t size)
+{
+    return c->use_free_bins ? free_bin_for(size) : 0u;
+}
+
+static uint32_t arena_offset(const struct inq_lru_cache *c,
+                             const struct inq_arena_blk *blk)
+{
+    return (uint32_t)((const uint8_t *)blk - c->arena);
+}
+
+static struct inq_arena_blk *free_bin_head(const struct inq_lru_cache *c,
+                                           unsigned bin)
+{
+    uint32_t offset = c->use_free_bins ?
+        c->free_bin_storage.free_bins[bin] : c->free_bin_storage.single_head;
+    return (offset == INQ_LRU_FREE_BIN_EMPTY) ? NULL :
+        (struct inq_arena_blk *)(void *)(c->arena + offset);
+}
+
+static void free_bin_remove(struct inq_lru_cache *c, struct inq_arena_blk *blk)
+{
+    unsigned bin = blk->bin_index;
+    struct inq_arena_blk *prev = blk->links.bin.bin_prev;
+    struct inq_arena_blk *next = blk->links.bin.bin_next;
+    if (prev) prev->links.bin.bin_next = next;
+    else if (c->use_free_bins)
+        c->free_bin_storage.free_bins[bin] = next ? arena_offset(c, next) : INQ_LRU_FREE_BIN_EMPTY;
+    else
+        c->free_bin_storage.single_head = next ? arena_offset(c, next) : INQ_LRU_FREE_BIN_EMPTY;
+    if (next) next->links.bin.bin_prev = prev;
+    if ((c->use_free_bins ? c->free_bin_storage.free_bins[bin] :
+            c->free_bin_storage.single_head) == INQ_LRU_FREE_BIN_EMPTY)
+        c->free_nonempty_mask &= (uint8_t)~(uint8_t)(1u << bin);
+    blk->links.bin.bin_prev = NULL;
+    blk->links.bin.bin_next = NULL;
+}
+
+static void free_bin_insert(struct inq_lru_cache *c, struct inq_arena_blk *blk)
+{
+    unsigned bin = cache_free_bin_for(c, blk->blk_size);
+    blk->bin_index = (uint8_t)bin;
+    blk->links.bin.bin_prev = NULL;
+    blk->links.bin.bin_next = free_bin_head(c, bin);
+    if (blk->links.bin.bin_next) blk->links.bin.bin_next->links.bin.bin_prev = blk;
+    if (c->use_free_bins)
+        c->free_bin_storage.free_bins[bin] = arena_offset(c, blk);
+    else
+        c->free_bin_storage.single_head = arena_offset(c, blk);
+    c->free_nonempty_mask |= (uint8_t)(1u << bin);
 }
 
 static void arena_reset(struct inq_lru_cache *c)
@@ -151,7 +230,14 @@ static void arena_reset(struct inq_lru_cache *c)
     blk->blk_size = c->arena_cap;
     blk->live = 0u;
     write_footer(blk);
-    c->free_head = blk;
+    if (c->use_free_bins) {
+        for (unsigned i = 0u; i < INQ_LRU_FREE_BIN_COUNT; ++i)
+            c->free_bin_storage.free_bins[i] = INQ_LRU_FREE_BIN_EMPTY;
+    } else {
+        c->free_bin_storage.single_head = INQ_LRU_FREE_BIN_EMPTY;
+    }
+    c->free_nonempty_mask = 0u;
+    free_bin_insert(c, blk);
     c->lru_head = NULL;
     c->lru_tail = NULL;
     c->entry_count = 0u;
@@ -160,19 +246,20 @@ static void arena_reset(struct inq_lru_cache *c)
     c->used_bytes = c->base_bytes;
 }
 
-static void arena_free_blk(struct inq_lru_cache *c, struct inq_arena_blk *blk)
+static struct inq_arena_blk *arena_free_blk(struct inq_lru_cache *c,
+                                           struct inq_arena_blk *blk)
 {
     blk->live = 0u;
     blk->hash_next = NULL;
-    blk->prev = NULL;
-    blk->next = NULL;
+    blk->links.lru.prev = NULL;
+    blk->links.lru.next = NULL;
 
     uint8_t *arena_end = c->arena + c->arena_cap;
     if ((uint8_t *)blk + blk->blk_size < arena_end) {
         struct inq_arena_blk *nxt =
             (struct inq_arena_blk *)(void *)((uint8_t *)blk + blk->blk_size);
         if (!nxt->live) {
-            list_unlink(&c->free_head, NULL, nxt);
+            free_bin_remove(c, nxt);
             blk->blk_size += nxt->blk_size;
         }
     }
@@ -181,19 +268,29 @@ static void arena_free_blk(struct inq_lru_cache *c, struct inq_arena_blk *blk)
         struct inq_arena_blk *prv =
             (struct inq_arena_blk *)(void *)((uint8_t *)blk - prev_sz);
         if (!prv->live) {
-            list_unlink(&c->free_head, NULL, prv);
+            free_bin_remove(c, prv);
             prv->blk_size += blk->blk_size;
             blk = prv;
         }
     }
     write_footer(blk);
-    list_push_front(&c->free_head, NULL, blk);
+    free_bin_insert(c, blk);
+    return blk;
 }
 
 static struct inq_arena_blk *arena_find_free(struct inq_lru_cache *c, size_t need_blk)
 {
-    for (struct inq_arena_blk *b = c->free_head; b; b = b->next) {
-        if (b->blk_size >= need_blk) return b;
+    unsigned first = cache_free_bin_for(c, need_blk);
+    uint8_t candidates = (uint8_t)(c->free_nonempty_mask &
+        (uint8_t)(UINT8_MAX << first));
+    while (candidates) {
+        unsigned bin = 0u;
+        while ((candidates & (uint8_t)(1u << bin)) == 0u) ++bin;
+        for (struct inq_arena_blk *b = free_bin_head(c, bin); b;
+             b = b->links.bin.bin_next) {
+            if (b->blk_size >= need_blk) return b;
+        }
+        candidates &= (uint8_t)~(uint8_t)(1u << bin);
     }
     return NULL;
 }
@@ -224,7 +321,7 @@ static struct inq_arena_blk *arena_carve(struct inq_lru_cache *c,
                                          struct inq_arena_blk *blk,
                                          size_t need_blk)
 {
-    list_unlink(&c->free_head, NULL, blk);
+    free_bin_remove(c, blk);
     size_t rem_sz = blk->blk_size - need_blk;
     if (rem_sz >= blk_min_size()) {
         struct inq_arena_blk *rem =
@@ -233,19 +330,20 @@ static struct inq_arena_blk *arena_carve(struct inq_lru_cache *c,
         rem->blk_size = rem_sz;
         rem->live = 0u;
         write_footer(rem);
-        list_push_front(&c->free_head, NULL, rem);
+        free_bin_insert(c, rem);
         blk->blk_size = need_blk;
         write_footer(blk);
     }
     blk->live = 1u;
     blk->hash_next = NULL;
-    blk->prev = NULL;
-    blk->next = NULL;
+    blk->links.lru.prev = NULL;
+    blk->links.lru.next = NULL;
     return blk;
 }
 
-static void destroy_live(struct inq_lru_cache *c, struct inq_arena_blk *n,
-                         bool count_eviction)
+static struct inq_arena_blk *destroy_live(struct inq_lru_cache *c,
+                                          struct inq_arena_blk *n,
+                                          bool count_eviction)
 {
     size_t b = key_bucket(c, n->key);
     struct inq_arena_blk **pp = &c->buckets[b];
@@ -255,7 +353,7 @@ static void destroy_live(struct inq_lru_cache *c, struct inq_arena_blk *n,
     c->used_bytes -= n->blk_size;
     c->entry_count--;
     if (count_eviction) c->evictions++;
-    arena_free_blk(c, n);
+    return arena_free_blk(c, n);
 }
 
 struct inq_lru_cache *inq_lru_create(size_t max_bytes, size_t bucket_hint)
@@ -290,14 +388,26 @@ struct inq_lru_cache *inq_lru_create(size_t max_bytes, size_t bucket_hint)
     if (!align_up_checked(nb * ptr_sz, &buckets_sz)) return NULL;
     if (max_bytes <= hdr_sz + buckets_sz) return NULL;
     size_t arena_off = hdr_sz + buckets_sz;
-    size_t arena_cap = align_down(max_bytes - arena_off);
+    size_t bins_bytes = max_bytes >= 4096u ?
+        INQ_LRU_FREE_BIN_COUNT * sizeof(uint32_t) : 0u;
+    if (max_bytes - arena_off < bins_bytes) return NULL;
+    size_t arena_cap = align_down(max_bytes - arena_off - bins_bytes);
+    if (arena_cap >= (size_t)INQ_LRU_FREE_BIN_EMPTY) return NULL;
     if (arena_cap < min_blk) return NULL;
 
-    uint8_t *mem = malloc(max_bytes);
+    size_t alloc_bytes = max_bytes - bins_bytes;
+    uint8_t *mem = malloc(alloc_bytes);
     if (!mem) return NULL;
 
     struct inq_lru_cache *c = (struct inq_lru_cache *)(void *)mem;
     memset(c, 0, sizeof *c);
+    c->free_bin_storage.free_bins = max_bytes >= 4096u ?
+        malloc(INQ_LRU_FREE_BIN_COUNT * sizeof(uint32_t)) : NULL;
+    if (max_bytes >= 4096u && !c->free_bin_storage.free_bins) {
+        free(mem);
+        return NULL;
+    }
+    c->use_free_bins = max_bytes >= 4096u ? 1u : 0u;
     c->buckets = (struct inq_arena_blk **)(void *)(mem + hdr_sz);
     memset(c->buckets, 0, nb * ptr_sz);
     c->arena = mem + arena_off;
@@ -324,6 +434,7 @@ void inq_lru_destroy(struct inq_lru_cache *c)
         c->destroy_pending = 1u;
         return;
     }
+    if (c->use_free_bins) free(c->free_bin_storage.free_bins);
     free(c);
 }
 
@@ -332,7 +443,8 @@ void inq_lru_begin_pin(struct inq_lru_cache *c)
     if (!c || c->busy) return;
     c->pin_epoch++;
     if (c->pin_epoch == 0u) {
-        for (struct inq_arena_blk *n = c->lru_head; n; n = n->next) {
+        for (struct inq_arena_blk *n = c->lru_head; n;
+             n = n->links.lru.next) {
             n->pin_epoch = 0u;
         }
         c->pin_epoch = 1u;
@@ -385,6 +497,7 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
                 fill(blk_payload(existing), len, ctx);
                 c->busy = 0u;
                 if (c->destroy_pending) {
+                    if (c->use_free_bins) free(c->free_bin_storage.free_bins);
                     free(c);
                     return false;
                 }
@@ -392,7 +505,7 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
             return true;
         }
         if (!arena_can_evict_for(c, need_blk)) return false;
-        destroy_live(c, existing, false);
+        (void)destroy_live(c, existing, false);
     }
 
     struct inq_arena_blk *slot = arena_find_free(c, need_blk);
@@ -400,11 +513,11 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
     while (!slot) {
         struct inq_arena_blk *victim = c->lru_tail;
         while (victim && c->pinning && victim->pin_epoch == c->pin_epoch) {
-            victim = victim->prev;
+            victim = victim->links.lru.prev;
         }
         if (!victim) return false;
-        destroy_live(c, victim, true);
-        slot = arena_find_free(c, need_blk);
+        struct inq_arena_blk *coalesced = destroy_live(c, victim, true);
+        if (coalesced->blk_size >= need_blk) slot = coalesced;
     }
 
     slot = arena_carve(c, slot, need_blk);
@@ -423,6 +536,7 @@ bool inq_lru_put_fill(struct inq_lru_cache *c, uint64_t key, size_t len,
         fill(blk_payload(slot), len, ctx);
         c->busy = 0u;
         if (c->destroy_pending) {
+            if (c->use_free_bins) free(c->free_bin_storage.free_bins);
             free(c);
             return false;
         }

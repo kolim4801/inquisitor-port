@@ -53,11 +53,23 @@ static double render_lerp_f(int32_t prev, int32_t cur, uint32_t alpha_q16)
         (double)prev + ((double)cur - (double)prev) * ((double)alpha_q16 / 65536.0);
 }
 
+static double world_render_tick_f(const struct inq_world *w)
+{
+    double t = (double)w->tick;
+    if (w->interp_valid && w->render_alpha_q16 < 65536u && w->tick > 0u)
+        t += (double)w->render_alpha_q16 / 65536.0 - 1.0;
+    return t;
+}
+
 static int32_t shake_offset(const struct inq_world *w, unsigned shift)
 {
     if (!w->combat_feedback_enabled || w->cam_shake_s <= 0.0f) return 0;
     float magnitude = fminf(fmaxf(w->cam_shake_mag, 0.0f), 8.0f);
-    return (int32_t)(((int)((w->cam_shake_seq >> shift) & 7u) - 3) * magnitude / 4.0f);
+    float decay = fminf(w->cam_shake_s / 0.12f, 1.0f);
+    float env = decay * decay;
+    float phase = w->cam_shake_s * 75.0f + (float)w->cam_shake_seq * 1.618f +
+                  (float)shift * 1.570796327f;
+    return (int32_t)(sinf(phase) * magnitude * env);
 }
 
 static void world_render_cam_f(const struct inq_world *w, double *x, double *y)
@@ -995,7 +1007,8 @@ static void push_actor_tinted(struct inq_scene *scene, int32_t y_sort, struct in
 static struct inq_rgba8 hit_tint(struct inq_rgba8 base, bool enabled, float flash)
 {
     if (enabled && flash > 0.0f) {
-        float t = fminf(flash * 4.0f, 0.5f);
+        float u = fminf(flash / 0.16f, 1.0f);
+        float t = 0.52f * u * u;
         base.r = (uint8_t)(base.r + (255 - base.r) * t);
         base.g = (uint8_t)(base.g * (1.0f - t * 0.35f));
         base.b = (uint8_t)(base.b * (1.0f - t * 0.35f));
@@ -1066,34 +1079,27 @@ static bool probe_ani_frame_dims(struct inq_world *world, const struct inq_ani_f
     return probe_sprite_dims(world, frame->path, out_w, out_h);
 }
 
-static void push_effect_ellipse(struct inq_scene *scene, uint8_t layer, int32_t sort,
-                                int64_t x, int64_t y, int rx, int ry,
-                                struct inq_rgba8 color, enum inq_blend_mode blend)
-{
-    static const int width_pct[] = { 60, 87, 100, 87, 60 };
-    for (int band = 0; band < 5; ++band) {
-        int half_w = rx * width_pct[band] / 100;
-        int top = band * (2 * ry) / 5;
-        int bottom = (band + 1) * (2 * ry) / 5;
-        struct inq_rgba8 tint = color;
-        tint.a = (uint8_t)(color.a * width_pct[band] / 100);
-        if (inq_scene_push_rect(scene, layer, sort,
-                (struct inq_rect_i32){ clamp_i32(x - half_w), clamp_i32(y - ry + top),
-                                       (uint32_t)(2 * half_w), (uint32_t)(bottom - top) },
-                tint))
-            inq_scene_set_last_blend(scene, blend);
-    }
-}
-
 static void push_contact_shadow(struct inq_scene *scene, int32_t sort, int64_t x, int64_t y)
 {
-    push_effect_ellipse(scene, 1u, sort, x + 3, y + 8, 19, 7,
-                        (struct inq_rgba8){ 8u, 6u, 12u, 58u }, INQ_BLEND_ALPHA);
-    push_effect_ellipse(scene, 1u, sort, x + 1, y + 7, 12, 4,
-                        (struct inq_rgba8){ 6u, 4u, 8u, 64u }, INQ_BLEND_ALPHA);
-    (void)inq_scene_push_rect(scene, 1u, sort,
-        (struct inq_rect_i32){ clamp_i32(x - 9), clamp_i32(y + 5), 18u, 4u },
-        (struct inq_rgba8){ 8u, 6u, 10u, 32u });
+    static uint8_t rgba[32u * 16u * 4u];
+    static bool ready;
+    if (!ready) {
+        for (unsigned py = 0; py < 16u; ++py) for (unsigned px = 0; px < 32u; ++px) {
+            double dx = ((double)px + 0.5 - 16.0) / 16.0;
+            double dy = ((double)py + 0.5 - 8.0) / 8.0;
+            double r = sqrt(dx * dx + dy * dy);
+            double t = fmax(0.0, 1.0 - r);
+            double a = t * t * (3.0 - 2.0 * t) * 70.0;
+            size_t o = ((size_t)py * 32u + px) * 4u;
+            rgba[o] = 8u; rgba[o + 1u] = 6u; rgba[o + 2u] = 10u;
+            rgba[o + 3u] = (uint8_t)a;
+        }
+        ready = true;
+    }
+    struct inq_surface_view sv = { rgba, 32u, 16u, 32u * 4u, UINT64_C(0x7f00000000000001) };
+    if (inq_scene_push_sprite(scene, 1u, sort, sv, (struct inq_rect_i32){0, 0, 32u, 16u},
+            (struct inq_rect_i32){clamp_i32(x - 16), clamp_i32(y + 1), 32u, 16u}, white, false))
+        inq_scene_set_last_blend(scene, INQ_BLEND_ALPHA);
 }
 
 static struct inq_rgba8 projectile_glow_color(const char *name)
@@ -1123,10 +1129,24 @@ static struct inq_rgba8 projectile_glow_color(const char *name)
 static void push_glow(struct inq_scene *scene, int64_t x, int64_t y, int rx, int ry,
                       struct inq_rgba8 color)
 {
-    push_effect_ellipse(scene, 2u, -1, x, y, rx, ry, color, INQ_BLEND_ADDITIVE);
-    color.a = (uint8_t)(color.a + color.a / 2u);
-    push_effect_ellipse(scene, 2u, -1, x, y, rx * 2 / 3, ry * 2 / 3,
-                        color, INQ_BLEND_ADDITIVE);
+    static uint8_t rgba[32u * 32u * 4u];
+    static bool ready;
+    if (!ready) {
+        for (unsigned py = 0; py < 32u; ++py) for (unsigned px = 0; px < 32u; ++px) {
+            double dx = ((double)px + 0.5 - 16.0) / 16.0;
+            double dy = ((double)py + 0.5 - 16.0) / 16.0;
+            double r = sqrt(dx * dx + dy * dy);
+            double t = fmax(0.0, 1.0 - r);
+            size_t o = ((size_t)py * 32u + px) * 4u;
+            rgba[o] = rgba[o + 1u] = rgba[o + 2u] = 255u;
+            rgba[o + 3u] = (uint8_t)(t * t * (3.0 - 2.0 * t) * 255.0);
+        }
+        ready = true;
+    }
+    struct inq_surface_view sv = { rgba, 32u, 32u, 32u * 4u, UINT64_C(0x7f00000000000002) };
+    if (inq_scene_push_sprite(scene, 2u, -1, sv, (struct inq_rect_i32){0, 0, 32u, 32u},
+            (struct inq_rect_i32){clamp_i32(x - rx), clamp_i32(y - ry), (uint32_t)(2 * rx), (uint32_t)(2 * ry)}, color, false))
+        inq_scene_set_last_blend(scene, INQ_BLEND_ADDITIVE);
 }
 
 static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
@@ -1156,6 +1176,22 @@ static void push_projectiles(struct inq_scene *scene, struct inq_world *world)
             color.a = proj->impacted ? 29u : 22u;
             push_glow(scene, px, py, proj->impacted ? 30 : 20,
                       proj->impacted ? 24 : 16, color);
+            if (!proj->impacted) {
+                double vx = (double)proj->vx_q16 / 65536.0;
+                double vy = (double)proj->vy_q16 / 65536.0;
+                double speed = hypot(vx, vy);
+                if (speed > 0.001) {
+                    for (int trail = 1; trail <= 3; ++trail) {
+                        float scale = (float)trail * 5.0f;
+                        struct inq_rgba8 trail_color = color;
+                        trail_color.a = (uint8_t)(color.a * (4 - trail) / 5);
+                        int64_t tx = px - (int64_t)llround(vx / speed * scale);
+                        int64_t ty = py - (int64_t)llround(vy / speed * scale);
+                        push_glow(scene, tx, ty, 12 - trail * 2, 10 - trail,
+                                  trail_color);
+                    }
+                }
+            }
         }
         bool drew_sprite = false;
         if (pro && pro->phase_count > 0u) {
@@ -1637,6 +1673,7 @@ struct fg_sort_scratch {
     uint64_t cached_anim_hash;
     uint64_t cached_anim_adj[FG_SORT_MAX * ((FG_SORT_MAX + 63u) / 64u)];
     uint32_t cached_anim_indeg[FG_SORT_MAX];
+    bool active_scratch[1024];
 };
 
 struct fg_collect {
@@ -1654,6 +1691,8 @@ struct fg_collect {
     struct fg_item *fg;
     size_t fg_count;
     size_t anim_count;
+    struct fg_sort_scratch *scratch;
+    size_t active_used;
 };
 
 static struct world_zgrid_ref compute_zgrid_ref(bool is_root, const int32_t rect[4],
@@ -1746,6 +1785,11 @@ static void collect_node_anims(struct fg_collect *ctx, const char *node_name,
                                uint32_t zmw, uint32_t zmh, uint32_t zcw, uint32_t zch,
                                bool is_root)
 {
+    bool foliage = ctx->world->enhanced_gfx &&
+        (strstr(node_name, "tree") || strstr(node_name, "Tree") ||
+         strstr(node_name, "foliage") || strstr(node_name, "Foliage"));
+    struct world_zgrid_ref node_zgrid = compute_zgrid_ref(is_root, rect, zgrid_cells,
+                                                           zmw, zmh, zcw, zch);
     size_t vis_end = vis_count <= anim_count ? vis_count : anim_count;
     for (size_t i = 0; i < anim_count; ++i) {
         if (muc_filter == 1u && anims[i].frame_count > 1u)
@@ -1794,10 +1838,17 @@ static void collect_node_anims(struct fg_collect *ctx, const char *node_name,
                         item->fallback_y = fallback_y;
                         item->node_id = ctx->node_seq;
                         item->anim_idx = i;
-                        item->zgrid = compute_zgrid_ref(is_root, rect, zgrid_cells, zmw, zmh, zcw, zch);
+                        item->zgrid = node_zgrid;
                         item->ani = ani;
                         item->fidx = fidx;
                         item->fx_idx = fx_idx;
+                        if (foliage) {
+                            uint64_t seed = ((uint64_t)ctx->node_seq << 32) ^ (uint64_t)i;
+                            int32_t sway = inq_world_tree_sway_px(ctx->world, seed,
+                                ctx->world->tick * UINT64_C(33));
+                            item->x0 += sway;
+                            item->x1 += sway;
+                        }
                     } else {
                         push_ani_frame(ctx->scene, ctx->world, 1u, clamp_i32(500000 + fallback_y), ani, fidx, fx_idx, true, ctx->off_x, ctx->off_y, ctx->vw, ctx->vh);
                     }
@@ -1845,18 +1896,21 @@ static void collect_level_node(struct fg_collect *ctx, const struct inq_lgfx_nod
 
     if (depth + 1u < LEVEL_RECUR_MAX && node->child_count > 0u) {
         size_t count = node->child_count;
-        bool stack_active[256] = { false };
-        bool *heap_active = count > 256u ? calloc(count, sizeof *heap_active) : NULL;
-        if (count <= 256u || heap_active) {
-            bool *child_active = heap_active ? heap_active : stack_active;
+        size_t active_at = ctx->active_used;
+        size_t needed = active_at + count;
+        bool *overflow_active = needed > 1024u ? malloc(count * sizeof(bool)) : NULL;
+        if (ctx->scratch && (needed <= 1024u || overflow_active)) {
+            bool *child_active = overflow_active ? overflow_active : ctx->scratch->active_scratch + active_at;
+            ctx->active_used = needed;
             select_level_children(ctx->world, node->children, count, false, ctx->vw, ctx->vh, child_active);
             for (size_t c = 0; c < count; ++c) {
                 if (child_active[c]) {
                     collect_level_node(ctx, &node->children[c], false, depth + 1u);
                 }
             }
-            free(heap_active);
+            ctx->active_used = active_at;
         }
+        free(overflow_active);
     }
 }
 
@@ -2268,9 +2322,14 @@ static void emit_fg_sorted(struct fg_collect *ctx, struct fg_sort_scratch *sc)
 
         for (size_t w = 0; w < words; ++w) {
             uint64_t mask = adj[best * words + w];
+#if defined(__GNUC__) || defined(__clang__)
+            while (mask != 0u) {
+                unsigned b = (unsigned)__builtin_ctzll(mask);
+                mask &= mask - 1u;
+#else
             for (unsigned b = 0u; b < 64u && mask != 0u; ++b, mask >>= 1u) {
-                if ((mask & 1u) == 0u)
-                    continue;
+                if ((mask & 1u) == 0u) continue;
+#endif
                 size_t target = w * 64u + (size_t)b;
                 if (target < N && indeg[target] > 0u && --indeg[target] == 0u &&
                     !emitted[target])
@@ -2297,7 +2356,8 @@ static void push_ambient_effects(const struct fg_collect *ctx)
     const struct inq_world *world = ctx->world;
     struct inq_scene *scene = ctx->scene;
     enum inq_gfx_biome biome = classify_gfx_biome(world);
-    float phase = (float)(world->tick % 128u) * (6.283185307f / 128.0f);
+    double tick_f = world_render_tick_f(world);
+    float phase = (float)fmod(tick_f, 128.0) * (6.283185307f / 128.0f);
     uint32_t first = scene->count;
     if (biome == INQ_BIOME_DUNGEON) {
         for (size_t i = 0; i < ctx->light_pos_count; ++i) {
@@ -2322,7 +2382,9 @@ static void push_ambient_effects(const struct fg_collect *ctx)
     }
     inq_scene_apply_subpixel_range(scene, first, ctx->cam_sub_x, ctx->cam_sub_y);
 
-    uint64_t span_x = (uint64_t)ctx->vw + 8u, span_y = (uint64_t)ctx->vh + 8u;
+    double span_x = (double)ctx->vw + 8.0, span_y = (double)ctx->vh + 8.0;
+    double cam_xf = 0.0, cam_yf = 0.0;
+    world_render_cam_f(world, &cam_xf, &cam_yf);
     uint32_t count = biome == INQ_BIOME_DUNGEON || biome == INQ_BIOME_RAIN ? 48u : 56u;
     for (uint32_t i = 0; i < count; ++i) {
         if (INQ_SCENE_MAX_CMDS - scene->count < 200u) break;
@@ -2330,22 +2392,26 @@ static void push_ambient_effects(const struct fg_collect *ctx)
         hash ^= hash >> 16;
         hash *= UINT32_C(0x85ebca6b);
         hash ^= hash >> 13;
-        uint64_t drift = world->tick / 8u;
-        uint64_t x_off = (drift * (1u + (hash & 3u)) / 3u) % span_x;
-        uint64_t y_base = (hash >> 8) % span_y;
-        uint64_t y_drift = ((drift % span_y) * (1u + ((hash >> 2) & 1u))) % span_y;
-        int64_t x = (int64_t)(((uint64_t)hash % span_x + x_off) % span_x) - 4;
-        int64_t y = (int64_t)((y_base + span_y - y_drift) % span_y) - 4;
+        double x_f = fmod((double)hash + tick_f * (1u + (hash & 3u)) / 24.0 - cam_xf * 0.85, span_x);
+        double y_f = fmod((double)(hash >> 8) - tick_f * (1u + ((hash >> 2) & 1u)) / 8.0 - cam_yf * 0.85, span_y);
+        if (x_f < 0.0) x_f += span_x;
+        if (y_f < 0.0) y_f += span_y;
         struct inq_rgba8 color;
         uint32_t w = 2u, h = 2u;
         if (biome == INQ_BIOME_RAIN) {
-            x = (int64_t)(((uint64_t)hash % span_x + ((world->tick % span_x) * 2u) % span_x) % span_x) - 4;
-            y = (int64_t)((y_base + ((world->tick % span_y) * 7u) % span_y) % span_y) - 4;
+            x_f = fmod((double)hash + tick_f * 2.0 - cam_xf * 0.85, span_x);
+            y_f = fmod((double)(hash >> 8) + tick_f * 7.0 - cam_yf * 0.85, span_y);
+            if (x_f < 0.0) x_f += span_x;
+            if (y_f < 0.0) y_f += span_y;
+        }
+        int64_t x = (int64_t)floor(x_f) - 4;
+        int64_t y = (int64_t)floor(y_f) - 4;
+        uint32_t particle_first = scene->count;
+        if (biome == INQ_BIOME_RAIN) {
             color = (struct inq_rgba8){205u, 226u, 250u, (uint8_t)(68u + hash % 51u)};
             for (int j = 0; j < 4; ++j)
                 (void)inq_scene_push_rect(scene, 2u, -2,
                     (struct inq_rect_i32){clamp_i32(x - j * 2), clamp_i32(y + j * 4), 1u, 4u}, color);
-            continue;
         } else if (biome == INQ_BIOME_FOREST && i >= 48u) {
             w = 3u; color = (struct inq_rgba8){255u, 238u, 162u, (uint8_t)(68u + hash % 59u)};
         } else if (biome == INQ_BIOME_FOREST) {
@@ -2356,8 +2422,11 @@ static void push_ambient_effects(const struct fg_collect *ctx)
         } else {
             color = (struct inq_rgba8){255u, 185u, 78u, (uint8_t)(86u + hash % 80u)};
         }
-        (void)inq_scene_push_rect(scene, 2u, -2,
-            (struct inq_rect_i32){clamp_i32(x), clamp_i32(y), w, h}, color);
+        if (biome != INQ_BIOME_RAIN)
+            (void)inq_scene_push_rect(scene, 2u, -2,
+                (struct inq_rect_i32){clamp_i32(x), clamp_i32(y), w, h}, color);
+        inq_scene_apply_subpixel_range(scene, particle_first,
+                                       (float)(x_f - floor(x_f)), (float)(y_f - floor(y_f)));
     }
 }
 
@@ -2384,6 +2453,7 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
         world->fg_scratch_free = free;
     }
     struct fg_sort_scratch *sc = world->fg_scratch;
+    ctx.scratch = sc;
     ctx.fg = sc ? sc->fg : NULL;
 
     const struct inq_lgfx *gfx = &world->level_gfx;
@@ -2401,18 +2471,17 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
 
     size_t count = gfx->child_count;
     if (count > 0u) {
-        bool stack_active[256] = { false };
-        bool *heap_active = count > 256u ? calloc(count, sizeof *heap_active) : NULL;
-        if (count <= 256u || heap_active) {
-            bool *active = heap_active ? heap_active : stack_active;
+        bool *overflow_active = count > 1024u ? malloc(count * sizeof(bool)) : NULL;
+        if (sc && (count <= 1024u || overflow_active)) {
+            bool *active = overflow_active ? overflow_active : sc->active_scratch;
             select_level_children(world, gfx->children, count, true, vw, vh, active);
             for (size_t c = 0; c < count; ++c) {
                 if (active[c]) {
                     collect_level_node(&ctx, &gfx->children[c], false, 0u);
                 }
             }
-            free(heap_active);
         }
+        free(overflow_active);
     }
 
     ctx.anim_count = ctx.fg_count;
@@ -2422,7 +2491,7 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
     push_projectiles(scene, world);
     if (world->enhanced_gfx) {
         scene->gfx_biome = (uint8_t)classify_gfx_biome(world);
-        scene->gfx_time = (float)(world->tick % 65536u) / 30.0f;
+        scene->gfx_time = (float)fmod(world_render_tick_f(world) / 30.0, 17.951958);
         push_ambient_effects(&ctx);
     } else {
         scene->gfx_biome = INQ_BIOME_NONE;
@@ -2435,7 +2504,7 @@ static void push_world_layer0_and_layer1(struct inq_scene *scene, struct inq_wor
         uint8_t peak = 185u;
         if (world->enhanced_gfx) {
             scene->lightmap_warm_tint = true;
-            float phase = (float)(world->tick % 4096u) * (6.283185307f / 4096.0f);
+            float phase = (float)fmod(world_render_tick_f(world), 4096.0) * (6.283185307f / 4096.0f);
             float slow = sinf(46.0f * phase);
             float fast = sinf(103.0f * phase + 1.1f);
             radius = 250 + (int32_t)lroundf(9.0f * slow + 4.0f * fast);
@@ -3014,13 +3083,16 @@ static struct inq_rect_i32 dialogue_area_rect(const struct inq_world *world,
 
 enum { DIALOGUE_PAGE_CHOICE_MAX = 16 };
 
-static char *prefix_dialogue_text(const char *prefix, const char *text)
+static char *prefix_dialogue_text(const char *prefix, const char *text,
+                                  char sbuf[512], bool *heap_owned)
 {
     size_t prefix_len = strlen(prefix);
     size_t text_size = strlen(text) + 1u;
     if (text_size > SIZE_MAX - prefix_len)
         return NULL;
-    char *label = malloc(prefix_len + text_size);
+    size_t len = prefix_len + text_size;
+    char *label = len < 512u ? sbuf : malloc(len);
+    *heap_owned = label != NULL && label != sbuf;
     if (label) {
         memcpy(label, prefix, prefix_len);
         memcpy(label + prefix_len, text, text_size);
@@ -3028,11 +3100,12 @@ static char *prefix_dialogue_text(const char *prefix, const char *text)
     return label;
 }
 
-static char *dialogue_choice_label(size_t i, const char *text)
+static char *dialogue_choice_label(size_t i, const char *text,
+                                   char sbuf[512], bool *heap_owned)
 {
     char prefix[sizeof(size_t) * CHAR_BIT + sizeof(". ")];
     snprintf(prefix, sizeof(prefix), "%zu. ", i + 1u);
-    return prefix_dialogue_text(prefix, text);
+    return prefix_dialogue_text(prefix, text, sbuf, heap_owned);
 }
 
 static size_t dialogue_choice_rects(const struct inq_world *world,
@@ -3069,10 +3142,11 @@ static size_t dialogue_choice_rects(const struct inq_world *world,
             const char *text = world->dlg.choices[i].text;
             if (!text)
                 text = "";
-            char *label = font ? dialogue_choice_label(i, text) : NULL;
+            char sbuf[512]; bool heap_owned = false;
+            char *label = font ? dialogue_choice_label(i, text, sbuf, &heap_owned) : NULL;
             int32_t row_h = font ? inq_render_measure_bfi_height(font, (int32_t)w,
                                                                 label ? label : text) : 16;
-            free(label);
+            if (heap_owned) free(label);
             int64_t next_h = sum + row_h + (i == page_start ? 0 : 2);
             if (i != page_start && next_h > max_ch)
                 break;
@@ -4654,8 +4728,12 @@ static void push_journal(struct panel_text *left, struct panel_text *right,
             const struct inq_world_quest *quest = &world->quests[i];
             const struct inq_quest_def *def = inq_quests_find(&world->quest_db, quest->id);
             const char *title = def && def->title ? def->title : quest->id;
-            snprintf(line, sizeof line, "[%s] %s", quest->state == 2u ? "DONE" : "ACTIVE", title);
-            push_panel_line(left, line, i == selected ? panel_gold : panel_cream);
+            const char *status = quest->state == 2u ? "DONE" :
+                quest->state == 3u ? "FAILED" : "ACTIVE";
+            snprintf(line, sizeof line, "[%s] %s", status, title);
+            push_panel_line(left, line, quest->state == 3u ?
+                (struct inq_rgba8){ 215u, 70u, 65u, 255u } :
+                (i == selected ? panel_gold : panel_cream));
         }
         push_panel_line(right, detail->title, panel_gold);
         break;
@@ -4839,13 +4917,15 @@ static const char *format_bag_item_label(const struct inq_world *world,
 static bool format_inv_tooltip_text(const struct inq_world *world, int32_t bag_idx,
                                     int32_t eq_slot, char *out, size_t cap)
 {
+    const char *item_id = NULL;
     if (bag_idx >= 0 && (size_t)bag_idx < inv_bag_item_count(world)) {
-        const char *label = format_bag_item_label(world, &world->inventory[bag_idx], out, cap);
+        const struct inq_world_inv_item *item = &world->inventory[bag_idx];
+        item_id = item->item_id;
+        const char *label = format_bag_item_label(world, item, out, cap);
         if (label != out)
             snprintf(out, cap, "%s", label);
-        return out[0] != '\0';
-    }
-    if (eq_slot >= 0 && eq_slot < INQ_EQUIP_COUNT && world->equip[eq_slot][0]) {
+    } else if (eq_slot >= 0 && eq_slot < INQ_EQUIP_COUNT && world->equip[eq_slot][0]) {
+        item_id = world->equip[eq_slot];
         const char *name = panel_item_name(world, world->equip[eq_slot]);
         char tag[38];
         int32_t dur;
@@ -4853,9 +4933,22 @@ static bool format_inv_tooltip_text(const struct inq_world *world, int32_t bag_i
             snprintf(out, cap, "%.89s %.37s", name, tag);
         else
             snprintf(out, cap, "%s", name);
-        return out[0] != '\0';
+    } else {
+        return false;
     }
-    return false;
+    if (cap == 0u || out[0] == '\0')
+        return false;
+    const struct inq_item_def *def = inq_itm_find(&world->itm_db, item_id);
+    if (def) {
+        size_t used = strlen(out);
+        if (used < cap)
+            (void)snprintf(out + used, cap - used,
+                           " Dmg %" PRId32 "-%" PRId32 " Arm/Q %" PRId32
+                           " Req Lvl %" PRId32 " Gold %" PRId32,
+                           def->hit_min, def->hit_max, def->quality,
+                           def->req_level, def->price);
+    }
+    return out[0] != '\0';
 }
 
 static void push_inventory_panel(struct panel_text *left, struct panel_text *right,
@@ -5102,11 +5195,12 @@ static void push_inv_tooltip(struct inq_scene *scene, const struct panel_text *t
     uint32_t max_h = vh > 16u ? vh - 16u : vh;
     uint32_t w = tw < max_w ? tw : max_w;
     uint32_t h = th < max_h ? th : max_h;
-    struct inq_rect_i32 box = {
-        inv_tooltip_axis((int64_t)anchor_x + 12, vw, w),
-        inv_tooltip_axis((int64_t)anchor_y - h - 6, vh, h),
-        w, h
-    };
+    int64_t bx = (int64_t)anchor_x + 12;
+    int64_t by = (int64_t)anchor_y - h - 6;
+    if (bx + w > (int64_t)vw - 8) bx = (int64_t)anchor_x - w - 14;
+    if (by < 8) by = (int64_t)anchor_y + 20;
+    struct inq_rect_i32 box = { inv_tooltip_axis(bx, vw, w),
+                                inv_tooltip_axis(by, vh, h), w, h };
     (void)inq_scene_push_rect(scene, 3u, y_sort, box, panel_gold);
     if (w > 2u && h > 2u) {
         struct inq_rect_i32 inner = {
@@ -6018,10 +6112,11 @@ static size_t measure_dialogue_history(const struct inq_world *world,
     for (size_t i = 0u; i < count; ++i) {
         const struct inq_world_dlg_line *entry = &world->dlg.history[i];
         const char *text = entry->text ? entry->text : "";
-        char *label = entry->is_player ? prefix_dialogue_text("> ", text) : NULL;
+        char sbuf[512]; bool heap_owned = false;
+        char *label = entry->is_player ? prefix_dialogue_text("> ", text, sbuf, &heap_owned) : NULL;
         heights[i] = inq_render_measure_bfi_height(layout->font, (int32_t)layout->w,
                                                    label ? label : text);
-        free(label);
+        if (heap_owned) free(label);
     }
     return count;
 }
@@ -6162,13 +6257,18 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
         if (draw_y + entry_h > layout.history_y && draw_y < layout.history_bottom) {
             const struct inq_world_dlg_line *entry = &world->dlg.history[i];
             const char *text = entry->text ? entry->text : "";
-            char *label = entry->is_player ? prefix_dialogue_text("> ", text) : NULL;
+            char sbuf[512];
+            bool heap_owned = false;
+            char *label = entry->is_player
+                              ? prefix_dialogue_text("> ", text, sbuf, &heap_owned)
+                              : NULL;
             inq_render_draw_bfi_text_window(scene, 3u, 30, font, atlas, x, clamp_i32(draw_y),
                                             (int32_t)w, layout.history_y, layout.history_bottom,
                                             label ? label : text, entry->is_player
                                             ? (struct inq_rgba8){ 195u, 178u, 140u, 255u }
                                             : panel_cream);
-            free(label);
+            if (label && label != sbuf)
+                free(label);
         }
         draw_y += entry_h;
     }
@@ -6177,7 +6277,8 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
         const char *text = world->dlg.choices[win_start + k].text;
         if (!text)
             text = "";
-        char *label = dialogue_choice_label(win_start + k, text);
+        char sbuf[512]; bool heap_owned = false;
+        char *label = dialogue_choice_label(win_start + k, text, sbuf, &heap_owned);
         const char *choice = label ? label : text;
         struct inq_rect_i32 rect = layout.choices[k];
         bool oversized = metrics.choice_max_scroll > 0 && k == 0u;
@@ -6196,7 +6297,7 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
             struct panel_text row = { scene, font, atlas, rect.x, rect.y, (int32_t)rect.w, row_bottom };
             push_panel_line(&row, choice, color);
         }
-        free(label);
+        if (heap_owned) free(label);
     }
 }
 
@@ -7779,6 +7880,39 @@ void inq_world_render_scene(struct inq_scene *scene, struct inq_world *world,
         if (vh <= UINT32_MAX - 2u) world_vh = vh + 2u;
     }
     push_world_layer0_and_layer1(scene, world, world_vw, world_vh);
+    if (ui_screen == 0 && inq_world_player_is_dead(world)) {
+        struct panel_text text = { 0 };
+        if (load_modal_text(&text, scene, world)) {
+            const char *title = "YOU HAVE FALLEN";
+            const char *hint = "F9: QUICKLOAD   ESC: MENU";
+            int32_t title_w = bfi_text_width(text.font, title);
+            int32_t hint_w = bfi_text_width(text.font, hint);
+            int32_t line_h = reader_line_height(text.font);
+            uint32_t banner_w = (uint32_t)(title_w > hint_w ? title_w : hint_w) + 52u;
+            uint32_t banner_h = (uint32_t)(line_h * 2 + 34);
+            if (banner_w > vw) banner_w = vw;
+            if (banner_h > vh) banner_h = vh;
+            struct inq_rect_i32 banner = {
+                clamp_i32(((int64_t)vw - banner_w) / 2),
+                clamp_i32(((int64_t)vh - banner_h) / 2), banner_w, banner_h
+            };
+            (void)inq_scene_push_rect(scene, 3u, 70, banner,
+                                      (struct inq_rgba8){ 48u, 10u, 16u, 238u });
+            struct inq_rect_i32 inner = { banner.x + 2, banner.y + 2,
+                banner.w > 4u ? banner.w - 4u : 0u,
+                banner.h > 4u ? banner.h - 4u : 0u };
+            (void)inq_scene_push_rect(scene, 3u, 71, inner,
+                                      (struct inq_rgba8){ 18u, 12u, 18u, 245u });
+            int32_t title_x = clamp_i32((int64_t)banner.x + ((int64_t)banner.w - title_w) / 2);
+            int32_t hint_x = clamp_i32((int64_t)banner.x + ((int64_t)banner.w - hint_w) / 2);
+            (void)inq_render_draw_bfi_text_clipped(scene, 3u, 72, text.font, text.atlas,
+                title_x, banner.y + 8, banner.w, banner.y + banner.h - line_h,
+                title, (struct inq_rgba8){ 185u, 48u, 54u, 255u });
+            (void)inq_render_draw_bfi_text_clipped(scene, 3u, 73, text.font, text.atlas,
+                hint_x, banner.y + 12 + line_h, banner.w, banner.y + banner.h - 4,
+                hint, panel_cream);
+        }
+    }
     if (ui_screen == 0 && world->eternal_heresy_active && world->combat_feedback_enabled)
         (void)inq_scene_push_rect(scene, 1u, INT32_MAX,
                                   (struct inq_rect_i32){ 0, 0, world_vw, world_vh },
