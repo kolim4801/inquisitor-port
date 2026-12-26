@@ -2076,15 +2076,45 @@ static uint64_t audio_spill_available_bytes(struct inq_video_player *p)
     }
     if (p->audio_spill_fill >= p->audio_spill_cap)
         return 0u;
-    return (p->audio_spill_cap - p->audio_spill_fill) & ~UINT64_C(3);
+    uint64_t woff = (p->audio_spill_read_off + p->audio_spill_fill) % p->audio_spill_cap;
+    if (woff >= cap)
+        return 0u;
+    uint64_t available = p->audio_spill_cap - p->audio_spill_fill;
+    if (cap < p->audio_spill_cap && available > cap - woff)
+        available = cap - woff;
+    return available & ~UINT64_C(3);
+}
+
+static ssize_t pwrite_no_sigxfsz(int fd, const void *buf, size_t len, off_t off)
+{
+    sigset_t pending, mask, old_mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGXFSZ);
+    bool masked = pthread_sigmask(SIG_BLOCK, &mask, &old_mask) == 0;
+    if (!masked) {
+        errno = EPERM;
+        return -1;
+    }
+    bool was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGXFSZ) == 1;
+    ssize_t n;
+    do {
+        n = pwrite(fd, buf, len, off);
+    } while (n < 0 && errno == EINTR);
+    int saved_errno = errno;
+    if (n < 0 && saved_errno == EFBIG && !was_pending) {
+        struct timespec zero = { 0, 0 };
+        while (sigtimedwait(&mask, NULL, &zero) < 0 && errno == EINTR) {}
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    errno = saved_errno;
+    return n;
 }
 
 static bool spill_audio_bytes(struct inq_video_player *p, const uint8_t *buf, size_t bytes)
 {
     if (bytes == 0u)
         return false;
-    if (p->audio_spill_failed || (p->audio_spill_fd < 0 && audio_spill_available_bytes(p) == 0u) ||
-        bytes > p->audio_spill_cap - p->audio_spill_fill)
+    if (p->audio_spill_failed || bytes > audio_spill_available_bytes(p))
         goto failed;
     uint64_t woff = (p->audio_spill_read_off + p->audio_spill_fill) % p->audio_spill_cap;
     size_t first = bytes;
@@ -2094,9 +2124,7 @@ static bool spill_audio_bytes(struct inq_video_player *p, const uint8_t *buf, si
     while (written < bytes) {
         size_t end = written < first ? first : bytes;
         off_t off = written < first ? (off_t)(woff + written) : (off_t)(written - first);
-        ssize_t n = pwrite(p->audio_spill_fd, buf + written, end - written, off);
-        if (n < 0 && errno == EINTR)
-            continue;
+        ssize_t n = pwrite_no_sigxfsz(p->audio_spill_fd, buf + written, end - written, off);
         if (n <= 0)
             goto failed;
         written += (size_t)n;
