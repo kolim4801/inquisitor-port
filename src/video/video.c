@@ -32,8 +32,10 @@
 #include <libswscale/swscale.h>
 
 #elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <inttypes.h>
 #include <poll.h>
 #include <pthread.h>
@@ -601,7 +603,15 @@ void inq_video_destroy(struct inq_video_player *p)
     free(p);
 }
 
-bool inq_video_decoder_supported(void) { return true; }
+/* Match video.h: report full Inquisitor cutscene corpus support (ASF + WMV2/WMV3 + WMAv2/WMAPro). */
+bool inq_video_decoder_supported(void)
+{
+    return av_find_input_format("asf") != NULL &&
+           avcodec_find_decoder(AV_CODEC_ID_WMV2) != NULL &&
+           avcodec_find_decoder(AV_CODEC_ID_WMV3) != NULL &&
+           avcodec_find_decoder(AV_CODEC_ID_WMAV2) != NULL &&
+           avcodec_find_decoder(AV_CODEC_ID_WMAPRO) != NULL;
+}
 static bool player_has_audio(const struct inq_video_player *p) { return p->actx != NULL; }
 static bool player_audio_eof(const struct inq_video_player *p) { return p->draining; }
 
@@ -967,6 +977,8 @@ static bool parse_asf_stream_props(const uint8_t *obj, uint64_t osz, uint32_t *w
             return false;
         uint32_t enc_w = read_u32le(obj + 78), enc_h = read_u32le(obj + 82);
         uint32_t bi_w = read_u32le(obj + 93), bi_h = read_u32le(obj + 97);
+        if (bi_h == 0x80000000u)
+            return false;
         if (bi_h > INT32_MAX)
             bi_h = 0u - bi_h;
         if (!enc_w || enc_w > INQ_VIDEO_MAX_W || !enc_h || enc_h > INQ_VIDEO_MAX_H ||
@@ -1298,6 +1310,211 @@ static bool add_trusted_lib_files(int ruleset_fd, int dir_fd, const char *dir_pa
     return closedir(dir) == 0 && ok;
 }
 
+struct ld_conf_id {
+    dev_t file_dev;
+    ino_t file_ino;
+    dev_t dir_dev;
+    ino_t dir_ino;
+};
+
+struct ld_conf_chain {
+    struct ld_conf_id *items;
+    size_t len, cap;
+};
+
+static bool push_ld_conf(struct ld_conf_chain *chain, struct ld_conf_id id)
+{
+    if (chain->len == chain->cap) {
+        if (chain->cap > SIZE_MAX / 2u / sizeof *chain->items)
+            return false;
+        size_t cap = chain->cap ? chain->cap * 2u : 16u;
+        struct ld_conf_id *items = realloc(chain->items, cap * sizeof *items);
+        if (!items)
+            return false;
+        chain->items = items;
+        chain->cap = cap;
+    }
+    chain->items[chain->len++] = id;
+    return true;
+}
+
+static bool add_ld_so_conf_dirs(int ruleset_fd, dev_t *seen_dev, ino_t *seen_ino,
+                                size_t *seen_count, size_t seen_cap)
+{
+    struct ld_conf_chain visited = {0};
+    char **work = NULL;
+    size_t work_len = 0u, work_cap = 0u;
+    char *line = NULL;
+    size_t line_cap = 0u;
+    bool ok = true;
+    char *initial = strdup("/etc/ld.so.conf");
+    if (!initial)
+        return false;
+    work = malloc(sizeof *work);
+    if (!work) {
+        free(initial);
+        return false;
+    }
+    work[work_len++] = initial;
+    work_cap = 1u;
+
+    while (work_len > 0u && ok) {
+        char *config_path = work[--work_len];
+        bool root = strcmp(config_path, "/etc/ld.so.conf") == 0 && visited.len == 0u;
+        const char *last_slash = strrchr(config_path, '/');
+        size_t dir_len = last_slash == config_path ? 1u : (size_t)(last_slash - config_path);
+        char config_dir[PATH_MAX];
+        if (dir_len >= sizeof config_dir) {
+            free(config_path);
+            continue;
+        }
+        memcpy(config_dir, config_path, dir_len);
+        config_dir[dir_len] = '\0';
+        int fd = open_trusted_regular_fd(config_path, 16);
+        free(config_path);
+        if (fd < 0)
+            continue;
+        int dir_fd = open_trusted_dir_fd(config_dir, 16);
+        struct stat st, dir_st;
+        if (dir_fd < 0 || fstat(fd, &st) != 0 || fstat(dir_fd, &dir_st) != 0) {
+            if (dir_fd >= 0)
+                close(dir_fd);
+            close(fd);
+            if (root)
+                ok = false;
+            continue;
+        }
+        close(dir_fd);
+        size_t j = 0u;
+        while (j < visited.len &&
+               (visited.items[j].file_dev != st.st_dev || visited.items[j].file_ino != st.st_ino ||
+                visited.items[j].dir_dev != dir_st.st_dev || visited.items[j].dir_ino != dir_st.st_ino))
+            ++j;
+        if (j < visited.len) {
+            close(fd);
+            continue;
+        }
+        FILE *file = fdopen(fd, "r");
+        if (!file) {
+            close(fd);
+            if (root)
+                ok = false;
+            continue;
+        }
+        if (!push_ld_conf(&visited, (struct ld_conf_id) { st.st_dev, st.st_ino,
+                                                          dir_st.st_dev, dir_st.st_ino }))
+            ok = false;
+        while (ok && getline(&line, &line_cap, file) != -1) {
+            char *path = line;
+            while (isspace((unsigned char)*path))
+                ++path;
+            char *end = strchr(path, '#');
+            if (!end)
+                end = path + strlen(path);
+            while (end > path && isspace((unsigned char)end[-1]))
+                --end;
+            *end = '\0';
+            if (strncmp(path, "include", 7u) == 0 && isspace((unsigned char)path[7])) {
+                char *pattern = path + 7;
+                while (*pattern && ok) {
+                    while (isspace((unsigned char)*pattern))
+                        ++pattern;
+                    if (!*pattern)
+                        break;
+                    char *next = pattern;
+                    while (*next && !isspace((unsigned char)*next))
+                        ++next;
+                    if (*next)
+                        *next++ = '\0';
+                    char full_pattern[PATH_MAX];
+                    int len = pattern[0] == '/' ? snprintf(full_pattern, sizeof full_pattern, "%s", pattern) :
+                              strcmp(config_dir, "/") == 0 ?
+                              snprintf(full_pattern, sizeof full_pattern, "/%s", pattern) :
+                              snprintf(full_pattern, sizeof full_pattern, "%s/%s", config_dir, pattern);
+                    if (len >= 0 && (size_t)len < sizeof full_pattern && full_pattern[0] == '/') {
+                        glob_t gl = {0};
+                        int gr = glob(full_pattern, 0, NULL, &gl);
+                        if (gr != 0 && gr != GLOB_NOMATCH) {
+                            globfree(&gl);
+                            ok = false;
+                            goto close_file;
+                        }
+                        if (gr == 0) {
+                            for (size_t i = 0u; i < gl.gl_pathc; ++i) {
+                                if (gl.gl_pathv[i][0] != '/')
+                                    continue;
+                                if (work_len == work_cap) {
+                                    if (work_cap > SIZE_MAX / 2u / sizeof *work) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    size_t cap = work_cap * 2u;
+                                    char **items = realloc(work, cap * sizeof *items);
+                                    if (!items) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    work = items;
+                                    work_cap = cap;
+                                }
+                                work[work_len] = strdup(gl.gl_pathv[i]);
+                                if (!work[work_len]) {
+                                    ok = false;
+                                    break;
+                                }
+                                ++work_len;
+                            }
+                        }
+                        globfree(&gl);
+                    }
+                    pattern = next;
+                }
+                continue;
+            }
+            char *eq = strchr(path, '=');
+            if (eq) {
+                *eq = '\0';
+                size_t n = strlen(path);
+                while (n > 0u && (path[n - 1u] == ' ' || path[n - 1u] == '\t'))
+                    path[--n] = '\0';
+            }
+            if (path[0] != '/' || strlen(path) >= PATH_MAX)
+                continue;
+            int lib_fd = open_trusted_dir_fd(path, 16);
+            if (lib_fd < 0)
+                continue;
+            struct stat lib_st;
+            if (fstat(lib_fd, &lib_st) != 0) {
+                close(lib_fd);
+                continue;
+            }
+            size_t i = 0u;
+            while (i < *seen_count && (seen_dev[i] != lib_st.st_dev || seen_ino[i] != lib_st.st_ino))
+                ++i;
+            if (i == *seen_count) {
+                if (*seen_count < seen_cap) {
+                    seen_dev[i] = lib_st.st_dev;
+                    seen_ino[i] = lib_st.st_ino;
+                    ++*seen_count;
+                }
+                ok = add_trusted_lib_files(ruleset_fd, lib_fd, path);
+            }
+            close(lib_fd);
+        }
+close_file:
+        if (ferror(file))
+            ok = false;
+        if (fclose(file) != 0)
+            ok = false;
+    }
+    while (work_len > 0u)
+        free(work[--work_len]);
+    free(work);
+    free(visited.items);
+    free(line);
+    return ok;
+}
+
 static int create_ffmpeg_landlock_ruleset(int exec_fd)
 {
     if (syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) < 3)
@@ -1340,7 +1557,8 @@ static int create_ffmpeg_landlock_ruleset(int exec_fd)
         "/usr/lib", "/lib",
         "/usr/lib64", "/lib64", "/usr/local/lib", "/usr/local/lib64", "/etc/ld.so.conf.d"
     };
-    struct { dev_t dev; ino_t ino; } seen[sizeof dirs / sizeof dirs[0]];
+    dev_t seen_dev[256];
+    ino_t seen_ino[256];
     size_t seen_count = 0u;
     bool have_multiarch = false;
     for (size_t i = 0u; i < sizeof dirs / sizeof dirs[0]; ++i) {
@@ -1355,14 +1573,14 @@ static int create_ffmpeg_landlock_ruleset(int exec_fd)
         if (i < 2u)
             have_multiarch = true;
         size_t j = 0u;
-        while (j < seen_count && (seen[j].dev != st.st_dev || seen[j].ino != st.st_ino))
+        while (j < seen_count && (seen_dev[j] != st.st_dev || seen_ino[j] != st.st_ino))
             ++j;
         if (j < seen_count) {
             close(fd);
             continue;
         }
-        seen[seen_count].dev = st.st_dev;
-        seen[seen_count++].ino = st.st_ino;
+        seen_dev[seen_count] = st.st_dev;
+        seen_ino[seen_count++] = st.st_ino;
         if ((have_multiarch && (i == 2u || i == 3u)) ||
             !trusted_directory_subtree(fd, 0u)) {
             bool added = add_trusted_lib_files(ruleset_fd, fd, dirs[i]);
@@ -1377,6 +1595,10 @@ static int create_ffmpeg_landlock_ruleset(int exec_fd)
         if (!added)
             goto fail;
     }
+
+    if (!add_ld_so_conf_dirs(ruleset_fd, seen_dev, seen_ino, &seen_count,
+                             sizeof seen_dev / sizeof seen_dev[0]))
+        goto fail;
 
     static const char *const files[] = { "/etc/ld.so.cache", "/etc/ld.so.conf" };
     for (size_t i = 0u; i < sizeof files / sizeof files[0]; ++i) {
