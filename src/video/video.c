@@ -2837,7 +2837,7 @@ bool inq_video_advance_av(struct inq_video_player *p, uint64_t dt_ns, uint64_t q
             }
         } else {
             uint64_t drift = p->play_ns - audio_clock_ns;
-            if (drift > 150000000u && consumed_frames > p->last_audio_consumed) {
+            if (drift > 150000000u && (consumed_frames > p->last_audio_consumed || queued_audio_frames > 0u)) {
                 /* Hold video clock without jumping backwards while audio catches up. */
             } else if (consumed_frames == p->last_audio_consumed &&
                        queued_audio_frames == 0u) {
