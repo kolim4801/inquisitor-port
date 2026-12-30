@@ -34,6 +34,18 @@ static bool write_dlg_var(struct inq_world *w, const char *scope, const char *na
 static void snap_spawn_walkable(const struct inq_world *w, int32_t *x, int32_t *y);
 static bool format_level_scope(char out[48], const char *prefix, const char *lvl_lower);
 static bool within_radius(int64_t dx, int64_t dy, int64_t radius);
+static bool exec_dlg_actions(struct inq_world *w, const char *action,
+                             uint32_t vw, uint32_t vh, bool *out_end, size_t *out_back);
+static bool validate_dlg_actions(struct inq_world *w, const char *action);
+static bool exec_dlg_actions_tracked(struct inq_world *w, const char *action,
+                                     uint32_t vw, uint32_t vh, bool *out_end,
+                                     size_t *out_back, bool *out_ran_action);
+
+struct npc_dialogue_actions {
+    struct npc_dialogue_actions *next;
+    char dlg_id[48];
+    struct inq_dlg tree;
+};
 
 static bool load_asset(struct inq_vfs *vfs, const char *path,
                        enum world_asset type, void *out)
@@ -397,13 +409,17 @@ static bool scan_quest_text(const struct inq_xml_tok *tok, void *user)
 
 struct level_xml {
     const char *name;
-    bool active, reading_travel, reading_script, has_travel, has_script;
+    bool active, reading_travel, reading_script, has_travel;
     bool reading_act, reading_outdoor, reading_loading, outdoor;
     bool reading_map1, reading_map2, has_map1, has_map2;
     uint8_t start_act;
     int32_t x, y;
     int32_t map1[4], map2[4];
     char loading_screen[32];
+    char *first_script;
+    size_t first_script_len;
+    size_t first_script_cap;
+    bool first_script_oom;
 };
 
 static uint8_t parse_start_act(const char *text, size_t len)
@@ -473,11 +489,32 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
         if (ctx->reading_map2 && parse_i32_tuple(tok->text, tok->text_len, 4u, ctx->map2))
             ctx->has_map2 = true;
         if (ctx->reading_script) {
-            const char *text = tok->text;
-            size_t len = tok->text_len;
-            trim_slice(&text, &len);
-            if (len > 0u)
-                ctx->has_script = true;
+            if (ctx->first_script_len == SIZE_MAX ||
+                tok->text_len > SIZE_MAX - ctx->first_script_len - 1u) {
+                ctx->first_script_oom = true;
+                return false;
+            }
+            size_t needed = ctx->first_script_len + tok->text_len + 1u;
+            if (needed > ctx->first_script_cap) {
+                size_t cap = ctx->first_script_cap ? ctx->first_script_cap : 256u;
+                while (cap < needed) {
+                    if (cap > SIZE_MAX / 2u) {
+                        cap = needed;
+                        break;
+                    }
+                    cap *= 2u;
+                }
+                char *script = realloc(ctx->first_script, cap);
+                if (!script) {
+                    ctx->first_script_oom = true;
+                    return false;
+                }
+                ctx->first_script = script;
+                ctx->first_script_cap = cap;
+            }
+            memcpy(ctx->first_script + ctx->first_script_len, tok->text, tok->text_len);
+            ctx->first_script_len += tok->text_len;
+            ctx->first_script[ctx->first_script_len] = '\0';
         }
         if (ctx->reading_outdoor) {
             const char *text = tok->text;
@@ -508,8 +545,14 @@ static bool scan_level(const struct inq_xml_tok *tok, void *user)
     } else if (ctx->active) {
         if (tag_is(tok, "mapTravelPos"))
             ctx->reading_travel = tok->kind == INQ_XML_TOK_OPEN;
-        else if (tag_is(tok, "firstScript"))
+        else if (tag_is(tok, "firstScript")) {
             ctx->reading_script = tok->kind == INQ_XML_TOK_OPEN;
+            if (ctx->reading_script) {
+                ctx->first_script_len = 0u;
+                if (ctx->first_script)
+                    ctx->first_script[0] = '\0';
+            }
+        }
         else if (tag_is(tok, "startAct"))
             ctx->reading_act = tok->kind == INQ_XML_TOK_OPEN;
         else if (tag_is(tok, "mapMapping1"))
@@ -1242,6 +1285,8 @@ static bool scan_npc(const struct inq_xml_tok *tok, void *user)
             ctx->field = NPC_MIN_MONEY;
         else if (tag_is(tok, "MaxMoney"))
             ctx->field = NPC_MAX_MONEY;
+        else if (tag_is(tok, "dialogue"))
+            ctx->field = NPC_DIALOGUE;
         else if (ctx->in_char_attribs) {
             if (tag_is(tok, "name"))
                 ctx->field = NPC_NAME;
@@ -1363,6 +1408,143 @@ static bool load_npc_types(struct inq_world *w, const char *target_id, size_t ta
         free(xml);
     }
     return !failed;
+}
+
+
+struct player_items_xml {
+    struct inq_world *w;
+    const char *target;
+    bool character, attribs, items, item, name, flags, matched, bag_item, failed;
+    char item_id[64];
+    uint32_t item_flags;
+    bool has_item_flags;
+    char text[64];
+    size_t text_len;
+};
+
+static bool scan_player_items(const struct inq_xml_tok *tok, void *user)
+{
+    struct player_items_xml *ctx = user;
+    if (tok->kind == INQ_XML_TOK_TEXT) {
+        if (ctx->name || ctx->flags) {
+            const char *text = tok->text;
+            size_t len = tok->text_len;
+            if (ctx->text_len == 0u) {
+                while (len > 0u && (*text == ' ' || *text == '\t' ||
+                                    *text == '\r' || *text == '\n')) {
+                    ++text;
+                    --len;
+                }
+            }
+            size_t fits = sizeof(ctx->text) - 1u - ctx->text_len;
+            if (len > fits) {
+                for (size_t i = fits; i < len; ++i) {
+                    if (text[i] != ' ' && text[i] != '\t' &&
+                        text[i] != '\r' && text[i] != '\n') {
+                        ctx->failed = true;
+                        return false;
+                    }
+                }
+                len = fits;
+            }
+            if (len > 0u) {
+                memcpy(ctx->text + ctx->text_len, text, len);
+                ctx->text_len += len;
+                ctx->text[ctx->text_len] = '\0';
+            }
+        }
+        return true;
+    }
+    bool open = tok->kind == INQ_XML_TOK_OPEN;
+    if (tag_is(tok, "CharType")) {
+        ctx->character = open;
+        ctx->matched = false;
+    } else if (ctx->character && tag_is(tok, "CharAttribs")) {
+        ctx->attribs = open;
+    } else if (ctx->character && tag_is(tok, "items")) {
+        ctx->items = open;
+    } else if (ctx->items && tag_is(tok, "item")) {
+        if (open) {
+            ctx->item = true;
+            ctx->bag_item = attr_is(tok, "cht_flags", "0");
+            ctx->item_id[0] = '\0';
+            ctx->item_flags = 0u;
+            ctx->has_item_flags = false;
+        } else {
+            if (ctx->matched && !ctx->bag_item && ctx->has_item_flags && ctx->item_id[0]) {
+                uint8_t tier = (uint8_t)((ctx->item_flags & 7u) + 1u);
+                if (tier > 6u)
+                    tier = 6u;
+                for (size_t slot = 0u; slot < INQ_EQUIP_COUNT; ++slot) {
+                    if (!ctx->w->equip_icon_id[slot][0] &&
+                        eq_ascii_ci(ctx->w->equip[slot], ctx->item_id)) {
+                        ctx->w->equip_icon_tier[slot] = tier;
+                        memcpy(ctx->w->equip_icon_id[slot], ctx->w->equip[slot],
+                               sizeof(ctx->w->equip_icon_id[slot]));
+                        break;
+                    }
+                }
+            }
+            ctx->item = false;
+        }
+    } else if (tag_is(tok, "name") && (ctx->attribs || ctx->item)) {
+        if (open) {
+            ctx->name = true;
+            ctx->text_len = 0u;
+            ctx->text[0] = '\0';
+        } else if (ctx->name) {
+            const char *text = ctx->text;
+            size_t len = ctx->text_len;
+            trim_slice(&text, &len);
+            if (ctx->attribs) {
+                ctx->matched = slice_equal(text, len, ctx->target);
+            } else if (ctx->matched && ctx->bag_item && len > 0u && len < sizeof ctx->text) {
+                char id[64];
+                copy_slice(id, sizeof id, text, len);
+                if (!inq_world_add_inventory(ctx->w, id, id, 1u)) {
+                    ctx->failed = true;
+                    return false;
+                }
+            } else if (ctx->matched && ctx->item && !ctx->bag_item) {
+                copy_slice(ctx->item_id, sizeof ctx->item_id, text, len);
+            }
+            ctx->name = false;
+        }
+    } else if (ctx->matched && !ctx->bag_item && ctx->item && tag_is(tok, "item_flags")) {
+        if (open) {
+            ctx->flags = true;
+            ctx->text_len = 0u;
+            ctx->text[0] = '\0';
+        } else if (ctx->flags) {
+            char *end;
+            unsigned long value = strtoul(ctx->text, &end, 10);
+            if (end != ctx->text) {
+                ctx->item_flags = (uint32_t)value;
+                ctx->has_item_flags = true;
+            }
+            ctx->flags = false;
+        }
+    }
+    return true;
+}
+
+static bool init_player_items(struct inq_world *w)
+{
+    static const char *const names[INQ_CLASS_COUNT] = {
+        [INQ_CLASS_PALADIN] = "player_paladin",
+        [INQ_CLASS_PRIEST] = "player_knez",
+        [INQ_CLASS_THIEF] = "player_zlodej"
+    };
+    size_t len;
+    char *xml = load_xml(w, "data/main.cht", &len);
+    if (!xml)
+        return true;
+    memset(w->equip_icon_tier, 0, sizeof(w->equip_icon_tier));
+    memset(w->equip_icon_id, 0, sizeof(w->equip_icon_id));
+    struct player_items_xml ctx = { .w = w, .target = names[w->player_class] };
+    enum inq_fmt_err err = inq_textxml_scan(xml, len, scan_player_items, &ctx);
+    free(xml);
+    return err == INQ_FMT_OK && !ctx.failed;
 }
 
 void inq_world_remove_npc_at(struct inq_world *w, size_t idx)
@@ -1845,11 +2027,11 @@ static void decode_object_lock(struct inq_world_object *obj, uint32_t f4)
     obj->key_id = 0u;
     obj->lock_difficulty = 0u;
     obj->script_locked = false;
-    if (f4 <= 1u)
+    if (f4 == 0u)
         return;
 
     obj->locked = true;
-    if (f4 == 0x4000u) {
+    if (f4 == 1u || f4 == 0x4000u) {
         obj->script_locked = true;
     } else if ((f4 & 0xffffu) == 666u) {
         uint32_t hi = f4 >> 16;
@@ -2342,6 +2524,36 @@ static void reset_runtime_ui_extras(struct inq_world *w)
     w->muc_anim_kind = 0u;
 }
 
+static void rebuild_mps_door_polys(struct inq_world *w)
+{
+    free(w->mps_door_polys);
+    w->mps_door_polys = NULL;
+    w->mps_door_poly_count = 0u;
+    for (size_t i = 0u; i < w->object_count; ++i)
+        w->objects[i].has_mps_polys = false;
+    if (!w->has_level_mps || w->level_mps.poly_count == 0u || w->object_count == 0u ||
+        w->level_mps.poly_count > UINT32_MAX ||
+        w->level_mps.poly_count > SIZE_MAX / sizeof(*w->mps_door_polys))
+        return;
+    uint32_t *indices = malloc(w->level_mps.poly_count * sizeof(*indices));
+    if (!indices)
+        return;
+    for (size_t pi = 0u; pi < w->level_mps.poly_count; ++pi) {
+        const struct inq_mps_poly *poly = &w->level_mps.polys[pi];
+        if (poly->flags == 0u || poly->flags >= 0x4000u)
+            continue;
+        for (size_t i = 0u; i < w->object_count; ++i) {
+            struct inq_world_object *obj = &w->objects[i];
+            if (obj->kind == INQ_OBJ_DOOR && obj->map_index == (size_t)(poly->flags - 1u)) {
+                obj->has_mps_polys = true;
+                indices[w->mps_door_poly_count++] = (uint32_t)pi;
+                break;
+            }
+        }
+    }
+    w->mps_door_polys = indices;
+}
+
 static void free_level_content(struct inq_world *w)
 {
     w->muc_anim_ticks = 0u;
@@ -2354,6 +2566,9 @@ static void free_level_content(struct inq_world *w)
     inq_lgfx_free(&w->level_gfx);
     inq_map_free(&w->level_map);
     inq_mps_free(&w->level_mps);
+    free(w->mps_door_polys);
+    w->mps_door_polys = NULL;
+    w->mps_door_poly_count = 0u;
     for (size_t i = 0; i < w->chr_count; ++i)
         inq_chr_free(&w->chrs[i].chr);
     memset(w->dim_cache, 0, sizeof(w->dim_cache));
@@ -2388,9 +2603,11 @@ static bool level_gfx_exists(struct inq_vfs *vfs, const char *level_name)
 
 static bool load_level_content(struct inq_world *w, const char *level_lower,
                                bool has_spawn_override, int32_t spawn_x, int32_t spawn_y,
-                               uint32_t vw, uint32_t vh, bool push_first_script,
-                               bool update_act)
+                               uint32_t vw, uint32_t vh, bool is_initial_load,
+                               bool update_act, char **out_first_script, uint8_t *out_start_act)
 {
+    if (out_first_script) *out_first_script = NULL;
+    if (out_start_act) *out_start_act = 0u;
     if (w->level_name[0] != '\0') {
         size_t slot = 8u;
         for (size_t i = 0u; i < 8u; ++i) {
@@ -2436,6 +2653,44 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
         return false;
     }
 
+    struct level_xml level = { .name = level_lower };
+    size_t xml_len;
+    char *xml = load_xml(w, "data/levelsinfo.txt", &xml_len);
+    bool have_xml = xml != NULL;
+    char *script = NULL;
+    bool run_first_script = update_act && !has_vis_level(w, level_lower);
+    if (xml) {
+        enum inq_fmt_err xml_err = inq_textxml_scan(xml, xml_len, scan_level, &level);
+        free(xml);
+        if (level.first_script_oom || xml_err != INQ_FMT_OK) {
+            free(level.first_script);
+            free(items);
+            free(objects);
+            inq_lgfx_free(&new_automap_gfx);
+            inq_mps_free(&new_mps);
+            inq_map_free(&new_map);
+            inq_lgfx_free(&new_gfx);
+            return false;
+        }
+    }
+    if (level.first_script) {
+        const char *trimmed = level.first_script;
+        size_t script_len = level.first_script_len;
+        trim_slice(&trimmed, &script_len);
+        script = (char *)trimmed;
+        script[script_len] = '\0';
+    }
+    if (run_first_script && script && script[0] && !validate_dlg_actions(w, script)) {
+        free(level.first_script);
+        free(items);
+        free(objects);
+        inq_lgfx_free(&new_automap_gfx);
+        inq_mps_free(&new_mps);
+        inq_map_free(&new_map);
+        inq_lgfx_free(&new_gfx);
+        return false;
+    }
+
     free_level_content(w);
     copy_slice(w->level_name, sizeof(w->level_name), level_lower, strlen(level_lower));
     w->level_gfx = new_gfx;
@@ -2449,6 +2704,7 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
     w->objects = objects;
     w->object_count = object_count;
     w->object_cap = object_cap;
+    rebuild_mps_door_polys(w);
     w->ground_items = items;
     w->ground_item_count = item_count;
     w->ground_item_cap = item_cap;
@@ -2490,12 +2746,7 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
 
     w->level_outdoor = false;
     w->level_loading_screen[0] = '\0';
-    struct level_xml level = { .name = w->level_name };
-    size_t xml_len;
-    char *xml = load_xml(w, "data/levelsinfo.txt", &xml_len);
-    if (xml) {
-        inq_textxml_scan(xml, xml_len, scan_level, &level);
-        free(xml);
+    if (have_xml) {
         w->level_outdoor = level.outdoor;
         snprintf(w->level_loading_screen, sizeof w->level_loading_screen, "%s",
                  level.loading_screen);
@@ -2516,12 +2767,9 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
     if (update_act && level.start_act >= 2u && level.start_act <= 3u &&
         (int32_t)level.start_act > get_script_var(w, "$player", "act")) {
         (void)write_dlg_var(w, "$player", "act", (int32_t)level.start_act);
-        if (!push_first_script)
+        if (!is_initial_load)
             (void)inq_world_open_act_banner(w, level.start_act);
     }
-    if (push_first_script && level.has_script && w->str_quest_written[0])
-        inq_world_push_log(w, w->str_quest_written);
-
     if (!has_spawn_override) {
         if (strcmp(w->level_name, "hillbrandt") == 0) {
             spawn_x = 7610;
@@ -2556,13 +2804,57 @@ static bool load_level_content(struct inq_world *w, const char *level_lower,
         memset(w->automap_fog, 0, sizeof(w->automap_fog));
     inq_world_reveal_automap(w, w->player_x, w->player_y);
 
-    if (!load_npcs(w, update_act))
+    if (!load_npcs(w, update_act)) {
+        free(level.first_script);
         return false;
+    }
     if (w->ground_item_count > 0u)
         load_desc(w, "local/itdesc.txt", "item", false, NULL, SIZE_MAX);
+    if (run_first_script && out_first_script) {
+        if (script && script[0]) {
+            if (script != level.first_script)
+                memmove(level.first_script, script, strlen(script) + 1u);
+            *out_first_script = level.first_script;
+            level.first_script = NULL;
+        }
+        if (out_start_act)
+            *out_start_act = level.start_act;
+    }
     inq_world_update_camera(w, vw, vh);
     inq_world_reset_presentation_motion(w);
+    free(level.first_script);
     return true;
+}
+
+static void run_level_first_script(struct inq_world *w, const char *level_lower,
+                                   const char *script, uint8_t start_act,
+                                   uint32_t vw, uint32_t vh)
+{
+    if (has_vis_level(w, level_lower))
+        return;
+    char vis_var[sizeof(w->script_flags[0].name)];
+    int len = snprintf(vis_var, sizeof(vis_var), "_vislevel_%s", level_lower);
+    if (len < 0 || (size_t)len >= sizeof(vis_var))
+        vis_var[0] = '\0';
+    if (vis_var[0] && !write_dlg_var(w, "", vis_var, 1))
+        return;
+    struct npc_dialogue_actions *saved_npc_actions = w->running_npc_actions;
+    bool saved_dlg_active = w->dlg.active;
+    uint32_t level_gen = w->level_gen;
+    bool end = false, ran_action = false;
+    size_t back = 0u;
+    w->running_npc_actions = NULL;
+    w->dlg.active = false;
+    bool fs_ok = !script || !script[0] ||
+                 exec_dlg_actions_tracked(w, script, vw, vh, &end, &back, &ran_action);
+    w->running_npc_actions = saved_npc_actions;
+    if (w->level_gen == level_gen && !w->dlg.active)
+        w->dlg.active = saved_dlg_active;
+    /* Keep _vislevel set if an action already mutated state to avoid re-applying partial side effects. */
+    if (!fs_ok && !ran_action && vis_var[0])
+        (void)write_dlg_var(w, "", vis_var, 0);
+    if (fs_ok && start_act == 1u && vis_var[0] && w->level_gen == level_gen)
+        (void)inq_world_open_act_banner(w, 1u);
 }
 
 bool inq_world_valid_level_name(const char *name, size_t cap)
@@ -2757,8 +3049,10 @@ static bool change_level_ex(struct inq_world *w, const char *level_name,
             }
         }
     }
+    char *first_script = NULL;
+    uint8_t start_act = 0u;
     if (!load_level_content(w, next_name, has_spawn_override, spawn_x, spawn_y,
-                            vw, vh, false, update_act)) {
+                            vw, vh, false, update_act, &first_script, &start_act)) {
         if (update_act) {
             for (size_t k = 0u; k < companion_count; ++k) {
                 if (companions[k].dead && companions[k].party_key[0]) {
@@ -2819,6 +3113,9 @@ static bool change_level_ex(struct inq_world *w, const char *level_name,
     w->muc_anim_device = 0u;
     w->muc_anim_kind = 0u;
     inq_world_reset_presentation_motion(w);
+    if (update_act)
+        run_level_first_script(w, next_name, first_script, start_act, vw, vh);
+    free(first_script);
     return true;
 }
 
@@ -2953,8 +3250,8 @@ static bool copy_icon_path(const char *path, size_t len, char *out_path, size_t 
     return true;
 }
 
-bool inq_world_item_icon_path(const struct inq_world *w, const char *item_id,
-                              char *out_path, size_t out_cap)
+bool inq_world_item_icon_path_tier(const struct inq_world *w, const char *item_id,
+                                   uint8_t tier, char *out_path, size_t out_cap)
 {
     if (!out_path || out_cap == 0u)
         return false;
@@ -3007,6 +3304,17 @@ bool inq_world_item_icon_path(const struct inq_world *w, const char *item_id,
         size_t dir = i == 0u ? priority : i - 1u;
         if (i != 0u && dir == priority)
             continue;
+        if (tier >= 2u && tier <= 6u) {
+            static const char *const tier_suffixes[] = {"_v1_k%u.tga", "_k%u.tga"};
+            for (size_t j = 0u; j < sizeof(tier_suffixes) / sizeof(tier_suffixes[0]); ++j) {
+                char suffix[16];
+                snprintf(suffix, sizeof suffix, tier_suffixes[j], (unsigned)tier);
+                int len = snprintf(cand, sizeof(cand), "graphics/items/%s/%s%s",
+                                   dirs[dir], pic, suffix);
+                if (len >= 0 && (size_t)len < sizeof(cand) && inq_vfs_exists(w->vfs, cand))
+                    return copy_icon_path(cand, (size_t)len, out_path, out_cap);
+            }
+        }
         for (size_t j = 0u; j < sizeof(suffixes) / sizeof(suffixes[0]); ++j) {
             int len = snprintf(cand, sizeof(cand), "graphics/items/%s/%s%s",
                                dirs[dir], pic, suffixes[j]);
@@ -3015,6 +3323,12 @@ bool inq_world_item_icon_path(const struct inq_world *w, const char *item_id,
         }
     }
     return false;
+}
+
+bool inq_world_item_icon_path(const struct inq_world *w, const char *item_id,
+                              char *out_path, size_t out_cap)
+{
+    return inq_world_item_icon_path_tier(w, item_id, 1u, out_path, out_cap);
 }
 
 static bool world_init_vfs_and_dbs(struct inq_world *w, const char *gamedata_dir,
@@ -3165,6 +3479,16 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
     if (!world_init_vfs_and_dbs(w, gamedata_dir, opts->player_class, opts->portrait_index,
                                 opts->difficulty, opts->player_name, opts->lang))
         goto fail;
+    if (!init_player_items(w))
+        goto fail;
+    for (size_t i = 0u; i < inq_world_class_skill_count(w); ++i) {
+        const char *key = inq_world_class_skill_key(w, i);
+        if (key && (strcmp(key, "traps") == 0 ||
+                    (w->player_class != INQ_CLASS_THIEF && strcmp(key, "lockpicking") == 0)))
+            continue;
+        if (!key || !write_dlg_var(w, "$skill", key, 1))
+            goto fail;
+    }
     w->smooth_camera_enabled = false;
     w->camera_lookahead_enabled = false;
     w->world_subpan_enabled = false;
@@ -3198,9 +3522,14 @@ bool inq_world_init_ex(struct inq_world *w, const char *gamedata_dir,
         w->audio_cue_head = 0u;
         w->audio_cue_count = 0u;
     }
+    char *first_script = NULL;
+    uint8_t start_act = 0u;
     if (!load_level_content(w, init_level, opts->has_spawn_override,
-                            opts->spawn_x, opts->spawn_y, vw, vh, true, true))
+                            opts->spawn_x, opts->spawn_y, vw, vh, true, true,
+                            &first_script, &start_act))
         goto fail;
+    run_level_first_script(w, init_level, first_script, start_act, vw, vh);
+    free(first_script);
     world_init_ui_and_base_lp2(w);
     if (w->lp2_layers[0].loaded) {
         struct inq_world_lp2_layer staged[3];
@@ -3262,6 +3591,12 @@ void inq_world_destroy(struct inq_world *w)
     if (!w)
         return;
     inq_world_dialogue_close(w);
+    while (w->npc_dialogue_actions) {
+        struct npc_dialogue_actions *entry = w->npc_dialogue_actions;
+        w->npc_dialogue_actions = entry->next;
+        inq_dlg_free(&entry->tree);
+        free(entry);
+    }
     inq_world_combat_free_data(w);
     if (w->has_quest_db)
         inq_quests_free(&w->quest_db);
@@ -6417,6 +6752,8 @@ void inq_world_update_camera(struct inq_world *w, uint32_t vw, uint32_t vh)
         return;
     vw = vw ? vw : 800u;
     vh = vh ? vh : 600u;
+    w->view_width = vw;
+    w->view_height = vh;
     int64_t cx = (int64_t)w->player_x - vw / 2u;
     int64_t cy = (int64_t)w->player_y - vh / 2u;
     int32_t max_x = clamp_coord((int64_t)w->world_max_x - vw,
@@ -7943,6 +8280,35 @@ static bool segment_walkable(const struct inq_mps *mps, int32_t x0, int32_t y0,
     return segment_walkable_hint(mps, x0, y0, x1, y1, NULL);
 }
 
+static double door_orientation(double ax, double ay, double bx, double by,
+                               double cx, double cy)
+{
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+static bool door_on_segment(double ax, double ay, double bx, double by,
+                            double px, double py)
+{
+    return px >= (ax < bx ? ax : bx) && px <= (ax > bx ? ax : bx) &&
+           py >= (ay < by ? ay : by) && py <= (ay > by ? ay : by);
+}
+
+static bool segment_intersects_segment(double ax, double ay, double bx, double by,
+                                       double cx, double cy, double dx, double dy)
+{
+    double o1 = door_orientation(ax, ay, bx, by, cx, cy);
+    double o2 = door_orientation(ax, ay, bx, by, dx, dy);
+    double o3 = door_orientation(cx, cy, dx, dy, ax, ay);
+    double o4 = door_orientation(cx, cy, dx, dy, bx, by);
+    if (((o1 < 0.0 && o2 > 0.0) || (o1 > 0.0 && o2 < 0.0)) &&
+        ((o3 < 0.0 && o4 > 0.0) || (o3 > 0.0 && o4 < 0.0)))
+        return true;
+    return (o1 == 0.0 && door_on_segment(ax, ay, bx, by, cx, cy)) ||
+        (o2 == 0.0 && door_on_segment(ax, ay, bx, by, dx, dy)) ||
+        (o3 == 0.0 && door_on_segment(cx, cy, dx, dy, ax, ay)) ||
+        (o4 == 0.0 && door_on_segment(cx, cy, dx, dy, bx, by));
+}
+
 static bool segment_blocked_by_door(const struct inq_world *w, int32_t x0, int32_t y0,
                                     int32_t x1, int32_t y1, int32_t ignore_obj_idx)
 {
@@ -7950,9 +8316,57 @@ static bool segment_blocked_by_door(const struct inq_world *w, int32_t x0, int32
     double dx = (double)x1 - x0, dy = (double)y1 - y0;
     int32_t min_x = x0 < x1 ? x0 : x1, max_x = x0 > x1 ? x0 : x1;
     int32_t min_y = y0 < y1 ? y0 : y1, max_y = y0 > y1 ? y0 : y1;
+    if (w->has_level_mps) {
+        const struct inq_mps *mps = &w->level_mps;
+        for (size_t k = 0u; k < w->mps_door_poly_count; ++k) {
+            uint32_t pi = w->mps_door_polys[k];
+            const struct inq_mps_poly *poly = &mps->polys[pi];
+            if (poly->max_x < min_x || poly->min_x > max_x ||
+                poly->max_y < min_y || poly->min_y > max_y)
+                continue;
+            size_t i;
+            for (i = 0u; i < w->object_count; ++i) {
+                const struct inq_world_object *obj = &w->objects[i];
+                if (obj->kind == INQ_OBJ_DOOR && obj->map_index == (size_t)(poly->flags - 1u))
+                    break;
+            }
+            if (i == w->object_count || w->objects[i].opened ||
+                (ignore_obj_idx >= 0 && i == (size_t)ignore_obj_idx))
+                continue;
+            bool start_inside = inq_mps_point_in_poly(mps, pi, x0, y0);
+            bool end_inside = inq_mps_point_in_poly(mps, pi, x1, y1);
+            if (!start_inside && end_inside)
+                return true;
+            const struct inq_mps_vert *ring = path_poly_ring(mps, poly);
+            if (!ring)
+                continue;
+            bool has_exit = false;
+            double exit_t = 0.0;
+            for (size_t j = 0u; j < poly->vert_count; ++j) {
+                const struct inq_mps_vert *a = &ring[j];
+                const struct inq_mps_vert *b = &ring[(j + 1u) % poly->vert_count];
+                if (!segment_intersects_segment(x0, y0, x1, y1, a->x, a->y, b->x, b->y))
+                    continue;
+                if (!start_inside || end_inside)
+                    return true;
+                double sdx = (double)x1 - x0, sdy = (double)y1 - y0;
+                double edx = (double)b->x - a->x, edy = (double)b->y - a->y;
+                double denom = sdx * edy - sdy * edx;
+                if (denom == 0.0)
+                    return true;
+                double t = (((double)a->x - x0) * edy - ((double)a->y - y0) * edx) / denom;
+                if (!has_exit) {
+                    has_exit = true;
+                    exit_t = t;
+                } else if (fabs(t - exit_t) > 1e-6) {
+                    return true;
+                }
+            }
+        }
+    }
     for (size_t i = 0; i < w->object_count; ++i) {
         const struct inq_world_object *obj = &w->objects[i];
-        if (obj->kind != INQ_OBJ_DOOR || obj->opened ||
+        if (obj->kind != INQ_OBJ_DOOR || obj->opened || obj->has_mps_polys ||
             (ignore_obj_idx >= 0 && i == (size_t)ignore_obj_idx))
             continue;
         if ((int64_t)obj->x < (int64_t)min_x - 36 ||
@@ -9217,8 +9631,18 @@ static bool dlg_var_declared(const struct inq_dlg *tree, const char *name)
 
 static const char *resolve_dlg_scope(const struct inq_world *w, const char *name)
 {
-    return (w->dlg.active && (dlg_var_declared(&w->dlg.tree, name) ||
-                             slice_equal(name, strlen(name), "random"))) ? w->dlg.dlg_id : "";
+    if (w->running_npc_actions) {
+        return dlg_var_declared(&w->running_npc_actions->tree, name) ?
+            w->running_npc_actions->dlg_id : "";
+    }
+    if (!w->dlg.active)
+        return "";
+    if (dlg_var_declared(&w->dlg.tree, name))
+        return w->dlg.dlg_id;
+    if (slice_equal(name, strlen(name), "random") &&
+        has_script_var(w, w->dlg.dlg_id, name))
+        return w->dlg.dlg_id;
+    return "";
 }
 
 static const char *skip_dlg_space(const char *p)
@@ -9334,8 +9758,9 @@ static bool dlg_operand(const struct inq_world *w, const char **p, int32_t *valu
     if (!name[0])
         return false;
     size_t len = strlen(name);
-    if (w->dlg.active && dlg_var_declared(&w->dlg.tree, name))
-        *value = get_script_var(w, w->dlg.dlg_id, name);
+    const char *scope = resolve_dlg_scope(w, name);
+    if (*scope)
+        *value = get_script_var(w, scope, name);
     else if (has_script_var(w, "", name))
         *value = get_script_var(w, "", name);
     else if (slice_equal(name, len, "pmoney"))
@@ -9361,7 +9786,7 @@ static bool dlg_operand(const struct inq_world *w, const char **p, int32_t *valu
     else if (slice_equal(name, len, "pcha"))
         *value = w->cha;
     else
-        *value = get_script_var(w, resolve_dlg_scope(w, name), name);
+        *value = 0;
     return true;
 }
 
@@ -9551,12 +9976,13 @@ static bool assign_dlg_var(struct inq_world *w, const char *name, const char *ex
         return false;
     int64_t value = lhs;
     expr = skip_dlg_space(expr);
-    if (*expr == '+' || *expr == '-') {
+    while (*expr == '+' || *expr == '-') {
         char sign = *expr++;
         int32_t rhs;
-        if (!dlg_integer(&expr, &rhs))
+        if (!dlg_operand(w, &expr, &rhs))
             return false;
         value += sign == '+' ? (int64_t)rhs : -(int64_t)rhs;
+        expr = skip_dlg_space(expr);
     }
     if (*skip_dlg_space(expr))
         return false;
@@ -9574,13 +10000,16 @@ static bool update_dlg_quest(struct inq_world *w, const char *id, uint8_t state)
         return true;
     if (!set_quest_state(w, id, state))
         return false;
-    const struct inq_quest_def *quest = w->has_quest_db ? inq_quests_find(&w->quest_db, id) : NULL;
-    const char *title = quest && quest->title && quest->title[0] ? quest->title :
-                        w->str_quest_written[0] ? w->str_quest_written : id;
-    char line[INQ_WORLD_LOG_LINE_MAX];
-    snprintf(line, sizeof(line), "%s%.*s", state == 2u ? "Completed: " : "Quest: ",
-             (int)sizeof(line) - 12, title);
-    inq_world_push_log(w, line);
+    if (state == 1u && w->str_quest_written[0]) {
+        inq_world_push_log(w, w->str_quest_written);
+    } else {
+        const struct inq_quest_def *quest = w->has_quest_db ? inq_quests_find(&w->quest_db, id) : NULL;
+        const char *title = quest && quest->title && quest->title[0] ? quest->title : id;
+        char line[INQ_WORLD_LOG_LINE_MAX];
+        snprintf(line, sizeof(line), "%s%.*s", state == 2u ? "Completed: " : "Quest: ",
+                 (int)sizeof(line) - 12, title);
+        inq_world_push_log(w, line);
+    }
     inq_world_push_audio_cue(w, state == 2u ? INQ_SFX_QUEST_DONE : INQ_SFX_QUEST_NEW,
                              0u, NULL);
     return true;
@@ -10553,7 +10982,10 @@ static bool run_dlg_action(struct inq_world *w, const char *statement, uint32_t 
             uint64_t span = (uint64_t)((int64_t)max - (int64_t)min) + 1u;
             value = (int32_t)((int64_t)min + (int64_t)(rng % span));
         }
-        if (*skip_dlg_space(args) || !write_dlg_var(w, resolve_dlg_scope(w, var), var, value))
+        const char *scope = (slice_equal(var, strlen(var), "random") &&
+                             w->dlg.active && !w->running_npc_actions) ?
+            w->dlg.dlg_id : resolve_dlg_scope(w, var);
+        if (*skip_dlg_space(args) || !write_dlg_var(w, scope, var, value))
             return false;
         w->dlg.rng_state = rng;
     } else if (slice_equal(verb, len, "givemoney") ||
@@ -10656,9 +11088,11 @@ static void blank_dlg_comments(char *p)
 
 static bool run_dlg_block(struct inq_world *w, const char **cursor, bool active, unsigned depth,
                           uint32_t vw, uint32_t vh, bool *out_end, bool *out_stop,
-                          size_t *out_back)
+                          size_t *out_back, bool *out_ran_action)
 {
     const char *p = *cursor;
+    bool had_dialogue = w->dlg.active;
+    uint32_t level_gen = w->level_gen;
     while (*(p = skip_script_space(p, true)) && *p != ')') {
         const char *arg = take_script_word(p, "if");
         if (arg != p) {
@@ -10687,9 +11121,9 @@ static bool run_dlg_block(struct inq_world *w, const char **cursor, bool active,
                 return false;
             ++p;
             if (!run_dlg_block(w, &p, active && cond_true, depth + 1u, vw, vh,
-                               out_end, out_stop, out_back))
+                               out_end, out_stop, out_back, out_ran_action))
                 return false;
-            if (active && !w->dlg.active)
+            if (active && ((had_dialogue && !w->dlg.active) || w->level_gen != level_gen))
                 return true;
             if (active && *out_stop)
                 break;
@@ -10704,9 +11138,9 @@ static bool run_dlg_block(struct inq_world *w, const char **cursor, bool active,
                     return false;
                 ++p;
                 if (!run_dlg_block(w, &p, active && !cond_true, depth + 1u, vw, vh,
-                                   out_end, out_stop, out_back))
+                                   out_end, out_stop, out_back, out_ran_action))
                     return false;
-                if (active && !w->dlg.active)
+                if (active && ((had_dialogue && !w->dlg.active) || w->level_gen != level_gen))
                     return true;
                 if (active && *out_stop)
                     break;
@@ -10727,8 +11161,10 @@ static bool run_dlg_block(struct inq_world *w, const char **cursor, bool active,
                 *(char *)p = delimiter;
                 if (!ok)
                     return false;
+                if (out_ran_action)
+                    *out_ran_action = true;
                 /* A successful transfer has already closed and freed the dialogue. */
-                if (!w->dlg.active)
+                if ((had_dialogue && !w->dlg.active) || w->level_gen != level_gen)
                     return true;
             }
         }
@@ -10740,13 +11176,14 @@ static bool run_dlg_block(struct inq_world *w, const char **cursor, bool active,
 }
 
 static bool run_dlg_actions(struct inq_world *w, const char *action, uint32_t vw, uint32_t vh,
-                            bool *out_end, size_t *out_back)
+                            bool *out_end, size_t *out_back, bool *out_ran_action)
 {
     const char *p = action;
     bool stop = false;
-    bool *out_stop = &stop;
-    return run_dlg_block(w, &p, true, 0u, vw, vh, out_end, out_stop, out_back) &&
-           (*out_stop || !w->dlg.active || !*p);
+    bool had_dialogue = w->dlg.active;
+    uint32_t level_gen = w->level_gen;
+    return run_dlg_block(w, &p, true, 0u, vw, vh, out_end, &stop, out_back, out_ran_action) &&
+           (stop || (had_dialogue && !w->dlg.active) || w->level_gen != level_gen || !*p);
 }
 
 static char *clone_dlg_str(const char *s)
@@ -10758,20 +11195,45 @@ static char *clone_dlg_str(const char *s)
     return copy;
 }
 
-static bool exec_dlg_actions(struct inq_world *w, const char *action,
-                             uint32_t vw, uint32_t vh, bool *out_end, size_t *out_back)
+static bool validate_dlg_actions(struct inq_world *w, const char *action)
+{
+    if (!action || !*action)
+        return true;
+    char *copy = clone_dlg_str(action);
+    if (!copy)
+        return false;
+    const char *p = copy;
+    bool end = false, stop = false;
+    size_t back = 0u;
+    bool ok = run_dlg_block(w, &p, false, 0u, 0u, 0u, &end, &stop, &back, NULL) &&
+              !*skip_script_space(p, true);
+    free(copy);
+    return ok;
+}
+
+static bool exec_dlg_actions_tracked(struct inq_world *w, const char *action,
+                                     uint32_t vw, uint32_t vh, bool *out_end,
+                                     size_t *out_back, bool *out_ran_action)
 {
     *out_end = false;
     *out_back = 0u;
+    if (out_ran_action)
+        *out_ran_action = false;
     if (!action || !*action)
         return true;
 
     char *copy = clone_dlg_str(action);
     if (!copy)
         return false;
-    bool ok = run_dlg_actions(w, copy, vw, vh, out_end, out_back);
+    bool ok = run_dlg_actions(w, copy, vw, vh, out_end, out_back, out_ran_action);
     free(copy);
     return ok;
+}
+
+static bool exec_dlg_actions(struct inq_world *w, const char *action,
+                             uint32_t vw, uint32_t vh, bool *out_end, size_t *out_back)
+{
+    return exec_dlg_actions_tracked(w, action, vw, vh, out_end, out_back, NULL);
 }
 
 static void clear_dlg_history(struct inq_world_dialogue *d)
@@ -11944,7 +12406,7 @@ bool inq_world_save_restore(struct inq_world *w, const struct inq_world_save *sa
             obj->looted = false;
             obj->triggered = false;
             if (obj->kind == INQ_OBJ_DOOR || obj->kind == INQ_OBJ_CONTAINER) {
-                obj->locked = obj->lock_f4 > 1u;
+                obj->locked = obj->lock_f4 >= 1u;
                 obj->trapped = obj->trap_id >= 0;
             }
             apply_persisted_object_deltas(w, w->level_name, obj);
@@ -12524,7 +12986,7 @@ static bool enter_npc_node(struct inq_world *w, uint32_t npc_node_idx, size_t ex
 
 static bool start_dialogue_by_id(struct inq_world *w, const char *raw_dlg_id,
                                  const char *display_name, int32_t npc_index,
-                                 uint32_t vw, uint32_t vh)
+                                 uint32_t vw, uint32_t vh, bool require_npc_reply)
 {
     if (npc_index >= 0 && (size_t)npc_index >= w->npc_count)
         return false;
@@ -12610,6 +13072,8 @@ static bool start_dialogue_by_id(struct inq_world *w, const char *raw_dlg_id,
     }
 
     uint32_t reply = find_first_npc_reply(w, 0u, 0u);
+    if (require_npc_reply && reply == INQ_DLG_NONE)
+        goto action_failed;
     if (reply != INQ_DLG_NONE) {
         if (!enter_npc_node(w, reply, 0u, vw, vh))
             goto action_failed;
@@ -12669,7 +13133,75 @@ bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index, uint32_t vw
     const struct inq_world_npc *npc = &w->npcs[npc_index];
     const char *id = npc->dialogue[0] ? npc->dialogue : npc->id;
     const char *name = npc->vis_name[0] ? npc->vis_name : npc->id;
-    return start_dialogue_by_id(w, id, name, (int32_t)npc_index, vw, vh);
+    return start_dialogue_by_id(w, id, name, (int32_t)npc_index, vw, vh, false);
+}
+
+bool inq_world_run_npc_dlg_event(struct inq_world *w, size_t npc_idx, enum inq_npc_dlg_event ev)
+{
+    if (!w || !w->vfs || npc_idx >= w->npc_count ||
+        (unsigned)ev > INQ_NPC_EV_FRIENDATTACK)
+        return false;
+    const struct inq_world_npc *npc = &w->npcs[npc_idx];
+    const char *id = npc->dialogue[0] ? npc->dialogue : npc->id;
+    char key[48];
+    if (!lower_copy_token(id, key, sizeof(key)))
+        return false;
+    struct npc_dialogue_actions *entry = w->npc_dialogue_actions;
+    while (entry && strcmp(entry->dlg_id, key) != 0)
+        entry = entry->next;
+    if (!entry) {
+        entry = calloc(1u, sizeof(*entry));
+        if (!entry)
+            return false;
+        const char *suffixes[3];
+        size_t count = 0u;
+        suffixes[count++] = inq_player_class_dlg_suffix(w->player_class);
+        if (w->player_class != INQ_CLASS_PRIEST) suffixes[count++] = "pri";
+        if (w->player_class != INQ_CLASS_PALADIN) suffixes[count++] = "pal";
+        bool loaded = false;
+        for (size_t i = 0u; i < count * 2u; ++i) {
+            char path[sizeof(key) + sizeof("local/dlg/_pal.dlg")];
+            uint8_t *raw = NULL;
+            size_t len = 0u;
+            size_t suffix = i % count;
+            if (i < count) {
+                snprintf(path, sizeof(path), "local/dlg/%s_%s.dlt", key, suffixes[suffix]);
+                if (!inq_vfs_exists(w->vfs, path))
+                    continue;
+            }
+            snprintf(path, sizeof(path), "local/dlg/%s_%s.dlg", key, suffixes[suffix]);
+            if (inq_vfs_read_alloc(w->vfs, path, &raw, &len) != INQ_VFS_OK)
+                continue;
+            loaded = inq_dlg_parse_lang(raw, len, w->lang, &entry->tree) == INQ_FMT_OK;
+            free(raw);
+            if (loaded) break;
+        }
+        if (!loaded) { free(entry); return false; }
+        memcpy(entry->dlg_id, key, strlen(key) + 1u);
+        entry->next = w->npc_dialogue_actions;
+        w->npc_dialogue_actions = entry;
+    }
+    const char *action = ev == INQ_NPC_EV_KILLED ? entry->tree.killed :
+        ev == INQ_NPC_EV_PKILLED ? entry->tree.pkilled : entry->tree.friendattack;
+    if (!action || !*action)
+        return true;
+    for (size_t i = 0u; i < entry->tree.var_count; ++i) {
+        const struct inq_dlg_var *var = &entry->tree.vars[i];
+        if (!has_script_var(w, key, var->name) && !write_dlg_var(w, key, var->name, var->init_value))
+            return false;
+    }
+    int32_t previous = w->active_npc_index;
+    struct npc_dialogue_actions *previous_actions = w->running_npc_actions;
+    uint32_t generation = w->level_gen;
+    w->active_npc_index = (int32_t)npc_idx;
+    w->running_npc_actions = entry;
+    bool end;
+    size_t back;
+    bool ok = exec_dlg_actions(w, action, w->view_width, w->view_height, &end, &back);
+    w->running_npc_actions = previous_actions;
+    if (w->level_gen == generation && w->active_npc_index == (int32_t)npc_idx)
+        w->active_npc_index = previous;
+    return ok;
 }
 
 bool inq_world_start_object_dialogue(struct inq_world *w, const char *dlg_id,
@@ -12681,7 +13213,7 @@ bool inq_world_start_object_dialogue(struct inq_world *w, const char *dlg_id,
         return false;
     return start_dialogue_by_id(w, dlg_id,
                                 (display_name && display_name[0]) ? display_name : dlg_id,
-                                -1, vw, vh);
+                                -1, vw, vh, false);
 }
 
 bool inq_world_dialogue_choose(struct inq_world *w, size_t choice_idx, uint32_t vw, uint32_t vh)
@@ -14808,6 +15340,28 @@ void inq_world_step(struct inq_world *w, uint32_t vw, uint32_t vh)
     }
     step_npcs(w);
     inq_world_combat_tick(w);
+    if (!w->dlg.active && w->act_banner == 0u) {
+        for (size_t i = 0u; i < w->npc_count; ++i) {
+            struct inq_world_npc *npc = &w->npcs[i];
+            if (npc->dead || npc->hostile || npc->auto_talk_done ||
+                (npc->ai_flags & 0x04u) == 0u ||
+                !within_radius((int64_t)npc->x - w->player_x,
+                               (int64_t)npc->y - w->player_y, 260))
+                continue;
+            const char *id = npc->dialogue[0] ? npc->dialogue : npc->id;
+            const char *name = npc->vis_name[0] ? npc->vis_name : npc->id;
+            uint32_t level_gen = w->level_gen;
+            if (start_dialogue_by_id(w, id, name, (int32_t)i, vw, vh, true)) {
+                if (w->level_gen == level_gen && i < w->npc_count)
+                    w->npcs[i].auto_talk_done = true;
+                break;
+            }
+            if (w->level_gen != level_gen)
+                break;
+            if (w->level_gen == level_gen && i < w->npc_count)
+                w->npcs[i].auto_talk_done = true;
+        }
+    }
     if (w->queued_action_ticks > 0u) {
         --w->queued_action_ticks;
         if (w->attack_cd == 0u) {

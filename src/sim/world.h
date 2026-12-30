@@ -294,6 +294,7 @@ struct inq_world_npc {
     uint16_t state_ticks, attack_cd;
     uint8_t combat_state;
     bool hostile, dead;
+    bool auto_talk_done;
     uint8_t eternal_affix_mask; /* Runtime only. */
     /* Runtime-only presentation state. */
     char sfx_hit[64];
@@ -357,6 +358,7 @@ struct inq_world_object {
     int32_t dst_x, dst_y;
     bool opened, locked, looted, triggered;
     bool trapped;
+    bool has_mps_polys;
     size_t map_index;
     uint32_t lock_f4;
     uint8_t lock_difficulty;
@@ -423,6 +425,7 @@ struct inq_world_inv_item {
     int32_t worn_unid_durability;
     uint32_t worn_unid_rem;
     int8_t bag_x, bag_y;
+    uint8_t icon_tier;
 };
 
 struct inq_world_dim_entry {
@@ -521,7 +524,13 @@ struct inq_float_text {
     bool active;
 };
 
+struct npc_dialogue_actions;
+enum inq_npc_dlg_event { INQ_NPC_EV_KILLED, INQ_NPC_EV_PKILLED, INQ_NPC_EV_FRIENDATTACK };
+
 struct inq_world {
+    struct npc_dialogue_actions *npc_dialogue_actions;
+    struct npc_dialogue_actions *running_npc_actions;
+    uint32_t view_width, view_height;
     struct inq_vfs *vfs;
     struct inq_img_cache *img_cache;
     char gamedata_dir[512];
@@ -538,6 +547,8 @@ struct inq_world {
     struct inq_lgfx level_gfx;
     struct inq_map level_map;
     struct inq_mps level_mps;
+    uint32_t *mps_door_polys;
+    size_t mps_door_poly_count;
     struct inq_lgfx ui_gfx;
     struct inq_lgfx automap_gfx;
     struct inq_bfi_font font_main;
@@ -678,6 +689,8 @@ struct inq_world {
     int32_t attack_cd, hit_ticks;
     uint16_t buff_bless_ticks, buff_shield_ticks, buff_fire_ticks;
     char equip[INQ_EQUIP_COUNT][64];
+    uint8_t equip_icon_tier[INQ_EQUIP_COUNT]; /* runtime 0=default k1, 1..6=k1..k6 */
+    char equip_icon_id[INQ_EQUIP_COUNT][64];
     uint8_t active_weapon_set;
     char weapon_set_equip[3][2][64];
     int32_t weapon_set_dur[3][2];
@@ -898,6 +911,8 @@ const char *inq_world_skill_localized_desc(const struct inq_world *w, int32_t sk
                                            const char *fallback);
 bool inq_world_item_icon_path(const struct inq_world *w, const char *item_id,
                               char *out_path, size_t out_cap);
+bool inq_world_item_icon_path_tier(const struct inq_world *w, const char *item_id,
+                                   uint8_t tier, char *out_path, size_t out_cap);
 size_t inq_world_format_desc(const char *raw, int32_t x_value, char *out, size_t out_cap);
 bool inq_world_init(struct inq_world *w, const char *gamedata_dir,
                     const char *level_name, bool has_spawn_override,
@@ -958,6 +973,7 @@ bool inq_world_add_inventory(struct inq_world *w, const char *item_id,
                              const char *vis_name, uint32_t count);
 uint64_t inq_world_digest(const struct inq_world *w);
 
+bool inq_world_run_npc_dlg_event(struct inq_world *w, size_t npc_idx, enum inq_npc_dlg_event ev);
 bool inq_world_start_dialogue(struct inq_world *w, size_t npc_index,
                               uint32_t vw, uint32_t vh);
 bool inq_world_dialogue_choose(struct inq_world *w, size_t choice_idx,

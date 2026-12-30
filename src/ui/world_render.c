@@ -3673,12 +3673,12 @@ static struct inq_rect_i32 fit_item_sprite_rect(struct inq_rect_i32 slot, uint32
 }
 
 static bool push_inv_item_icon(struct inq_scene *scene, struct inq_world *world,
-                                const char *item_id, struct inq_rect_i32 slot,
+                                const char *item_id, uint8_t icon_tier, struct inq_rect_i32 slot,
                                 uint32_t vw, uint32_t vh)
 {
     char icon_path[INQ_VFS_PATH_MAX];
     struct inq_surface_view sv;
-    if (!inq_world_item_icon_path(world, item_id, icon_path, sizeof icon_path) ||
+    if (!inq_world_item_icon_path_tier(world, item_id, icon_tier, icon_path, sizeof icon_path) ||
         !load_sprite(world, icon_path, false, &sv))
         return false;
     push_full_sprite(scene, 3u, 8, sv, fit_item_sprite_rect(slot, sv.w, sv.h, vw, vh));
@@ -3750,7 +3750,11 @@ static void push_inv_left_lgfx_node(struct inq_scene *scene, struct inq_world *w
             push_ui_ani_frame(scene, world, ani, frame == SIZE_MAX ? 0u : frame, 3u, 22, dst);
         } else if (slot < INQ_EQUIP_COUNT) {
             push_scaled_ui_ani(scene, world, ani, 3u, 6, dst);
-            if (!push_inv_item_icon(scene, world, world->equip[slot], dst, vw, vh)) {
+            if (!push_inv_item_icon(scene, world, world->equip[slot],
+                                    world->equip_icon_id[slot][0] &&
+                                        str_eq_ci(world->equip_icon_id[slot], world->equip[slot])
+                                        ? world->equip_icon_tier[slot] : 1u,
+                                    dst, vw, vh)) {
                 if (!loaded_text) {
                     has_text = load_modal_text(&text, scene, world);
                     loaded_text = true;
@@ -5260,7 +5264,8 @@ static void push_widget_inventory_panel(struct inq_scene *scene, struct inq_worl
         if (world->inv_mode == 3u && (int32_t)i == world->alchemy_slot_a)
             (void)inq_scene_push_rect(scene, 3u, 7, cell,
                                       (struct inq_rgba8){ 105u, 77u, 36u, 115u });
-        if (!push_inv_item_icon(scene, world, item->item_id, cell, vw, vh))
+        if (!push_inv_item_icon(scene, world, item->item_id,
+                                item->icon_tier ? item->icon_tier : 1u, cell, vw, vh))
             push_inv_item_fallback(scene, &text, has_text, panel_inv_item_label(world, item),
                                    cell, vw, vh);
         if (has_text && item->count > 1u) {
@@ -7101,7 +7106,15 @@ static struct inq_rect_i32 act_ok_rect(const struct inq_world *world, uint32_t v
 
 static struct inq_rect_i32 act_text_rect(uint32_t vw, uint32_t vh)
 {
-    return scale_ui_rect((const int32_t[4]){ 314, 176, 420, 412 }, vw, vh);
+    return scale_ui_rect((const int32_t[4]){ 298, 142, 450, 466 }, vw, vh);
+}
+
+static struct inq_bfi_font act_banner_font(const struct inq_bfi_font *src)
+{
+    struct inq_bfi_font font = *src;
+    if (src->line_gap > 13)
+        font.line_gap = 13;
+    return font;
 }
 
 bool inq_world_act_banner_ok_at(const struct inq_world *world, uint32_t vw, uint32_t vh,
@@ -7117,6 +7130,11 @@ int32_t inq_world_act_banner_max_scroll(const struct inq_world *world, uint32_t 
         return 0;
     const struct inq_bfi_font *font = world->has_font_small ? &world->font_small :
                                       world->has_font_main ? &world->font_main : NULL;
+    struct inq_bfi_font banner_font;
+    if (font) {
+        banner_font = act_banner_font(font);
+        font = &banner_font;
+    }
     char *body = act_banner_body_alloc(world, world->act_banner);
     struct inq_rect_i32 rect = act_text_rect(vw ? vw : 800u, vh ? vh : 600u);
     int32_t overflow = reader_overflow(font, rect, body);
@@ -7143,20 +7161,33 @@ static void push_act_banner_panel(struct inq_scene *scene, struct inq_world *wor
                                    (ani->box[2] > 0 && ani->box[3] > 0)
                                        ? scale_ui_rect(ani->box, vw, vh) : full);
         }
+        struct inq_surface_view sv;
+        struct inq_rect_i32 card = scale_ui_rect((const int32_t[4]){ 297, 124, 453, 484 }, vw, vh);
+        if (load_sprite(world, "graphics/ui/act/text.tga", false, &sv))
+            push_full_sprite(scene, 3u, 20, sv, card);
+        else
+            (void)inq_scene_push_rect(scene, 3u, 20, card, (struct inq_rgba8){ 241u, 224u, 186u, 255u });
     }
-    struct inq_rect_i32 card = scale_ui_rect((const int32_t[4]){ 297, 124, 453, 484 }, vw, vh);
-    (void)inq_scene_push_rect(scene, 3u, 20, card, (struct inq_rgba8){ 21u, 17u, 23u, 230u });
+    if (!has_gfx) {
+        struct inq_rect_i32 card = scale_ui_rect((const int32_t[4]){ 297, 124, 453, 484 }, vw, vh);
+        (void)inq_scene_push_rect(scene, 3u, 20, card, (struct inq_rgba8){ 224u, 198u, 148u, 255u });
+    }
 
     struct panel_text text = { 0 };
+    struct inq_bfi_font banner_font;
     bool has_text = load_modal_text(&text, scene, world);
     if (has_text) {
-        push_modal_line(text, scale_ui_rect((const int32_t[4]){ 314, 134, 420, 34 }, vw, vh),
-                        act_roman_label(act), panel_gold);
+        banner_font = act_banner_font(text.font);
+        text.font = &banner_font;
+        const struct inq_rgba8 ink = { 28u, 20u, 14u, 255u };
+        if (!has_gfx)
+            push_modal_line(text, scale_ui_rect((const int32_t[4]){ 314, 134, 420, 34 }, vw, vh),
+                            act_roman_label(act), ink);
         char *allocated = act_banner_body_alloc(world, act);
         const char *body = allocated ? allocated : act_roman_label(act);
         struct inq_rect_i32 rect = act_text_rect(vw, vh);
         push_reader_body(text, rect, body, world->act_scroll, reader_line_height(text.font),
-                         reader_overflow(text.font, rect, body), panel_cream);
+                         reader_overflow(text.font, rect, body), ink);
         free(allocated);
     }
     if (!has_ok)

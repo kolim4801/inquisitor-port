@@ -369,6 +369,7 @@ static int test_world_wall_blocks_interaction(void);
 static int test_world_door_blocking_and_npc_pursuit(void);
 static int test_world_hud_ui_actions_and_recursive_lookup(void);
 static int test_world_dialogue_quests_and_local_vars(void);
+static int test_synthetic_regressions(void);
 static int test_world_dialogue_long_utf8(void);
 static int test_world_dialogue_edge_cases(void);
 static int test_world_gamedata_hillbrandt_and_transition(void);
@@ -569,6 +570,7 @@ static int test_wave3_cam_f_and_sleep_until(void)
 
 int main(void)
 {
+    CHECK(test_synthetic_regressions() == 0);
     CHECK(test_wave3_cam_f_and_sleep_until() == 0);
     CHECK(test_presentation_motion_and_lru() == 0);
     struct inq_tick_clock clk;
@@ -1841,6 +1843,92 @@ static int cleanup_dialogue_archive(struct inq_world *w, const struct dialogue_a
         }
     }
     return result;
+}
+
+static int test_synthetic_regressions(void)
+{
+    int result = 1;
+    uint8_t gfx[88] = {0}, map[374] = {0}, mps[8 + 3 * 68] = {0};
+    static const char levels[] =
+        "<level name=\"testlev\"><firstScript>_synth_fs = 7</firstScript></level>";
+    static const char dlg[] = "<N><text id=\"000\"/><P><text id=\"001\"/><action>eod;</action></P></N>";
+    static const char dlt[] = "<strings><string id=\"000\">Hello.</string>"
+                              "<string id=\"001\">Bye.</string></strings>";
+    memcpy(gfx, "LGFX", 4u);
+    put_u32_le(gfx + 4u, 1u);
+    memcpy(map, "MAP&", 4u);
+    for (size_t i = 4u; i <= 16u; i += 4u)
+        put_u32_le(map + i, 1u);
+    put_u32_le(map + 32u, 1u); /* one object, after tile, regions and NPCs */
+    put_u32_le(map + 40u, 1u); /* f4: script lock */
+    put_u32_le(map + 172u, 50u);
+    put_u32_le(map + 176u, 50u);
+    memcpy(map + 180u, "synth_door", 10u);
+    put_u32_le(map + 348u, UINT32_MAX); /* no trap */
+    memcpy(mps, "MPSC", 4u);
+    put_u32_le(mps + 4u, 3u);
+    for (size_t i = 0u; i < 3u; ++i) {
+        uint8_t *p = mps + 8u + i * 68u;
+        const uint32_t lo = (uint32_t)i * 40u, hi = lo + 40u;
+        const uint32_t xs[] = { lo, hi, hi, lo }, ys[] = { 0u, 0u, 100u, 100u };
+        p[0] = 68u;
+        p[2] = i == 1u ? 1u : 0u;
+        p[3] = i == 2u ? 0x80u : 0u;
+        if (i == 2u) p[2] = 1u; /* Quad flag, not door map index zero. */
+        for (size_t j = 0u; j < 4u; ++j) {
+            put_u32_le(p + 4u + j * 4u, (uint32_t)j + 1u);
+            put_u32_le(p + 20u + j * 12u, xs[j]);
+            put_u32_le(p + 24u + j * 12u, ys[j]);
+        }
+    }
+    const struct dialogue_archive_file files[] = {
+        { "testlev.gfx", (const char *)gfx, sizeof gfx, DIALOGUE_GRAPHICS },
+        { "testlev.map", (const char *)map, sizeof map, DIALOGUE_GRAPHICS },
+        { "testlev.mps", (const char *)mps, sizeof mps, DIALOGUE_GRAPHICS },
+        { "levelsinfo.txt", levels, sizeof levels - 1u, DIALOGUE_DATA },
+        { "synth_pal.dlg", dlg, sizeof dlg - 1u, DIALOGUE_DLG },
+        { "synth_pal.dlt", dlt, sizeof dlt - 1u, DIALOGUE_DLG },
+    };
+    struct inq_world *w = calloc(1u, sizeof *w);
+    struct dialogue_archive_paths paths = {0};
+    CHECK(w != NULL);
+    CHECK(mount_dialogue_archive(w, &paths, files, sizeof files / sizeof files[0]));
+    inq_vfs_destroy(w->vfs);
+    w->vfs = NULL;
+    CHECK(inq_world_init(w, paths.dir, "testlev", true, 20, 50, 800u, 600u));
+    CHECK(w->object_count == 1u && w->objects[0].kind == INQ_OBJ_DOOR);
+    struct inq_world_object *obj = &w->objects[0];
+    CHECK(obj->locked && obj->script_locked && obj->lock_f4 == 1u);
+    CHECK(obj->has_mps_polys && w->mps_door_poly_count == 1u &&
+          w->mps_door_polys[0] == 1u);
+    CHECK(!inq_world_segment_walkable(w, 20, 50, 100, 50));
+    w->pending_kind = INQ_INTERACT_OBJECT;
+    w->pending_index = 0;
+    inq_world_step(w, 800u, 600u);
+    CHECK(obj->locked && !obj->opened);
+    CHECK(inq_world_unlock_object(w, 0u, false));
+    CHECK(inq_mps_point_in_poly(&w->level_mps, 1u, obj->x, obj->y));
+    w->pending_kind = INQ_INTERACT_OBJECT;
+    w->pending_index = 0;
+    inq_world_step(w, 800u, 600u);
+    CHECK(obj->opened && inq_world_segment_walkable(w, 20, 50, 100, 50));
+    CHECK(inq_world_script_var_get(w, "", "_synth_fs") == 7);
+    CHECK(inq_world_script_var_get(w, "", "_vislevel_testlev") == 1);
+    CHECK(inq_world_script_var_set(w, "", "_synth_fs", 3));
+    CHECK(inq_world_change_level(w, "testlev", true, 20, 50, 800u, 600u));
+    CHECK(inq_world_script_var_get(w, "", "_synth_fs") == 3);
+    w->npc_count = 1u;
+    w->npcs[0] = (struct inq_world_npc){ .id = "synth", .dialogue = "synth",
+                                       .x = 20, .y = 50, .ai_flags = 4u };
+    inq_world_step(w, 800u, 600u);
+    CHECK(w->npcs[0].auto_talk_done && w->dlg.active);
+    CHECK(inq_world_dialogue_choose(w, 0u, 800u, 600u));
+    CHECK(!w->dlg.active);
+    inq_world_step(w, 800u, 600u);
+    CHECK(!w->dlg.active && w->npcs[0].auto_talk_done);
+    result = 0;
+cleanup:
+    return cleanup_dialogue_archive(w, &paths, result);
 }
 
 static int test_world_dialogue_quests_and_local_vars(void)
@@ -8291,6 +8379,7 @@ static int test_world_7b5_party_companions_summons(void)
         gw->npcs[companions[0]].hp = 19;
         gw->npcs[companions[0]].potion_cd = 42u;
         gw->npcs[companions[8]].hp = 17;
+        gw->npcs[companions[8]].potion_cd = 42u;
 
         gw->mana = 200;
         const size_t hill_hound = gw->npc_count;

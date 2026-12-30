@@ -1134,8 +1134,12 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
     struct inq_world_inv_item saved[INQ_WORLD_MAX_INVENTORY];
     size_t saved_count = w->inventory_count;
     char saved_equip[INQ_EQUIP_COUNT][64];
+    uint8_t saved_icon_tier[INQ_EQUIP_COUNT];
+    char saved_icon_id[INQ_EQUIP_COUNT][64];
     memcpy(saved, w->inventory, sizeof saved);
     memcpy(saved_equip, w->equip, sizeof saved_equip);
+    memcpy(saved_icon_tier, w->equip_icon_tier, sizeof saved_icon_tier);
+    memcpy(saved_icon_id, w->equip_icon_id, sizeof saved_icon_id);
     if (!has_nul_str(saved_equip[slot], sizeof saved_equip[slot]))
         return false;
     const char *previous = saved_equip[slot];
@@ -1185,6 +1189,14 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
     int32_t conf_dur = 0, conf_max = 0;
     bool conf_worn = conflict_slot != INQ_EQUIP_COUNT &&
                      inq_world_get_equip_durability(w, conflict_slot, &conf_dur, &conf_max);
+    uint8_t prev_tier = (previous[0] && w->equip_icon_id[slot][0] &&
+                         strcmp(w->equip_icon_id[slot], previous) == 0)
+                        ? w->equip_icon_tier[slot] : 0u;
+    uint8_t conf_tier = (conflict_slot != INQ_EQUIP_COUNT &&
+                         w->equip_icon_id[conflict_slot][0] &&
+                         strcmp(w->equip_icon_id[conflict_slot], saved_equip[conflict_slot]) == 0)
+                        ? w->equip_icon_tier[conflict_slot] : 0u;
+    uint8_t inc_tier = incoming ? saved[index].icon_tier : 0u;
     if (inc_w_id > 0u || inc_wu > 0u || prev_worn || conf_worn) {
         if (!inq_world_equip_durability_reserve(w))
             return false;
@@ -1239,13 +1251,32 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
         (void)inq_world_set_equip_durability(w, conflict_slot, 0, 0);
         restore_unequipped_durability(w, saved_equip[conflict_slot], conf_worn,
                                      conf_dur, conf_max);
+        w->equip_icon_tier[conflict_slot] = 0u;
+        w->equip_icon_id[conflict_slot][0] = '\0';
+        if (conf_tier) {
+            size_t cidx = find_inv_idx(w, saved_equip[conflict_slot]);
+            if (cidx < w->inventory_count)
+                w->inventory[cidx].icon_tier = conf_tier;
+        }
     }
     if (previous[0])
         restore_unequipped_durability(w, previous, prev_worn, prev_dur, prev_max);
+    if (prev_tier) {
+        size_t pidx = find_inv_idx(w, previous);
+        if (pidx < w->inventory_count)
+            w->inventory[pidx].icon_tier = prev_tier;
+    }
     if (incoming)
         (void)inq_world_set_equip_durability(w, slot, incoming_dur, incoming_max);
     else
         (void)inq_world_set_equip_durability(w, slot, 0, 0);
+    if (incoming && inc_tier) {
+        w->equip_icon_tier[slot] = inc_tier;
+        memcpy(w->equip_icon_id[slot], saved[index].item_id, strlen(saved[index].item_id) + 1u);
+    } else {
+        w->equip_icon_tier[slot] = 0u;
+        w->equip_icon_id[slot][0] = '\0';
+    }
 
     if (incoming) {
         const struct inq_world_inv_item *item = &saved[index];
@@ -1258,6 +1289,8 @@ static bool change_equipment(struct inq_world *w, enum inq_equip_slot slot, size
 
 rollback:
     memcpy(w->equip, saved_equip, sizeof saved_equip);
+    memcpy(w->equip_icon_tier, saved_icon_tier, sizeof saved_icon_tier);
+    memcpy(w->equip_icon_id, saved_icon_id, sizeof saved_icon_id);
     memcpy(w->inventory, saved, sizeof saved);
     w->inventory_count = saved_count;
     if (incoming && (inc_w_id > 0u || inc_wu > 0u))
@@ -1969,6 +2002,7 @@ static bool apply_party_member_damage(struct inq_world *w, size_t member_idx, in
                      inq_world_ui_text(w, "FriendKilled_1", "%s has been killed."), name);
     inq_world_push_log(w, line);
     inq_world_push_audio_cue(w, INQ_SFX_NPC_DEATH, 0u, death_sound);
+    (void)inq_world_run_npc_dlg_event(w, member_idx, INQ_NPC_EV_KILLED);
     return false;
 }
 
@@ -2071,7 +2105,11 @@ static bool apply_npc_damage_from(struct inq_world *w, size_t npc_index, int32_t
     if (npc_index >= w->npc_count || w->npcs[npc_index].dead)
         return false;
     if (inq_world_is_party_member(w, npc_index)) {
+        uint32_t generation = w->level_gen;
         (void)apply_party_member_damage(w, npc_index, raw_dmg);
+        if (reflect_to_player && w->level_gen == generation && npc_index < w->npc_count &&
+            w->npcs[npc_index].dead)
+            (void)inq_world_run_npc_dlg_event(w, npc_index, INQ_NPC_EV_PKILLED);
         return false;
     }
     struct inq_world_npc *npc = &w->npcs[npc_index];
@@ -2168,6 +2206,10 @@ static bool apply_npc_damage_from(struct inq_world *w, size_t npc_index, int32_t
                              npc->sfx_death[0] ? npc->sfx_death : NULL);
     if (!already_recorded && !npc->is_summon && !inq_world_is_party_member(w, npc_index))
         (void)inq_world_drop_npc_loot(w, npc);
+    uint32_t generation = w->level_gen;
+    (void)inq_world_run_npc_dlg_event(w, npc_index, INQ_NPC_EV_KILLED);
+    if (reflect_to_player && w->level_gen == generation && npc_index < w->npc_count)
+        (void)inq_world_run_npc_dlg_event(w, npc_index, INQ_NPC_EV_PKILLED);
     return true;
 }
 
@@ -2186,7 +2228,16 @@ bool inq_world_combat_apply_npc_damage_typed(struct inq_world *w, size_t npc_ind
         return false;
     if (w->eternal_bonus_power > 0)
         raw_dmg = clamp_i32((int64_t)raw_dmg + w->eternal_bonus_power);
-    return apply_npc_damage_typed(w, npc_index, raw_dmg, dmg_type, is_melee);
+    if (npc_index >= w->npc_count || w->npcs[npc_index].dead)
+        return false;
+    if (!w->npcs[npc_index].hostile) {
+        uint32_t generation = w->level_gen;
+        (void)inq_world_run_npc_dlg_event(w, npc_index, INQ_NPC_EV_FRIENDATTACK);
+        if (w->level_gen != generation || npc_index >= w->npc_count || w->npcs[npc_index].dead)
+            return false;
+    }
+    return apply_npc_damage_from(w, npc_index, raw_dmg, dmg_type, is_melee, true,
+                                 SIZE_MAX, NULL);
 }
 
 uint64_t inq_world_combat_next_rng(struct inq_world *w)
@@ -2257,6 +2308,14 @@ bool inq_world_combat_attack_npc(struct inq_world *w, size_t npc_index)
     if (!within_radius(dx, dy, w->player_ranged_weapon ? 380 : 88) ||
         !inq_world_segment_walkable(w, w->player_x, w->player_y, npc->x, npc->y))
         return false;
+
+    if (!npc->hostile) {
+        uint32_t generation = w->level_gen;
+        (void)inq_world_run_npc_dlg_event(w, npc_index, INQ_NPC_EV_FRIENDATTACK);
+        if (w->level_gen != generation || npc_index >= w->npc_count || w->npcs[npc_index].dead)
+            return true;
+        npc = &w->npcs[npc_index];
+    }
 
     if (w->party_stance == INQ_PARTY_STANCE_ATTACK_TARGET && !w->has_party_target) {
         w->has_party_target = true;
@@ -2772,6 +2831,13 @@ static void apply_projectile_damage(struct inq_world *w, size_t npc_index,
                                     int32_t damage, enum inq_damage_type dmg_type)
 {
     struct inq_world_npc *npc = &w->npcs[npc_index];
+    if (!npc->hostile) {
+        uint32_t generation = w->level_gen;
+        (void)inq_world_run_npc_dlg_event(w, npc_index, INQ_NPC_EV_FRIENDATTACK);
+        if (w->level_gen != generation || npc_index >= w->npc_count || w->npcs[npc_index].dead)
+            return;
+        npc = &w->npcs[npc_index];
+    }
     if (npc->resists[INQ_DMG_MAGIC] > 0) {
         int32_t evade = npc->resists[INQ_DMG_MAGIC] / 2;
         if (evade > 60)
@@ -2784,7 +2850,7 @@ static void apply_projectile_damage(struct inq_world *w, size_t npc_index,
     }
     if (w->eternal_bonus_power > 0)
         damage = clamp_i32((int64_t)damage + w->eternal_bonus_power);
-    apply_npc_damage_typed(w, npc_index, damage, dmg_type, false);
+    (void)apply_npc_damage_from(w, npc_index, damage, dmg_type, false, true, SIZE_MAX, NULL);
 }
 
 static void tick_projectile(struct inq_world *w, struct inq_world_projectile *proj)
