@@ -15,6 +15,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+
+static uint64_t fe_seed_clock_bits(void)
+{
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    uint64_t ticks = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    uint64_t seconds = ticks / UINT64_C(10000000);
+    uint64_t nanoseconds = (ticks % UINT64_C(10000000)) * 100u;
+    LARGE_INTEGER counter;
+    uint64_t clock_bits = seconds ^ (nanoseconds << 32);
+    if (QueryPerformanceCounter(&counter))
+        clock_bits ^= (uint64_t)counter.QuadPart;
+    return clock_bits;
+}
+#endif
 
 static const char FE_NAME_TOO_LONG_MSG[] = "Name is too long (max 31 bytes; Del clears)";
 static const char FE_IME_START_MSG[] = "Finish text composition before starting";
@@ -572,30 +589,26 @@ static void fe_distribute_points(struct inq_fe_new_game *d, int32_t *points_left
 {
     if (*points_left <= 0)
         return;
-    int32_t *first = &d->str, *second = &d->con;
-    if (d->player_class == INQ_CLASS_PRIEST)
-        first = &d->intel;
-    else if (d->player_class == INQ_CLASS_THIEF) {
-        first = &d->dex;
-        second = &d->speed;
-    }
-    int32_t first_share = *points_left - *points_left / 2;
-    int32_t added = inq_fe_clamp_i32(99 - (int64_t)*first, 0, first_share);
-    *first += added;
-    *points_left -= added;
-
-    int32_t *stats[] = {second, &d->str, &d->con, &d->dex, &d->intel, &d->speed};
-    for (size_t i = 0; i < sizeof stats / sizeof stats[0] && *points_left > 0; ++i) {
-        added = inq_fe_clamp_i32(99 - (int64_t)*stats[i], 0, *points_left);
-        *stats[i] += added;
-        *points_left -= added;
+    int32_t *stats[] = {&d->str, &d->dex, &d->intel, &d->con, &d->speed};
+    while (*points_left > 0) {
+        bool added = false;
+        for (size_t i = 0; i < sizeof stats / sizeof stats[0] && *points_left > 0; ++i) {
+            if (*stats[i] < 99) {
+                ++*stats[i];
+                --*points_left;
+                added = true;
+            }
+        }
+        if (!added)
+            break;
     }
 }
 
 static void fe_distribute_magic_books(struct inq_fe_new_game *d,
                                       int32_t *white_left, int32_t *black_left)
 {
-    for (uint8_t s = 0u; s < 3u && *white_left > 0; ++s) {
+    for (uint8_t i = 0u; i < 3u && *white_left > 0; ++i) {
+        uint8_t s = d->player_class == INQ_CLASS_PALADIN ? (uint8_t)((i + 1u) % 3u) : i;
         uint8_t bit = (uint8_t)(1u << s);
         if ((d->magic_school_mask & bit) == 0u) {
             d->magic_school_mask |= bit;
@@ -1258,8 +1271,7 @@ bool inq_fe_main_btn_enabled(const struct inq_frontend *fe, int32_t idx)
         return false;
     return idx == 0 || idx == 4 || idx == 5 || idx == 6 ||
            ((idx == 1 || idx == 2) && fe->has_active_world) ||
-           (idx == 3 && (fe->slot_mode ? fe->has_disk_save :
-                        (fe->has_in_memory_quicksave || fe->has_disk_save)));
+           (idx == 3 && (fe->slot_mode || fe->has_in_memory_quicksave || fe->has_disk_save));
 }
 
 struct inq_rect_i32 inq_fe_options_ctrl_rect(const struct inq_frontend *fe,
@@ -1539,15 +1551,11 @@ static bool apply_confirm_cmd(struct inq_frontend *fe, const struct inq_input_cm
         fe_push_sfx(fe, INQ_FE_SFX_CLICK);
         if (choice == 0 && kind == FE_CONFIRM_NEW_GAME_QUIT)
             inq_frontend_open(fe, INQ_FE_DIFFICULTY, fe->has_active_world);
-        else if (choice == 0 && (kind == FE_CONFIRM_AUTO_POINTS || kind == FE_CONFIRM_AUTO_BOOKS)) {
-            struct inq_fe_new_game launch = fe->draft;
-            int32_t pts = fe->points_left;
-            int32_t wleft = fe->white_magic_left;
-            int32_t bleft = fe->black_magic_left;
-            fe_distribute_points(&launch, &pts);
-            fe_distribute_magic_books(&launch, &wleft, &bleft);
-            start_new_game(fe, &launch, out_action);
-        } else if (choice == 0 && kind == FE_CONFIRM_LOAD_GAME) {
+        else if (choice == 0 && kind == FE_CONFIRM_AUTO_POINTS)
+            fe_distribute_points(&fe->draft, &fe->points_left);
+        else if (choice == 0 && kind == FE_CONFIRM_AUTO_BOOKS)
+            fe_distribute_magic_books(&fe->draft, &fe->white_magic_left, &fe->black_magic_left);
+        else if (choice == 0 && kind == FE_CONFIRM_LOAD_GAME) {
             out_action->kind = fe->has_confirm_slot ? INQ_FE_ACT_LOAD_SLOT : INQ_FE_ACT_QUICKLOAD;
             if (fe->has_confirm_slot)
                 out_action->slot = fe->confirm_slot;
@@ -1960,6 +1968,8 @@ static void activate_main(struct inq_frontend *fe, int32_t idx, struct inq_fe_ac
         out_action->kind = idx == 2 ? INQ_FE_ACT_OPEN_SAVE : INQ_FE_ACT_OPEN_LOAD;
         return;
     }
+    if (!fe->slot_mode && idx == 3 && !fe->has_in_memory_quicksave && !fe->has_disk_save)
+        return;
     if (idx == 2 && fe->has_active_world) {
         out_action->kind = INQ_FE_ACT_PROMPT_SAVE;
         return;
@@ -2215,9 +2225,13 @@ bool inq_frontend_apply_cmd(struct inq_frontend *fe, const struct inq_input_cmd 
                 case 2: fe->draft.eternal_players = fe->draft.eternal_players % 8u + 1u; break;
                 case 3: fe->draft.eternal_iron = !fe->draft.eternal_iron; break;
                 case 4: {
+#ifdef _WIN32
+                    uint64_t seed = fe_seed_clock_bits() ^ fe->draft.eternal_seed;
+#else
                     struct timespec ts = {0};
                     (void)timespec_get(&ts, TIME_UTC);
                     uint64_t seed = (uint64_t)ts.tv_sec ^ ((uint64_t)ts.tv_nsec << 32) ^ fe->draft.eternal_seed;
+#endif
                     seed += UINT64_C(0x9e3779b97f4a7c15);
                     seed = (seed ^ (seed >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
                     seed = (seed ^ (seed >> 27)) * UINT64_C(0x94d049bb133111eb);

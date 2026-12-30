@@ -1439,8 +1439,11 @@ static bool add_classic_item(const uint8_t **pos, const uint8_t *end,
     int32_t cur_dur = i32le(tail);
     int32_t max_dur = i32le(tail + 4u);
     bool unid = (tail[8] & 0x10u) == 0u;
-    if (max_dur < 0 || cur_dur < 0 || cur_dur > max_dur)
+    if (max_dur < 0 || cur_dur < 0 ||
+        (cur_dur > max_dur && (max_dur == 0 || cur_dur > 65535)))
         return false;
+    if (cur_dur > max_dur)
+        cur_dur = max_dur;
     struct classic_item_mods mods;
     if (!classic_read_mods(tail, &mods))
         return false;

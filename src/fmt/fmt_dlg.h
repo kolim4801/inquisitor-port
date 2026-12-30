@@ -40,6 +40,7 @@ struct inq_dlg {
     size_t var_count;
     struct inq_dlg_node *nodes;
     size_t node_count;
+    char *killed, *pkilled, *friendattack;
 };
 
 enum inq_fmt_err inq_dlg_parse(const uint8_t *buf, size_t len, struct inq_dlg *out);

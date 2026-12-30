@@ -676,7 +676,7 @@ static int test_classic_equip_spill_and_durability(void)
         {3u, {{"Tesak", 12, 30, 0x18, 0xff, 0, false, {0}, {0}},
               {"Tesak", 13, 30, 0x18, 0xff, 0, false, {0}, {0}},
               {"Tesak", 14, 30, 0x18, 0xff, 0, false, {0}, {0}}}},
-        {1u, {{"Tesak", 35, 30, 0x18, 0xff, 0, false, {0}, {0}}}},
+        {1u, {{"Tesak", 65536, 30, 0x18, 0xff, 0, false, {0}, {0}}}},
         {1u, {{"Tesak", 5, 0, 0x18, 0xff, 0, false, {0}, {0}}}},
         {2u, {{"MagickySvitek", 0, 0, 0x18, 0xfd, 32, false, {0}, {0}},
               {"MagickySvitek", 0, 0, 0x18, 0xfd, 43, false, {0}, {0}}}},
@@ -785,6 +785,13 @@ static int test_classic_equip_spill_and_durability(void)
     CHECK(inq_classic_save_import_buf(dpk, len, info, sizeof info, &dst, NULL));
     CHECK(dst.inventory_count == 1u && strcmp(dst.inventory[0].item_id, "LektvarZivota") == 0 &&
           dst.inventory[0].count == 2u);
+
+    const struct raw_item excess[] = {
+        {.id = "Tesak", .cur = 22, .max = 20, .flags = 0x19, .mod0 = 0xff}
+    };
+    CHECK(import_raw_inventory(empty, excess, 1u, &dst));
+    const struct inq_world_inv_item *clamped = find_item(&dst, "Tesak");
+    CHECK(clamped && clamped->durability == 20 && clamped->max_durability == 20);
 
     CHECK(import_raw_inventory(empty, reverse, sizeof reverse / sizeof reverse[0], &dst));
     CHECK(dst.inventory_count == 1u);

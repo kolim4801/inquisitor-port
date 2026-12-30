@@ -522,6 +522,12 @@ static int test_unit_frontend(void)
     struct inq_rect_i32 load_rect = inq_fe_main_btn_rect(fe, 3, fit);
     CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, save_rect).kind == INQ_FE_ACT_NONE);
     CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load_rect).kind == INQ_FE_ACT_NONE);
+    inq_frontend_set_slot_mode(fe, true);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load_rect).kind == INQ_FE_ACT_OPEN_LOAD);
+    inq_frontend_open(fe, INQ_FE_LOAD_GAME, false);
+    CHECK(fe->screen == INQ_FE_LOAD_GAME && fe->slot_count == 0u);
+    inq_frontend_set_slot_mode(fe, false);
+    inq_frontend_open(fe, INQ_FE_MAIN, false);
     uint64_t missing_digest;
     CHECK(fe->gfx_main.widget_count == 0u);
     fe->has_gfx_main = true;
@@ -836,6 +842,11 @@ static int test_unit_frontend(void)
     CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, start_rect).kind == INQ_FE_ACT_NONE);
     CHECK(fe->confirm_kind == FE_CONFIRM_AUTO_POINTS);
     struct inq_fe_action trimmed = activate(fe, 0);
+    CHECK(trimmed.kind == INQ_FE_ACT_NONE && fe->points_left == 0);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, start_rect).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_AUTO_BOOKS);
+    CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE);
+    trimmed = point(fe, INQ_CMD_PRIMARY_ACTION, start_rect);
     CHECK(trimmed.kind == INQ_FE_ACT_START_NEW_GAME);
     CHECK(strcmp(trimmed.new_game.player_name, name_31) == 0);
 
@@ -973,16 +984,16 @@ static int test_unit_frontend(void)
     fe->name_edit[fe->name_edit_len] = '\0';
     fe->draft.player_name[0] = '\0';
     CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE);
-    CHECK(fe->confirm_kind == FE_CONFIRM_NONE && strcmp(fe->status_msg, too_long) == 0);
-    CHECK(fe->points_left == FE_ATTRIB_POINTS_INIT && fe->draft.str == base.str && fe->draft.dex == base.dex &&
-          fe->draft.con == base.con && fe->draft.intel == base.intel && fe->draft.speed == base.speed);
+    CHECK(fe->confirm_kind == FE_CONFIRM_NONE && fe->points_left == 0);
+    CHECK(fe->draft.str == base.str + 5 && fe->draft.dex == base.dex + 5 &&
+          fe->draft.con == base.con + 5 && fe->draft.intel == base.intel + 5 && fe->draft.speed == base.speed + 5);
     set_name(fe, "Tom\xc3\xa1");
     CHECK(fe->status_msg[0] == '\0');
-    CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE && fe->confirm_kind == FE_CONFIRM_AUTO_POINTS);
+    CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE && fe->confirm_kind == FE_CONFIRM_AUTO_BOOKS);
+    CHECK(activate(fe, 0).kind == INQ_FE_ACT_NONE);
     struct inq_fe_action act = activate(fe, 0);
     CHECK(act.kind == INQ_FE_ACT_START_NEW_GAME);
-    CHECK(fe->points_left == FE_ATTRIB_POINTS_INIT && fe->draft.str == base.str && fe->draft.dex == base.dex &&
-          fe->draft.con == base.con && fe->draft.intel == base.intel && fe->draft.speed == base.speed);
+    CHECK(fe->points_left == 0);
     CHECK(strcmp(act.new_game.player_name, "Tom\xc3\xa1") == 0);
     CHECK(act.new_game.player_class == INQ_CLASS_PRIEST &&
           act.new_game.portrait_index == 3u && act.new_game.difficulty == 2u);
@@ -1008,6 +1019,32 @@ static int test_unit_frontend(void)
         memcpy(xml + offset, xml_end, sizeof xml_end);
 
         CHECK((long_fe = inq_frontend_create(NULL)) != NULL);
+        {
+            static const char bare[] = "<string id=\"DeleteSave\">First\\Second \\&lt;tag\\&gt;</string>";
+            static const char newline[] = "<string id=\"DeleteSave\">First\nSecond \\&lt;tag\\&gt;</string>";
+            uint64_t bare_digest, newline_digest;
+            inq_frontend_open(long_fe, INQ_FE_MAIN, false);
+            long_fe->confirm_kind = FE_CONFIRM_DELETE_SLOT;
+            CHECK(inq_ui_strings_parse((const uint8_t *)bare, sizeof bare - 1u, &long_fe->ui_strings));
+            long_fe->has_ui_strings = true;
+            CHECK(frame(long_fe, &fb, 1u, &bare_digest, 0u));
+            inq_frontend_render(long_fe, &cscene, WIDTH, HEIGHT, 0, 0);
+            inq_frontend_end_frame(long_fe);
+            size_t glyphs = 0u;
+            int32_t first_y = INT32_MIN, second_y = INT32_MIN;
+            for (uint32_t i = 0u; i < cscene.count; ++i) {
+                const struct inq_draw_cmd *cmd = &cscene.cmds[i];
+                if (cmd->layer != 4 || cmd->y_sort_key != 4) continue;
+                ++glyphs;
+                if (first_y == INT32_MIN) first_y = cmd->dst.y;
+                else if (cmd->dst.y != first_y && second_y == INT32_MIN) second_y = cmd->dst.y;
+                else CHECK(cmd->dst.y == first_y || cmd->dst.y == second_y);
+            }
+            CHECK(glyphs == 18u && second_y > first_y);
+            CHECK(inq_ui_strings_parse((const uint8_t *)newline, sizeof newline - 1u, &long_fe->ui_strings));
+            CHECK(frame(long_fe, &fb, 1u, &newline_digest, 0u));
+            CHECK(bare_digest == newline_digest);
+        }
         inq_frontend_open(long_fe, INQ_FE_CREDITS, false);
         CHECK(inq_ui_strings_parse((const uint8_t *)xml, sizeof xml - 1u, &long_fe->ui_strings));
         long_fe->has_ui_strings = true;
@@ -1104,6 +1141,17 @@ static int test_unit_frontend(void)
     CHECK(inq_frontend_visual_hash(fe) == h0);
     point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 17, fit));
     CHECK(fe->black_magic_left == 0 && (fe->draft.magic_school_mask & (1u << 3)) == 0u);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 12, fit)).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_AUTO_POINTS);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit)).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_ATTRIB && fe->points_left == 0 &&
+          fe->draft.str == 15 && fe->draft.dex == 10 && fe->draft.intel == 8 &&
+          fe->draft.con == 10 && fe->draft.speed == 7);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 12, fit)).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_AUTO_BOOKS);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit)).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->screen == INQ_FE_ATTRIB && fe->white_magic_left == 0 &&
+          fe->draft.magic_school_mask == ((1u << 1) | (1u << 2)));
 
     inq_frontend_open(fe, INQ_FE_SELECT_PLAYER, false);
     point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_select_btn_rect(fe, INQ_CLASS_THIEF, fit));
@@ -1120,6 +1168,8 @@ static int test_unit_frontend(void)
     uint64_t books_digest;
     CHECK(frame(fe, &fb, 20u, &books_digest, 0u));
     act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
+    CHECK(act.kind == INQ_FE_ACT_NONE && fe->white_magic_left == 0);
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 12, fit));
     CHECK(act.kind == INQ_FE_ACT_START_NEW_GAME &&
           act.new_game.magic_school_mask == ((1u << 0) | (1u << 3)));
 
@@ -1322,10 +1372,10 @@ static int test_unit_slots(void)
     inq_frontend_open(fe, INQ_FE_MAIN, false);
     struct inq_rect_i32 save_sidebar = inq_fe_main_btn_rect(fe, 2, fit);
     struct inq_rect_i32 load_sidebar = inq_fe_main_btn_rect(fe, 3, fit);
-    CHECK(!inq_fe_main_btn_enabled(fe, 3));
-    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load_sidebar).kind == INQ_FE_ACT_NONE);
-
+    CHECK(inq_fe_main_btn_enabled(fe, 3));
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, load_sidebar).kind == INQ_FE_ACT_OPEN_LOAD);
     inq_frontend_open(fe, INQ_FE_LOAD_GAME, false);
+    CHECK(inq_frontend_screen(fe) == INQ_FE_LOAD_GAME);
     CHECK(!inq_fe_slot_ctrl_enabled(fe, 0));
     CHECK(!inq_fe_slot_ctrl_enabled(fe, 1));
 
@@ -1812,6 +1862,11 @@ static int test_mounted_frontend(void)
     uint64_t modal_digest[1];
     CHECK(frame(fe, &fb, 11u, modal_digest, 0u));
     struct inq_fe_action act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit));
+    CHECK(act.kind == INQ_FE_ACT_NONE && fe->points_left == 0);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 12, fit)).kind == INQ_FE_ACT_NONE);
+    CHECK(fe->confirm_kind == FE_CONFIRM_AUTO_BOOKS);
+    CHECK(point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_confirm_btn_rect(fe, 0, fit)).kind == INQ_FE_ACT_NONE);
+    act = point(fe, INQ_CMD_PRIMARY_ACTION, inq_fe_attrib_ctrl_rect(fe, 12, fit));
     CHECK(act.kind == INQ_FE_ACT_START_NEW_GAME);
     const struct inq_fe_new_game *game = &act.new_game;
     CHECK(game->magic_school_mask ==

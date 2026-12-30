@@ -297,7 +297,8 @@ static int32_t fe_measure_text_height(const struct inq_bfi_font *font,
     return fe_draw_fallback_text(NULL, 0, 0, rect, text, cream, INT32_MIN, INT32_MAX);
 }
 
-static char *fe_copy_unescaped_newlines(const char *text, char *tmp, size_t cap)
+static char *fe_copy_unescaped_newlines(const char *text, char *tmp, size_t cap,
+                                         bool bare_backslash_newline)
 {
     size_t len = strlen(text);
     char *buf = len < cap ? tmp : malloc(len + 1u);
@@ -308,6 +309,9 @@ static char *fe_copy_unescaped_newlines(const char *text, char *tmp, size_t cap)
         if (text[0] == '\\' && text[1] == 'n') {
             *dst++ = '\n';
             text += 2;
+        } else if (bare_backslash_newline && text[0] == '\\' && text[1] != '<' && text[1] != '>') {
+            *dst++ = '\n';
+            ++text;
         } else {
             *dst++ = *text++;
         }
@@ -326,8 +330,10 @@ static int32_t fe_layout_text_window(struct inq_scene *scene, const struct inq_f
 
     char tmp[512];
     char *heap = NULL;
-    if (unescape_newlines && strstr(text, "\\n")) {
-        char *buf = fe_copy_unescaped_newlines(text, tmp, sizeof tmp);
+    /* unescape_newlines is used only for Inquisitor ui_strings XML, where bare '\'
+     * encodes a line break (e.g. DeleteSave); dynamic text/paths pass false. */
+    if (unescape_newlines && strchr(text, '\\')) {
+        char *buf = fe_copy_unescaped_newlines(text, tmp, sizeof tmp, true);
         if (!buf)
             return rect.y;
         if (buf != tmp)
@@ -1166,7 +1172,7 @@ static int32_t fe_credits_layout_entry(struct inq_scene *scene, const struct inq
                                        int32_t top, int32_t bottom)
 {
     char tmp[512];
-    char *buf = fe_copy_unescaped_newlines(text, tmp, sizeof tmp);
+    char *buf = fe_copy_unescaped_newlines(text, tmp, sizeof tmp, true);
     if (!buf)
         return 0;
 

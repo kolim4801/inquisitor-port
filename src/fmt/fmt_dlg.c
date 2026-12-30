@@ -28,6 +28,7 @@ struct frame {
     bool record;
     bool skip;
     bool capture;
+    char **event_action;
     char *text;
     size_t len, capacity;
 };
@@ -249,6 +250,11 @@ static void open_dialogue(struct parser *p, struct frame *f, const struct frame 
         return;
     case TAG_TEXT:
     case TAG_ACTION:
+        if (f->tag == TAG_ACTION && parent && parent->event_action) {
+            f->event_action = parent->event_action;
+            f->capture = true;
+            return;
+        }
         if (f->speaker != INQ_DLG_NONE) {
             if (f->tag == TAG_TEXT) {
                 struct inq_dlg_node *speaker = &dlg->nodes[f->speaker];
@@ -261,6 +267,9 @@ static void open_dialogue(struct parser *p, struct frame *f, const struct frame 
             }
         }
         return;
+    case TAG_KILLED: f->event_action = &dlg->killed; return;
+    case TAG_PKILLED: f->event_action = &dlg->pkilled; return;
+    case TAG_FRIENDATTACK: f->event_action = &dlg->friendattack; return;
     default:
         return;
     }
@@ -387,9 +396,12 @@ static void finish_dialogue(struct parser *p, struct frame *f, struct slice valu
         if (f->len >= 2u && f->text[0] == '"' && f->text[f->len - 1u] == '"') {
             f->len -= 2u;
             memmove(f->text, f->text + 1u, f->len);
+            while (f->len > 0u && ascii_space(f->text[f->len - 1u]))
+                --f->len;
             f->text[f->len] = '\0';
         }
-        replace_text(p, f, &p->dlg->nodes[f->speaker].action);
+        replace_text(p, f, f->event_action ? f->event_action :
+                     &p->dlg->nodes[f->speaker].action);
     } else if (f->tag == TAG_NAME) {
         struct inq_dlg_var *var = &p->dlg->vars[f->item];
         if (!copy_field(p, var->name, sizeof var->name, value)) {
@@ -525,6 +537,8 @@ static bool scan_token(const struct inq_xml_tok *tok, void *user)
             }
             return p->err == INQ_FMT_OK;
         }
+        if (parent && parent->event_action && parent->tag != TAG_ACTION && tag != parent->tag)
+            return p->err == INQ_FMT_OK;
         if (p->depth > 0u) {
             const struct frame *f = &p->frames[p->depth - 1u];
             if (f->tag == tag && (tag != TAG_UNKNOWN || equal(f->name, name))) {
@@ -577,7 +591,7 @@ static bool scan_token(const struct inq_xml_tok *tok, void *user)
         .speaker = parent ? parent->speaker : INQ_DLG_NONE,
         .skip = in_skip
     };
-    if (p->dlg && (tag == TAG_FRIENDATTACK || tag == TAG_PKILLED || tag == TAG_KILLED)) {
+    if (p->dlg && parent && parent->event_action && tag != TAG_ACTION) {
         f.skip = true;
     }
     if (!f.skip) {
@@ -673,6 +687,9 @@ void inq_dlg_free(struct inq_dlg *dlg)
     }
     free(dlg->nodes);
     free(dlg->vars);
+    free(dlg->killed);
+    free(dlg->pkilled);
+    free(dlg->friendattack);
     *dlg = (struct inq_dlg){0};
 }
 
