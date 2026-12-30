@@ -7,7 +7,7 @@ if(_inq_in_tree)
     message(FATAL_ERROR "Build directory must be outside the source tree (for example, /srv/storage/tmp/inquisitor-build); in-tree builds fail the clean-room gate.")
 endif()
 
-project(inquisitorport VERSION 1.0.3 LANGUAGES C)
+project(inquisitorport VERSION 1.0.4 LANGUAGES C)
 
 include(GNUInstallDirs)
 
@@ -48,6 +48,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
+option(INQ_BUILD_INSTALLER "Build graphical 1-click setup wizard" ON)
 option(INQ_STATIC_LINK "Link target dependencies statically" OFF)
 if(INQ_SANITIZE AND INQ_STATIC_LINK)
     message(FATAL_ERROR "INQ_SANITIZE and INQ_STATIC_LINK cannot be combined")
@@ -260,6 +261,24 @@ target_link_libraries(inquisitorport PRIVATE
     inq_core inq_platform inq_input inq_vfs inq_fmt inq_text inq_sim
     inq_ai inq_render inq_ui inq_audio inq_video inq_endgame m
 )
+
+if(INQ_BUILD_INSTALLER)
+    add_executable(inquisitor-setup-gui
+        installer/gogsetup/gogsetup_core.c
+        installer/gogsetup/gogsetup_ui.c
+        installer/gogsetup/gogsetup_wizard.c
+        installer/inquisitor_setup_spec.c)
+    target_include_directories(inquisitor-setup-gui PRIVATE installer installer/gogsetup)
+    target_compile_definitions(inquisitor-setup-gui PRIVATE INQ_SETUP_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(inquisitor-setup-gui PRIVATE inq_sdl2)
+    if(WIN32)
+        target_link_options(inquisitor-setup-gui PRIVATE -mwindows -static-libgcc)
+        target_link_libraries(inquisitor-setup-gui PRIVATE ole32 uuid shell32 advapi32 user32 gdi32 winmm imm32 version setupapi)
+    elseif(INQ_STATIC_LINK)
+        target_link_options(inquisitor-setup-gui PRIVATE -static)
+    endif()
+    install(TARGETS inquisitor-setup-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 add_executable(drpkdump tools/drpkdump.c)
 target_include_directories(drpkdump PRIVATE src)

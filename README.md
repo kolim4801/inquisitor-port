@@ -1,12 +1,18 @@
-# Inquisitor Port v1.0.3 (Stable)
+# Inquisitor Port v1.0.4 (Stable)
 
-v1.0.3 aligns Act I intro banner rendering, starting item icons, `<firstScript>`/`_vislevel_` execution, script-locked (`f4=1`) doors and MPS door-polygon collision, NPC dialogue event actions (`killed`/`pkilled`/`friendattack`), one-shot auto-dialogue (`AIFlags & 0x04`), journal hotkeys (`Q`/`J`), frontend bare-backslash unescaping, the `--display-style` override, and packaging for Linux x86_64/aarch64, Windows x64, and macOS arm64.
+v1.0.4 adds a 1-click Setup Wizard and settings GUI for Windows, macOS, and Linux, including VIM1S.
 
 ## Clean-Room & Legal Notice
 
 Inquisitor Port is an independent, clean-room, pure C11 / SDL2 re-implementation of *Inquisitor* (2009/2012). It includes **zero copyrighted game assets** and requires a user-owned GOG installation of *Inquisitor* v1.10.18. It is not affiliated with Cinemax s.r.o., Wooden Dragon, or GOG.com. See [LEGAL.md](LEGAL.md).
 
 [Source repository](https://github.com/kolim4801/inquisitor-port) · [Project website](https://goodoldgames.dev/en/page/inquisitor)
+
+## 1-Click Installation (Windows, macOS, Linux)
+
+- **Windows:** Run the `-win64-setup.exe` installer. It launches the Setup Wizard automatically, detects GOG `GameData`, and lets you choose settings. Select **Finish & Launch**; a Desktop shortcut is also created.
+- **macOS:** Open `Inquisitor Setup.app` inside the `.dmg` and follow the Setup Wizard.
+- **Linux:** Run the self-extracting `.run` installer to start the Setup Wizard. Use `--cli` for headless systems or VIM1S.
 
 ## Overview & Game Features
 

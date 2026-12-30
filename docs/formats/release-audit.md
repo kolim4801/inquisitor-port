@@ -99,3 +99,7 @@ Presentation additions include `INQ_FILTER_HD` (sharp-bilinear and five-tap CAS)
 
 - Aligns Act I intro banner rendering, starting item icons, `<firstScript>`/`_vislevel_` execution, script-locked (`f4=1`) doors and MPS door-polygon collision, NPC dialogue event actions (`killed`/`pkilled`/`friendattack`), one-shot auto-dialogue (`AIFlags & 0x04`), journal hotkeys (`Q`/`J`), frontend bare-backslash unescaping, and the `--display-style` override.
 - Packaging targets Linux x86_64/aarch64, Windows x64, and macOS arm64; release verification targets clean-room checks and platform builds.
+
+## v1.0.4
+
+- The JA2-standard pure-C11 `gogsetup` 1-click Setup Wizard and Settings GUI cover Windows x64, macOS arm64, Linux x86_64, and Linux aarch64/VIM1S. Packages provide a Windows setup executable, macOS Setup.app DMG, and Linux self-extracting installer with a headless `--cli` option.

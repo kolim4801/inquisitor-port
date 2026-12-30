@@ -6902,12 +6902,12 @@ int main(int argc, char *argv[])
         (void)inq_platform_api_version();
         (void)inq_sim_name();
         (void)inq_sim_api_version();
-        puts("inquisitorport 1.0.3");
+        puts("inquisitorport 1.0.4");
         return 0;
     }
     if (argc == 2) {
         if (strcmp(argv[1], "--version") == 0) {
-            puts("inquisitorport 1.0.3");
+            puts("inquisitorport 1.0.4");
             return 0;
         }
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {

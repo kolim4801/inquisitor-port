@@ -1,0 +1,9 @@
+Inquisitor Native Port: 1-click setup
+
+1. Launch bin\inquisitor-setup-gui.exe. It opens automatically after setup.
+2. The wizard detects your GOG Inquisitor v1.10.18 GameData folder. If it
+   cannot find it, browse to the folder. Keep your GOG installation intact.
+3. Pick Display Style, Language, Borders and Mode, then click Install Now
+   and Finish & Launch!
+
+Next time, click Inquisitor Native Port on your Desktop or run Play.bat.

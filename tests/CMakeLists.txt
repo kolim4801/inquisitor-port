@@ -124,6 +124,13 @@ if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    if(TARGET inquisitor-setup-gui)
+        add_executable(test_setup_gui test_setup_gui.c)
+        target_include_directories(test_setup_gui PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        target_link_libraries(test_setup_gui PRIVATE inq_core)
+        add_test(NAME setup_gui COMMAND test_setup_gui $<TARGET_FILE:inquisitor-setup-gui>)
+        set_tests_properties(setup_gui PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy" SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME components COMMAND test_components)
     add_test(NAME core COMMAND test_core)
     add_test(NAME sim COMMAND test_sim)
@@ -171,7 +178,7 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME cli_version COMMAND ${CMAKE_COMMAND}
         -DEXPECTED_RC=0
         -DSTREAM=STDOUT
-        "-DEXPECT_REGEX=^inquisitorport 1\\.0\\.3$"
+        "-DEXPECT_REGEX=^inquisitorport 1\\.0\\.4$"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --version)
     add_test(NAME cli_usage_error COMMAND ${CMAKE_COMMAND}
