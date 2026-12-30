@@ -349,10 +349,10 @@ static bool handle_key_event(struct inq_input_router *r, const struct inq_raw_ev
     case INQ_KEY_X: kind = INQ_CMD_PARTY_HELP; break;
     case INQ_KEY_T: kind = INQ_CMD_COMBAT_STANCE; break;
     case INQ_KEY_V: kind = INQ_CMD_ATTACK_MODE; break;
-    case INQ_KEY_Q: kind = INQ_CMD_SKILL_DEFENSE; break;
+    case INQ_KEY_P: kind = INQ_CMD_SKILL_DEFENSE; break;
     case INQ_KEY_W: kind = INQ_CMD_SKILL_STRIKE; break;
     case INQ_KEY_I: kind = INQ_CMD_SCREEN_INVENTORY; break;
-    case INQ_KEY_J: kind = INQ_CMD_SCREEN_JOURNAL; break;
+    case INQ_KEY_Q: case INQ_KEY_J: kind = INQ_CMD_SCREEN_JOURNAL; break;
     case INQ_KEY_M: kind = INQ_CMD_SCREEN_MAP; break;
     case INQ_KEY_R: kind = INQ_CMD_REPAIR; break;
     case INQ_KEY_D: kind = INQ_CMD_IDENTIFY; break;
@@ -1349,6 +1349,7 @@ static enum inq_key_code map_sdl_key(SDL_Keycode sym)
     case SDLK_t: return INQ_KEY_T;
     case SDLK_v: return INQ_KEY_V;
     case SDLK_q: return INQ_KEY_Q;
+    case SDLK_p: return INQ_KEY_P;
     case SDLK_w: return INQ_KEY_W;
     case SDLK_s: return INQ_KEY_S;
     case SDLK_u: return INQ_KEY_U;

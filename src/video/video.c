@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-#if !INQ_HAVE_FFMPEG && defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if INQ_HAVE_FFMPEG
+#define INQ_VIDEO_LIBAV 1
+#endif
+#if (!defined(INQ_USE_FFMPEG) || INQ_USE_FFMPEG) && defined(__linux__)
+#if !defined(INQ_VIDEO_LIBAV) && (defined(__x86_64__) || defined(__aarch64__))
+#define INQ_VIDEO_LINUX_CLI 1
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -7,10 +12,11 @@
 #define _GNU_SOURCE
 #endif
 #endif
+#endif
 
 #include "video/video.h"
 
-#if INQ_HAVE_FFMPEG || (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)))
+#if defined(INQ_VIDEO_LIBAV) || defined(INQ_VIDEO_LINUX_CLI)
 #include "vfs/vfs.h"
 
 #include <errno.h>
@@ -20,7 +26,7 @@
 #include <string.h>
 #endif
 
-#if INQ_HAVE_FFMPEG
+#ifdef INQ_VIDEO_LIBAV
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
@@ -31,7 +37,7 @@
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
-#elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#elif defined(INQ_VIDEO_LINUX_CLI)
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -132,7 +138,7 @@ unsigned int inq_video_api_version(void)
     return 1u;
 }
 
-#if INQ_HAVE_FFMPEG || (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)))
+#if defined(INQ_VIDEO_LIBAV) || defined(INQ_VIDEO_LINUX_CLI)
 #define INQ_VIDEO_AUDIO_RING_FRAMES 65536u
 #define INQ_VIDEO_AUDIO_RING_MAX_FRAMES 4194304u
 #define INQ_VIDEO_AUDIO_RATE 44100u
@@ -144,7 +150,7 @@ static uint64_t add_ns(uint64_t a, uint64_t b)
 }
 #endif
 
-#if INQ_HAVE_FFMPEG
+#ifdef INQ_VIDEO_LIBAV
 struct inq_video_player {
     uint8_t *raw, *rgba;
     size_t raw_len, raw_pos;
@@ -615,7 +621,7 @@ bool inq_video_decoder_supported(void)
 static bool player_has_audio(const struct inq_video_player *p) { return p->actx != NULL; }
 static bool player_audio_eof(const struct inq_video_player *p) { return p->draining; }
 
-#elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#elif defined(INQ_VIDEO_LINUX_CLI)
 #define INQ_VIDEO_AUDIO_SPILL_MAX_BYTES (256ULL * 1024ULL * 1024ULL)
 #define INQ_VIDEO_AUDIO_CHUNK_BYTES 8192u
 
@@ -2926,7 +2932,7 @@ void inq_video_destroy(struct inq_video_player *p)
 }
 #endif
 
-#if INQ_HAVE_FFMPEG || (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)))
+#if defined(INQ_VIDEO_LIBAV) || defined(INQ_VIDEO_LINUX_CLI)
 
 struct inq_video_player *inq_video_open_memory(const uint8_t *buf, size_t len)
 {
@@ -3027,7 +3033,7 @@ void inq_video_set_paused(struct inq_video_player *p, bool paused)
     if (!p || p->paused == paused)
         return;
     p->paused = paused;
-#if !INQ_HAVE_FFMPEG && defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#ifdef INQ_VIDEO_LINUX_CLI
     p->has_io_stall = false;
     p->has_exit_wait = false;
 #endif
@@ -3078,7 +3084,7 @@ bool inq_video_advance_av(struct inq_video_player *p, uint64_t dt_ns, uint64_t q
     p->last_audio_consumed = consumed_frames;
     uint64_t previous_seq = p->frame_seq;
     while (!p->eof && p->play_ns >= p->next_due_ns) {
-#if !INQ_HAVE_FFMPEG
+#ifdef INQ_VIDEO_LINUX_CLI
         if (!p->has_next_frame && !p->draining && poll_video_frame(p, 16u)) {
             p->next_due_ns = compute_subproc_next_due_ns(p, p->next_pts_ns);
             if (p->play_ns < p->next_due_ns)
@@ -3090,7 +3096,7 @@ bool inq_video_advance_av(struct inq_video_player *p, uint64_t dt_ns, uint64_t q
         }
 #endif
         if (!p->has_next_frame) {
-#if !INQ_HAVE_FFMPEG
+#ifdef INQ_VIDEO_LINUX_CLI
             finish_video_pipe(p);
             if (p->afd >= 0) {
                 struct timespec now;
@@ -3182,7 +3188,7 @@ size_t inq_video_pop_audio(struct inq_video_player *p, int16_t *dst_stereo, size
         return 0u;
     size_t popped = 0u;
     while (popped < max_frames) {
-#if !INQ_HAVE_FFMPEG
+#ifdef INQ_VIDEO_LINUX_CLI
         if (p->audio_fill == 0u) {
             refill_audio_ring_from_spill(p);
             if (p->audio_spill_fill == 0u && p->afd >= 0)
@@ -3203,7 +3209,7 @@ size_t inq_video_pop_audio(struct inq_video_player *p, int16_t *dst_stereo, size
         popped += count;
     }
     p->audio_played_frames += popped;
-#if !INQ_HAVE_FFMPEG
+#ifdef INQ_VIDEO_LINUX_CLI
     refill_audio_ring_from_spill(p);
     if (p->audio_spill_fill == 0u &&
         p->afd >= 0 && p->audio_fill < p->audio_cap / 2u)
@@ -3216,7 +3222,7 @@ size_t inq_video_pending_audio(const struct inq_video_player *p)
 {
     if (!p)
         return 0u;
-#if !INQ_HAVE_FFMPEG
+#ifdef INQ_VIDEO_LINUX_CLI
     uint64_t spill_frames = p->audio_spill_fill / 4u;
     spill_frames += (p->audio_spill_pending_len - p->audio_spill_pending_off) / 4u;
     if (spill_frames > SIZE_MAX - p->audio_fill)

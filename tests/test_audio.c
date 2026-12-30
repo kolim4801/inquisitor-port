@@ -1329,7 +1329,7 @@ static int test_mounted_wav_to_ogg_upgrade(const char *gamedata_dir)
                 continue;
             struct inq_audio_ogg *ogg = inq_audio_ogg_open_copy(ogg_data, ogg_size);
             if (ogg && inq_audio_ogg_read_frames(ogg, tmp_buf, 4097u, false) == 4097u)
-                ogg_needed = inq_audio_ogg_mem_bytes(ogg) + 32768u * 4u;
+                ogg_needed = inq_audio_ogg_mem_bytes(ogg) + 65536u * 4u;
             inq_audio_ogg_close(ogg);
             if (ogg_needed >= 640u * 1024u && ogg_needed <= 11u * 1024u * 1024u)
                 break;

@@ -1048,6 +1048,16 @@ int main(void)
 
     sev.key.keysym.sym = SDLK_q;
     CHECK(inq_input_feed_sdl_event(&r, &sev, 2604u, 6008u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCREEN_JOURNAL);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev.key.keysym.sym = SDLK_j;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2604u, 6008u));
+    CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SCREEN_JOURNAL);
+    CHECK(!inq_input_pop(&r, &c));
+
+    sev.key.keysym.sym = SDLK_p;
+    CHECK(inq_input_feed_sdl_event(&r, &sev, 2604u, 6008u));
     CHECK(inq_input_pop(&r, &c) && c.kind == INQ_CMD_SKILL_DEFENSE);
     CHECK(!inq_input_pop(&r, &c));
 

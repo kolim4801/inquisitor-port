@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "band_pool.h"
@@ -7,7 +10,11 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #define INQ_BAND_MAX_THREADS 8
 
@@ -40,7 +47,13 @@ static int32_t auto_threads(void)
     long n;
     if (env != NULL && env[0] >= '1' && env[0] <= '8' && env[1] == '\0')
         return (int32_t)(env[0] - '0');
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    n = (long)si.dwNumberOfProcessors;
+#else
     n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (n < 1) n = 1;
     if (n > 4) n = 4;
 #if defined(__aarch64__) || defined(__arm__)
