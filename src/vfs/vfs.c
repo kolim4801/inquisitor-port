@@ -1,25 +1,74 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef _WIN32
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#ifndef _GNU_SOURCE
+#if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 #ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
 #endif
+#endif
 
 #include "vfs/vfs.h"
 #include "core/core.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <dirent.h>
 #include <unistd.h>
+#define VFS_HOST_SEPARATOR '/'
+#endif
+#ifdef _WIN32
+#include <io.h>
+#include <limits.h>
+#include <wchar.h>
+#include <windows.h>
+#define close _close
+#define VFS_HOST_SEPARATOR '\\'
+#endif
+
+#ifdef _WIN32
+static wchar_t *vfs_utf8_to_wide(const char *utf8, enum inq_vfs_error *out_err)
+{
+    if (!utf8 || !*utf8) { *out_err = INQ_VFS_ERR_IO; return NULL; }
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (chars <= 0) { *out_err = INQ_VFS_ERR_IO; return NULL; }
+    wchar_t *wide = malloc((size_t)chars * sizeof(wchar_t));
+    if (!wide) { *out_err = INQ_VFS_ERR_NOMEM; return NULL; }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, chars) <= 0) {
+        free(wide);
+        *out_err = INQ_VFS_ERR_IO;
+        return NULL;
+    }
+    return wide;
+}
+
+static char *vfs_wide_to_utf8_alloc(const wchar_t *wide, enum inq_vfs_error *out_err)
+{
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0,
+                                    NULL, NULL);
+    if (bytes <= 0) { *out_err = INQ_VFS_ERR_IO; return NULL; }
+    char *utf8 = malloc((size_t)bytes);
+    if (!utf8) { *out_err = INQ_VFS_ERR_NOMEM; return NULL; }
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, utf8, bytes,
+                            NULL, NULL) <= 0) {
+        free(utf8);
+        *out_err = INQ_VFS_ERR_IO;
+        return NULL;
+    }
+    return utf8;
+}
+#endif
 
 #define INQ_DRPK_MAX_FILES 500000u
 #define INQ_DRPK_MAX_TABLE_BYTES ((size_t)16u * 1024u * 1024u)
@@ -103,6 +152,31 @@ static int ascii_strcasecmp_vfs(const char *a, const char *b)
 
 static bool pread_all(int fd, uint8_t *buf, size_t len, uint64_t off)
 {
+#ifdef _WIN32
+    // CRT descriptors use a shared cursor. Hold the lock through its restoration.
+    static SRWLOCK read_lock = SRWLOCK_INIT;
+    if (len == 0u) return true;
+    if (off > INT64_MAX || len - 1u > (uint64_t)INT64_MAX - off) return false;
+
+    AcquireSRWLockExclusive(&read_lock);
+    int64_t cursor = _lseeki64(fd, 0, SEEK_CUR);
+    size_t done = 0u;
+    bool ok = cursor >= 0 && _lseeki64(fd, (int64_t)off, SEEK_SET) >= 0;
+    if (ok) {
+        while (done < len) {
+            size_t remaining = len - done;
+            unsigned int chunk = remaining > INT_MAX ? INT_MAX : (unsigned int)remaining;
+            int n = _read(fd, buf + done, chunk);
+            if (n <= 0) break;
+            done += (size_t)n;
+        }
+        bool restored = _lseeki64(fd, cursor, SEEK_SET) >= 0;
+        ok = done == len && restored;
+    }
+    ReleaseSRWLockExclusive(&read_lock);
+    return ok;
+#endif
+#ifndef _WIN32
     size_t done = 0u;
     while (done < len) {
         ssize_t n = pread(fd, buf + done, len - done, (off_t)(off + done));
@@ -114,6 +188,7 @@ static bool pread_all(int fd, uint8_t *buf, size_t len, uint64_t off)
         done += (size_t)n;
     }
     return true;
+#endif
 }
 
 static char *vfs_strdup(const char *s)
@@ -354,10 +429,12 @@ static bool drpk_checked_index_bytes(size_t path_len,
     return true;
 }
 
+#ifndef _WIN32
 static int open_pinned_file(int dir_fd, const char *name, int flags)
 {
     return (dir_fd >= 0) ? openat(dir_fd, name, flags | O_NOFOLLOW) : open(name, flags);
 }
+#endif
 
 static enum inq_vfs_error drpk_open_at_bounded(int dir_fd,
                                                const char *open_name,
@@ -372,9 +449,40 @@ static enum inq_vfs_error drpk_open_at_bounded(int dir_fd,
     *out_arc = NULL;
 
     size_t path_len = strlen(display_path);
+#ifdef _WIN32
+    (void)dir_fd;
+    enum inq_vfs_error werr;
+    wchar_t *wpath = vfs_utf8_to_wide(display_path, &werr);
+    if (!wpath) return werr;
+    HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wpath);
+    if (file == INVALID_HANDLE_VALUE) return INQ_VFS_ERR_IO;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(file);
+        return INQ_VFS_ERR_IO;
+    }
+    int fd = _open_osfhandle((intptr_t)file, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+        CloseHandle(file);
+        return INQ_VFS_ERR_IO;
+    }
+#ifdef _MSC_VER
+    struct __stat64 st;
+#else
+    struct _stat64 st;
+#endif
+    if (_fstat64(fd, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG || st.st_size < 0) {
+        close(fd);
+        return INQ_VFS_ERR_IO;
+    }
+#endif
+#ifndef _WIN32
     struct stat pre_st;
     int fd = -1;
-#ifdef O_PATH
+#if defined(__linux__) && defined(O_PATH)
     int pfd = open_pinned_file(dir_fd, open_name, O_PATH | O_CLOEXEC);
     if (pfd < 0) return INQ_VFS_ERR_IO;
     if (fstat(pfd, &pre_st) != 0 || !S_ISREG(pre_st.st_mode) || pre_st.st_size < 0) {
@@ -407,6 +515,7 @@ static enum inq_vfs_error drpk_open_at_bounded(int dir_fd,
         close(fd);
         return INQ_VFS_ERR_IO;
     }
+#endif
     uint64_t fsz = (uint64_t)st.st_size;
     if (fsz < INQ_DRPK_HEADER_LEN + INQ_DRPK_FOOTER_LEN) {
         close(fd);
@@ -1198,6 +1307,190 @@ static void free_cands(struct vfs_cand *cands, size_t count)
     free(cands);
 }
 
+#ifdef _WIN32
+struct vfs_win_scan {
+    HANDLE handle;
+    HANDLE dir_handle;
+    char *final_path;
+    WIN32_FIND_DATAW entry;
+    char entry_name[MAX_PATH * 4u];
+    DWORD error;
+    bool first;
+    bool name_invalid_utf16;
+};
+
+static bool win_path_separator(char c)
+{
+    return c == '/' || c == '\\';
+}
+
+static bool win_is_unc_share_root(const char *path, size_t len)
+{
+    if (len < 5u || !win_path_separator(path[0]) || !win_path_separator(path[1]))
+        return false;
+    size_t server = 2u;
+    if (path[2] == '?' && win_path_separator(path[3]) &&
+        _strnicmp(path + 4u, "UNC\\", 4u) == 0) server = 8u;
+    size_t i = server;
+    while (i < len && !win_path_separator(path[i])) ++i;
+    if (i == server || i + 1u >= len || (i == 3u && (path[2] == '?' || path[2] == '.')))
+        return false;
+    for (++i; i < len; ++i) {
+        if (win_path_separator(path[i])) return false;
+    }
+    return true;
+}
+
+static bool win_is_volume_guid_root(const char *path, size_t len)
+{
+    if (len < 13u || !win_path_separator(path[0]) || !win_path_separator(path[1]) ||
+        (path[2] != '?' && path[2] != '.') || !win_path_separator(path[3]) ||
+        _strnicmp(path + 4u, "Volume{", 7u) != 0 || path[len - 1u] != '}')
+        return false;
+    for (size_t i = 11u; i < len - 1u; ++i) {
+        if (win_path_separator(path[i]) || path[i] == '{' || path[i] == '}') return false;
+    }
+    return true;
+}
+
+static wchar_t *win_final_path_alloc(HANDLE handle, enum inq_vfs_error *out_err,
+                                     DWORD *out_len)
+{
+    const DWORD flags_list[] = {
+        FILE_NAME_NORMALIZED | VOLUME_NAME_GUID,
+        FILE_NAME_OPENED | VOLUME_NAME_GUID,
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        FILE_NAME_OPENED | VOLUME_NAME_DOS
+    };
+    bool access_denied = false;
+    for (size_t i = 0; i < sizeof(flags_list) / sizeof(flags_list[0]); ++i) {
+        if ((i & 1u) && !access_denied) continue;
+        DWORD flags = flags_list[i];
+        DWORD cap = GetFinalPathNameByHandleW(handle, NULL, 0, flags);
+        if (!cap) {
+            access_denied = GetLastError() == ERROR_ACCESS_DENIED;
+            continue;
+        }
+        const size_t max_chars = SIZE_MAX / sizeof(wchar_t) - 2u;
+        if (cap > MAXDWORD - 2u || (size_t)cap > max_chars) return NULL;
+        wchar_t *path = malloc(((size_t)cap + 2u) * sizeof(wchar_t));
+        if (!path) { *out_err = INQ_VFS_ERR_NOMEM; return NULL; }
+        DWORD final_len = GetFinalPathNameByHandleW(handle, path, cap, flags);
+        if (final_len > 0 && final_len < cap) {
+            path[final_len] = L'\0';
+            *out_len = final_len;
+            return path;
+        }
+        access_denied = final_len == 0 && GetLastError() == ERROR_ACCESS_DENIED;
+        free(path);
+    }
+    *out_err = INQ_VFS_ERR_IO;
+    return NULL;
+}
+
+static enum inq_vfs_error win_scan_open(struct vfs_win_scan *scan, const char *path,
+                                       size_t len)
+{
+    scan->dir_handle = INVALID_HANDLE_VALUE;
+    scan->final_path = NULL;
+    scan->name_invalid_utf16 = false;
+    if (len > SIZE_MAX - 2u) return INQ_VFS_ERR_TOO_LARGE;
+    char *open_path = malloc(len + 2u);
+    if (!open_path) return INQ_VFS_ERR_NOMEM;
+    size_t end = len;
+    size_t drive_root_len = (strncmp(path, "\\\\?\\", 4u) == 0 ||
+                             strncmp(path, "\\\\.\\", 4u) == 0) ? 7u : 3u;
+    while (end > 1u && win_path_separator(path[end - 1u]) &&
+           !(end == drive_root_len && path[end - 2u] == ':')) {
+        --end;
+    }
+    memcpy(open_path, path, end);
+    if (win_is_unc_share_root(path, end) || win_is_volume_guid_root(path, end))
+        open_path[end++] = VFS_HOST_SEPARATOR;
+    open_path[end] = '\0';
+    enum inq_vfs_error werr;
+    wchar_t *wopen = vfs_utf8_to_wide(open_path, &werr);
+    free(open_path);
+    if (!wopen) return werr;
+    /* Omit FILE_SHARE_DELETE so the directory and its ancestors stay pinned during mount. */
+    scan->dir_handle = CreateFileW(wopen, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                   NULL);
+    free(wopen);
+    if (scan->dir_handle == INVALID_HANDLE_VALUE) return INQ_VFS_ERR_IO;
+
+    enum inq_vfs_error err = INQ_VFS_ERR_IO;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(scan->dir_handle, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) goto fail;
+
+    DWORD final_len;
+    wchar_t *wpattern = win_final_path_alloc(scan->dir_handle, &err, &final_len);
+    if (!wpattern) goto fail;
+    scan->final_path = vfs_wide_to_utf8_alloc(wpattern, &err);
+    if (!scan->final_path) { free(wpattern); goto fail; }
+    DWORD end_pattern = final_len;
+    if (wpattern[final_len - 1u] != L'/' && wpattern[final_len - 1u] != L'\\')
+        wpattern[end_pattern++] = L'\\';
+    wpattern[end_pattern++] = L'*';
+    wpattern[end_pattern] = L'\0';
+    scan->handle = FindFirstFileW(wpattern, &scan->entry);
+    scan->error = scan->handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    free(wpattern);
+    scan->first = true;
+    if (scan->handle != INVALID_HANDLE_VALUE || scan->error == ERROR_FILE_NOT_FOUND)
+        return INQ_VFS_OK;
+
+fail:
+    free(scan->final_path);
+    CloseHandle(scan->dir_handle);
+    scan->dir_handle = INVALID_HANDLE_VALUE;
+    return err;
+}
+
+static const char *win_scan_next(struct vfs_win_scan *scan)
+{
+    if (scan->handle == INVALID_HANDLE_VALUE) return NULL;
+    for (;;) {
+        scan->name_invalid_utf16 = false;
+        if (scan->first) scan->first = false;
+        else if (!FindNextFileW(scan->handle, &scan->entry)) {
+            scan->error = GetLastError();
+            return NULL;
+        }
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, scan->entry.cFileName, -1,
+                                scan->entry_name, (int)sizeof(scan->entry_name), NULL, NULL) <= 0)
+        {
+            if (WideCharToMultiByte(CP_UTF8, 0, scan->entry.cFileName, -1,
+                                    scan->entry_name, (int)sizeof(scan->entry_name), NULL, NULL) > 0) {
+                scan->name_invalid_utf16 = true;
+                return scan->entry_name;
+            }
+            DWORD werr = GetLastError();
+            scan->error = werr ? werr : ERROR_NO_UNICODE_TRANSLATION;
+            return NULL;
+        }
+        return scan->entry_name;
+    }
+}
+
+static enum inq_vfs_error win_scan_result(const struct vfs_win_scan *scan, enum inq_vfs_error err)
+{
+    if (err == INQ_VFS_OK && scan->error != ERROR_FILE_NOT_FOUND &&
+        scan->error != ERROR_NO_MORE_FILES) return INQ_VFS_ERR_IO;
+    return err;
+}
+
+static void win_scan_close(struct vfs_win_scan *scan)
+{
+    if (scan->handle != INVALID_HANDLE_VALUE) FindClose(scan->handle);
+    if (scan->dir_handle != INVALID_HANDLE_VALUE) CloseHandle(scan->dir_handle);
+    free(scan->final_path);
+}
+#endif
+
 struct inq_vfs *inq_vfs_create(void)
 {
     return calloc(1u, sizeof(struct inq_vfs));
@@ -1244,6 +1537,16 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
     if (opts) eff = *opts;
     else inq_vfs_mount_opts_default(&eff);
 
+#ifdef _WIN32
+    struct vfs_win_scan scan;
+    enum inq_vfs_error scan_err = win_scan_open(&scan, gamedata_dir, strlen(gamedata_dir));
+    if (scan_err != INQ_VFS_OK) return scan_err;
+    gamedata_dir = scan.final_path;
+    size_t dlen = strlen(gamedata_dir);
+    bool need_slash = !win_path_separator(gamedata_dir[dlen - 1u]);
+    int dir_fd = -1;
+#endif
+#ifndef _WIN32
     int dir_fd = open(gamedata_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (dir_fd < 0) return INQ_VFS_ERR_IO;
     int scan_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
@@ -1260,19 +1563,37 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
 
     size_t dlen = strlen(gamedata_dir);
     bool need_slash = gamedata_dir[dlen - 1u] != '/';
+#endif
 
     struct vfs_cand *cands = NULL;
     size_t count = 0u;
     size_t cap = 0u;
     size_t cand_bytes = 0u;
     enum inq_vfs_error err = INQ_VFS_OK;
+#ifdef _WIN32
+    for (const char *name = win_scan_next(&scan); name; name = win_scan_next(&scan)) {
+#endif
+#ifndef _WIN32
     struct dirent *ent = NULL;
-
     for (errno = 0; (ent = readdir(dir)) != NULL; errno = 0) {
-        if (!vfs_is_dat_filename(ent->d_name) ||
-            !vfs_archive_selected(ent->d_name, &eff)) {
+        const char *name = ent->d_name;
+#endif
+        if (!vfs_is_dat_filename(name) ||
+            !vfs_archive_selected(name, &eff)) {
             continue;
         }
+#ifdef _WIN32
+        if (scan.entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            err = INQ_VFS_ERR_IO;
+            break;
+        }
+        if (scan.entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (scan.name_invalid_utf16) {
+            err = INQ_VFS_ERR_IO;
+            break;
+        }
+#endif
+#ifndef _WIN32
         struct stat st;
         if (fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
             S_ISLNK(st.st_mode)) {
@@ -1281,7 +1602,8 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
         }
         if (!S_ISREG(st.st_mode))
             continue;
-        size_t nlen = strlen(ent->d_name);
+#endif
+        size_t nlen = strlen(name);
         if (dlen > SIZE_MAX - 2u - nlen) {
             err = INQ_VFS_ERR_TOO_LARGE;
             break;
@@ -1300,8 +1622,8 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
         }
         memcpy(full_heap, gamedata_dir, dlen);
         size_t pos = dlen;
-        if (need_slash) full_heap[pos++] = '/';
-        memcpy(full_heap + pos, ent->d_name, nlen + 1u);
+        if (need_slash) full_heap[pos++] = VFS_HOST_SEPARATOR;
+        memcpy(full_heap + pos, name, nlen + 1u);
 
         if (count == cap) {
             if (cap > SIZE_MAX / 2u) {
@@ -1325,7 +1647,7 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
             cands = nc;
             cap = ncap;
         }
-        char *ncopy = vfs_strdup(ent->d_name);
+        char *ncopy = vfs_strdup(name);
         if (!ncopy) {
             free(full_heap);
             err = INQ_VFS_ERR_NOMEM;
@@ -1336,16 +1658,31 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
         cand_bytes += flen + nlen + 1u;
         count++;
     }
+#ifdef _WIN32
+    err = win_scan_result(&scan, err);
+#endif
+#ifndef _WIN32
     if (err == INQ_VFS_OK && errno != 0) err = INQ_VFS_ERR_IO;
     closedir(dir);
+#endif
 
     if (err != INQ_VFS_OK) {
+#ifdef _WIN32
+        win_scan_close(&scan);
+#endif
+#ifndef _WIN32
         close(dir_fd);
+#endif
         free_cands(cands, count);
         return err;
     }
     if (count == 0u) {
+#ifdef _WIN32
+        win_scan_close(&scan);
+#endif
+#ifndef _WIN32
         close(dir_fd);
+#endif
         free_cands(cands, count);
         return INQ_VFS_ERR_NOT_FOUND;
     }
@@ -1354,7 +1691,12 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
 
     struct inq_drpk **arcs = calloc(count, sizeof *arcs);
     if (!arcs) {
+#ifdef _WIN32
+        win_scan_close(&scan);
+#endif
+#ifndef _WIN32
         close(dir_fd);
+#endif
         free_cands(cands, count);
         return INQ_VFS_ERR_NOMEM;
     }
@@ -1378,7 +1720,11 @@ enum inq_vfs_error inq_vfs_mount_gamedata(struct inq_vfs *vfs, const char *gamed
         pending_entries += (size_t)arcs[i]->file_count;
         pending_bytes += arcs[i]->index_bytes;
     }
+#ifdef _WIN32
+    win_scan_close(&scan);
+#else
     close(dir_fd);
+#endif
     free_cands(cands, count);
 
     if (err == INQ_VFS_OK)
@@ -1395,6 +1741,15 @@ enum inq_vfs_error inq_vfs_mount_dir_lang(struct inq_vfs *vfs, const char *dir,
                                           const char *lang_code)
 {
     if (!vfs || !dir || !*dir) return INQ_VFS_ERR_INVALID_ARG;
+#ifdef _WIN32
+    struct vfs_win_scan scan;
+    enum inq_vfs_error scan_err = win_scan_open(&scan, dir, strlen(dir));
+    if (scan_err != INQ_VFS_OK) return scan_err;
+    dir = scan.final_path;
+    size_t dlen = strlen(dir);
+    bool slash = !win_path_separator(dir[dlen - 1u]);
+#endif
+#ifndef _WIN32
     int dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (dir_fd < 0) return INQ_VFS_ERR_IO;
     int scan_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
@@ -1403,24 +1758,49 @@ enum inq_vfs_error inq_vfs_mount_dir_lang(struct inq_vfs *vfs, const char *dir,
     if (!scan) { close(scan_fd); close(dir_fd); return INQ_VFS_ERR_IO; }
     size_t dlen = strlen(dir);
     bool slash = dir[dlen - 1u] != '/';
+#endif
     struct vfs_cand *cands = NULL;
     size_t count = 0u, cap = 0u;
     enum inq_vfs_error err = INQ_VFS_OK;
+#ifdef _WIN32
+    for (const char *entry_name = win_scan_next(&scan); entry_name;
+         entry_name = win_scan_next(&scan)) {
+#endif
+#ifndef _WIN32
     struct dirent *ent;
     for (errno = 0; (ent = readdir(scan)) != NULL; errno = 0) {
-        if (!vfs_is_dat_filename(ent->d_name) ||
-            !vfs_language_selected(ent->d_name, lang_code)) continue;
+        const char *entry_name = ent->d_name;
+#endif
+        if (!vfs_is_dat_filename(entry_name) ||
+            !vfs_language_selected(entry_name, lang_code)) continue;
+#ifdef _WIN32
+        if (scan.entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            err = INQ_VFS_ERR_IO; break;
+        }
+        if (scan.entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (scan.name_invalid_utf16) {
+            err = INQ_VFS_ERR_IO;
+            break;
+        }
+#endif
+#ifndef _WIN32
         struct stat st;
         if (fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) {
             err = INQ_VFS_ERR_IO; break;
         }
         if (!S_ISREG(st.st_mode)) continue;
-        size_t nlen = strlen(ent->d_name), flen = dlen + (slash ? 1u : 0u) + nlen + 1u;
-        char *full = malloc(flen), *name = strdup(ent->d_name);
+#endif
+        size_t nlen = strlen(entry_name), flen = dlen + (slash ? 1u : 0u) + nlen + 1u;
+#ifdef _WIN32
+        char *full = malloc(flen), *name = vfs_strdup(entry_name);
+#endif
+#ifndef _WIN32
+        char *full = malloc(flen), *name = strdup(entry_name);
+#endif
         if (!full || !name) { free(full); free(name); err = INQ_VFS_ERR_NOMEM; break; }
         memcpy(full, dir, dlen); size_t off = dlen;
-        if (slash) full[off++] = '/';
-        memcpy(full + off, ent->d_name, nlen + 1u);
+        if (slash) full[off++] = VFS_HOST_SEPARATOR;
+        memcpy(full + off, entry_name, nlen + 1u);
         if (count == cap) {
             size_t next = cap ? cap * 2u : 16u;
             struct vfs_cand *grown = realloc(cands, next * sizeof *cands);
@@ -1429,8 +1809,13 @@ enum inq_vfs_error inq_vfs_mount_dir_lang(struct inq_vfs *vfs, const char *dir,
         }
         cands[count++] = (struct vfs_cand){name, full};
     }
+#ifdef _WIN32
+    err = win_scan_result(&scan, err);
+#endif
+#ifndef _WIN32
     if (errno != 0 && err == INQ_VFS_OK) err = INQ_VFS_ERR_IO;
     closedir(scan); close(dir_fd);
+#endif
     if (err == INQ_VFS_OK) {
         qsort(cands, count, sizeof *cands, cmp_cand_ptr);
         for (size_t i = 0u; i < count; ++i) {
@@ -1438,6 +1823,9 @@ enum inq_vfs_error inq_vfs_mount_dir_lang(struct inq_vfs *vfs, const char *dir,
             if (err != INQ_VFS_OK) break;
         }
     }
+#ifdef _WIN32
+    win_scan_close(&scan);
+#endif
     free_cands(cands, count);
     return err;
 }
