@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -22,12 +25,793 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#include <io.h>
+#include <sddl.h>
+#include <wchar.h>
+#endif
 #if defined(__linux__)
 #include <sys/syscall.h>
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE 1u
 #endif
 #endif
+
+#ifdef _WIN32
+static wchar_t *win_utf8_to_wide(const char *utf8)
+{
+    if (!utf8 || !*utf8) { errno = EINVAL; return NULL; }
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (chars <= 0) { errno = EINVAL; return NULL; }
+    wchar_t *wide = malloc((size_t)chars * sizeof(wchar_t));
+    if (!wide) { errno = ENOMEM; return NULL; }
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, chars)) {
+        free(wide);
+        errno = EINVAL;
+        return NULL;
+    }
+    return wide;
+}
+
+static bool win_wide_to_utf8(const wchar_t *wide, char *out, size_t cap)
+{
+    return wide && out && cap > 0u && cap <= (size_t)INT_MAX &&
+           WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
+                               out, (int)cap, NULL, NULL) > 0;
+}
+
+static wchar_t *win_fullpath_wide(const char *path)
+{
+    wchar_t *wpath = win_utf8_to_wide(path);
+    if (!wpath) return NULL;
+    wchar_t *absolute = _wfullpath(NULL, wpath, 0);
+    int error = errno;
+    free(wpath);
+    if (!absolute) errno = error;
+    return absolute;
+}
+
+static void private_file_error(char *buf, size_t cap, const char *op, int error)
+{
+    if (buf && cap) snprintf(buf, cap, "%s: %s", op, strerror(error));
+}
+
+static DWORD win_handle_attributes(HANDLE file);
+static FILE *win_file_stream(HANDLE file, int flags, const char *mode);
+
+struct win_dir_pins {
+    HANDLE *handles;
+    size_t count;
+};
+
+static void win_unpin_dirs(struct win_dir_pins *pins)
+{
+    while (pins->count) CloseHandle(pins->handles[--pins->count]);
+    free(pins->handles);
+}
+
+static wchar_t *win_path_root_end_w(wchar_t *path)
+{
+    const wchar_t *separators = L"/\\";
+    bool unc = wcsspn(path, separators) >= 2u;
+    wchar_t *start = unc ? path + 2 : path;
+    if (unc && *start == L'.' && start[1] == L'\\') return NULL;
+    if (unc && *start == L'?' && start[1] == L'\\') {
+        start += 2;
+        unc = _wcsnicmp(start, L"UNC\\", 4) == 0;
+        if (unc) start += 4;
+        else if (_wcsnicmp(start, L"Volume{", 7) == 0) {
+            wchar_t *end = start + wcscspn(start, separators);
+            return *end && end[-1] == L'}' ? end : NULL;
+        }
+    }
+    if (unc) {
+        size_t server_len = wcscspn(start, separators);
+        if (!server_len || !start[server_len]) return NULL;
+        start += server_len + 1u;
+        size_t share_len = wcscspn(start, separators);
+        return share_len ? start + share_len : NULL;
+    }
+    if (!start[0] || start[1] != L':' || !start[2] ||
+        !wcschr(separators, start[2])) return NULL;
+    return start + 2;
+}
+
+static bool win_pin_dirs(const wchar_t *abs_path, bool create, bool include_leaf,
+                         struct win_dir_pins *pins)
+{
+    wchar_t *copy = _wcsdup(abs_path);
+    if (!copy) { errno = ENOMEM; return false; }
+    const wchar_t *separators = L"/\\";
+    wchar_t *part = win_path_root_end_w(copy);
+    int error = part && !wcschr(part, L':') ? 0 : EACCES;
+    if (!error) {
+        pins->handles = calloc(wcslen(part) + 1u, sizeof *pins->handles);
+        if (!pins->handles) error = ENOMEM;
+    }
+    while (!error && *part) {
+        part += wcsspn(part, separators);
+        if (!*part) break;
+        wchar_t *end = part + wcscspn(part, separators);
+        if (!*end && !include_leaf) break;
+        wchar_t saved = *end;
+        *end = L'\0';
+        if (create && !CreateDirectoryW(copy, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            error = EACCES;
+            break;
+        }
+        HANDLE dir = CreateFileW(copy, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 NULL, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (dir == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED && saved != L'\0') {
+            dir = CreateFileW(copy, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        }
+        if (dir == INVALID_HANDLE_VALUE) {
+            DWORD last_error = GetLastError();
+            error = last_error == ERROR_FILE_NOT_FOUND || last_error == ERROR_PATH_NOT_FOUND
+                  ? ENOENT : EACCES;
+            break;
+        }
+        DWORD attrs = win_handle_attributes(dir);
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CloseHandle(dir);
+            error = EACCES;
+            break;
+        }
+        pins->handles[pins->count++] = dir;
+        *end = saved;
+        part = end;
+    }
+    free(copy);
+    if (error) {
+        win_unpin_dirs(pins);
+        *pins = (struct win_dir_pins){0};
+        errno = error;
+    }
+    return error == 0;
+}
+
+static wchar_t *win_final_path_wide(HANDLE handle, DWORD volume_flag)
+{
+    DWORD flags = FILE_NAME_NORMALIZED | volume_flag;
+    DWORD cap = GetFinalPathNameByHandleW(handle, NULL, 0, flags);
+    if (!cap && GetLastError() == ERROR_ACCESS_DENIED) {
+        flags = FILE_NAME_OPENED | volume_flag;
+        cap = GetFinalPathNameByHandleW(handle, NULL, 0, flags);
+    }
+    if (!cap || cap > MAXDWORD - 1u) return NULL;
+    wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+    if (!buf) return NULL;
+    DWORD len = GetFinalPathNameByHandleW(handle, buf, cap, flags);
+    if (!len && GetLastError() == ERROR_ACCESS_DENIED && flags != (FILE_NAME_OPENED | volume_flag)) {
+        free(buf);
+        flags = FILE_NAME_OPENED | volume_flag;
+        cap = GetFinalPathNameByHandleW(handle, NULL, 0, flags);
+        if (!cap || cap > MAXDWORD - 1u) return NULL;
+        buf = malloc((size_t)cap * sizeof(wchar_t));
+        if (!buf) return NULL;
+        len = GetFinalPathNameByHandleW(handle, buf, cap, flags);
+    }
+    if (!len || len >= cap) { free(buf); return NULL; }
+    return buf;
+}
+
+static bool win_handle_in_pinned_dir(HANDLE file, const struct win_dir_pins *pins)
+{
+    if (!pins || !pins->count) return true;
+    wchar_t *dir_path = win_final_path_wide(pins->handles[pins->count - 1u], VOLUME_NAME_GUID);
+    DWORD volume_flag = VOLUME_NAME_GUID;
+    if (!dir_path) {
+        volume_flag = VOLUME_NAME_DOS;
+        dir_path = win_final_path_wide(pins->handles[pins->count - 1u], volume_flag);
+    }
+    wchar_t *file_path = dir_path ? win_final_path_wide(file, volume_flag) : NULL;
+    bool ok = false;
+    if (dir_path && file_path) {
+        size_t dir_len = wcslen(dir_path);
+        size_t file_len = wcslen(file_path);
+        if (dir_len > 0u && file_len > dir_len &&
+            _wcsnicmp(file_path, dir_path, dir_len) == 0) {
+            const wchar_t *rest = file_path + dir_len;
+            if (dir_path[dir_len - 1u] != L'\\' && dir_path[dir_len - 1u] != L'/') {
+                if (*rest == L'\\' || *rest == L'/') ++rest;
+                else rest = NULL;
+            }
+            ok = rest && *rest && !wcschr(rest, L'\\') && !wcschr(rest, L'/');
+        }
+    }
+    free(file_path);
+    free(dir_path);
+    return ok;
+}
+
+bool inq_platform_read_private_file_optional(const char *path, char *buf, size_t cap,
+                                             size_t *out_len, bool *out_found,
+                                             char *err_buf, size_t err_cap)
+{
+    if (out_found) *out_found = false;
+    if (out_len) *out_len = 0u;
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if (!path || !*path || (!buf && cap)) { errno = EINVAL; goto fail; }
+    wchar_t *absolute = win_fullpath_wide(path);
+    if (!absolute) goto fail;
+    struct win_dir_pins pins = {0};
+    if (!win_pin_dirs(absolute, false, false, &pins)) {
+        int error = errno;
+        free(absolute);
+        if (error == ENOENT) return true;
+        errno = error;
+        goto fail;
+    }
+    HANDLE file = CreateFileW(absolute, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD open_error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (file != INVALID_HANDLE_VALUE && !win_handle_in_pinned_dir(file, &pins)) {
+        CloseHandle(file);
+        win_unpin_dirs(&pins);
+        free(absolute);
+        errno = EACCES;
+        goto fail;
+    }
+    win_unpin_dirs(&pins);
+    free(absolute);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND) return true;
+        errno = EACCES;
+        goto fail;
+    }
+    if (win_handle_attributes(file) & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(file);
+        errno = EACCES;
+        goto fail;
+    }
+    FILE *f = win_file_stream(file, _O_RDONLY, "rb");
+    if (!f) goto fail;
+    size_t len = cap ? fread(buf, 1, cap, f) : 0u;
+    int error = ferror(f) ? (errno ? errno : EIO) : 0;
+    if (!error && len == cap && fgetc(f) != EOF) error = EFBIG;
+    if (!error && ferror(f)) error = errno ? errno : EIO;
+    if (fclose(f) != 0 && !error) error = errno ? errno : EIO;
+    if (error) { errno = error; goto fail; }
+    if (out_len) *out_len = len;
+    if (out_found) *out_found = true;
+    return true;
+fail:
+    private_file_error(err_buf, err_cap, "read private file", errno);
+    return false;
+}
+
+static DWORD win_handle_attributes(HANDLE file)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    return GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info)
+           ? info.dwFileAttributes : INVALID_FILE_ATTRIBUTES;
+}
+
+static FILE *win_file_stream(HANDLE file, int flags, const char *mode)
+{
+    int fd = _open_osfhandle((intptr_t)file, flags | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+        CloseHandle(file);
+        return NULL;
+    }
+    FILE *stream = _fdopen(fd, mode);
+    if (!stream) _close(fd);
+    return stream;
+}
+
+static bool win_copy_target_dacl(const wchar_t *path, HANDLE temp)
+{
+    HANDLE target = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES | ACCESS_SYSTEM_SECURITY,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    bool has_sacl_access = target != INVALID_HANDLE_VALUE;
+    if (target == INVALID_HANDLE_VALUE &&
+        (GetLastError() == ERROR_PRIVILEGE_NOT_HELD || GetLastError() == ERROR_ACCESS_DENIED))
+        target = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (target == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    DWORD attrs = win_handle_attributes(target);
+    PSID owner = NULL, temp_owner = NULL;
+    PACL dacl = NULL;
+    PACL sacl = NULL;
+    SECURITY_INFORMATION sacl_flags = 0;
+    PSECURITY_DESCRIPTOR descriptor = NULL, temp_descriptor = NULL;
+    DWORD sec_err = ERROR_INVALID_PARAMETER;
+    if (!(attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        sec_err = GetSecurityInfo(target, SE_FILE_OBJECT,
+                                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                                      LABEL_SECURITY_INFORMATION |
+                                      (has_sacl_access ? SACL_SECURITY_INFORMATION : 0),
+                                  &owner, NULL, &dacl, &sacl, &descriptor);
+        if (sec_err == ERROR_SUCCESS)
+            sacl_flags = LABEL_SECURITY_INFORMATION |
+                         (has_sacl_access ? SACL_SECURITY_INFORMATION : 0);
+        if (has_sacl_access && (sec_err == ERROR_PRIVILEGE_NOT_HELD ||
+                                sec_err == ERROR_ACCESS_DENIED ||
+                                sec_err == ERROR_INVALID_PARAMETER || sec_err == ERROR_NOT_SUPPORTED)) {
+            sacl = NULL; owner = NULL; dacl = NULL; descriptor = NULL;
+            sec_err = GetSecurityInfo(target, SE_FILE_OBJECT,
+                                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                                          LABEL_SECURITY_INFORMATION,
+                                      &owner, NULL, &dacl, &sacl, &descriptor);
+            if (sec_err == ERROR_SUCCESS) sacl_flags = LABEL_SECURITY_INFORMATION;
+        }
+        if (sec_err == ERROR_INVALID_PARAMETER || sec_err == ERROR_NOT_SUPPORTED) {
+            sacl = NULL; owner = NULL; dacl = NULL; descriptor = NULL;
+            sec_err = GetSecurityInfo(target, SE_FILE_OBJECT,
+                                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                      &owner, NULL, &dacl, NULL, &descriptor);
+        }
+    }
+    bool ok = (!(attrs & FILE_ATTRIBUTE_ENCRYPTED) ||
+               (win_handle_attributes(temp) & FILE_ATTRIBUTE_ENCRYPTED)) &&
+              sec_err == ERROR_SUCCESS && owner &&
+              GetSecurityInfo(temp, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                              &temp_owner, NULL, NULL, NULL, &temp_descriptor) == ERROR_SUCCESS &&
+              temp_owner;
+    if (ok) {
+        /* Keep inherited directory ACEs from widening the copied DACL. */
+        SECURITY_INFORMATION flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        /* The staged file's default owner can differ from the current user SID. */
+        PSID replacement_owner = EqualSid(owner, temp_owner) ? NULL : owner;
+        if (replacement_owner) flags |= OWNER_SECURITY_INFORMATION;
+        if (sacl_flags && sacl) flags |= sacl_flags;
+        SECURITY_DESCRIPTOR_CONTROL control;
+        DWORD revision;
+        if ((sacl_flags & SACL_SECURITY_INFORMATION) &&
+            GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+            (control & SE_SACL_PROTECTED)) flags |= PROTECTED_SACL_SECURITY_INFORMATION;
+        ok = SetSecurityInfo(temp, SE_FILE_OBJECT, flags, replacement_owner, NULL, dacl,
+                             sacl_flags && sacl ? sacl : NULL) == ERROR_SUCCESS;
+    }
+    if (temp_descriptor) LocalFree(temp_descriptor);
+    if (descriptor) LocalFree(descriptor);
+    CloseHandle(target);
+    return ok;
+}
+
+static HANDLE win_create_private_temp(const wchar_t *dir, bool encrypt)
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
+        errno = EACCES;
+        return INVALID_HANDLE_VALUE;
+    }
+    SECURITY_ATTRIBUTES security = { sizeof security, descriptor, FALSE };
+    HANDLE file = INVALID_HANDLE_VALUE;
+    size_t dir_len = wcslen(dir);
+    if (dir_len > SIZE_MAX / sizeof(wchar_t) - 32u) {
+        LocalFree(descriptor);
+        errno = ENAMETOOLONG;
+        return INVALID_HANDLE_VALUE;
+    }
+    size_t temp_cap = dir_len + 32u;
+    wchar_t *temp = malloc(temp_cap * sizeof(wchar_t));
+    if (!temp) {
+        LocalFree(descriptor);
+        errno = ENOMEM;
+        return INVALID_HANDLE_VALUE;
+    }
+    bool need_sep = dir_len > 0u && dir[dir_len - 1u] != L'\\' && dir[dir_len - 1u] != L'/';
+    unsigned seed = (unsigned)(GetTickCount() & 0xffffu);
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+    for (unsigned attempt = 0; attempt < 128u; ++attempt) {
+        unsigned id = (seed + attempt) & 0xffffu;
+        int n = swprintf(temp, temp_cap, L"%ls%lsinq-%08lx-%04x.tmp",
+                         dir, need_sep ? L"\\" : L"", pid, id);
+        if (n < 0 || (size_t)n >= temp_cap) break;
+        file = CreateFileW(temp, GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER |
+                                     ACCESS_SYSTEM_SECURITY | DELETE,
+                           FILE_SHARE_READ | FILE_SHARE_DELETE, &security, CREATE_NEW,
+                           FILE_FLAG_OPEN_REPARSE_POINT | (encrypt ? FILE_ATTRIBUTE_ENCRYPTED : 0), NULL);
+        if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PRIVILEGE_NOT_HELD)
+            file = CreateFileW(temp, GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE,
+                               FILE_SHARE_READ | FILE_SHARE_DELETE, &security, CREATE_NEW,
+                               FILE_FLAG_OPEN_REPARSE_POINT | (encrypt ? FILE_ATTRIBUTE_ENCRYPTED : 0), NULL);
+        if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) break;
+    }
+    free(temp);
+    LocalFree(descriptor);
+    if (file == INVALID_HANDLE_VALUE) {
+        errno = EIO;
+        return INVALID_HANDLE_VALUE;
+    }
+    if (encrypt && !(win_handle_attributes(file) & FILE_ATTRIBUTE_ENCRYPTED)) {
+        SetFileInformationByHandle(file, FileDispositionInfo,
+                                   &(FILE_DISPOSITION_INFO){ TRUE }, sizeof(FILE_DISPOSITION_INFO));
+        CloseHandle(file);
+        errno = EACCES;
+        return INVALID_HANDLE_VALUE;
+    }
+    DWORD flags;
+    if (!GetVolumeInformationByHandleW(file, NULL, 0, NULL, NULL, &flags, NULL, 0) ||
+        !(flags & FILE_PERSISTENT_ACLS)) {
+        SetFileInformationByHandle(file, FileDispositionInfo,
+                                   &(FILE_DISPOSITION_INFO){ TRUE }, sizeof(FILE_DISPOSITION_INFO));
+        CloseHandle(file);
+        errno = ENOTSUP;
+        return INVALID_HANDLE_VALUE;
+    }
+    return file;
+}
+
+static enum inq_file_write_status win_write_private_file_locked(
+    wchar_t *absolute, const void *data, size_t len,
+    char *err_buf, size_t err_cap)
+{
+    bool encrypt = false;
+    HANDLE probe = CreateFileW(absolute, FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (probe != INVALID_HANDLE_VALUE) {
+        DWORD target_attrs = win_handle_attributes(probe);
+        encrypt = !(target_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+                  (target_attrs & FILE_ATTRIBUTE_ENCRYPTED);
+        CloseHandle(probe);
+    }
+    wchar_t *slash = wcsrchr(absolute, L'\\');
+    wchar_t *forward = wcsrchr(absolute, L'/');
+    if (!slash || (forward && forward > slash)) slash = forward;
+    if (!slash) { errno = EINVAL; goto fail; }
+    if (slash == win_path_root_end_w(absolute)) ++slash;
+    wchar_t saved = *slash;
+    *slash = L'\0';
+    HANDLE file = win_create_private_temp(absolute, encrypt);
+    *slash = saved;
+    if (file == INVALID_HANDLE_VALUE) goto fail;
+    FILE_RENAME_INFO *info = NULL;
+    int error = EIO;
+    if (win_handle_attributes(file) & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+        error = EACCES;
+        goto discard_temp;
+    }
+    const unsigned char *bytes = data;
+    while (len) {
+        DWORD chunk = len > 1048576u ? 1048576u : (DWORD)len;
+        DWORD written;
+        if (!WriteFile(file, bytes, chunk, &written, NULL) || !written) goto discard_temp;
+        bytes += written;
+        len -= written;
+    }
+    if (!FlushFileBuffers(file)) goto discard_temp;
+    if (!win_copy_target_dacl(absolute, file)) { error = EACCES; goto discard_temp; }
+
+    struct win_rename_info_ex {
+        DWORD Flags;
+        HANDLE RootDirectory;
+        DWORD FileNameLength;
+        WCHAR FileName[1];
+    };
+    struct win_rename_info_ex *rename_ex = NULL;
+    size_t chars = wcslen(absolute);
+    if (chars > (MAXDWORD - sizeof *rename_ex) / sizeof(WCHAR) - 1u ||
+        chars > (MAXDWORD - sizeof *info) / sizeof(WCHAR) - 1u)
+        goto discard_temp;
+    DWORD ex_size = (DWORD)(sizeof *rename_ex + (chars + 1u) * sizeof(WCHAR));
+    rename_ex = calloc(1, ex_size);
+    if (!rename_ex) { error = ENOMEM; goto discard_temp; }
+    memcpy(rename_ex->FileName, absolute, (chars + 1u) * sizeof(WCHAR));
+    rename_ex->Flags = 0x00000001u | 0x00000002u; /* REPLACE_IF_EXISTS | POSIX_SEMANTICS */
+    rename_ex->FileNameLength = (DWORD)(chars * sizeof(WCHAR));
+    if (!SetFileInformationByHandle(file, (FILE_INFO_BY_HANDLE_CLASS)22, rename_ex, ex_size)) {
+        DWORD rename_err = GetLastError();
+        free(rename_ex);
+        rename_ex = NULL;
+        if (rename_err != ERROR_INVALID_PARAMETER &&
+            rename_err != ERROR_NOT_SUPPORTED &&
+            rename_err != ERROR_INVALID_FUNCTION)
+            goto discard_temp;
+        DWORD info_size = (DWORD)(sizeof *info + (chars + 1u) * sizeof(WCHAR));
+        info = calloc(1, info_size);
+        if (!info) { error = ENOMEM; goto discard_temp; }
+        memcpy(info->FileName, absolute, (chars + 1u) * sizeof(WCHAR));
+        info->ReplaceIfExists = TRUE;
+        info->FileNameLength = (DWORD)(chars * sizeof(WCHAR));
+        if (!SetFileInformationByHandle(file, FileRenameInfo, info, info_size))
+            goto discard_temp;
+    } else {
+        free(rename_ex);
+        rename_ex = NULL;
+    }
+    free(info);
+    CloseHandle(file);
+    return INQ_FILE_WRITE_OK;
+discard_temp:
+    free(info);
+    /* Delete the staged file by handle so cleanup cannot delete a substitute. */
+    SetFileInformationByHandle(file, FileDispositionInfo,
+                               &(FILE_DISPOSITION_INFO){ TRUE }, sizeof(FILE_DISPOSITION_INFO));
+    CloseHandle(file);
+    errno = error;
+fail:
+    if (err_buf && err_cap && !err_buf[0])
+        private_file_error(err_buf, err_cap, "write private file", errno);
+    return INQ_FILE_WRITE_FAILED;
+}
+
+static wchar_t *win_long_path_wide(const wchar_t *absolute)
+{
+    DWORD cap = GetLongPathNameW(absolute, NULL, 0);
+    if (cap > 0) {
+        wchar_t *out = malloc((size_t)cap * sizeof(wchar_t));
+        if (out) {
+            DWORD len = GetLongPathNameW(absolute, out, cap);
+            if (len > 0 && len < cap) return out;
+            free(out);
+        }
+    }
+    wchar_t *copy = _wcsdup(absolute);
+    if (!copy) return NULL;
+    wchar_t *root = win_path_root_end_w(copy);
+    wchar_t *slash = wcsrchr(copy, L'\\');
+    wchar_t *forward = wcsrchr(copy, L'/');
+    if (forward && (!slash || forward > slash)) slash = forward;
+    if (root && slash && slash >= root && slash[1]) {
+        wchar_t sep = *slash;
+        wchar_t *leaf = slash + 1;
+        wchar_t first = *leaf;
+        if (slash == root) *leaf = L'\0';
+        else *slash = L'\0';
+        cap = GetLongPathNameW(copy, NULL, 0);
+        if (slash == root) *leaf = first;
+        if (cap > 0) {
+            size_t leaf_len = wcslen(leaf);
+            if ((size_t)cap <= SIZE_MAX / sizeof(wchar_t) - leaf_len - 1u) {
+                wchar_t *out = malloc(((size_t)cap + leaf_len + 1u) * sizeof(wchar_t));
+                if (out) {
+                    if (slash == root) *leaf = L'\0';
+                    DWORD len = GetLongPathNameW(copy, out, cap);
+                    if (slash == root) *leaf = first;
+                    if (len > 0 && len < cap) {
+                        if (out[len - 1u] != L'\\' && out[len - 1u] != L'/') out[len++] = sep;
+                        memcpy(out + len, leaf, (leaf_len + 1u) * sizeof(wchar_t));
+                        free(copy);
+                        return out;
+                    }
+                    free(out);
+                }
+            }
+        }
+        *slash = sep;
+    }
+    return copy;
+}
+
+static uint32_t win_sha_rotr(uint32_t x, unsigned n)
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+static void win_sha256_hex(const void *data, size_t len, char hex[65])
+{
+    static const uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+                     0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    const unsigned char *src = data;
+    size_t blocks = len / 64u + 1u + (len % 64u >= 56u ? 1u : 0u);
+    uint64_t bits = (uint64_t)len * 8u;
+    for (size_t block = 0; block < blocks; ++block) {
+        uint32_t w[64];
+        for (size_t i = 0; i < 16u; ++i) {
+            uint32_t v = 0;
+            for (size_t j = 0; j < 4u; ++j) {
+                size_t pos = block * 64u + i * 4u + j;
+                unsigned char byte = pos < len ? src[pos] : pos == len ? 0x80u :
+                    (block == blocks - 1u && i * 4u + j >= 56u ?
+                     (unsigned char)(bits >> (8u * (63u - (unsigned)(i * 4u + j)))) : 0u);
+                v = (v << 8) | byte;
+            }
+            w[i] = v;
+        }
+        for (size_t i = 16u; i < 64u; ++i) {
+            uint32_t x = w[i-15u], y = w[i-2u];
+            w[i] = w[i-16u] + (win_sha_rotr(x,7u)^win_sha_rotr(x,18u)^(x>>3)) +
+                   w[i-7u] + (win_sha_rotr(y,17u)^win_sha_rotr(y,19u)^(y>>10));
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], z=h[7];
+        for (size_t i = 0; i < 64u; ++i) {
+            uint32_t t1=z+(win_sha_rotr(e,6u)^win_sha_rotr(e,11u)^win_sha_rotr(e,25u))+
+                        ((e&f)^(~e&g))+k[i]+w[i];
+            uint32_t t2=(win_sha_rotr(a,2u)^win_sha_rotr(a,13u)^win_sha_rotr(a,22u))+
+                        ((a&b)^(a&c)^(b&c));
+            z=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=z;
+    }
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32u; ++i) {
+        unsigned shift = 24u - (unsigned)(i % 4u) * 8u;
+        unsigned byte = (h[i / 4u] >> shift) & 255u;
+        hex[i*2u] = digits[byte >> 4]; hex[i*2u+1u] = digits[byte & 15u];
+    }
+    hex[64] = '\0';
+}
+
+static HANDLE win_lock_private_file(const wchar_t *absolute, DWORD timeout_ms,
+                                    const struct win_dir_pins *pins)
+{
+    wchar_t *canon = win_long_path_wide(absolute);
+    const wchar_t *leaf_path = canon ? canon : absolute;
+    const wchar_t *slash = wcsrchr(leaf_path, L'\\');
+    const wchar_t *forward = wcsrchr(leaf_path, L'/');
+    if (!slash || (forward && forward > slash)) slash = forward;
+    const wchar_t *leaf = slash ? slash + 1 : leaf_path;
+    wchar_t *dir_key = NULL;
+    if (pins && pins->count) {
+        dir_key = win_final_path_wide(pins->handles[pins->count - 1u], VOLUME_NAME_GUID);
+        if (!dir_key) dir_key = win_final_path_wide(pins->handles[pins->count - 1u], VOLUME_NAME_DOS);
+        if (!dir_key) { free(canon); errno = EACCES; return INVALID_HANDLE_VALUE; }
+    } else {
+        const wchar_t *end = wcsrchr(absolute, L'\\');
+        forward = wcsrchr(absolute, L'/');
+        if (!end || (forward && forward > end)) end = forward;
+        if (!end) { free(canon); errno = EINVAL; return INVALID_HANDLE_VALUE; }
+        size_t n = (size_t)(end - absolute);
+        dir_key = malloc((n + 1u) * sizeof(wchar_t));
+        if (dir_key) { memcpy(dir_key, absolute, n * sizeof(wchar_t)); dir_key[n] = L'\0'; }
+    }
+    if (!dir_key) { free(canon); errno = ENOMEM; return INVALID_HANDLE_VALUE; }
+    size_t dir_len = wcslen(dir_key), leaf_len = wcslen(leaf);
+    if (dir_len >= (size_t)INT_MAX || leaf_len > (size_t)INT_MAX - dir_len - 1u) {
+        free(dir_key); free(canon); errno = ENAMETOOLONG; return INVALID_HANDLE_VALUE;
+    }
+    int key_len = (int)(dir_len + 1u + leaf_len);
+    wchar_t *key = malloc(((size_t)key_len + 1u) * sizeof(wchar_t));
+    wchar_t *upper = malloc((size_t)key_len * sizeof(wchar_t));
+    if (!key || !upper) {
+        free(key); free(upper); free(dir_key); free(canon);
+        errno = ENOMEM; return INVALID_HANDLE_VALUE;
+    }
+    memcpy(key, dir_key, dir_len * sizeof(wchar_t));
+    key[dir_len] = L'\\';
+    memcpy(key + dir_len + 1u, leaf, (leaf_len + 1u) * sizeof(wchar_t));
+    if (!LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, key, key_len, upper, key_len)) {
+        for (int i = 0; i < key_len; ++i)
+            upper[i] = key[i] >= L'a' && key[i] <= L'z' ? (wchar_t)(key[i] - L'a' + L'A') : key[i];
+    }
+    char hex[65];
+    win_sha256_hex(upper, (size_t)key_len * sizeof(wchar_t), hex);
+    free(key); free(upper); free(dir_key); free(canon);
+    wchar_t mutex_name[88];
+    swprintf(mutex_name, 88u, L"Local\\inq-priv-%hs", hex);
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
+        errno = EACCES; return INVALID_HANDLE_VALUE;
+    }
+    SECURITY_ATTRIBUTES security = { sizeof security, descriptor, FALSE };
+    HANDLE mutex = CreateMutexW(&security, FALSE, mutex_name);
+    LocalFree(descriptor);
+    if (!mutex) { errno = EACCES; return INVALID_HANDLE_VALUE; }
+    DWORD wait_rc = WaitForSingleObject(mutex, timeout_ms);
+    if (wait_rc == WAIT_OBJECT_0 || wait_rc == WAIT_ABANDONED) return mutex;
+    CloseHandle(mutex);
+    errno = wait_rc == WAIT_TIMEOUT ? EAGAIN : EIO;
+    return INVALID_HANDLE_VALUE;
+}
+
+static void win_unlock_private_file(HANDLE lock)
+{
+    ReleaseMutex(lock);
+    CloseHandle(lock);
+}
+
+enum inq_file_write_status inq_platform_write_private_file_atomic(
+    const char *path, const void *data, size_t len, bool create_parent_dirs,
+    char *err_buf, size_t err_cap)
+{
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if (!path || !*path || (!data && len)) { errno = EINVAL; goto fail; }
+    wchar_t *absolute = win_fullpath_wide(path);
+    if (!absolute) goto fail;
+    struct win_dir_pins pins = {0};
+    if (!win_pin_dirs(absolute, create_parent_dirs, false, &pins)) { free(absolute); goto fail; }
+    HANDLE lock = win_lock_private_file(absolute, 5000u, &pins);
+    enum inq_file_write_status status = INQ_FILE_WRITE_FAILED;
+    if (lock != INVALID_HANDLE_VALUE) {
+        status = win_write_private_file_locked(absolute, data, len, err_buf, err_cap);
+        win_unlock_private_file(lock);
+    } else {
+        private_file_error(err_buf, err_cap, "lock private file", errno);
+    }
+    win_unpin_dirs(&pins);
+    free(absolute);
+    return status;
+fail:
+    private_file_error(err_buf, err_cap, "write private file", errno);
+    return INQ_FILE_WRITE_FAILED;
+}
+
+enum inq_file_write_status inq_platform_update_private_file_atomic(
+    const char *path, size_t max_read_bytes, size_t max_write_bytes,
+    bool create_parent_dirs, uint32_t lock_timeout_ms,
+    inq_private_file_transform_fn transform, void *opaque,
+    char *err_buf, size_t err_cap)
+{
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if (!path || !*path || !transform || !max_write_bytes) {
+        errno = EINVAL; private_file_error(err_buf, err_cap, "update private file", errno);
+        return INQ_FILE_WRITE_FAILED;
+    }
+    wchar_t *absolute = win_fullpath_wide(path);
+    struct win_dir_pins pins = {0};
+    DWORD wait_ms = lock_timeout_ms < 5000u ? lock_timeout_ms : 5000u;
+    HANDLE lock = absolute && win_pin_dirs(absolute, create_parent_dirs, false, &pins)
+                           ? win_lock_private_file(absolute, wait_ms, &pins)
+                           : INVALID_HANDLE_VALUE;
+    if (lock == INVALID_HANDLE_VALUE) {
+        private_file_error(err_buf, err_cap, "lock private file", errno);
+        win_unpin_dirs(&pins);
+        free(absolute);
+        return INQ_FILE_WRITE_FAILED;
+    }
+    char *in = max_read_bytes ? malloc(max_read_bytes) : NULL;
+    char *out = malloc(max_write_bytes);
+    size_t in_len = 0, out_len = 0;
+    bool found = false;
+    enum inq_file_write_status status = INQ_FILE_WRITE_FAILED;
+    if ((max_read_bytes && !in) || !out) { errno = ENOMEM; goto done; }
+    HANDLE file = CreateFileW(absolute, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        if (win_handle_attributes(file) & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+            CloseHandle(file); errno = EACCES; goto done;
+        }
+        if (!win_handle_in_pinned_dir(file, &pins)) {
+            CloseHandle(file); errno = EACCES; goto done;
+        }
+        FILE *f = win_file_stream(file, _O_RDONLY, "rb");
+        if (!f) goto done;
+        found = true;
+        if (max_read_bytes) in_len = fread(in, 1, max_read_bytes, f);
+        int error = ferror(f) ? (errno ? errno : EIO) : 0;
+        if (!error && in_len == max_read_bytes && fgetc(f) != EOF) error = EFBIG;
+        if (!error && ferror(f)) error = errno ? errno : EIO;
+        if (fclose(f) != 0 && !error) error = errno ? errno : EIO;
+        if (error) { errno = error; goto done; }
+    } else {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            errno = EACCES;
+            goto done;
+        }
+    }
+    if (!transform(found ? in : NULL, in_len, found, out, max_write_bytes,
+                   &out_len, err_buf, err_cap, opaque) || out_len > max_write_bytes) {
+        errno = EINVAL; goto done;
+    }
+    status = win_write_private_file_locked(absolute, out, out_len, err_buf, err_cap);
+done:
+    if (status == INQ_FILE_WRITE_FAILED && err_buf && err_cap && !err_buf[0])
+        private_file_error(err_buf, err_cap, "update private file", errno);
+    free(in); free(out);
+    win_unlock_private_file(lock);
+    win_unpin_dirs(&pins);
+    free(absolute);
+    return status;
+}
+#else
 
 static pthread_mutex_t g_private_update_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1034,6 +1818,8 @@ done:
     return status;
 }
 
+#endif
+
 const char *inq_platform_name(void)
 {
     return "platform";
@@ -1044,6 +1830,7 @@ unsigned int inq_platform_api_version(void)
     return 1u;
 }
 
+#ifndef _WIN32
 static bool clean_abs_dir(const char *raw, char *dst, size_t cap)
 {
     if (!raw || raw[0] != '/' || cap < 2u) return false;
@@ -1067,6 +1854,7 @@ static bool clean_abs_dir(const char *raw, char *dst, size_t cap)
     dst[used] = '\0';
     return true;
 }
+#endif
 
 static bool join_path(const char *base, const char *sub, char *out, size_t cap)
 {
@@ -1080,6 +1868,26 @@ bool inq_platform_resolve_paths(struct inq_platform_paths *out)
     if (!out) return false;
     memset(out, 0, sizeof *out);
 
+#ifdef _WIN32
+    const wchar_t *appdata = _wgetenv(L"APPDATA");
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
+    char config[512], data[512];
+    if (!appdata || !local) return false;
+    wchar_t *config_w = _wcsdup(appdata);
+    wchar_t *data_w = _wcsdup(local);
+    bool valid = config_w && data_w && win_path_root_end_w(config_w) &&
+                 win_path_root_end_w(data_w) &&
+                 win_wide_to_utf8(config_w, config, sizeof config) &&
+                 win_wide_to_utf8(data_w, data, sizeof data);
+    free(config_w);
+    free(data_w);
+    if (!valid ||
+        !join_path(config, "inquisitorport", out->config_dir, sizeof out->config_dir) ||
+        !join_path(data, "inquisitorport", out->data_dir, sizeof out->data_dir))
+        return false;
+    for (char *p = out->config_dir; *p; ++p) if (*p == '\\') *p = '/';
+    for (char *p = out->data_dir; *p; ++p) if (*p == '\\') *p = '/';
+#else
     char home[512];
     bool have_home = clean_abs_dir(getenv("HOME"), home, sizeof home);
 
@@ -1100,6 +1908,7 @@ bool inq_platform_resolve_paths(struct inq_platform_paths *out)
                !join_path(home, ".local/share/inquisitorport", out->data_dir, sizeof out->data_dir)) {
         return false;
     }
+#endif
 
     if (!join_path(out->data_dir, "saves", out->save_dir, sizeof out->save_dir)) {
         memset(out, 0, sizeof *out);
@@ -1108,6 +1917,34 @@ bool inq_platform_resolve_paths(struct inq_platform_paths *out)
     return true;
 }
 
+#ifdef _WIN32
+bool inq_platform_canonicalize_existing_dir(const char *dir, char *out, size_t cap)
+{
+    if (out && cap) out[0] = '\0';
+    if (!dir || !*dir || !out || cap < 2) return false;
+    wchar_t *wabs = win_fullpath_wide(dir);
+    if (!wabs) return false;
+    struct win_dir_pins pins = {0};
+    bool ok = win_pin_dirs(wabs, false, true, &pins);
+    if (ok && !pins.count) {
+        HANDLE root = CreateFileW(wabs, FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        ok = root != INVALID_HANDLE_VALUE;
+        if (ok) {
+            DWORD attrs = win_handle_attributes(root);
+            ok = (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+            CloseHandle(root);
+        }
+    }
+    win_unpin_dirs(&pins);
+    if (ok) ok = win_wide_to_utf8(wabs, out, cap);
+    free(wabs);
+    if (!ok) out[0] = '\0';
+    return ok;
+}
+#else
 bool inq_platform_canonicalize_existing_dir(const char *dir, char *out, size_t cap)
 {
     if (out && cap > 0u) out[0] = '\0';
@@ -1339,6 +2176,8 @@ fail:
     out[0] = '\0';
     return false;
 }
+
+#endif
 
 uint64_t inq_monotonic_ns(void)
 {
