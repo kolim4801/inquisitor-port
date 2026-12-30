@@ -94,3 +94,8 @@ Presentation additions include `INQ_FILTER_HD` (sharp-bilinear and five-tap CAS)
 
 - Classic `FMT-8` played-state interchange preserves original fields and the unplayed three-entry `save.dpk` layout, with an optional sorted `inq_played.dat` entry for elapsed ticks, 30 Hz XML timer advance, level deltas, dead NPC reconciliation, inactive weapon sets, and the five-slot quick belt.
 - Static Linux x86_64 and AArch64 builds use the separate runtime system `ffmpeg` child process described above for cutscene decoding, with zero static LGPL linkage and `NEEDED=0`. `inq_video_advance_av` fixes the audio-EOF A/V clock hang.
+
+## v1.0.3
+
+- Aligns Act I intro banner rendering, starting item icons, `<firstScript>`/`_vislevel_` execution, script-locked (`f4=1`) doors and MPS door-polygon collision, NPC dialogue event actions (`killed`/`pkilled`/`friendattack`), one-shot auto-dialogue (`AIFlags & 0x04`), journal hotkeys (`Q`/`J`), frontend bare-backslash unescaping, and the `--display-style` override.
+- Packaging targets Linux x86_64/aarch64, Windows x64, and macOS arm64; release verification targets clean-room checks and platform builds.

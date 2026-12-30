@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if INQ_USE_FFMPEG && defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "video/video.h"
@@ -151,7 +151,7 @@ int main(void)
 
 #if INQ_HAVE_FFMPEG
     CHECK(inq_video_decoder_supported());
-#elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#elif INQ_USE_FFMPEG && defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
     const char *expect_decoder = getenv("INQ_EXPECT_VIDEO_DECODER");
     const char *path = getenv("PATH");
     char *saved_path = path ? strdup(path) : NULL;

@@ -6112,6 +6112,7 @@ struct interactive_opts {
     bool has_display_filter; enum inq_display_filter cli_display_filter;
     bool has_borders; enum inq_border_mode cli_borders;
     bool cli_crt, cli_curved, cli_stretch;
+    bool style_crt, style_curved;
     bool start_menu;
     bool explicit_settings;
     bool settings_load_failed;
@@ -6888,6 +6889,9 @@ static bool load_d3dparams_file(const char *path, struct inq_d3dparams_ini *out)
 
 int main(int argc, char *argv[])
 {
+#ifdef SDL_MAIN_HANDLED
+    SDL_SetMainReady();
+#endif
     const char *kmsdrm = getenv("INQ_KMSDRM");
     if (kmsdrm && strcmp(kmsdrm, "1") == 0 && !getenv("SDL_VIDEODRIVER"))
         SDL_SetHint(SDL_HINT_VIDEODRIVER, "kmsdrm");
@@ -6898,12 +6902,12 @@ int main(int argc, char *argv[])
         (void)inq_platform_api_version();
         (void)inq_sim_name();
         (void)inq_sim_api_version();
-        puts("inquisitorport 1.0.1");
+        puts("inquisitorport 1.0.3");
         return 0;
     }
     if (argc == 2) {
         if (strcmp(argv[1], "--version") == 0) {
-            puts("inquisitorport 1.0.1");
+            puts("inquisitorport 1.0.3");
             return 0;
         }
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
@@ -7005,8 +7009,8 @@ int main(int argc, char *argv[])
             else if (strcmp(value, "xbr") == 0 || strcmp(value, "xbr-curved") == 0)
                 iopts.cli_display_filter = INQ_FILTER_XBR;
             else { fputs("inquisitorport: invalid --display-style value\n", stderr); return 2; }
-            if (strcmp(value, "crt") == 0 || strcmp(value, "crt-curved") == 0) iopts.cli_crt = true;
-            if (strcmp(value, "crt-curved") == 0 || strcmp(value, "xbr-curved") == 0) iopts.cli_curved = true;
+            iopts.style_crt = strcmp(value, "crt") == 0 || strcmp(value, "crt-curved") == 0;
+            iopts.style_curved = strcmp(value, "crt-curved") == 0 || strcmp(value, "xbr-curved") == 0;
         } else if (strcmp(arg, "--borders") == 0) {
             const char *value = i + 1 < argc ? argv[++i] : "";
             iopts.has_borders = true;
@@ -7259,7 +7263,11 @@ int main(int argc, char *argv[])
         inq_settings_defaults(&cfg);
     }
 
-    if (iopts.has_display_filter) cfg.display_filter = iopts.cli_display_filter;
+    if (iopts.has_display_filter) {
+        cfg.display_filter = iopts.cli_display_filter;
+        cfg.crt_scanlines = iopts.style_crt;
+        cfg.curved_screen = iopts.style_curved;
+    }
     if (iopts.has_cli_enhanced_gfx) cfg.enhanced_gfx = iopts.cli_enhanced_gfx;
     if (iopts.has_borders) cfg.borders = iopts.cli_borders;
     if (iopts.cli_crt) cfg.crt_scanlines = true;

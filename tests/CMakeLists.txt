@@ -41,6 +41,7 @@ target_link_libraries(test_audio PRIVATE inq_audio inq_sim inq_vfs inq_fmt inq_c
 add_executable(test_video test_video.c)
 target_include_directories(test_video PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_video PRIVATE inq_video inq_vfs inq_core m)
+target_compile_definitions(test_video PRIVATE INQ_USE_FFMPEG=$<BOOL:${INQ_USE_FFMPEG}>)
 if(INQ_STATIC_LINK AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(test_video PRIVATE -static)
 endif()
@@ -170,7 +171,7 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME cli_version COMMAND ${CMAKE_COMMAND}
         -DEXPECTED_RC=0
         -DSTREAM=STDOUT
-        "-DEXPECT_REGEX=^inquisitorport 1\\.0\\.1$"
+        "-DEXPECT_REGEX=^inquisitorport 1\\.0\\.3$"
         -P ${CMAKE_SOURCE_DIR}/cmake/check_cli.cmake
         -- ${_inq_emu} $<TARGET_FILE:inquisitorport> --version)
     add_test(NAME cli_usage_error COMMAND ${CMAKE_COMMAND}

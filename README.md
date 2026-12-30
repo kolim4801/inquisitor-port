@@ -1,4 +1,6 @@
-# Inquisitor Port v1.0.1 (Stable)
+# Inquisitor Port v1.0.3 (Stable)
+
+v1.0.3 aligns Act I intro banner rendering, starting item icons, `<firstScript>`/`_vislevel_` execution, script-locked (`f4=1`) doors and MPS door-polygon collision, NPC dialogue event actions (`killed`/`pkilled`/`friendattack`), one-shot auto-dialogue (`AIFlags & 0x04`), journal hotkeys (`Q`/`J`), frontend bare-backslash unescaping, the `--display-style` override, and packaging for Linux x86_64/aarch64, Windows x64, and macOS arm64.
 
 ## Clean-Room & Legal Notice
 
