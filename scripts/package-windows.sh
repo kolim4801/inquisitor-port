@@ -14,7 +14,7 @@ done
 case $ver in ''|*[!0-9A-Za-z._-]*) echo 'Invalid version' >&2; exit 1 ;; esac
 [ -n "$out" ] || { echo 'Missing --out' >&2; exit 1; }
 [ -n "$media" ] || { echo 'Specify --media-dir from release-codecs.sh' >&2; exit 1; }
-media=$(cd -- "$media" && pwd -P)
+media=$(CDPATH= cd -- "$media" && pwd -P)
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 mkdir -p "$out"
 out=$(CDPATH= cd -- "$out" && pwd -P)

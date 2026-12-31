@@ -10,9 +10,9 @@ case "$target" in
     *) echo "Unsupported target: $target" >&2; exit 1 ;;
 esac
 
-sources=$(cd -- "$2" && pwd -P)
+sources=$(CDPATH= cd -- "$2" && pwd -P)
 mkdir -p "$3"
-prefix=$(cd -- "$3" && pwd -P)
+prefix=$(CDPATH= cd -- "$3" && pwd -P)
 work=$(mktemp -d "$TMPDIR/inquisitor-codecs.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
