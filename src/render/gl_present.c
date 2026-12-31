@@ -216,9 +216,9 @@ static const char *const kFsFrame[] = {
     "#ifdef OPT_ATMO\n"
     " float atmosphere = u_enhance.y;\n"
     " if (inside && atmosphere > 0.0) {\n"
-    "rgb = mix(rgb, rgb * rgb * (3.0 - 2.0 * rgb), (u_biome.x == 4.0 ? 0.28 : 0.22) * atmosphere);\n"
+    "rgb = mix(rgb, rgb * rgb * (3.0 - 2.0 * rgb), (u_biome.x == 4.0 ? 0.18 : 0.14) * atmosphere);\n"
     "float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
-    "rgb = clamp(mix(vec3(luma), rgb, 1.18), 0.0, 1.0);\n"
+    "rgb = clamp(mix(vec3(luma), rgb, 1.06), 0.0, 1.0);\n"
     "UV_PREC vec2 norm_uv = (sample_uv - low) / u_scan_rect.zw;\n"
     "#ifdef OPT_BLOOM\n"
     "if (u_biome.z > 0.0) {\n"
@@ -239,8 +239,8 @@ static const char *const kFsFrame[] = {
     "    float proj = nuv.x * 0.78 + top_v * 0.48;\n"
     "    float s = 0.5 + 0.5 * sin(proj * 16.0 + u_biome.y * 0.35);\n"
     "    float rays = s * s * (0.768 + 0.232 * s) * (1.0 - smoothstep(0.0, 0.92, top_v)) * (1.0 - smoothstep(0.0, 0.92, nuv.x));\n"
-    "    rgb *= vec3(1.05, 1.08, 0.90);\n"
-    "    rgb += vec3(0.18, 0.125, 0.035) * sun + vec3(1.0, 0.88, 0.52) * rays * 0.26; vignette = 0.18;\n"
+    "    rgb *= vec3(1.02, 1.03, 0.97);\n"
+    "    rgb += vec3(0.075, 0.052, 0.018) * sun + vec3(1.0, 0.88, 0.52) * rays * 0.11; vignette = 0.18;\n"
     "#elif OPT_BIOME == 3\n"
     "    rgb *= mix(vec3(0.68, 0.83, 1.18), vec3(0.92, 1.02, 1.14), smoothstep(0.18, 0.82, luma));\n"
     "    rgb = mix(rgb, vec3(0.28, 0.38, 0.52), (1.0 - smoothstep(0.0, 0.54, top_v)) * 0.24); vignette = 0.22;\n"
@@ -835,10 +835,10 @@ static bool prepare_cursor(struct inq_gl_presenter *p, GLint filter)
 static float biome_bloom_strength(uint8_t biome)
 {
     switch (biome) {
-    case 1: return 0.68f;
-    case 2: return 0.48f;
-    case 3: return 0.40f;
-    case 4: return 0.58f;
+    case 1: return 0.40f;
+    case 2: return 0.22f;
+    case 3: return 0.23f;
+    case 4: return 0.32f;
     default: return 0.0f;
     }
 }
@@ -899,7 +899,8 @@ static void present_tex(struct inq_gl_presenter *p, GLuint src_tex, int32_t gw, 
     }
     struct frame_enhance enhance = {
         .cas = p->opts.filter == INQ_FILTER_HD ? 0.65f : 0.0f,
-        .atmosphere = p->opts.enhanced_gfx ? 1.0f : 0.0f,
+        /* Frontend and video frames have no biome and use their authored colours. */
+        .atmosphere = p->opts.enhanced_gfx && p->last_gfx_biome ? 1.0f : 0.0f,
         .src_w = (float)gw, .src_h = (float)gh,
         .scale_x = game->w > (uint32_t)gw ? (float)game->w / gw : 1.0f,
         .scale_y = game->h > (uint32_t)gh ? (float)game->h / gh : 1.0f

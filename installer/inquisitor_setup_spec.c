@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef INQ_SETUP_VERSION
-#define INQ_SETUP_VERSION "1.0.4"
+#define INQ_SETUP_VERSION "1.0.5"
 #endif
 
 #include "gogsetup/gogsetup_wizard.h"
@@ -25,7 +25,7 @@ static const GogOptionSpec options[] = {
     { "window_mode", "Window Mode", GOG_OPT_CHOICE, "fullscreen",
       { "Fullscreen", "1280x720", "1024x768", "800x600" },
       { "fullscreen", "1280x720", "1024x768", "800x600" }, 4 },
-    { "enhanced_gfx", "HD-2D Enhanced Graphics (uncheck for bit-exact Classic)", GOG_OPT_BOOL, "true", { NULL }, { NULL }, 0 },
+    { "enhanced_gfx", "HD-2D Lighting (uncheck for original colours)", GOG_OPT_BOOL, "true", { NULL }, { NULL }, 0 },
     { "vsync", "Enable VSync", GOG_OPT_BOOL, "true", { NULL }, { NULL }, 0 },
     { "smooth_camera", "Smooth Camera Movement", GOG_OPT_BOOL, "true", { NULL }, { NULL }, 0 },
     { "eternal", "Launch in Eternal Inquisition Mode (L6 endless endgame)", GOG_OPT_BOOL, "false", { NULL }, { NULL }, 0 }

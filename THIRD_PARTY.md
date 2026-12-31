@@ -36,8 +36,8 @@ SDL2 is distributed under the zlib license.
 
 ## Ogg, Vorbis, and Vorbisfile
 
-Optional Ogg, Vorbis, and Vorbisfile libraries are distributed under the BSD 3-Clause license.
+Ogg, Vorbis, and Vorbisfile libraries are distributed under the BSD 3-Clause license. The Windows package links libogg 1.3.6 and libvorbis 1.3.7 statically. The macOS package uses shared libraries. Both packages include their notices.
 
 ## FFmpeg
 
-Optional FFmpeg libraries `libavformat`, `libavcodec`, `libswscale`, `libswresample`, and `libavutil` are used under LGPL-2.1-or-later. They are linked dynamically only when `INQ_STATIC_LINK=OFF`; release packages do not bundle optional codec libraries. FFmpeg licensing depends on the configuration of the installed libraries.
+FFmpeg libraries `libavformat`, `libavcodec`, `libswscale`, `libswresample`, and `libavutil` are used under LGPL-2.1-or-later and linked dynamically when `INQ_STATIC_LINK=OFF`. The Windows and macOS packages include replaceable shared libraries built from unmodified FFmpeg 8.1.4 with only the required ASF/WMV/WMA playback support enabled. The [v1.0.5 release](https://github.com/kolim4801/inquisitor-port/releases/tag/v1.0.5) provides the matching source archives and `scripts/release-codecs.sh` supplies the exact build configuration.

@@ -3,7 +3,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !ifndef VERSION
-!define VERSION "1.0.4"
+!define VERSION "1.0.5"
 !endif
 !ifndef STAGE
 !error "STAGE is required"
@@ -33,6 +33,8 @@ Section "Inquisitor Native Port & Setup Wizard"
   File "${STAGE}\bin\*.*"
   SetOutPath "$INSTDIR\manifests"
   File "${STAGE}\manifests\*.*"
+  SetOutPath "$INSTDIR\codec-licenses"
+  File "${STAGE}\codec-licenses\*.txt"
   SetOutPath "$INSTDIR"
   File "${STAGE}\Play.bat"
   File "${STAGE}\Setup.bat"
@@ -68,6 +70,10 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\Inquisitor Port"
   RMDir /r "$INSTDIR\bin"
   RMDir /r "$INSTDIR\manifests"
+  Delete "$INSTDIR\codec-licenses\FFmpeg-LGPL-2.1.txt"
+  Delete "$INSTDIR\codec-licenses\libogg.txt"
+  Delete "$INSTDIR\codec-licenses\libvorbis.txt"
+  RMDir "$INSTDIR\codec-licenses"
   Delete "$INSTDIR\Play.bat"
   Delete "$INSTDIR\Setup.bat"
   Delete "$INSTDIR\Play Inquisitor Native Port.bat"

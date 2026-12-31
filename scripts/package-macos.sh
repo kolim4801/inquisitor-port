@@ -1,14 +1,14 @@
 #!/bin/sh
 set -eu
-ver=1.0.4
-out=
+ver=1.0.5
+out= codecs=
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --version|--out)
+        --version|--out|--codecs-dir)
             [ "$#" -ge 2 ] || { printf 'Missing value for %s\n' "$1" >&2; exit 1; }
-            case "$1" in --version) ver=$2 ;; --out) out=$2 ;; esac
+            case "$1" in --version) ver=$2 ;; --out) out=$2 ;; --codecs-dir) codecs=$2 ;; esac
             shift 2 ;;
-        --help) printf '%s\n' 'Usage: package-macos.sh [--version VER] --out DIR'; exit 0 ;;
+        --help) printf '%s\n' 'Usage: package-macos.sh [--version VER] --out DIR [--codecs-dir DIR]'; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; exit 1 ;;
     esac
 done
@@ -23,14 +23,29 @@ locked=no
 cleanup() { [ "$locked" = no ] || rmdir "$out/.publish.lock"; rm -rf "$work"; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+if [ -n "$codecs" ]; then
+    codecs=$(cd -- "$codecs" && pwd -P)
+    export PKG_CONFIG_PATH="$codecs/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
 cmake -S "$root" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DINQ_BUILD_TESTS=OFF -DINQ_BUILD_INSTALLER=ON -DCMAKE_PREFIX_PATH=/opt/homebrew -DCMAKE_OSX_ARCHITECTURES=arm64
 cmake --build "$work/build" --target inquisitorport inquisitor-setup-gui
 exe=$work/build/inquisitorport
+if [ -n "$codecs" ]; then
+    for lib in avcodec avformat avutil swresample swscale vorbisfile; do
+        otool -L "$exe" | grep -F "$codecs/lib/lib$lib." >/dev/null ||
+            { printf 'Missing release codec: %s\n' "$lib" >&2; exit 1; }
+    done
+fi
 lipo -verify_arch arm64 "$exe"
 otool -hv "$exe" | awk '$0 ~ /(^|[[:space:]])EXECUTE([[:space:]]|$)/ { found=1 } END { exit !found }' || { printf '%s\n' 'Executable is not MH_EXECUTE' >&2; exit 1; }
 stage=$work/portable
 mkdir -p "$stage/bin" "$stage/lib"
+if [ -n "$codecs" ]; then
+    mkdir -p "$stage/codec-licenses"
+    cp "$codecs/licenses/FFmpeg-LGPL-2.1.txt" "$codecs/licenses/libogg.txt" \
+        "$codecs/licenses/libvorbis.txt" "$stage/codec-licenses/"
+fi
 cp "$exe" "$stage/bin/inquisitorport"
 cp "$work/build/inquisitor-setup-gui" "$stage/bin/inquisitor-setup-gui"
 lipo -verify_arch arm64 "$stage/bin/inquisitor-setup-gui"

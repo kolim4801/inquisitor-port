@@ -1,15 +1,20 @@
 #!/bin/sh
 set -eu
 export TMPDIR=/srv/storage/tmp
-ver= out=
+ver= out= media=
 while [ "$#" -gt 0 ]; do
     case $1 in
-        --version|--out) [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }; case $1 in --version) ver=$2 ;; --out) out=$2 ;; esac; shift 2 ;;
+        --version|--out|--media-dir)
+            [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
+            case $1 in --version) ver=$2 ;; --out) out=$2 ;; --media-dir) media=$2 ;; esac
+            shift 2 ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
 case $ver in ''|*[!0-9A-Za-z._-]*) echo 'Invalid version' >&2; exit 1 ;; esac
 [ -n "$out" ] || { echo 'Missing --out' >&2; exit 1; }
+[ -n "$media" ] || { echo 'Specify --media-dir from release-codecs.sh' >&2; exit 1; }
+media=$(cd -- "$media" && pwd -P)
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 mkdir -p "$out"
 out=$(CDPATH= cd -- "$out" && pwd -P)
@@ -17,25 +22,35 @@ sdl=/srv/storage/tmp/ja2-win64-deps/sdl2-unpack/SDL2-2.30.11/x86_64-w64-mingw32
 work=$(mktemp -d "$TMPDIR/inquisitor-windows.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 stage=$work/stage
-mkdir -p "$stage/bin" "$stage/manifests"
+mkdir -p "$stage/bin" "$stage/manifests" "$stage/codec-licenses"
 cat > "$work/toolchain.cmake" <<'TOOLCHAIN'
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
 set(CMAKE_C_COMPILER x86_64-w64-mingw32-gcc-posix)
 set(CMAKE_FIND_ROOT_PATH /usr/x86_64-w64-mingw32 /srv/storage/tmp/ja2-win64-deps/sdl2-unpack/SDL2-2.30.11/x86_64-w64-mingw32)
+list(APPEND CMAKE_FIND_ROOT_PATH "${INQ_WINDOWS_MEDIA_ROOT}")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 TOOLCHAIN
-PKG_CONFIG_LIBDIR= cmake -S "$root" -B "$work/build" -G Ninja \
+PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$media/lib/pkgconfig" PKG_CONFIG_SYSROOT_DIR= \
+cmake -S "$root" -B "$work/build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$work/toolchain.cmake" -DINQ_BUILD_TESTS=OFF -DINQ_BUILD_INSTALLER=ON \
+    -DINQ_WINDOWS_MEDIA=ON -DINQ_WINDOWS_MEDIA_ROOT="$media" -DPKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF \
     -DSDL2_DIR="$sdl/lib/cmake/SDL2" -DINQ_SDL2_INCLUDE_DIR="$sdl/include/SDL2" -DINQ_SDL2_LIBRARY="$sdl/lib/libSDL2.dll.a" \
     '-DCMAKE_EXE_LINKER_FLAGS=-static-libgcc'
 cmake --build "$work/build" --target inquisitorport inquisitor-setup-gui
 cp "$work/build/inquisitorport.exe" "$work/build/inquisitor-setup-gui.exe" "$sdl/bin/SDL2.dll" "$stage/bin/"
-x86_64-w64-mingw32-objdump -p "$stage/bin/inquisitorport.exe" > "$work/engine-imports"
-if grep -iq 'DLL Name: libwinpthread-1.dll' "$work/engine-imports"; then
+for lib in avcodec avformat avutil swresample swscale; do
+    set -- "$media/bin/$lib"-*.dll
+    [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "Expected one Windows $lib DLL" >&2; exit 1; }
+    cp "$1" "$stage/bin/"
+done
+cp "$media/licenses/FFmpeg-LGPL-2.1.txt" "$media/licenses/libogg.txt" \
+    "$media/licenses/libvorbis.txt" "$stage/codec-licenses/"
+x86_64-w64-mingw32-objdump -p "$stage/bin/inquisitorport.exe" "$stage"/bin/*.dll > "$work/media-imports"
+if grep -iq 'DLL Name: libwinpthread-1.dll' "$work/media-imports"; then
     cp /usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll "$stage/bin/"
 fi
 system_dll() {
@@ -52,7 +67,11 @@ imports() {
         lower=$(printf '%s' "$dll" | tr '[:upper:]' '[:lower:]')
         if system_dll "$lower"; then continue; fi
         if [ "$2" = bundled ]; then
-            case $lower in sdl2.dll) [ -f "$stage/bin/SDL2.dll" ] && continue ;; libwinpthread-1.dll) [ -f "$stage/bin/libwinpthread-1.dll" ] && continue ;; esac
+            case $lower in
+                sdl2.dll) [ -f "$stage/bin/SDL2.dll" ] && continue ;;
+                libwinpthread-1.dll|avcodec-*.dll|avformat-*.dll|avutil-*.dll|swresample-*.dll|swscale-*.dll)
+                    [ -f "$stage/bin/$lower" ] && continue ;;
+            esac
         fi
         echo "Unapproved import in $1: $dll" >&2; return 1
     done < "$work/dlls"

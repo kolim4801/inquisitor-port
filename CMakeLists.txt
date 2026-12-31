@@ -7,7 +7,7 @@ if(_inq_in_tree)
     message(FATAL_ERROR "Build directory must be outside the source tree (for example, /srv/storage/tmp/inquisitor-build); in-tree builds fail the clean-room gate.")
 endif()
 
-project(inquisitorport VERSION 1.0.4 LANGUAGES C)
+project(inquisitorport VERSION 1.0.5 LANGUAGES C)
 
 include(GNUInstallDirs)
 
@@ -50,10 +50,15 @@ endif()
 
 option(INQ_BUILD_INSTALLER "Build graphical 1-click setup wizard" ON)
 option(INQ_STATIC_LINK "Link target dependencies statically" OFF)
+option(INQ_USE_FFMPEG "Enable FFmpeg video playback" ON)
+option(INQ_WINDOWS_MEDIA "Require the Windows release decoders for Ogg and WMV" OFF)
+if(INQ_WINDOWS_MEDIA AND (NOT WIN32 OR INQ_STATIC_LINK OR NOT INQ_USE_FFMPEG))
+    message(FATAL_ERROR "INQ_WINDOWS_MEDIA requires a dynamic Windows build with FFmpeg enabled")
+endif()
 if(INQ_SANITIZE AND INQ_STATIC_LINK)
     message(FATAL_ERROR "INQ_SANITIZE and INQ_STATIC_LINK cannot be combined")
 endif()
-if(NOT WIN32)
+if(NOT WIN32 OR INQ_WINDOWS_MEDIA)
     find_package(PkgConfig REQUIRED)
 endif()
 find_package(Threads REQUIRED)
@@ -126,7 +131,10 @@ else()
     add_library(inq_sdl2 ALIAS PkgConfig::SDL2)
 endif()
 
-if(NOT WIN32 AND INQ_STATIC_LINK)
+if(INQ_WINDOWS_MEDIA)
+    pkg_check_modules(VORBISFILE REQUIRED IMPORTED_TARGET vorbisfile vorbis ogg)
+    add_library(inq_vorbisfile ALIAS PkgConfig::VORBISFILE)
+elseif(NOT WIN32 AND INQ_STATIC_LINK)
     unset(_inq_vorbisfile_a CACHE)
     unset(_inq_vorbis_a CACHE)
     unset(_inq_ogg_a CACHE)
@@ -185,9 +193,12 @@ elseif(NOT WIN32)
     endif()
 endif()
 
-option(INQ_USE_FFMPEG "Enable FFmpeg video playback" ON)
-if(INQ_USE_FFMPEG AND NOT WIN32 AND NOT INQ_STATIC_LINK)
-    pkg_check_modules(INQ_FFMPEG IMPORTED_TARGET
+if(INQ_USE_FFMPEG AND (INQ_WINDOWS_MEDIA OR (NOT WIN32 AND NOT INQ_STATIC_LINK)))
+    set(_inq_ffmpeg_required "")
+    if(INQ_WINDOWS_MEDIA)
+        set(_inq_ffmpeg_required REQUIRED)
+    endif()
+    pkg_check_modules(INQ_FFMPEG ${_inq_ffmpeg_required} IMPORTED_TARGET
         libavformat>=59.27
         libavcodec>=59.37
         libswscale>=6.7
@@ -256,6 +267,7 @@ else()
 endif()
 
 add_executable(inquisitorport src/main.c)
+target_compile_definitions(inquisitorport PRIVATE INQ_VERSION="${PROJECT_VERSION}")
 install(TARGETS inquisitorport RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 target_link_libraries(inquisitorport PRIVATE
     inq_core inq_platform inq_input inq_vfs inq_fmt inq_text inq_sim

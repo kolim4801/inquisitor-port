@@ -101,7 +101,7 @@ int main(int argc, char **argv)
     CHECK(!ferror(f));
     CHECK(fclose(f) == 0);
     buf[n] = '\0';
-    CHECK(strstr(buf, "1.0.4") != NULL);
+    CHECK(strstr(buf, INQ_SETUP_VERSION) != NULL);
     {
         char *args[] = { argv[1], "--help", NULL };
         CHECK(run(args, NULL));

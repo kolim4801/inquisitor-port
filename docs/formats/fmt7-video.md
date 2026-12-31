@@ -24,8 +24,9 @@ Dynamic builds optionally discover system FFmpeg 5.1 or later via `pkg-config`
 only when `INQ_STATIC_LINK=OFF`. The minimum module versions are
 `libavformat >= 59.27`, `libavcodec >= 59.37`, `libswscale >= 6.7`,
 `libswresample >= 4.7`, and `libavutil >= 57.28`. FFmpeg libraries built in their LGPL
-configuration use LGPL-2.1-or-later terms. The port bundles zero codec
-libraries and static builds have zero static LGPL linkage.
+configuration use LGPL-2.1-or-later terms. The Windows installer and ZIP
+include replaceable DLLs built with the ASF demuxer and the four required
+decoders. Linux static builds have zero static LGPL linkage.
 On Linux x86_64 and AArch64, static builds (`INQ_STATIC_LINK=ON`, `INQ_HAVE_FFMPEG=0`) support
 WMV/ASF playback with a root-owned, non-group/world-writable system `ffmpeg` on
 `PATH` in a root-owned directory hierarchy, and either `memfd_create` support or

@@ -1,6 +1,6 @@
-# Inquisitor Port v1.0.4 (Stable)
+# Inquisitor Port v1.0.5 (Stable)
 
-v1.0.4 adds a 1-click Setup Wizard and settings GUI for Windows, macOS, and Linux, including VIM1S.
+v1.0.5 restores menu music and cutscene playback in the Windows installer and portable ZIP. HD-2D has softer bloom and sunlight, with colours closer to the original. Press **F8** to switch between HD-2D and Classic rendering.
 
 ## Clean-Room & Legal Notice
 
@@ -10,7 +10,7 @@ Inquisitor Port is an independent, clean-room, pure C11 / SDL2 re-implementation
 
 ## 1-Click Installation (Windows, macOS, Linux)
 
-- **Windows:** Run the `-win64-setup.exe` installer. It launches the Setup Wizard automatically, detects GOG `GameData`, and lets you choose settings. Select **Finish & Launch**; a Desktop shortcut is also created.
+- **Windows:** Run the `-win64-setup.exe` installer. It launches the Setup Wizard automatically, detects GOG `GameData`, and lets you choose settings. Select **Finish & Launch**. The installer also creates a Desktop shortcut and includes the playback libraries.
 - **macOS:** Open `Inquisitor Setup.app` inside the `.dmg` and follow the Setup Wizard.
 - **Linux:** Run the self-extracting `.run` installer to start the Setup Wizard. Use `--cli` for headless systems or VIM1S.
 
