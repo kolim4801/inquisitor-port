@@ -1,6 +1,8 @@
-# Inquisitor Port v1.0.5 (Stable)
+# Inquisitor Port v1.0.6 (Stable)
 
-v1.0.5 restores menu music and cutscene playback in the Windows installer and portable ZIP. HD-2D has softer bloom and sunlight, with colours closer to the original. Press **F8** to switch between HD-2D and Classic rendering.
+v1.0.6 plays the opening cinematic when launched from the setup wizard and uses the same decoder for in-game cutscenes. Press **Esc** or **Enter** to skip the opening cinematic.
+
+The original dialogue panel now offers a larger bitmap font with dark backing behind each line. Open **Options → Video** to change **Brightness** or turn off **Readable Dialogue**. Press **F8** to switch between HD-2D and Classic rendering.
 
 ## Clean-Room & Legal Notice
 

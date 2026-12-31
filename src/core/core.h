@@ -143,6 +143,7 @@ struct inq_settings {
     bool corner_minimap;
     enum inq_display_filter display_filter;
     bool enhanced_gfx;
+    bool readable_dialogue;
     bool crt_scanlines;
     bool curved_screen;
     bool stretch_fill;
@@ -193,7 +194,8 @@ enum {
     INQ_SETTINGS_FIELD_LOOT_LABELS = 1u << 22,
     INQ_SETTINGS_FIELD_CORNER_MINIMAP = 1u << 23,
     INQ_SETTINGS_FIELD_ENHANCED_GFX = 1u << 24,
-    INQ_SETTINGS_FIELD_BRIGHTNESS = 1u << 25
+    INQ_SETTINGS_FIELD_BRIGHTNESS = 1u << 25,
+    INQ_SETTINGS_FIELD_READABLE_DIALOGUE = 1u << 26
 };
 
 void inq_settings_merge_fields(struct inq_settings *dst,

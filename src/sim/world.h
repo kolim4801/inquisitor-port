@@ -736,6 +736,7 @@ struct inq_world {
     double lookahead_x, lookahead_y;
     bool world_subpan_enabled;
     bool enhanced_gfx;
+    bool readable_dialogue;
     bool fx_interp_enabled;
     double smooth_cam_x, smooth_cam_y;
     double smooth_cam_vx, smooth_cam_vy;

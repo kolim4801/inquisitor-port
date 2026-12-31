@@ -34,6 +34,10 @@
 - **D-003g** — Owner-approved v0.2.5 HD-2D gothic visual overhaul: quarter-resolution Gaussian bloom; cool-indigo and warm-amber dungeon lightmap with sconce firelight halos; Forest god-rays, Rain storm overcast and slanted rain, and Ash crimson horizon and embers; HUD isolation; and an instant `F8` Classic toggle preserving bit-exact `RENDER_DIGEST=0x530fb1027def8ac2`.
 - **D-003h** — v1.0.0 Stable milestone: complete 60 engineering rounds (20 Classic Parity P01–P20, 20 Smoothness S01–S20, and 20 Zero-Quality-Loss Performance F01–F20). Retain the pure C11 commitment over Ada or Pascal. Performance work uses specialized GLES2 shaders, two-pass Dual-Kawase bloom, scalar-green CAS, and O(1) VFS, item, script, and UI hash indices while preserving bit-exact Classic `RENDER_DIGEST=0x530fb1027def8ac2`.
 
+- **D-003i** — Owner-approved 2026-12-31 based on Windows player feedback. Display readability is configurable through the existing video options, with optional readable text and dark backing behind each line in the original dialogue panel. The opening cinematic uses the owner's installed game data and the existing movie player.
+
 ## D-009 addendum
+
+Readable dialogue uses an embedded subset of Spleen 8x16 v2.3.0 under BSD-2-Clause. Bitmap rows add approximately 5.3 KiB plus glyph identifiers to the binary. The renderer expands the atlas once and uses its existing text renderer, with no external font loader.
 
 Hyllian's `xbr-lv2-noblend.glsl` is MIT licensed, Copyright 2011-2016 Hyllian, approximately 8.5 KiB of text source, and GPL-3.0-compatible. It introduces no external runtime library or static LGPL linkage. SDL2 uses the zlib license. Ogg/Vorbis/Vorbisfile use BSD-3-Clause. FFmpeg libraries use LGPL-2.1-or-later and are linked dynamically when `INQ_STATIC_LINK=OFF`. The Windows and macOS packages bundle these media dependencies so users can play their own data without installing codecs. The FFmpeg build limits format and codec support to the ASF demuxer and WMV2, WMV3, WMAv2 and WMAPro decoders. The five Windows DLLs total about 5.2 MiB uncompressed. The shared libraries are replaceable and ship with licence notices and matching source.

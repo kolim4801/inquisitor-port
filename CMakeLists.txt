@@ -7,7 +7,7 @@ if(_inq_in_tree)
     message(FATAL_ERROR "Build directory must be outside the source tree (for example, /srv/storage/tmp/inquisitor-build); in-tree builds fail the clean-room gate.")
 endif()
 
-project(inquisitorport VERSION 1.0.5 LANGUAGES C)
+project(inquisitorport VERSION 1.0.6 LANGUAGES C)
 
 include(GNUInstallDirs)
 
@@ -244,7 +244,7 @@ target_link_libraries(inq_ai PUBLIC inq_fmt inq_core m)
 target_link_libraries(inq_sim PUBLIC inq_ai inq_fmt inq_vfs inq_text inq_input inq_core m)
 target_link_libraries(inq_endgame PUBLIC inq_sim inq_fmt inq_core m)
 target_link_libraries(inq_render PUBLIC inq_fmt inq_vfs inq_core m PRIVATE inq_sdl2 Threads::Threads)
-target_sources(inq_render PRIVATE src/render/display_layout.c src/render/xbr_cpu.c src/render/xbr_gl.c src/render/gl_present.c src/render/gl_scene.c src/render/band_pool.c)
+target_sources(inq_render PRIVATE src/render/display_layout.c src/render/xbr_cpu.c src/render/xbr_gl.c src/render/gl_present.c src/render/gl_scene.c src/render/band_pool.c src/render/dialogue_font.c)
 target_link_libraries(inq_ui PUBLIC inq_sim inq_endgame inq_text inq_render inq_video inq_core m
                               PRIVATE Threads::Threads)
 target_sources(inq_sim PRIVATE src/sim/world.c src/sim/world_combat.c src/sim/world_magic.c src/sim/world_save_io.c src/sim/classic_save.c)

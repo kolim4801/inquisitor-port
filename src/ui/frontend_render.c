@@ -925,6 +925,15 @@ static void fe_render_options_video(struct inq_scene *scene, const struct inq_fr
                 active = draft->corner_minimap;
                 label = active ? "Corner Minimap: On" : "Corner Minimap: Off";
                 break;
+            case FE_OPT_VIDEO_BRIGHTNESS:
+                active = draft->brightness != 100u;
+                snprintf(resolution, sizeof resolution, "Brightness: %u%%", (unsigned)draft->brightness);
+                label = resolution;
+                break;
+            case FE_OPT_VIDEO_READABLE_DIALOGUE:
+                active = draft->readable_dialogue;
+                label = active ? "Readable Dialogue: On" : "Readable Dialogue: Off";
+                break;
             default:
                 continue;
             }

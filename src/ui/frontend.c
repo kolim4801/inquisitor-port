@@ -892,7 +892,7 @@ void inq_fe_options_defaults(struct inq_fe_options *out)
         *out = (struct inq_fe_options){
             .width = 800, .height = 600, .fullscreen = true,
             .display_filter = INQ_FILTER_LINEAR, .crt_scanlines = false,
-            .enhanced_gfx = true,
+            .enhanced_gfx = true, .readable_dialogue = true, .brightness = 100u,
             .curved_screen = false, .stretch_fill = false, .borders = INQ_BORDERS_TOUCH,
             .camera_lookahead = false, .floating_combat_text = true,
             .combat_feedback_fx = true, .loot_labels = false, .corner_minimap = false,
@@ -921,6 +921,8 @@ void inq_frontend_set_options(struct inq_frontend *fe, const struct inq_fe_optio
         fe->options.display_filter = INQ_FILTER_LINEAR;
     if ((unsigned int)fe->options.borders > INQ_BORDERS_OFF)
         fe->options.borders = INQ_BORDERS_TOUCH;
+    if (fe->options.brightness < 50u || fe->options.brightness > 150u)
+        fe->options.brightness = 100u;
     for (int32_t row = 0; row < FE_OPT_AUDIO_COUNT; ++row) {
         uint32_t *volume = audio_row_volume(&fe->options, row);
         if (*volume > 100)
@@ -1210,6 +1212,8 @@ static void hash_options(struct inq_hash64 *hash, const struct inq_fe_options *o
     inq_hash64_u32_le(hash, opts->fullscreen);
     inq_hash64_u32_le(hash, opts->display_filter);
     inq_hash64_u32_le(hash, opts->enhanced_gfx);
+    inq_hash64_u32_le(hash, opts->readable_dialogue);
+    inq_hash64_u32_le(hash, opts->brightness);
     inq_hash64_u32_le(hash, opts->crt_scanlines);
     inq_hash64_u32_le(hash, opts->curved_screen);
     inq_hash64_u32_le(hash, opts->stretch_fill);
@@ -1721,6 +1725,15 @@ static void activate_video_row(struct inq_frontend *fe, int32_t direction)
         case FE_OPT_VIDEO_MINIMAP:
             draft->corner_minimap = !draft->corner_minimap;
             break;
+        case FE_OPT_VIDEO_BRIGHTNESS: {
+            int32_t level = (int32_t)draft->brightness + (direction > 0 ? 5 : -5);
+            if (direction == 0 && level < 50) level = 150;
+            draft->brightness = (uint8_t)inq_fe_clamp_i32(level, 50, 150);
+            break;
+        }
+        case FE_OPT_VIDEO_READABLE_DIALOGUE:
+            draft->readable_dialogue = !draft->readable_dialogue;
+            break;
         default:
             return;
         }
@@ -1780,6 +1793,8 @@ static void activate_options_sub_ctrl(struct inq_frontend *fe, int32_t ctrl,
             fe->opt_draft.fullscreen = defs.fullscreen;
             fe->opt_draft.display_filter = defs.display_filter;
             fe->opt_draft.enhanced_gfx = defs.enhanced_gfx;
+            fe->opt_draft.readable_dialogue = defs.readable_dialogue;
+            fe->opt_draft.brightness = defs.brightness;
             fe->opt_draft.crt_scanlines = defs.crt_scanlines;
             fe->opt_draft.curved_screen = defs.curved_screen;
             fe->opt_draft.stretch_fill = defs.stretch_fill;

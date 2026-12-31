@@ -221,6 +221,7 @@ bool inq_sw_fb_write_ppm(const struct inq_sw_fb *fb, const char *path);
 bool inq_renderer_dump_ppm(const struct inq_renderer *ren, const char *path);
 
 struct inq_bfi_font;
+const struct inq_bfi_font *inq_render_readable_dialogue_font(struct inq_surface_view *atlas);
 
 /** Draw UTF-8 text using a parsed BFI font and luma-alpha atlas into scene (max_w <= 0 disables wrap). */
 int32_t inq_render_draw_bfi_text(struct inq_scene *scene, uint8_t layer, int32_t y_sort_key,

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef INQ_SETUP_VERSION
-#define INQ_SETUP_VERSION "1.0.5"
+#define INQ_SETUP_VERSION "1.0.6"
 #endif
 
 #include "gogsetup/gogsetup_wizard.h"
@@ -234,6 +234,7 @@ static size_t build_launch_argv(const char *prefix, const char *engine_exe, cons
     args[count++] = "--menu";
     args[count++] = "--settings";
     args[count++] = settings;
+    args[count++] = "--save-settings";
     args[count++] = "--lang";
     args[count++] = resolve_lang(data_dir, gog_cfg_get(cfg, "lang"));
     if (gog_cfg_get_bool(cfg, "eternal", false)) args[count++] = "--eternal";

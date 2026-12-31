@@ -278,6 +278,7 @@ void inq_settings_defaults(struct inq_settings *out)
     out->corner_minimap = false;
     out->display_filter = INQ_FILTER_LINEAR;
     out->enhanced_gfx = true;
+    out->readable_dialogue = true;
     out->crt_scanlines = false;
     out->curved_screen = false;
     out->stretch_fill = false;
@@ -336,7 +337,7 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
                      "[video]\nwidth=%" PRIu32 "\nheight=%" PRIu32 "\n"
                      "fullscreen=%s\nvsync=%s\nsmooth_camera=%s\nrenderer=%s\nbrightness=%u\n"
                      "display_filter=%s\nenhanced_gfx=%s\ncrt_scanlines=%s\ncurved_screen=%s\n"
-                     "stretch_fill=%s\nborders=%s\n"
+                     "stretch_fill=%s\nborders=%s\nreadable_dialogue=%s\n"
                      "[qol]\ncamera_lookahead=%s\nfloating_combat_text=%s\n"
                      "combat_feedback_fx=%s\nloot_labels=%s\ncorner_minimap=%s\n"
                      "[locale]\nlanguage=%s\n"
@@ -351,6 +352,7 @@ bool inq_settings_format_buf(const struct inq_settings *cfg, char *buf, size_t c
                      cfg->enhanced_gfx ? "true" : "false",
                      cfg->crt_scanlines ? "true" : "false", cfg->curved_screen ? "true" : "false",
                      cfg->stretch_fill ? "true" : "false", border_mode_names[cfg->borders],
+                     cfg->readable_dialogue ? "true" : "false",
                      cfg->camera_lookahead ? "true" : "false",
                      cfg->floating_combat_text ? "true" : "false",
                      cfg->combat_feedback_fx ? "true" : "false",
@@ -386,6 +388,8 @@ void inq_settings_merge_fields(struct inq_settings *dst,
     if (field_mask & INQ_SETTINGS_FIELD_CORNER_MINIMAP) dst->corner_minimap = src->corner_minimap;
     if (field_mask & INQ_SETTINGS_FIELD_DISPLAY_FILTER) dst->display_filter = src->display_filter;
     if (field_mask & INQ_SETTINGS_FIELD_ENHANCED_GFX) dst->enhanced_gfx = src->enhanced_gfx;
+    if (field_mask & INQ_SETTINGS_FIELD_READABLE_DIALOGUE)
+        dst->readable_dialogue = src->readable_dialogue;
     if (field_mask & INQ_SETTINGS_FIELD_CRT_SCANLINES) dst->crt_scanlines = src->crt_scanlines;
     if (field_mask & INQ_SETTINGS_FIELD_CURVED_SCREEN) dst->curved_screen = src->curved_screen;
     if (field_mask & INQ_SETTINGS_FIELD_STRETCH_FILL) dst->stretch_fill = src->stretch_fill;
@@ -421,7 +425,8 @@ enum {
                               INQ_SETTINGS_FIELD_CRT_SCANLINES | INQ_SETTINGS_FIELD_CURVED_SCREEN |
                               INQ_SETTINGS_FIELD_STRETCH_FILL | INQ_SETTINGS_FIELD_BORDERS |
                               INQ_SETTINGS_FIELD_VSYNC | INQ_SETTINGS_FIELD_SMOOTH_CAMERA |
-                              INQ_SETTINGS_FIELD_ENHANCED_GFX | INQ_SETTINGS_FIELD_BRIGHTNESS,
+                              INQ_SETTINGS_FIELD_ENHANCED_GFX | INQ_SETTINGS_FIELD_BRIGHTNESS |
+                              INQ_SETTINGS_FIELD_READABLE_DIALOGUE,
     INQ_SETTINGS_QOL_MASK = INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD | INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT |
                             INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX | INQ_SETTINGS_FIELD_LOOT_LABELS |
                             INQ_SETTINGS_FIELD_CORNER_MINIMAP,
@@ -450,6 +455,7 @@ static const struct settings_field {
     { INQ_SETTINGS_FIELD_CORNER_MINIMAP, "corner_minimap", offsetof(struct inq_settings, corner_minimap) },
     { INQ_SETTINGS_FIELD_DISPLAY_FILTER, "display_filter",   offsetof(struct inq_settings, display_filter) },
     { INQ_SETTINGS_FIELD_ENHANCED_GFX,   "enhanced_gfx",     offsetof(struct inq_settings, enhanced_gfx) },
+    { INQ_SETTINGS_FIELD_READABLE_DIALOGUE, "readable_dialogue", offsetof(struct inq_settings, readable_dialogue) },
     { INQ_SETTINGS_FIELD_CRT_SCANLINES,   "crt_scanlines",    offsetof(struct inq_settings, crt_scanlines) },
     { INQ_SETTINGS_FIELD_CURVED_SCREEN,   "curved_screen",    offsetof(struct inq_settings, curved_screen) },
     { INQ_SETTINGS_FIELD_STRETCH_FILL,    "stretch_fill",     offsetof(struct inq_settings, stretch_fill) },
@@ -510,6 +516,7 @@ static const char *settings_field_value(const struct inq_settings *src,
     case INQ_SETTINGS_FIELD_VSYNC:
     case INQ_SETTINGS_FIELD_SMOOTH_CAMERA:
     case INQ_SETTINGS_FIELD_ENHANCED_GFX:
+    case INQ_SETTINGS_FIELD_READABLE_DIALOGUE:
     case INQ_SETTINGS_FIELD_CAMERA_LOOKAHEAD:
     case INQ_SETTINGS_FIELD_FLOATING_COMBAT_TEXT:
     case INQ_SETTINGS_FIELD_COMBAT_FEEDBACK_FX:
@@ -788,6 +795,10 @@ bool inq_settings_parse_buf(const char *buf, size_t len,
                     } else if (ascii_ieq(key, kl, "enhanced_gfx")) {
                         if (!parse_bool_val(val, vl, &tmp.enhanced_gfx)) {
                             set_err(err_buf, err_cap, "invalid enhanced graphics flag"); return false;
+                        }
+                    } else if (ascii_ieq(key, kl, "readable_dialogue")) {
+                        if (!parse_bool_val(val, vl, &tmp.readable_dialogue)) {
+                            set_err(err_buf, err_cap, "invalid readable dialogue flag"); return false;
                         }
                     } else if (ascii_ieq(key, kl, "crt_scanlines")) {
                         if (!parse_bool_val(val, vl, &tmp.crt_scanlines)) {

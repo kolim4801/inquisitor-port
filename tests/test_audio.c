@@ -1126,6 +1126,12 @@ static int test_sdl_device(void)
     }
     CHECK(inq_audio_active_voice_count(a) == 0u);
 
+    inq_audio_set_cutscene_active(a, true);
+    CHECK(inq_audio_push_cutscene_pcm(a, samples, 64u) == 64u);
+    for (unsigned int i = 0u; i < 80u && inq_audio_cutscene_queued_frames(a) > 0u; ++i)
+        SDL_Delay(10u);
+    CHECK(inq_audio_cutscene_queued_frames(a) == 0u);
+
     result = 0;
 cleanup:
     inq_audio_destroy(a);

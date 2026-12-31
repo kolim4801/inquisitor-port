@@ -3,7 +3,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !ifndef VERSION
-!define VERSION "1.0.5"
+!define VERSION "1.0.6"
 !endif
 !ifndef STAGE
 !error "STAGE is required"

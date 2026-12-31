@@ -371,7 +371,8 @@ static void sync_device_pause(struct inq_audio *audio)
         return;
 
     lock_audio(audio);
-    bool active = loop_active(&audio->music) || active_voice_count(audio) != 0u;
+    bool active = audio->cutscene_active || loop_active(&audio->music) ||
+                  active_voice_count(audio) != 0u;
     for (size_t i = 0u; i < INQ_AUDIO_MAX_ZONE_LOOPS && !active; ++i)
         active = loop_active(&audio->zone_loops[i]);
     bool playing = !audio->paused && active;
@@ -4020,6 +4021,7 @@ void inq_audio_set_cutscene_active(struct inq_audio *audio, bool active)
     audio->cutscene_read = 0u;
     audio->cutscene_fill = 0u;
     unlock_audio(audio);
+    sync_device_pause(audio);
 }
 
 size_t inq_audio_cutscene_free_frames(struct inq_audio *audio)

@@ -923,13 +923,16 @@ int main(void)
     changed.borders = INQ_BORDERS_ART;
     changed.vsync = false;
     changed.smooth_camera = false;
+    changed.brightness = 75u;
+    changed.readable_dialogue = false;
     changed.width = 1920u;
     CHECK(inq_settings_patch_buf(ini_ok, strlen(ini_ok), &changed,
                                  INQ_SETTINGS_FIELD_DISPLAY_FILTER | INQ_SETTINGS_FIELD_ENHANCED_GFX |
                                  INQ_SETTINGS_FIELD_CRT_SCANLINES |
                                  INQ_SETTINGS_FIELD_CURVED_SCREEN | INQ_SETTINGS_FIELD_STRETCH_FILL |
                                  INQ_SETTINGS_FIELD_BORDERS | INQ_SETTINGS_FIELD_VSYNC |
-                                 INQ_SETTINGS_FIELD_SMOOTH_CAMERA, patched_ini, sizeof patched_ini,
+                                 INQ_SETTINGS_FIELD_SMOOTH_CAMERA | INQ_SETTINGS_FIELD_BRIGHTNESS |
+                                 INQ_SETTINGS_FIELD_READABLE_DIALOGUE, patched_ini, sizeof patched_ini,
                                  &patched_len, err, sizeof err));
     CHECK(inq_settings_parse_buf(patched_ini, patched_len, &patched_cfg, err, sizeof err));
     CHECK(patched_cfg.width == cfg.width && patched_cfg.height == cfg.height &&
@@ -943,7 +946,8 @@ int main(void)
           patched_cfg.display_filter == INQ_FILTER_HD && !patched_cfg.enhanced_gfx &&
           patched_cfg.crt_scanlines &&
           patched_cfg.curved_screen && patched_cfg.stretch_fill && patched_cfg.borders == INQ_BORDERS_ART &&
-          !patched_cfg.vsync && !patched_cfg.smooth_camera);
+          !patched_cfg.vsync && !patched_cfg.smooth_camera &&
+          patched_cfg.brightness == 75u && !patched_cfg.readable_dialogue);
     cfg.display_filter = INQ_FILTER_HD;
     cfg.enhanced_gfx = false;
     cfg.crt_scanlines = true;
@@ -953,7 +957,9 @@ int main(void)
     cfg.vsync = false;
     cfg.smooth_camera = false;
     CHECK(inq_settings_validate(&cfg, err, sizeof err));
-    char ini_formatted[512], small[8];
+    cfg.brightness = 75u;
+    cfg.readable_dialogue = false;
+    char ini_formatted[1024], small[8];
     size_t ini_len = 0u;
     memset(ini_formatted, 'x', sizeof ini_formatted);
     CHECK(inq_settings_format_buf(&cfg, ini_formatted, sizeof ini_formatted, &ini_len,
@@ -972,7 +978,8 @@ int main(void)
           roundtrip.display_filter == INQ_FILTER_HD && !roundtrip.enhanced_gfx &&
           roundtrip.crt_scanlines &&
           roundtrip.curved_screen && roundtrip.stretch_fill && roundtrip.borders == INQ_BORDERS_ART &&
-          roundtrip.vsync == cfg.vsync && roundtrip.smooth_camera == cfg.smooth_camera);
+          roundtrip.vsync == cfg.vsync && roundtrip.smooth_camera == cfg.smooth_camera &&
+          roundtrip.brightness == cfg.brightness && roundtrip.readable_dialogue == cfg.readable_dialogue);
     memset(small, 'x', sizeof small);
     CHECK(!inq_settings_format_buf(&cfg, small, sizeof small, &ini_len, err, sizeof err));
     CHECK(ini_len == 0u && small[0] == '\0' && err[0] != '\0');

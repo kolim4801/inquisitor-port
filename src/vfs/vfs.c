@@ -456,8 +456,12 @@ static enum inq_vfs_error drpk_open_at_bounded(int dir_fd,
     if (!wpath) return werr;
     HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD open_error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(wpath);
-    if (file == INVALID_HANDLE_VALUE) return INQ_VFS_ERR_IO;
+    if (file == INVALID_HANDLE_VALUE) {
+        return open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND
+            ? INQ_VFS_ERR_NOT_FOUND : INQ_VFS_ERR_IO;
+    }
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(file, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
@@ -484,7 +488,7 @@ static enum inq_vfs_error drpk_open_at_bounded(int dir_fd,
     int fd = -1;
 #if defined(__linux__) && defined(O_PATH)
     int pfd = open_pinned_file(dir_fd, open_name, O_PATH | O_CLOEXEC);
-    if (pfd < 0) return INQ_VFS_ERR_IO;
+    if (pfd < 0) return errno == ENOENT ? INQ_VFS_ERR_NOT_FOUND : INQ_VFS_ERR_IO;
     if (fstat(pfd, &pre_st) != 0 || !S_ISREG(pre_st.st_mode) || pre_st.st_size < 0) {
         close(pfd);
         return INQ_VFS_ERR_IO;
@@ -501,8 +505,9 @@ static enum inq_vfs_error drpk_open_at_bounded(int dir_fd,
     close(pfd);
 #else
     if (((dir_fd >= 0) ? fstatat(dir_fd, open_name, &pre_st, AT_SYMLINK_NOFOLLOW) :
-         stat(open_name, &pre_st)) != 0 ||
-        !S_ISREG(pre_st.st_mode) || pre_st.st_size < 0) {
+         stat(open_name, &pre_st)) != 0)
+        return errno == ENOENT ? INQ_VFS_ERR_NOT_FOUND : INQ_VFS_ERR_IO;
+    if (!S_ISREG(pre_st.st_mode) || pre_st.st_size < 0) {
         return INQ_VFS_ERR_IO;
     }
     fd = open_pinned_file(dir_fd, open_name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);

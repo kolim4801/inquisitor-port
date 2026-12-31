@@ -2967,7 +2967,7 @@ struct inq_video_player *inq_video_open_vfs(const struct inq_vfs *vfs, const cha
 struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, const char *movie_name,
                                                       enum inq_lang lang)
 {
-    if ((unsigned)lang > INQ_LANG_ES || !gamedata_dir || !*gamedata_dir || strlen(gamedata_dir) > 512u ||
+    if ((unsigned)lang > INQ_LANG_ES || !gamedata_dir || !*gamedata_dir ||
         !movie_name || !*movie_name || strlen(movie_name) >= 64u ||
         strchr(movie_name, '/') || strchr(movie_name, '\\') || strstr(movie_name, ".."))
         return NULL;
@@ -2975,18 +2975,28 @@ struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, 
     struct inq_vfs *vfs = inq_vfs_create();
     if (!vfs)
         return NULL;
-    char archive[512u + 32u];
-    snprintf(archive, sizeof(archive), "%s/01_video.dat", gamedata_dir);
+    size_t dir_len = strlen(gamedata_dir);
+    if (dir_len > SIZE_MAX - 32u) {
+        inq_vfs_destroy(vfs);
+        return NULL;
+    }
+    size_t archive_cap = dir_len + 32u;
+    char *archive = malloc(archive_cap);
+    if (!archive) {
+        inq_vfs_destroy(vfs);
+        return NULL;
+    }
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    snprintf(archive, archive_cap, "%s%c01_video.dat", gamedata_dir, sep);
     enum inq_vfs_error err = inq_vfs_mount_archive(vfs, archive);
     if (err == INQ_VFS_OK) {
-        snprintf(archive, sizeof(archive), "%s/02_patch.dat", gamedata_dir);
-        FILE *patch = fopen(archive, "rb");
-        if (patch) {
-            fclose(patch);
-            err = inq_vfs_mount_archive(vfs, archive);
-        } else if (errno != ENOENT) {
-            err = INQ_VFS_ERR_IO;
-        }
+        snprintf(archive, archive_cap, "%s%c02_patch.dat", gamedata_dir, sep);
+        err = inq_vfs_mount_archive(vfs, archive);
+        if (err == INQ_VFS_ERR_NOT_FOUND) err = INQ_VFS_OK;
     }
     static const char *const overlays[][2] = {
         [INQ_LANG_EN] = { NULL, NULL },
@@ -2995,17 +3005,13 @@ struct inq_video_player *inq_video_open_gamedata_lang(const char *gamedata_dir, 
         [INQ_LANG_ES] = { "03_es.dat", "03_espatch.dat" }
     };
     for (size_t i = 0u; err == INQ_VFS_OK && i < 2u && overlays[lang][i]; ++i) {
-        snprintf(archive, sizeof archive, "%s/%s", gamedata_dir, overlays[lang][i]);
-        FILE *overlay = fopen(archive, "rb");
-        if (overlay) {
-            fclose(overlay);
-            err = inq_vfs_mount_archive(vfs, archive);
-        } else if (errno != ENOENT) {
-            err = INQ_VFS_ERR_IO;
-        }
+        snprintf(archive, archive_cap, "%s%c%s", gamedata_dir, sep, overlays[lang][i]);
+        err = inq_vfs_mount_archive(vfs, archive);
+        if (err == INQ_VFS_ERR_NOT_FOUND) err = INQ_VFS_OK;
     }
 
     struct inq_video_player *player = err == INQ_VFS_OK ? inq_video_open_vfs(vfs, movie_name, lang) : NULL;
+    free(archive);
     inq_vfs_destroy(vfs);
     return player;
 }

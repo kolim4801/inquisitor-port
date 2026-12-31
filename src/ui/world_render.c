@@ -3082,6 +3082,19 @@ static struct inq_rect_i32 dialogue_area_rect(const struct inq_world *world,
 
 enum { DIALOGUE_PAGE_CHOICE_MAX = 16 };
 
+static const struct inq_bfi_font *dialogue_font(const struct inq_world *world)
+{
+    if (world->readable_dialogue)
+        return inq_render_readable_dialogue_font(NULL);
+    if (world->has_font_small) return &world->font_small;
+    return world->has_font_main ? &world->font_main : NULL;
+}
+
+static int32_t dialogue_header_width(uint32_t text_width)
+{
+    return (int32_t)(text_width >= 56u ? text_width - 54u : text_width);
+}
+
 static char *prefix_dialogue_text(const char *prefix, const char *text,
                                   char sbuf[512], bool *heap_owned)
 {
@@ -3113,8 +3126,7 @@ static size_t dialogue_choice_rects(const struct inq_world *world,
                                     int32_t *out_sep_y, size_t *out_start,
                                     int32_t *out_single_full_h)
 {
-    const struct inq_bfi_font *font = world->has_font_small ? &world->font_small :
-                                      (world->has_font_main ? &world->font_main : NULL);
+    const struct inq_bfi_font *font = dialogue_font(world);
     const int32_t pad_x = 12;
     int32_t pad_y = area.h >= 40u ? 10 : (int32_t)(area.h / 8u);
     int32_t min_top = clamp_i32((int64_t)area.y + pad_y);
@@ -3173,7 +3185,11 @@ static size_t dialogue_choice_rects(const struct inq_world *world,
     int32_t min_line_h = font ? inq_render_measure_bfi_height(font, 0, "M") : 16;
     if (min_line_h <= 0)
         min_line_h = 16;
-    int32_t choice_top_min = clamp_i32((int64_t)area.y + pad_y + min_line_h + 12);
+    int32_t title_h = world->readable_dialogue
+        ? inq_render_measure_bfi_height(font, dialogue_header_width(w), world->dlg.npc_name)
+        : min_line_h;
+    if (title_h < min_line_h) title_h = min_line_h;
+    int32_t choice_top_min = clamp_i32((int64_t)area.y + pad_y + title_h + 12);
     if (choice_top_min > bottom)
         choice_top_min = bottom;
     if (win_count == 1u && used_h > avail_h) {
@@ -3231,7 +3247,7 @@ struct dialogue_layout {
     struct inq_rect_i32 choices[DIALOGUE_PAGE_CHOICE_MAX];
     size_t win_start, win_count;
     const struct inq_bfi_font *font;
-    int32_t x, y, sep_y, line_h, history_y, history_bottom;
+    int32_t x, y, sep_y, line_h, title_h, history_y, history_bottom;
     int32_t single_choice_full_h;
     uint32_t w;
 };
@@ -3248,10 +3264,16 @@ static void measure_dialogue_layout(const struct inq_world *world, uint32_t vw, 
     int32_t pad_y = layout->area.h >= 40u ? 10 : (int32_t)(layout->area.h / 8u);
     layout->y = clamp_i32((int64_t)layout->area.y + pad_y);
     layout->history_bottom = clamp_i32((int64_t)layout->sep_y - 4);
-    layout->font = world->has_font_small ? &world->font_small :
-                   (world->has_font_main ? &world->font_main : NULL);
+    layout->font = dialogue_font(world);
     layout->line_h = layout->font ? inq_render_measure_bfi_height(layout->font, 0, "M") : 0;
-    layout->history_y = clamp_i32((int64_t)layout->y + layout->line_h + 8);
+    layout->title_h = layout->line_h;
+    if (world->readable_dialogue) {
+        int32_t title_width = world->dlg.choice_count > layout->win_count
+            ? dialogue_header_width(layout->w) : (int32_t)layout->w;
+        int32_t height = inq_render_measure_bfi_height(layout->font, title_width, world->dlg.npc_name);
+        if (height > layout->title_h) layout->title_h = height;
+    }
+    layout->history_y = clamp_i32((int64_t)layout->y + layout->title_h + 8);
 }
 
 static bool dialogue_page_btn_rects(const struct dialogue_layout *layout,
@@ -6174,16 +6196,72 @@ int32_t inq_world_dialogue_max_scroll(const struct inq_world *world,
     return dialogue_scroll_metrics(&layout, heights, count).max_scroll;
 }
 
+static void push_dialogue_text_backing(struct inq_scene *scene, struct inq_rect_i32 line)
+{
+    enum { EDGE = 6, WIDTH = 2 * EDGE + 1, HEIGHT = 20 };
+    /* Separable opacity ramps soften both the ends and the long edges. */
+#define BACKING_PIXEL(a, x) 14u, 12u, 12u, ((a) * (x) / 255u)
+#define BACKING_ROW(a) \
+    BACKING_PIXEL(a, 9u), BACKING_PIXEL(a, 33u), BACKING_PIXEL(a, 72u), \
+    BACKING_PIXEL(a, 128u), BACKING_PIXEL(a, 191u), BACKING_PIXEL(a, 236u), \
+    BACKING_PIXEL(a, 255u), \
+    BACKING_PIXEL(a, 236u), BACKING_PIXEL(a, 191u), BACKING_PIXEL(a, 128u), \
+    BACKING_PIXEL(a, 72u), BACKING_PIXEL(a, 33u), BACKING_PIXEL(a, 9u)
+    static const uint8_t pixels[HEIGHT * WIDTH * 4] = {
+        BACKING_ROW(5u), BACKING_ROW(19u), BACKING_ROW(48u), BACKING_ROW(87u),
+        BACKING_ROW(127u), BACKING_ROW(157u), BACKING_ROW(174u), BACKING_ROW(182u),
+        BACKING_ROW(182u), BACKING_ROW(182u), BACKING_ROW(182u), BACKING_ROW(182u),
+        BACKING_ROW(182u), BACKING_ROW(174u), BACKING_ROW(157u), BACKING_ROW(127u),
+        BACKING_ROW(87u), BACKING_ROW(48u), BACKING_ROW(19u), BACKING_ROW(5u)
+    };
+#undef BACKING_ROW
+#undef BACKING_PIXEL
+    const struct inq_surface_view mask = { pixels, WIDTH, HEIGHT, WIDTH * 4, UINT64_C(0xbe8bf0708bde9165) };
+    const struct inq_rgba8 white = { 255u, 255u, 255u, 255u };
+    int32_t y = line.y - 2;
+    (void)inq_scene_push_sprite(scene, 3u, 29, mask,
+        (struct inq_rect_i32){0, 0, EDGE, HEIGHT},
+        (struct inq_rect_i32){line.x - EDGE, y, EDGE, HEIGHT}, white, false);
+    (void)inq_scene_push_sprite(scene, 3u, 29, mask,
+        (struct inq_rect_i32){EDGE, 0, 1, HEIGHT},
+        (struct inq_rect_i32){line.x, y, line.w, HEIGHT}, white, false);
+    (void)inq_scene_push_sprite(scene, 3u, 29, mask,
+        (struct inq_rect_i32){EDGE + 1, 0, EDGE, HEIGHT},
+        (struct inq_rect_i32){line.x + (int32_t)line.w, y, EDGE, HEIGHT}, white, false);
+}
+
+static void push_readable_dialogue_text(const struct panel_text *text, int32_t top,
+                                        const char *line, struct inq_rgba8 color)
+{
+    struct inq_scene *scene = text->scene;
+    uint32_t first = scene->count;
+    inq_render_draw_bfi_text_window(scene, 3u, 30, text->font, text->atlas,
+                                    text->x, text->y, text->w, top, text->bottom,
+                                    line, color);
+    uint32_t end = scene->count;
+    for (uint32_t i = first; i < end;) {
+        struct inq_rect_i32 row = scene->cmds[i].dst;
+        int32_t right = row.x + (int32_t)row.w;
+        while (++i < end && scene->cmds[i].dst.y == row.y) {
+            const struct inq_rect_i32 *glyph = &scene->cmds[i].dst;
+            right = glyph->x + (int32_t)glyph->w;
+        }
+        row.w = (uint32_t)(right - row.x);
+        push_dialogue_text_backing(scene, row);
+    }
+}
+
 static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world,
                                 uint32_t vw, uint32_t vh)
 {
+    bool readable = world->readable_dialogue;
     const struct inq_lgfx_node *node = find_panel_node(world, "dialogbox_uic");
     struct dialogue_layout layout;
     measure_dialogue_layout(world, vw, vh, &layout);
     struct inq_rect_i32 area = layout.area;
     struct inq_rect_i32 backdrop = node ? area :
         scale_ui_rect((const int32_t[4]){ 196, 94, 669, 462 }, vw, vh);
-    (void)inq_scene_push_rect(scene, 3u, 4, backdrop, (struct inq_rgba8){ 20u, 18u, 24u, 235u });
+    (void)inq_scene_push_rect(scene, 3u, 4, backdrop, (struct inq_rgba8){20u, 18u, 24u, 235u});
     push_scaled_lgfx_node(scene, world, node, 3u, 5, vw, vh, SIZE_MAX);
 
     int32_t x = layout.x, y = layout.y, sep_y = layout.sep_y;
@@ -6202,7 +6280,10 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
     struct inq_surface_view atlas = { 0 };
     const char *atlas_path = world->has_font_small
         ? "local/fnt/nosferatus.bmp" : "local/fnt/nosferatu.bmp";
-    bool has_label = font && load_sprite(world, atlas_path, true, &atlas);
+    bool has_label = readable ? inq_render_readable_dialogue_font(&atlas) != NULL
+                              : font && load_sprite(world, atlas_path, true, &atlas);
+    struct inq_rgba8 body_color = readable ? (struct inq_rgba8){248u, 245u, 238u, 255u}
+                                          : panel_cream;
     int32_t header_w = (int32_t)w;
     struct inq_rect_i32 prev, next;
     if (world->dlg.choice_count > win_count && dialogue_page_btn_rects(&layout, &prev, &next)) {
@@ -6237,12 +6318,16 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
         return;
 
     /* Nosferatus glyphs can extend below the font's line advance. */
-    int32_t header_bottom = clamp_i32((int64_t)y + layout.line_h + 6);
+    int32_t header_bottom = clamp_i32((int64_t)y + layout.title_h + (readable ? 0 : 6));
     if (header_bottom > history_bottom)
         header_bottom = history_bottom;
     struct panel_text header = { scene, font, atlas, x, y, header_w, header_bottom };
-    if (header_w > 0)
-        push_panel_line(&header, world->dlg.npc_name, panel_gold);
+    if (header_w > 0) {
+        if (readable)
+            push_readable_dialogue_text(&header, y, world->dlg.npc_name, panel_gold);
+        else
+            push_panel_line(&header, world->dlg.npc_name, panel_gold);
+    }
 
     int32_t heights[INQ_WORLD_DLG_HISTORY_MAX];
     size_t count = measure_dialogue_history(world, &layout, heights);
@@ -6254,7 +6339,9 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
         scroll = metrics.max_scroll;
     int32_t choice_scroll = scroll < metrics.choice_max_scroll ? scroll : metrics.choice_max_scroll;
     int32_t hist_scroll = scroll > metrics.choice_max_scroll ? scroll - metrics.choice_max_scroll : 0;
-    int64_t hidden_top = dialogue_hidden_top(metrics.hist_overflow_px, metrics.line_h, hist_scroll);
+    int64_t hidden_top = readable
+        ? (int64_t)(metrics.hist_max_scroll - hist_scroll) * metrics.line_h
+        : dialogue_hidden_top(metrics.hist_overflow_px, metrics.line_h, hist_scroll);
     int64_t draw_y = (int64_t)layout.history_y - hidden_top;
     for (size_t i = 0u; i < count; ++i) {
         int64_t entry_h = heights[i];
@@ -6266,11 +6353,17 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
             char *label = entry->is_player
                               ? prefix_dialogue_text("> ", text, sbuf, &heap_owned)
                               : NULL;
-            inq_render_draw_bfi_text_window(scene, 3u, 30, font, atlas, x, clamp_i32(draw_y),
+            struct inq_rgba8 color = entry->is_player
+                ? (struct inq_rgba8){195u, 178u, 140u, 255u} : body_color;
+            if (readable) {
+                struct panel_text row = {scene, font, atlas, x, clamp_i32(draw_y),
+                                         (int32_t)w, layout.history_bottom};
+                push_readable_dialogue_text(&row, layout.history_y, label ? label : text, color);
+            } else {
+                inq_render_draw_bfi_text_window(scene, 3u, 30, font, atlas, x, clamp_i32(draw_y),
                                             (int32_t)w, layout.history_y, layout.history_bottom,
-                                            label ? label : text, entry->is_player
-                                            ? (struct inq_rgba8){ 195u, 178u, 140u, 255u }
-                                            : panel_cream);
+                                            label ? label : text, color);
+            }
             if (label && label != sbuf)
                 free(label);
         }
@@ -6286,11 +6379,16 @@ static void push_dialogue_panel(struct inq_scene *scene, struct inq_world *world
         const char *choice = label ? label : text;
         struct inq_rect_i32 rect = layout.choices[k];
         bool oversized = metrics.choice_max_scroll > 0 && k == 0u;
-        int32_t row_bottom = clamp_i32((int64_t)rect.y + rect.h + (oversized ? 0 : 6));
+        int32_t row_bottom = clamp_i32((int64_t)rect.y + rect.h + (oversized || readable ? 0 : 6));
         if (row_bottom > choice_bottom)
             row_bottom = choice_bottom;
-        struct inq_rgba8 color = (int32_t)(win_start + k) == selected ? panel_gold : panel_cream;
-        if (oversized) {
+        struct inq_rgba8 color = (int32_t)(win_start + k) == selected ? panel_gold : body_color;
+        if (readable) {
+            int64_t hidden = oversized ? (int64_t)choice_scroll * metrics.line_h : 0;
+            struct panel_text row = {scene, font, atlas, rect.x, clamp_i32((int64_t)rect.y - hidden),
+                                     (int32_t)rect.w, row_bottom};
+            push_readable_dialogue_text(&row, rect.y, choice, color);
+        } else if (oversized) {
             int64_t c_hidden = (int64_t)choice_scroll * metrics.line_h;
             if (c_hidden < 0) c_hidden = 0;
             else if (c_hidden > metrics.choice_overflow_px) c_hidden = metrics.choice_overflow_px;

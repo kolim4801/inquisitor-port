@@ -361,6 +361,7 @@ static void sync_world_presentation(struct interactive_ctx *ctx)
     if (!ctx->world) return;
     ctx->world->camera_lookahead_enabled = ctx->cfg->camera_lookahead;
     ctx->world->enhanced_gfx = ctx->cfg->enhanced_gfx;
+    ctx->world->readable_dialogue = ctx->cfg->readable_dialogue;
     bool visual_qol = !ctx->dump_frame_path && !ctx->dump_presented_path;
     ctx->world->floating_combat_text_enabled = visual_qol && ctx->cfg->floating_combat_text;
     ctx->world->combat_feedback_enabled = visual_qol && ctx->cfg->combat_feedback_fx;
@@ -1199,6 +1200,8 @@ static void fe_options_from_settings(const struct inq_settings *s, struct inq_fe
         .fullscreen = s->fullscreen,
         .display_filter = s->display_filter,
         .enhanced_gfx = s->enhanced_gfx,
+        .readable_dialogue = s->readable_dialogue,
+        .brightness = s->brightness,
         .crt_scanlines = s->crt_scanlines,
         .curved_screen = s->curved_screen,
         .camera_lookahead = s->camera_lookahead,
@@ -1293,13 +1296,13 @@ static void update_side_borders(struct interactive_ctx *ctx)
     st.display_opts = (struct inq_display_opts){
         ctx->cfg->display_filter, ctx->cfg->crt_scanlines, ctx->cfg->curved_screen,
         ctx->cfg->stretch_fill, ctx->cfg->borders, ctx->cfg->enhanced_gfx };
-    if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
+    if (ctx->ui_screen == 8) {
+        st.context = INQ_BORDER_CTX_CUTSCENE;
+        st.video_paused = ctx->video_paused;
+    } else if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
         st.context = INQ_BORDER_CTX_FRONTEND;
         st.fe_screen = (int32_t)inq_frontend_screen(ctx->frontend);
         st.fe_can_back = st.fe_screen != INQ_FE_MAIN;
-    } else if (ctx->ui_screen == 8) {
-        st.context = INQ_BORDER_CTX_CUTSCENE;
-        st.video_paused = ctx->video_paused;
     } else if (ctx->ui_screen != 0) {
         st.context = INQ_BORDER_CTX_MODAL;
         st.ui_screen = ctx->ui_screen;
@@ -1638,6 +1641,13 @@ static uint32_t calc_audio_dt_ms(struct interactive_ctx *ctx, uint64_t now_ns, b
 static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
 {
     if (!ctx || !ctx->audio) return;
+    if (ctx->ui_screen == 8 && ctx->video_player) {
+        bool paused = ctx->video_paused || ctx->manual_paused || ctx->static_menu_mode;
+        inq_audio_set_paused(ctx->audio, paused);
+        ctx->prev_audio_paused = paused;
+        ctx->last_audio_ns = now_ns;
+        return;
+    }
     bool frontend_open = ctx->frontend && inq_frontend_is_open(ctx->frontend);
     if (!ctx->world || frontend_open) {
         if (frontend_open && !ctx->static_menu_mode) {
@@ -1712,14 +1722,6 @@ static void sync_world_audio(struct interactive_ctx *ctx, uint64_t now_ns)
         [INQ_SFX_CONTAINER_OPEN] = "audio/environment/barrel1_open.wav",
         [INQ_SFX_DIALOG_CLICK] = "audio/ui/dialog_select.wav",
     };
-
-    if (ctx->ui_screen == 8 && ctx->video_player != NULL) {
-        bool cutscene_paused = ctx->video_paused || ctx->manual_paused || ctx->static_menu_mode;
-        inq_audio_set_paused(ctx->audio, cutscene_paused);
-        ctx->prev_audio_paused = cutscene_paused;
-        ctx->last_audio_ns = now_ns;
-        return;
-    }
 
     bool paused = ctx->manual_paused || ctx->static_menu_mode;
     inq_audio_set_paused(ctx->audio, paused);
@@ -1973,6 +1975,27 @@ static void pump_cutscene_audio(struct interactive_ctx *ctx)
     }
 }
 
+static bool start_cutscene_player(struct interactive_ctx *ctx, const char *movie,
+                                  enum inq_lang lang)
+{
+    close_cutscene_player(ctx);
+    ctx->video_player = inq_video_open_gamedata_lang(ctx->gamedata_dir, movie, lang);
+    if (!ctx->video_player) {
+        inq_logf(INQ_LOG_WARN, "video", "could not play %s (decoder or GameData)", movie);
+        return false;
+    }
+    ctx->ui_screen = 8;
+    ctx->video_last_ns = inq_monotonic_ns();
+    ctx->video_frame_seq = inq_video_frame_seq(ctx->video_player);
+    if (ctx->audio) {
+        inq_audio_set_cutscene_active(ctx->audio, true);
+        inq_audio_set_paused(ctx->audio, false);
+        pump_cutscene_audio(ctx);
+    }
+    inq_logf(INQ_LOG_INFO, "video", "playing %s", movie);
+    return true;
+}
+
 static bool cutscene_audio_draining(const struct interactive_ctx *ctx)
 {
     if (!ctx || !ctx->video_player || !ctx->audio || !inq_audio_device_open(ctx->audio))
@@ -2005,11 +2028,13 @@ static void dismiss_world_overlay(struct interactive_ctx *ctx)
         inq_world_dialogue_close(ctx->world);
     } else if (ctx->world && ctx->ui_screen == 7) {
         inq_world_trade_close(ctx->world);
-    } else if (ctx->world && ctx->ui_screen == 8) {
+    } else if (ctx->ui_screen == 8) {
         close_cutscene_player(ctx);
-        quit_after = ctx->world->active_movie_quit_after;
-        ctx->world->active_movie[0] = '\0';
-        ctx->world->active_movie_quit_after = false;
+        if (ctx->world) {
+            quit_after = ctx->world->active_movie_quit_after;
+            ctx->world->active_movie[0] = '\0';
+            ctx->world->active_movie_quit_after = false;
+        }
     } else if (ctx->world && ctx->ui_screen == 9) {
         inq_world_container_close(ctx->world);
     } else if (ctx->world && ctx->ui_screen == 10) {
@@ -4183,17 +4208,7 @@ static bool apply_world_ui_action(struct interactive_ctx *ctx, uint64_t at_time_
         char movie[sizeof ctx->world->active_movie] = "";
         if (inq_world_take_pending_movie(ctx->world, movie, sizeof movie, &timer_sec) &&
             movie[0] != '\0') {
-            close_cutscene_player(ctx);
-            if (ctx->gamedata_dir != NULL)
-                ctx->video_player = inq_video_open_gamedata_lang(ctx->gamedata_dir, movie, ctx->world->lang);
-            if (ctx->video_player != NULL) {
-                ctx->video_last_ns = at_time_ns;
-                ctx->video_paused = false;
-                ctx->video_frame_seq = inq_video_frame_seq(ctx->video_player);
-                if (ctx->audio)
-                    inq_audio_set_cutscene_active(ctx->audio, true);
-                pump_cutscene_audio(ctx);
-            }
+            (void)start_cutscene_player(ctx, movie, ctx->world->lang);
             snprintf(ctx->world->active_movie, sizeof ctx->world->active_movie, "%s", movie);
             ctx->world->active_movie_quit_after = quit_after;
             if (ctx->world->dlg.active) inq_world_dialogue_close(ctx->world);
@@ -4660,6 +4675,9 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
         mode_mask |= INQ_SETTINGS_FIELD_FULLSCREEN;
     if (opts->display_filter != cfg->display_filter) display_mask |= INQ_SETTINGS_FIELD_DISPLAY_FILTER;
     if (opts->enhanced_gfx != cfg->enhanced_gfx) display_mask |= INQ_SETTINGS_FIELD_ENHANCED_GFX;
+    if (opts->readable_dialogue != cfg->readable_dialogue)
+        display_mask |= INQ_SETTINGS_FIELD_READABLE_DIALOGUE;
+    if (opts->brightness != cfg->brightness) display_mask |= INQ_SETTINGS_FIELD_BRIGHTNESS;
     if (opts->crt_scanlines != cfg->crt_scanlines) display_mask |= INQ_SETTINGS_FIELD_CRT_SCANLINES;
     if (opts->curved_screen != cfg->curved_screen) display_mask |= INQ_SETTINGS_FIELD_CURVED_SCREEN;
     if (opts->stretch_fill != cfg->stretch_fill) display_mask |= INQ_SETTINGS_FIELD_STRETCH_FILL;
@@ -4735,6 +4753,8 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
     if (display_mask != 0u) {
         cfg->display_filter = opts->display_filter;
         cfg->enhanced_gfx = opts->enhanced_gfx;
+        cfg->readable_dialogue = opts->readable_dialogue;
+        cfg->brightness = opts->brightness;
         cfg->crt_scanlines = opts->crt_scanlines;
         cfg->curved_screen = opts->curved_screen;
         cfg->stretch_fill = opts->stretch_fill;
@@ -4766,6 +4786,18 @@ static void apply_interactive_options(struct interactive_ctx *ctx, const struct 
 static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_input_cmd *cmd,
                                 uint64_t at_time_ns)
 {
+    if (ctx->ui_screen == 8) {
+        if (cmd->kind == INQ_CMD_STOP_HOLD) {
+            toggle_cutscene_pause(ctx, at_time_ns);
+        } else if (cmd->kind == INQ_CMD_PAUSE_TOGGLE || cmd->kind == INQ_CMD_MENU_CANCEL ||
+                   cmd->kind == INQ_CMD_MENU_CONFIRM || cmd->kind == INQ_CMD_PRIMARY_ACTION) {
+            dismiss_world_overlay(ctx);
+        } else {
+            return;
+        }
+        sync_overlay_state(ctx, at_time_ns);
+        return;
+    }
     if (cmd->kind == INQ_CMD_QUICKSAVE) {
         handle_frontend_prompt_save(ctx);
         sync_overlay_state(ctx, at_time_ns);
@@ -5935,10 +5967,30 @@ static void fill_ui_focus(const struct visual_snapshot *vis, struct inq_world_ui
     out->drag_label[sizeof out->drag_label - 1u] = '\0';
 }
 
-static void render_interactive_scene(struct inq_scene *scene, const struct inq_settings *cfg,
-                                     struct interactive_ctx *ctx,
-                                     const struct visual_snapshot *vis)
+static void render_scene_content(struct inq_scene *scene, const struct inq_settings *cfg,
+                                 struct interactive_ctx *ctx, const struct visual_snapshot *vis)
 {
+    if (vis->ui_screen == 8 && ctx->video_player) {
+        struct inq_video_frame vf;
+        if (inq_video_current_frame(ctx->video_player, &vf)) {
+            inq_scene_init(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
+            struct inq_rect_i32 dst = {0};
+            if (inq_render_calc_aspect_fit(vf.w, vf.h, cfg->width, cfg->height, &dst)) {
+                struct inq_surface_view surface = {vf.rgba, vf.w, vf.h, vf.stride_bytes, 0u};
+                (void)inq_scene_push_sprite(scene, 3u, 0, surface,
+                                           (struct inq_rect_i32){0, 0, vf.w, vf.h}, dst,
+                                           (struct inq_rgba8){255u, 255u, 255u, 255u}, false);
+            }
+            if (ctx->world) {
+                struct inq_world_ui_focus focus;
+                fill_ui_focus(vis, &focus);
+                if (vis->video_paused)
+                    inq_world_render_cutscene_paused(scene, ctx->world, cfg->width, cfg->height);
+                inq_world_render_input_overlay(scene, ctx->world, cfg->width, cfg->height, &focus);
+            }
+            return;
+        }
+    }
     if (ctx->frontend && inq_frontend_is_open(ctx->frontend)) {
         inq_frontend_render(ctx->frontend, scene, cfg->width, cfg->height,
                             vis->cursor_visible ? vis->cursor_x : -1,
@@ -5948,25 +6000,6 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
     if (ctx->world) {
         struct inq_world_ui_focus focus;
         fill_ui_focus(vis, &focus);
-        if (vis->ui_screen == 8 && ctx->video_player != NULL &&
-            inq_video_has_frame(ctx->video_player)) {
-            struct inq_video_frame vf;
-            if (inq_video_current_frame(ctx->video_player, &vf)) {
-                inq_scene_init(scene, (struct inq_rgba8){ 0u, 0u, 0u, 255u });
-                struct inq_rect_i32 dst = { 0 };
-                if (inq_render_calc_aspect_fit(vf.w, vf.h, cfg->width, cfg->height, &dst)) {
-                    struct inq_surface_view sv = { vf.rgba, vf.w, vf.h, vf.stride_bytes, 0u };
-                    (void)inq_scene_push_sprite(scene, 3u, 0, sv,
-                                               (struct inq_rect_i32){ 0, 0, vf.w, vf.h },
-                                               dst, (struct inq_rgba8){ 255u, 255u, 255u, 255u },
-                                               false);
-                }
-                if (vis->video_paused)
-                    inq_world_render_cutscene_paused(scene, ctx->world, cfg->width, cfg->height);
-                inq_world_render_input_overlay(scene, ctx->world, cfg->width, cfg->height, &focus);
-                return;
-            }
-        }
         sync_world_presentation(ctx);
         if (ctx->gpu_preupload_world != ctx->world ||
             ctx->gpu_preupload_level_gen != ctx->world->level_gen) {
@@ -6101,6 +6134,20 @@ static void render_interactive_scene(struct inq_scene *scene, const struct inq_s
                               (struct inq_rgba8){ 240u, 240u, 250u, 255u });
 }
 
+static void render_interactive_scene(struct inq_scene *scene, const struct inq_settings *cfg,
+                                     struct interactive_ctx *ctx,
+                                     const struct visual_snapshot *vis)
+{
+    render_scene_content(scene, cfg, ctx, vis);
+    if (cfg->brightness == 100u || vis->ui_screen == 8) return;
+    int32_t adjustment = (int32_t)cfg->brightness - 100;
+    uint8_t shade = adjustment > 0 ? 255u : 0u;
+    uint8_t opacity = (uint8_t)((abs(adjustment) * 255 + 50) / 100);
+    (void)inq_scene_push_rect(scene, 3u, INT32_MAX,
+                              (struct inq_rect_i32){0, 0, cfg->width, cfg->height},
+                              (struct inq_rgba8){shade, shade, shade, opacity});
+}
+
 struct interactive_opts {
     uint32_t window_w, window_h;
     bool has_cli_fullscreen;
@@ -6115,6 +6162,7 @@ struct interactive_opts {
     bool style_crt, style_curved;
     bool start_menu;
     bool explicit_settings;
+    bool save_explicit_settings;
     bool settings_load_failed;
     char settings_path[768];
     const char *gamedata_dir;
@@ -6325,9 +6373,10 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
     ctx->static_menu_mode = (pace_mode == INQ_PACE_EVENT_ONLY);
     ctx->explicit_settings = iopts && iopts->explicit_settings;
     ctx->settings_load_failed = iopts && iopts->settings_load_failed;
-    ctx->can_save_settings = !ctx->explicit_settings && !ctx->settings_load_failed &&
+    ctx->can_save_settings = iopts && (!ctx->explicit_settings || iopts->save_explicit_settings) &&
+                             !ctx->settings_load_failed &&
                              !ctx->static_menu_mode &&
-                             !has_max_ticks && iopts && iopts->dump_frame_path == NULL && iopts->dump_presented_path == NULL;
+                             !has_max_ticks && iopts->dump_frame_path == NULL && iopts->dump_presented_path == NULL;
     if (ctx->can_save_settings) {
         if (iopts && iopts->settings_path[0] != '\0') {
             size_t sp_len = strlen(iopts->settings_path);
@@ -6496,8 +6545,14 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         ctx->prev_audio_reset_seq = ctx->world ? ctx->world->audio_reset_seq : 0u;
         ctx->prev_audio_paused = (ctx->world != NULL) &&
                                  (ctx->manual_paused || ctx->static_menu_mode);
-        sync_world_audio(ctx, ctx->last_clock_ns);
     }
+    if (iopts && iopts->start_menu && !has_max_ticks && !deterministic_dump) {
+        if (start_cutscene_player(ctx, "movie00.wmv", active_cfg.lang)) {
+            sync_overlay_state(ctx, ctx->video_last_ns);
+            inq_pacer_mark_dirty(&ctx->pacer);
+        }
+    }
+    sync_world_audio(ctx, inq_monotonic_ns());
 
     for (;;) {
         sync_world_presentation(ctx);
@@ -6745,6 +6800,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
                 pump_cutscene_audio(ctx);
                 ctx->video_frame_seq = inq_video_frame_seq(ctx->video_player);
                 if (inq_video_finished(ctx->video_player) && !cutscene_audio_draining(ctx)) {
+                    inq_logf(INQ_LOG_INFO, "video", "finished after %" PRIu64 " frames",
+                             ctx->video_frame_seq);
                     dismiss_world_overlay(ctx);
                     sync_overlay_state(ctx, step_now);
                     if (ctx->quit_requested) break;
@@ -6914,7 +6971,7 @@ int main(int argc, char *argv[])
             bool disk_supported = inq_world_save_disk_supported();
             printf("Usage: inquisitorport [--version|--help] "
                    "[--ticks <N>|--replay <N>|--interactive] [--seed <u64>] "
-                   "[--settings <path>] [--pace <event|adaptive|active>] [--max-ticks <N>] "
+                   "[--settings <path> [--save-settings]] [--pace <event|adaptive|active>] [--max-ticks <N>] "
                    "[--d3dparams <path>] [--gfx-ini <path>] "
                    "[--gamedata <dir>] [--menu] [--level <name>] [--spawn <x,y>] "
                    "[--class <paladin|priest|thief>] [--lang <en|cz|fr|es>] "
@@ -7047,6 +7104,8 @@ int main(int argc, char *argv[])
                 return 2;
             }
             settings_path = argv[++i];
+        } else if (strcmp(arg, "--save-settings") == 0) {
+            iopts.save_explicit_settings = true;
         } else if (strcmp(arg, "--gamedata") == 0 ||
                    strcmp(arg, "--d3dparams") == 0 ||
                    strcmp(arg, "--gfx-ini") == 0 ||
@@ -7224,11 +7283,18 @@ int main(int argc, char *argv[])
     struct inq_settings cfg;
     char err[128];
     iopts.explicit_settings = (settings_path != NULL);
+    if (iopts.save_explicit_settings &&
+        (!interactive || !settings_path || strlen(settings_path) >= sizeof iopts.settings_path)) {
+        fputs("inquisitorport: --save-settings requires --interactive and a valid --settings path\n", stderr);
+        return 2;
+    }
     if (settings_path != NULL) {
         if (!inq_settings_load_file(settings_path, &cfg, err, sizeof err)) {
             fprintf(stderr, "inquisitorport: settings error: %s\n", err);
             return 2;
         }
+        if (iopts.save_explicit_settings)
+            memcpy(iopts.settings_path, settings_path, strlen(settings_path) + 1u);
     } else if (interactive && pace_mode != INQ_PACE_EVENT_ONLY &&
                !have_max_ticks && !dump_any) {
         inq_settings_defaults(&cfg);

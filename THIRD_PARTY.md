@@ -41,3 +41,34 @@ Ogg, Vorbis, and Vorbisfile libraries are distributed under the BSD 3-Clause lic
 ## FFmpeg
 
 FFmpeg libraries `libavformat`, `libavcodec`, `libswscale`, `libswresample`, and `libavutil` are used under LGPL-2.1-or-later and linked dynamically when `INQ_STATIC_LINK=OFF`. The Windows and macOS packages include replaceable shared libraries built from unmodified FFmpeg 8.1.4 with only the required ASF/WMV/WMA playback support enabled. The [v1.0.5 release](https://github.com/kolim4801/inquisitor-port/releases/tag/v1.0.5) provides the matching source archives and `scripts/release-codecs.sh` supplies the exact build configuration.
+
+## Spleen bitmap font
+
+The readable dialogue panel uses an embedded subset of [Spleen 8x16 v2.3.0](https://github.com/fcambus/spleen/tree/2.3.0).
+
+```text
+Copyright (c) 2018-2026, Frederic Cambus
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```

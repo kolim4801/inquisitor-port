@@ -70,6 +70,8 @@ struct inq_fe_options {
     bool fullscreen;
     enum inq_display_filter display_filter;
     bool enhanced_gfx;
+    bool readable_dialogue;
+    uint8_t brightness;
     bool crt_scanlines;
     bool curved_screen;
     bool stretch_fill;
