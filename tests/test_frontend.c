@@ -482,6 +482,72 @@ cleanup:
     return false;
 }
 
+static int test_class_animation(void)
+{
+    const uint64_t ms = UINT64_C(1000000);
+    const uint64_t start = 1000u * ms;
+    struct inq_ani_frame idle[] = {{.delay_ms = 80}, {.delay_ms = 120}};
+    struct inq_ani_frame intro[] = {{.delay_ms = 30}, {.delay_ms = 70}};
+    struct inq_ani anims[INQ_CLASS_COUNT * 2];
+    struct inq_lgfx_widget widgets[INQ_CLASS_COUNT * 2] = {0};
+    for (int32_t cls = 0; cls < INQ_CLASS_COUNT; ++cls) {
+        size_t first = (size_t)cls * 2u;
+        anims[first] = (struct inq_ani){.enabled = 1u, .frames = idle, .frame_count = 2u};
+        anims[first + 1u] = (struct inq_ani){.enabled = 1u, .frames = intro, .frame_count = 2u};
+        for (size_t j = 0; j < 2; ++j) {
+            struct inq_lgfx_widget *widget = &widgets[first + j];
+            widget->primary_anim_idx = (int32_t)(first + j);
+            snprintf(widget->name, sizeof widget->name, "%s", inq_fe_select_figure_names[cls][j]);
+        }
+    }
+    struct inq_frontend fe = {
+        .has_gfx_select = true,
+        .gfx_select = {
+            .anims = anims, .anim_count = INQ_CLASS_COUNT * 2,
+            .widgets = widgets, .widget_count = INQ_CLASS_COUNT * 2
+        }
+    };
+    struct inq_rect_i32 fit = inq_fe_calc_menu_fit(WIDTH, HEIGHT);
+    inq_frontend_open(&fe, INQ_FE_SELECT_PLAYER, false);
+
+    for (int32_t cls = 0; cls < INQ_CLASS_COUNT; ++cls) {
+        uint64_t t = start + (uint64_t)cls * 200u * ms;
+        if (cls == INQ_CLASS_PRIEST) {
+            point(&fe, INQ_CMD_CURSOR_MOVE, inq_fe_select_btn_rect(&fe, cls, fit));
+        } else if (cls == INQ_CLASS_THIEF) {
+            send(&fe, INQ_CMD_MENU_NAV, 1, 0u);
+        }
+        CHECK(inq_frontend_advance_animations(&fe, t) == t + 30u * ms);
+        CHECK(fe.select_preview_class == cls && fe.select_intro_playing && fe.select_frames[cls] == 0u);
+        uint64_t first = inq_frontend_visual_hash(&fe);
+        CHECK(inq_frontend_advance_animations(&fe, t + 29u * ms) == t + 30u * ms);
+        CHECK(inq_frontend_visual_hash(&fe) == first);
+        CHECK(inq_frontend_advance_animations(&fe, t + 30u * ms) == t + 80u * ms);
+        CHECK(fe.select_frames[cls] == 1u && inq_frontend_visual_hash(&fe) != first);
+        CHECK(inq_frontend_advance_animations(&fe, t + 100u * ms) == t + 200u * ms);
+        CHECK(!fe.select_intro_playing && fe.select_frames[cls] == 1u);
+    }
+
+    /* Returning to a class restarts its intro. Confirm still opens attributes. */
+    point(&fe, INQ_CMD_CURSOR_MOVE, inq_fe_select_btn_rect(&fe, INQ_CLASS_PALADIN, fit));
+    CHECK(inq_frontend_advance_animations(&fe, start + 600u * ms) == start + 630u * ms);
+    CHECK(fe.select_intro_playing && fe.select_frames[INQ_CLASS_PALADIN] == 0u);
+    CHECK(activate(&fe, 0).kind == INQ_FE_ACT_NONE);
+    CHECK(fe.screen == INQ_FE_ATTRIB);
+    CHECK(inq_frontend_advance_animations(&fe, start + 800u * ms) == UINT64_MAX);
+    send(&fe, INQ_CMD_MENU_CANCEL, 0, 0u);
+    CHECK(inq_frontend_advance_animations(&fe, start + 810u * ms) == start + 840u * ms);
+    CHECK(fe.select_intro_playing && fe.select_frames[INQ_CLASS_PALADIN] == 0u);
+
+    anims[1].enabled = 0u;
+    CHECK(inq_frontend_advance_animations(&fe, start + 900u * ms) == start + 1010u * ms);
+    CHECK(!fe.select_intro_playing && fe.select_frames[INQ_CLASS_PALADIN] == 1u);
+    return EXIT_SUCCESS;
+
+cleanup:
+    return EXIT_FAILURE;
+}
+
 static int test_unit_frontend(void)
 {
     struct inq_frontend *fe = inq_frontend_create("");
@@ -2192,6 +2258,8 @@ int main(int argc, char **argv)
     int result = test_localized_unit_render();
     if (result == EXIT_SUCCESS)
         result = test_hub_primary_keys();
+    if (result == EXIT_SUCCESS)
+        result = test_class_animation();
     if (result == EXIT_SUCCESS)
         result = test_unit_frontend();
     if (result == EXIT_SUCCESS)

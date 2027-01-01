@@ -1,6 +1,6 @@
-# Inquisitor Port v1.0.6 (Stable)
+# Inquisitor Port v1.0.7 (Stable)
 
-v1.0.6 plays the opening cinematic when launched from the setup wizard and uses the same decoder for in-game cutscenes. Press **Esc** or **Enter** to skip the opening cinematic.
+**Start Game** now plays the campaign intro before Act I. The Paladin, Priest, and Thief previews move through their original animation frames when focused. The opening cinematic still plays at launch. Press **Esc** or **Enter** to skip either cinematic.
 
 The original dialogue panel now offers a larger bitmap font with dark backing behind each line. Open **Options → Video** to change **Brightness** or turn off **Readable Dialogue**. Press **F8** to switch between HD-2D and Classic rendering.
 

@@ -450,7 +450,7 @@ struct inq_rect_i32 inq_fe_select_btn_rect(const struct inq_frontend *fe, int32_
                                    buttons[idx].box, 0, 0, fit);
 }
 
-const char *const inq_fe_select_figure_names[3][2] = {
+const char *const inq_fe_select_figure_names[INQ_CLASS_COUNT][2] = {
     {"paladin-loiter", "paladin-intro"},
     {"priest-loiter", "priest-intro"},
     {"thief-loiter", "thief-intro"}
@@ -458,8 +458,80 @@ const char *const inq_fe_select_figure_names[3][2] = {
 
 int32_t inq_fe_select_active_cls(const struct inq_frontend *fe)
 {
-    return fe->focus_index >= 0 && fe->focus_index < 3
-        ? fe->focus_index : (int32_t)fe->draft.player_class;
+    return (unsigned)fe->focus_index < INQ_CLASS_COUNT ? fe->focus_index : -1;
+}
+
+static void reset_select_animation(struct inq_frontend *fe)
+{
+    fe->select_loiter_start_ns = 0u;
+    fe->select_intro_start_ns = 0u;
+    fe->select_preview_class = -1;
+    fe->select_intro_playing = false;
+    memset(fe->select_frames, 0, sizeof fe->select_frames);
+}
+
+static uint64_t select_frame_duration(const struct inq_ani_frame *frame)
+{
+    return UINT64_C(1000000) * (frame->delay_ms ? frame->delay_ms : 1u);
+}
+
+/* A finished intro hands the figure back to its looping idle animation. */
+static bool sample_select_animation(const struct inq_ani *ani, bool loop,
+                                    uint64_t start_ns, uint64_t now_ns,
+                                    size_t *frame, uint64_t *next_ns)
+{
+    *frame = 0u;
+    if (!ani || !ani->enabled || !ani->frame_count)
+        return false;
+    if (loop && ani->frame_count == 1u)
+        return true;
+
+    uint64_t duration = 0u;
+    for (size_t i = 0; i < ani->frame_count; ++i)
+        duration += select_frame_duration(&ani->frames[i]);
+    uint64_t elapsed = now_ns >= start_ns ? now_ns - start_ns : 0u;
+    if (elapsed >= duration && !loop)
+        return false;
+    elapsed %= duration;
+
+    uint64_t frame_ns = select_frame_duration(&ani->frames[*frame]);
+    while (elapsed >= frame_ns) {
+        elapsed -= frame_ns;
+        frame_ns = select_frame_duration(&ani->frames[++*frame]);
+    }
+    uint64_t deadline;
+    if (inq_add_u64(now_ns, frame_ns - elapsed, &deadline) && deadline < *next_ns)
+        *next_ns = deadline;
+    return true;
+}
+
+uint64_t inq_frontend_advance_animations(struct inq_frontend *fe, uint64_t now_ns)
+{
+    uint64_t next_ns = UINT64_MAX;
+    if (!fe || fe->screen != INQ_FE_SELECT_PLAYER || !fe->has_gfx_select)
+        return next_ns;
+    if (fe->select_loiter_start_ns == 0u)
+        fe->select_loiter_start_ns = now_ns;
+    int32_t active = inq_fe_select_active_cls(fe);
+    if (active != fe->select_preview_class) {
+        fe->select_preview_class = active;
+        fe->select_intro_start_ns = now_ns;
+    }
+    fe->select_intro_playing = false;
+    for (int32_t cls = 0; cls < INQ_CLASS_COUNT; ++cls) {
+        const char *const *names = inq_fe_select_figure_names[cls];
+        size_t *frame = &fe->select_frames[cls];
+        if (cls == active && sample_select_animation(
+                inq_fe_find_widget_anim(&fe->gfx_select, names[1]), false,
+                fe->select_intro_start_ns, now_ns, frame, &next_ns)) {
+            fe->select_intro_playing = true;
+        } else {
+            (void)sample_select_animation(
+                inq_fe_find_widget_anim(&fe->gfx_select, names[0]), true,
+                fe->select_loiter_start_ns, now_ns, frame, &next_ns);
+        }
+    }
+    return next_ns;
 }
 
 static struct inq_rect_i32 fe_select_figure_loiter_rect(const struct inq_frontend *fe,
@@ -792,6 +864,8 @@ void inq_frontend_open(struct inq_frontend *fe, enum inq_fe_screen screen,
     if (screen == INQ_FE_NONE && fe->img_cache)
         inq_img_cache_clear(fe->img_cache);
     fe->screen = screen;
+    if (screen == INQ_FE_SELECT_PLAYER)
+        reset_select_animation(fe);
     fe->has_active_world = has_active_world;
     if (!has_active_world || screen == INQ_FE_NONE)
         fe->has_in_memory_quicksave = false;
@@ -1256,6 +1330,12 @@ uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe)
     inq_hash64_u32_le(&h, d->eternal_iron);
     inq_hash64_u64_le(&h, d->eternal_seed);
     hash_options(&h, &fe->opt_draft);
+    if (fe->screen == INQ_FE_SELECT_PLAYER && fe->has_gfx_select) {
+        inq_hash64_u32_le(&h, (uint32_t)fe->select_preview_class);
+        inq_hash64_u32_le(&h, fe->select_intro_playing);
+        for (size_t i = 0; i < INQ_CLASS_COUNT; ++i)
+            inq_hash64_u64_le(&h, fe->select_frames[i]);
+    }
     if (fe->screen == INQ_FE_LOAD_GAME || fe->screen == INQ_FE_SAVE_GAME) {
         inq_hash64_u32_le(&h, (uint32_t)fe->slot_count);
         inq_hash64_u32_le(&h, (uint32_t)fe->slot_selected);
@@ -1481,6 +1561,8 @@ static int32_t hit_test(const struct inq_frontend *fe, const struct inq_input_cm
 static void change_screen(struct inq_frontend *fe, enum inq_fe_screen screen, int32_t focus)
 {
     fe->screen = screen;
+    if (screen == INQ_FE_SELECT_PLAYER)
+        reset_select_animation(fe);
     fe->focus_index = focus;
     fe->hover_index = -1;
     fe->ime_preedit[0] = '\0';

@@ -135,6 +135,8 @@ bool inq_frontend_has_confirm(const struct inq_frontend *fe);
 bool inq_frontend_prompt_load(struct inq_frontend *fe);
 bool inq_frontend_prompt_save(struct inq_frontend *fe);
 void inq_frontend_set_ime_preedit(struct inq_frontend *fe, const char *preedit);
+/* Advance menu animation and return the next frame deadline, or UINT64_MAX. */
+uint64_t inq_frontend_advance_animations(struct inq_frontend *fe, uint64_t now_ns);
 uint64_t inq_frontend_visual_hash(const struct inq_frontend *fe);
 enum inq_fe_sfx inq_frontend_pop_sfx(struct inq_frontend *fe);
 bool inq_frontend_get_new_game_draft(const struct inq_frontend *fe,

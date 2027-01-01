@@ -1287,7 +1287,6 @@ static void fe_render_select_player(struct inq_scene *scene, const struct inq_fr
         "newgame-selectplayer-priest_btr", "newgame-selectplayer-thief_btr",
         "newgame-selectplayer-back_btr"};
     static const char *const labels[] = {"Paladin", "Priest", "Thief", "Back"};
-    int32_t active_cls = inq_fe_select_active_cls(fe);
 
     struct fe_frame_override frames[10];
     struct inq_rect_i32 figure_rects[3];
@@ -1299,14 +1298,15 @@ static void fe_render_select_player(struct inq_scene *scene, const struct inq_fr
                 inq_fe_find_widget_anim(&fe->gfx_select, inq_fe_select_figure_names[cls][0]);
             const struct inq_ani *intro =
                 inq_fe_find_widget_anim(&fe->gfx_select, inq_fe_select_figure_names[cls][1]);
-            bool use_intro = cls == active_cls && intro && intro->enabled && intro->frame_count > 0;
+            bool use_intro = fe->select_intro_playing && cls == fe->select_preview_class;
             struct fe_frame_override *pair = &frames[4 + cls * 2];
             pair[0] = (struct fe_frame_override){.ani = loiter};
             pair[1] = (struct fe_frame_override){.ani = intro};
             struct fe_frame_override *chosen = &pair[use_intro ? 1 : 0];
             const struct inq_ani *ani = chosen->ani;
             if (ani && ani->enabled && ani->frame_count > 0) {
-                chosen->frame = &ani->frames[use_intro ? ani->frame_count / 2 : 0];
+                size_t frame = fe->select_frames[cls];
+                chosen->frame = &ani->frames[frame < ani->frame_count ? frame : 0u];
                 if (ani->box[2] <= 0 || ani->box[3] <= 0) {
                     figure_rects[cls] = inq_fe_select_figure_rect(fe, cls, fit);
                     chosen->dst = &figure_rects[cls];

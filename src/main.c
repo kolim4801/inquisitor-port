@@ -4936,6 +4936,10 @@ static void handle_frontend_cmd(struct interactive_ctx *ctx, const struct inq_in
             ctx->prev_audio_paused = false;
             ctx->prev_frontend_open = false;
         }
+        /* The campaign intro follows character creation, independently of movie00
+         * at startup. Missing media must still allow the new world to open. */
+        if (!ctx->has_tick_limit && !ctx->dump_frame_path && !ctx->dump_presented_path)
+            (void)start_cutscene_player(ctx, "movie01.wmv", ctx->world->lang);
         resync_clock_after_io(ctx, io_start_ns);
         break;
     }
@@ -6553,6 +6557,7 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         }
     }
     sync_world_audio(ctx, inq_monotonic_ns());
+    uint64_t next_frontend_ns = UINT64_MAX;
 
     for (;;) {
         sync_world_presentation(ctx);
@@ -6682,7 +6687,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
 
         uint64_t now_ns = inq_monotonic_ns();
         uint64_t input_timer_ns = inq_input_next_timer_ns(ctx->router, now_ns);
-        uint64_t next_timer_ns = input_timer_ns;
+        uint64_t next_timer_ns =
+            next_frontend_ns < input_timer_ns ? next_frontend_ns : input_timer_ns;
         bool confirming = ctx->frontend && inq_frontend_has_confirm(ctx->frontend);
         if (ctx->slot_scan != NULL && !confirming) {
             next_timer_ns = now_ns;
@@ -6825,6 +6831,8 @@ static int run_interactive(const struct inq_settings *cfg, uint64_t seed,
         } else if (frontend_should_poll_disk_saves(ctx)) {
             (void)refresh_frontend_disk_save(ctx, step_now, !wait_res.window_damaged);
         }
+        if (!deterministic_dump)
+            next_frontend_ns = inq_frontend_advance_animations(ctx->frontend, step_now);
         mark_dirty_if_visual_changed(ctx);
         if (!inq_pacer_should_render(&ctx->pacer) && !tick_limit_reached(ctx) &&
             interactive_allows_interpolation(ctx, deterministic_dump) &&

@@ -132,6 +132,25 @@ static bool frame_has_pixel_content(const struct inq_video_frame *vf)
     return false;
 }
 
+#if INQ_HAVE_FFMPEG
+static bool intro_keeps_audio_time(struct inq_video_player *player)
+{
+    /* Simulate a 44.1 kHz device consuming 10 ms of PCM on each callback. */
+    enum { callback_frames = 441u, queue_capacity = 8192u };
+    int16_t pcm[queue_capacity * 2u];
+    size_t queued = 0u, played = 0u;
+    for (unsigned int step = 0u; step < 13000u && !inq_video_finished(player); ++step) {
+        size_t consumed = queued < callback_frames ? queued : callback_frames;
+        queued -= consumed;
+        played += consumed;
+        inq_video_advance_av(player, UINT64_C(10000000), queued);
+        queued += inq_video_pop_audio(player, pcm, queue_capacity - queued);
+    }
+    return inq_video_finished(player) && inq_video_frame_seq(player) > 2800u &&
+           played > 4900000u && played < 5300000u;
+}
+#endif
+
 int main(void)
 {
     const uint8_t corrupt[] = "not_asf";
@@ -261,6 +280,10 @@ int main(void)
         CHECK(vf.w == other_movies[i].w && vf.h == other_movies[i].h &&
               vf.stride_bytes >= vf.w * 4u && (vf.stride_bytes % 64u) == 0u &&
               vf.rgba != NULL);
+#if INQ_HAVE_FFMPEG
+        if (strcmp(other_movies[i].name, "movie01.wmv") == 0)
+            CHECK(intro_keeps_audio_time(p));
+#endif
         if (strcmp(other_movies[i].name, "movie02.wmv") == 0) {
             for (unsigned int step = 0u; step < 5u; ++step) {
                 inq_video_advance(p, 100000000u);

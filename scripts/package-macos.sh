@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-ver=1.0.6
+ver=1.0.7
 out= codecs=
 while [ "$#" -gt 0 ]; do
     case "$1" in

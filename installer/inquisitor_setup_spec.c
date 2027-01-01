@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef INQ_SETUP_VERSION
-#define INQ_SETUP_VERSION "1.0.6"
+#define INQ_SETUP_VERSION "1.0.7"
 #endif
 
 #include "gogsetup/gogsetup_wizard.h"

@@ -89,6 +89,10 @@ struct inq_frontend {
     bool has_confirm_slot;
     struct inq_fe_slot_action confirm_slot;
     int32_t focus_index, hover_index, credits_scroll;
+    uint64_t select_loiter_start_ns, select_intro_start_ns;
+    int32_t select_preview_class;
+    bool select_intro_playing;
+    size_t select_frames[INQ_CLASS_COUNT];
     enum fe_confirm_kind confirm_kind;
     int32_t confirm_focus, confirm_hover;
     struct inq_fe_new_game draft;
@@ -188,7 +192,7 @@ struct inq_rect_i32 inq_fe_select_btn_rect(const struct inq_frontend *fe,
 struct inq_rect_i32 inq_fe_select_figure_rect(const struct inq_frontend *fe,
                                              int32_t cls_idx,
                                              struct inq_rect_i32 fit);
-extern const char *const inq_fe_select_figure_names[3][2];
+extern const char *const inq_fe_select_figure_names[INQ_CLASS_COUNT][2];
 int32_t inq_fe_select_active_cls(const struct inq_frontend *fe);
 
 struct inq_rect_i32 inq_fe_attrib_ctrl_rect(const struct inq_frontend *fe,

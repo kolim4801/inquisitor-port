@@ -151,11 +151,17 @@ static uint64_t add_ns(uint64_t a, uint64_t b)
 #endif
 
 #ifdef INQ_VIDEO_LIBAV
+struct inq_asf_source {
+    uint8_t *data;
+    size_t length, position;
+    AVIOContext *io;
+    AVFormatContext *format;
+};
+
 struct inq_video_player {
-    uint8_t *raw, *rgba;
-    size_t raw_len, raw_pos;
-    AVIOContext *avio;
-    AVFormatContext *fmt;
+    struct inq_asf_source video_source, audio_source;
+    uint8_t *rgba;
+    bool separate_audio_eof;
     AVCodecContext *vctx, *actx;
     AVPacket *pkt;
     AVFrame *vframe, *aframe;
@@ -190,35 +196,68 @@ static int deny_io_open(struct AVFormatContext *s, AVIOContext **pb, const char 
 
 static int mem_read_packet(void *opaque, uint8_t *buf, int buf_size)
 {
-    struct inq_video_player *p = opaque;
-    if (p->raw_pos >= p->raw_len)
+    struct inq_asf_source *source = opaque;
+    if (source->position >= source->length)
         return AVERROR_EOF;
     if (buf_size <= 0)
         return 0;
-    size_t count = p->raw_len - p->raw_pos;
+    size_t count = source->length - source->position;
     if (count > (size_t)buf_size)
         count = (size_t)buf_size;
-    memcpy(buf, p->raw + p->raw_pos, count);
-    p->raw_pos += count;
+    memcpy(buf, source->data + source->position, count);
+    source->position += count;
     return (int)count;
 }
 
 static int64_t mem_seek(void *opaque, int64_t offset, int whence)
 {
-    struct inq_video_player *p = opaque;
-    int64_t len = (int64_t)p->raw_len;
+    struct inq_asf_source *source = opaque;
+    int64_t len = (int64_t)source->length;
     int64_t base;
     switch (whence & ~AVSEEK_FORCE) {
     case AVSEEK_SIZE: return len;
     case SEEK_SET: base = 0; break;
-    case SEEK_CUR: base = (int64_t)p->raw_pos; break;
+    case SEEK_CUR: base = (int64_t)source->position; break;
     case SEEK_END: base = len; break;
     default: return -1;
     }
     if (offset < -base || offset > len - base)
         return -1;
-    p->raw_pos = (size_t)(base + offset);
+    source->position = (size_t)(base + offset);
     return base + offset;
+}
+
+static bool open_asf_source(struct inq_asf_source *source, uint8_t *data, size_t length)
+{
+    source->data = data;
+    source->length = length;
+    uint8_t *buf = av_malloc(32768u);
+    if (!buf)
+        return false;
+    source->io = avio_alloc_context(buf, 32768, 0, source, mem_read_packet, NULL, mem_seek);
+    if (!source->io) {
+        av_free(buf);
+        return false;
+    }
+    const AVInputFormat *asf = av_find_input_format("asf");
+    source->format = avformat_alloc_context();
+    if (!asf || !source->format)
+        return false;
+    source->format->pb = source->io;
+    source->format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    source->format->io_open = deny_io_open;
+    source->format->format_whitelist = av_strdup("asf");
+    return source->format->format_whitelist &&
+        avformat_open_input(&source->format, NULL, asf, NULL) >= 0;
+}
+
+static void close_asf_source(struct inq_asf_source *source)
+{
+    avformat_close_input(&source->format);
+    if (source->io) {
+        av_freep(&source->io->buffer);
+        avio_context_free(&source->io);
+    }
 }
 
 static bool audio_frame_pts_ns(const struct inq_video_player *p,
@@ -228,8 +267,10 @@ static bool audio_frame_pts_ns(const struct inq_video_player *p,
     if (!frame || p->audio_stream < 0 ||
         frame->best_effort_timestamp == AV_NOPTS_VALUE)
         return false;
+    const AVFormatContext *format = p->audio_source.format ?
+        p->audio_source.format : p->video_source.format;
     *out_ns = av_rescale_q(frame->best_effort_timestamp,
-                           p->fmt->streams[p->audio_stream]->time_base, ns_q);
+                           format->streams[p->audio_stream]->time_base, ns_q);
     return true;
 }
 
@@ -347,6 +388,25 @@ static void decode_audio(struct inq_video_player *p, const AVPacket *pkt)
         convert_audio(p, NULL);
 }
 
+/* The WMA Pro intro interleaves audio in large bursts. Read ahead from a
+ * second cursor into the same ASF buffer so the PCM queue does not run dry
+ * while the video decoder waits for the audio clock. */
+static void fill_separate_audio(struct inq_video_player *p)
+{
+    if (!p->audio_source.format || p->separate_audio_eof)
+        return;
+    for (unsigned int i = 0u; i < 128u && p->audio_fill < p->audio_cap / 4u; ++i) {
+        if (av_read_frame(p->audio_source.format, p->pkt) < 0) {
+            decode_audio(p, NULL);
+            p->separate_audio_eof = true;
+            return;
+        }
+        if (p->pkt->stream_index == p->audio_stream)
+            decode_audio(p, p->pkt);
+        av_packet_unref(p->pkt);
+    }
+}
+
 static bool decode_video(struct inq_video_player *p)
 {
     for (;;) {
@@ -356,10 +416,10 @@ static bool decode_video(struct inq_video_player *p)
         if (ret != AVERROR(EAGAIN) || p->draining)
             return false;
 
-        ret = av_read_frame(p->fmt, p->pkt);
+        ret = av_read_frame(p->video_source.format, p->pkt);
         if (ret == AVERROR_EOF) {
             p->draining = true;
-            if (p->actx)
+            if (p->actx && !p->audio_source.format)
                 decode_audio(p, NULL);
             if (avcodec_send_packet(p->vctx, NULL) < 0)
                 return false;
@@ -368,7 +428,8 @@ static bool decode_video(struct inq_video_player *p)
         } else {
             if (p->pkt->stream_index == p->video_stream)
                 ret = avcodec_send_packet(p->vctx, p->pkt);
-            else if (p->actx && p->pkt->stream_index == p->audio_stream)
+            else if (p->actx && !p->audio_source.format &&
+                     p->pkt->stream_index == p->audio_stream)
                 decode_audio(p, p->pkt);
             av_packet_unref(p->pkt);
             if (ret < 0)
@@ -382,7 +443,7 @@ static int64_t frame_pts_ns(const struct inq_video_player *p, const AVFrame *fra
     if (frame->best_effort_timestamp == AV_NOPTS_VALUE)
         return AV_NOPTS_VALUE;
     return av_rescale_q(frame->best_effort_timestamp,
-                        p->fmt->streams[p->video_stream]->time_base,
+                        p->video_source.format->streams[p->video_stream]->time_base,
                         (AVRational){ 1, 1000000000 });
 }
 
@@ -468,13 +529,28 @@ static AVCodecContext *open_decoder(AVStream *stream, const AVCodec *codec)
 static bool open_audio(struct inq_video_player *p)
 {
     const AVCodec *codec = NULL;
-    p->audio_stream = av_find_best_stream(p->fmt, AVMEDIA_TYPE_AUDIO, -1,
+    AVFormatContext *format = p->video_source.format;
+    p->audio_stream = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1,
                                           p->video_stream, &codec, 0);
     if (p->audio_stream < 0)
         return true;
-    p->actx = open_decoder(p->fmt->streams[p->audio_stream], codec);
+    AVStream *stream = format->streams[p->audio_stream];
+    p->actx = open_decoder(stream, codec);
     if (!p->actx)
         return false;
+    if (p->actx->codec_id == AV_CODEC_ID_WMAPRO) {
+        if (!open_asf_source(&p->audio_source, p->video_source.data, p->video_source.length))
+            return false;
+        AVFormatContext *separate = p->audio_source.format;
+        if ((unsigned int)p->audio_stream >= separate->nb_streams ||
+            separate->streams[p->audio_stream]->codecpar->codec_id != AV_CODEC_ID_WMAPRO)
+            return false;
+        for (unsigned int i = 0; i < separate->nb_streams; ++i) {
+            if (i != (unsigned int)p->audio_stream)
+                separate->streams[i]->discard = AVDISCARD_ALL;
+        }
+        stream->discard = AVDISCARD_ALL;
+    }
     AVChannelLayout out_layout;
     av_channel_layout_default(&out_layout, 2);
     int ret = swr_alloc_set_opts2(&p->swr, &out_layout, AV_SAMPLE_FMT_S16, INQ_VIDEO_AUDIO_RATE,
@@ -497,47 +573,26 @@ static struct inq_video_player *open_owned_buffer(uint8_t *raw, size_t len)
         free(raw);
         return NULL;
     }
-    p->raw = raw;
-    p->raw_len = len;
-
-    uint8_t *avio_buf = av_malloc(32768u);
-    if (!avio_buf)
+    if (!open_asf_source(&p->video_source, raw, len))
         goto fail;
-    p->avio = avio_alloc_context(avio_buf, 32768, 0, p, mem_read_packet, NULL, mem_seek);
-    if (!p->avio) {
-        av_free(avio_buf);
-        goto fail;
-    }
-    const AVInputFormat *asf = av_find_input_format("asf");
-    if (!asf)
-        goto fail;
-    p->fmt = avformat_alloc_context();
-    if (!p->fmt)
-        goto fail;
-    p->fmt->pb = p->avio;
-    p->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-    p->fmt->io_open = deny_io_open;
-    p->fmt->format_whitelist = av_strdup("asf");
-    if (!p->fmt->format_whitelist ||
-        avformat_open_input(&p->fmt, NULL, asf, NULL) < 0)
-        goto fail;
+    AVFormatContext *format = p->video_source.format;
     bool has_video = false;
-    for (unsigned int i = 0; i < p->fmt->nb_streams; ++i) {
-        const AVCodecParameters *par = p->fmt->streams[i]->codecpar;
+    for (unsigned int i = 0; i < format->nb_streams; ++i) {
+        const AVCodecParameters *par = format->streams[i]->codecpar;
         if (par && par->codec_type == AVMEDIA_TYPE_VIDEO) {
             if (!valid_video_dimensions(par->width, par->height))
                 goto fail;
             has_video = true;
         }
     }
-    if (!has_video || avformat_find_stream_info(p->fmt, NULL) < 0)
+    if (!has_video || avformat_find_stream_info(format, NULL) < 0)
         goto fail;
 
     const AVCodec *codec = NULL;
-    p->video_stream = av_find_best_stream(p->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+    p->video_stream = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
     if (p->video_stream < 0)
         goto fail;
-    AVStream *stream = p->fmt->streams[p->video_stream];
+    AVStream *stream = format->streams[p->video_stream];
     p->vctx = open_decoder(stream, codec);
     if (!p->vctx || !valid_video_dimensions(p->vctx->width, p->vctx->height))
         goto fail;
@@ -598,12 +653,9 @@ void inq_video_destroy(struct inq_video_player *p)
     av_frame_free(&p->aframe);
     avcodec_free_context(&p->vctx);
     avcodec_free_context(&p->actx);
-    avformat_close_input(&p->fmt);
-    if (p->avio) {
-        av_freep(&p->avio->buffer);
-        avio_context_free(&p->avio);
-    }
-    free(p->raw);
+    close_asf_source(&p->audio_source);
+    close_asf_source(&p->video_source);
+    free(p->video_source.data);
     av_free(p->rgba);
     free(p->audio_ring);
     free(p);
@@ -619,7 +671,10 @@ bool inq_video_decoder_supported(void)
            avcodec_find_decoder(AV_CODEC_ID_WMAPRO) != NULL;
 }
 static bool player_has_audio(const struct inq_video_player *p) { return p->actx != NULL; }
-static bool player_audio_eof(const struct inq_video_player *p) { return p->draining; }
+static bool player_audio_eof(const struct inq_video_player *p)
+{
+    return p->audio_source.format ? p->separate_audio_eof : p->draining;
+}
 
 #elif defined(INQ_VIDEO_LINUX_CLI)
 #define INQ_VIDEO_AUDIO_SPILL_MAX_BYTES (256ULL * 1024ULL * 1024ULL)
@@ -3192,6 +3247,10 @@ size_t inq_video_pop_audio(struct inq_video_player *p, int16_t *dst_stereo, size
 {
     if (!p || !dst_stereo)
         return 0u;
+#ifdef INQ_VIDEO_LIBAV
+    if (max_frames)
+        fill_separate_audio(p);
+#endif
     size_t popped = 0u;
     while (popped < max_frames) {
 #ifdef INQ_VIDEO_LINUX_CLI

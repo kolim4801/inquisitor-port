@@ -8,7 +8,7 @@ The corpus description reflects observations from the owner's GOG v1.10.18 copy.
 `01_video.dat` contains five ASF movies. Each carries stereo audio at 44100 Hz.
 
 - `video/movie00.wmv` (960×600, WMV3, WMAv2)
-- `video/movie01.wmv` (640×364, WMV2, WMAPro)
+- `video/movie01.wmv` (640×364, VC-1, WMAPro)
 - `video/movie02.wmv` (650×370, WMV3, WMAv2)
 - `video/movie02a.wmv` (650×370, WMV3, WMAv2)
 - `video/movie03.wmv` (720×410, WMV3, WMAv2)
@@ -49,7 +49,10 @@ Player storage is bounded by one RGBA output frame up to 2048×2048 pixels
 with a 64-byte-aligned row stride (up to 16 MiB plus 64 bytes of SIMD tail
 padding), and a compressed stream buffer up to 64 MiB, plus FFmpeg working
 memory and bounded I/O and audio conversion buffers. The dynamic libav backend
-uses a fixed 256 KiB (65,536-frame) stereo PCM ring. The static Linux x86_64 and AArch64 ffmpeg
+uses a fixed 256 KiB (65,536-frame) stereo PCM ring. For WMAPro, a second ASF
+reader shares the same compressed buffer and reads audio ahead of the video
+cursor. This keeps the PCM ring fed when audio packets arrive in large bursts.
+The static Linux x86_64 and AArch64 ffmpeg
 subprocess backend starts with a 256 KiB ring and may grow it to 16 MiB
 (4,194,304 frames) if audio buffers ahead of video; it also holds a second RGBA
 frame.
